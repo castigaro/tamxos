@@ -1,0 +1,219 @@
+-- Shell panes of programs (ADR 0051): a shell with a terminal of its own per pane, fed from the main loop and drawn into the program's pixels when it asks.
+
+use "proc.tmxl"
+use "shell.tmxl"
+use "term.tmxl"
+
+const PTERM_MAX: u64 = 2
+const PTERM_QUEUE: u64 = 1024
+-- The shell's output kept as text for a program that reads it (M76), byte n at n % PTERM_TEXT.
+const PTERM_TEXT: u64 = 16384
+
+-- One pane: its process, the user and directory the shell starts as, the terminal and shell, the typed bytes waiting for the main loop, whether the process heard of new output, and where the pane was drawn last.
+record PTerm
+    used    : bool
+    pid     : u64
+    uid     : u32
+    cwd_len : u64
+    cwd     : [u8; 256]
+    term    : Term
+    shell   : Shell
+    queue   : [u8; 1024]
+    q_head  : u64
+    q_n     : u64
+    told    : bool
+    fresh   : bool
+    at_x    : u64
+    at_y    : u64
+    text    : [u8; 16384]
+    t_total : u64
+    t_read  : u64
+end
+
+static pterms : [PTerm; 2]
+
+-- Tells the process once that its pane has output it has not drawn.
+proc pterm_tell(i: u64) in any
+    t = &pterms[i]
+    if t.told then return end
+    t.told <- true
+    proc_event(t.pid, PROC_EV_SHELL, i, 0, 0)
+end
+
+proc pterm_out(i: u64, p: @u8, n: u64) in any
+    t = &pterms[i]
+    if not t.used then return end
+    term_write(&t.term, p, n)
+    for k in 0 .. n do
+        t.text[(t.t_total + k) % PTERM_TEXT] <- p[k]
+    end
+    t.t_total <- t.t_total + n
+    pterm_tell(i)
+end
+
+proc pterm_write_0(p: @u8, n: u64) in any
+    pterm_out(0, p, n)
+end
+
+proc pterm_write_1(p: @u8, n: u64) in any
+    pterm_out(1, p, n)
+end
+
+proc pterm_hook(i: u64) -> proc(@u8, u64) in any
+    if i == 0 then return pterm_write_0 end
+    return pterm_write_1
+end
+
+-- Starts the pane's shell afresh as its user in its directory, with the banner and the prompt.
+proc pterm_begin(i: u64) in any
+    t = &pterms[i]
+    shell_new(&t.shell, pterm_hook(i))
+    shell_set_pumped(&t.shell, true)
+    shell_set_user(&t.shell, t.uid)
+    if t.cwd_len > 0 then shell_set_cwd(&t.shell, &t.cwd[0], t.cwd_len) end
+    shell_start(&t.shell)
+end
+
+-- Opens a pane of cols x rows for the process; its id, PROC_NONE when the size is bad or both are in use.
+proc pterm_open(pid: u64, uid: u32, cwd: @u8, n: u64, cols: u64, rows: u64) -> u64 in any
+    if cols < 2 or rows < 2 or cols > TERM_MAX_COLS or rows > TERM_MAX_ROWS or cols * rows > TERM_CELLS then return PROC_NONE end
+    var i: u64 = 0
+    while i < PTERM_MAX and pterms[i].used do i <- i + 1 end
+    if i == PTERM_MAX then return PROC_NONE end
+    t = &pterms[i]
+    t.used <- true
+    t.pid <- pid
+    t.uid <- uid
+    var len = n
+    if len > 256 then len <- 256 end
+    mem.copy(&t.cwd[0], cwd, len)
+    t.cwd_len <- len
+    t.q_head <- 0
+    t.q_n <- 0
+    t.told <- false
+    t.fresh <- true
+    t.t_total <- 0
+    t.t_read <- 0
+    term_init(&t.term, cols, rows, 0, 0)
+    pterm_begin(i)
+    return i
+end
+
+-- The pane id of the process, PROC_NONE when it is not one of its own.
+proc pterm_own(id: u64, pid: u64) -> u64 in any
+    if id >= PTERM_MAX or not pterms[id].used or pterms[id].pid != pid then return PROC_NONE end
+    return id
+end
+
+-- Queues typed bytes for the shell; the count taken, PROC_NONE for a pane that is not the process's.
+proc pterm_input(id: u64, pid: u64, data: @u8, n: u64) -> u64 in any
+    if pterm_own(id, pid) == PROC_NONE then return PROC_NONE end
+    t = &pterms[id]
+    var count: u64 = 0
+    while count < n and t.q_n < PTERM_QUEUE do
+        t.queue[(t.q_head + t.q_n) % PTERM_QUEUE] <- data[count]
+        t.q_n <- t.q_n + 1
+        count <- count + 1
+    end
+    return count
+end
+
+-- Draws what changed of the pane at r.x, r.y into the program's pixels, every cell when it is new or moved or r.cols asks for it; the changed rectangle goes to r.rx .. r.rh.
+proc pterm_draw(id: u64, pid: u64, r: @ShellReq) -> bool in any
+    if pterm_own(id, pid) == PROC_NONE then return false end
+    t = &pterms[id]
+    t.told <- false
+    if r.op == PROC_SHELL_SCROLL then
+        if not term_scroll_view(&t.term, r.cols != 0, r.rows) then return false end
+    end
+    force = t.fresh or r.x != t.at_x or r.y != t.at_y or (r.op == PROC_SHELL_DRAW and r.cols != 0)
+    term_place(&t.term, r.x as u32, r.y as u32)
+    var clip: Rect
+    rect_set(&clip, 0, 0, r.width as u32, r.height as u32)
+    var changed: Rect
+    if force then
+        term_invalidate(&t.term)
+        term_rect(&t.term, &changed)
+    elif not term_changed_rect(&t.term, &changed) then
+        return false
+    end
+    tt = &t.term
+    pix = r.pixels
+    pw = r.width as u32
+    ph = r.height as u32
+    -- Drawing goes through the domain desk, which holds the drawing target.
+    enter desk do
+        draw_to(pix, pw, ph)
+        term_flush(tt, &clip, force)
+        draw_to_screen()
+    end
+    t.fresh <- false
+    t.at_x <- r.x
+    t.at_y <- r.y
+    var out: Rect
+    if not rect_clip(&out, &changed, &clip) then return false end
+    r.rx <- out.x as u64
+    r.ry <- out.y as u64
+    r.rw <- out.w as u64
+    r.rh <- out.h as u64
+    return true
+end
+
+-- Copies the pane's output since the last read into out, the oldest that the ring still holds first; the count, PROC_NONE for a pane that is not the process's.
+proc pterm_read(id: u64, pid: u64, out: @u8, cap: u64) -> u64 in any
+    if pterm_own(id, pid) == PROC_NONE then return PROC_NONE end
+    t = &pterms[id]
+    t.told <- false
+    var from = t.t_read
+    if t.t_total - from > PTERM_TEXT then from <- t.t_total - PTERM_TEXT end
+    var count = t.t_total - from
+    if count > cap then count <- cap end
+    for k in 0 .. count do
+        out[k] <- t.text[(from + k) % PTERM_TEXT]
+    end
+    t.t_read <- from + count
+    return count
+end
+
+proc pterm_drop(i: u64) in any
+    t = &pterms[i]
+    if not t.used then return end
+    shell_reset(&t.shell)
+    shell_logout(&t.shell)
+    t.used <- false
+end
+
+proc pterm_close(id: u64, pid: u64) in any
+    if pterm_own(id, pid) != PROC_NONE then pterm_drop(id) end
+end
+
+-- Closes every pane of an ended process.
+proc pterm_end(pid: u64) in any
+    for i in 0 .. PTERM_MAX do
+        if pterms[i].used and pterms[i].pid == pid then pterm_drop(i) end
+    end
+end
+
+-- From the main loop: hands the queued bytes to each shell, starts a new one after exit or logout, and pumps a running job.
+proc pterm_poll() in thread
+    for i in 0 .. PTERM_MAX do
+        t = &pterms[i]
+        if t.used then
+            while t.used and t.q_n > 0 do
+                c = t.queue[t.q_head]
+                t.q_head <- (t.q_head + 1) % PTERM_QUEUE
+                t.q_n <- t.q_n - 1
+                if t.term.view != 0 then
+                    t.term.view <- 0
+                    pterm_tell(i)
+                end
+                shell_feed(&t.shell, c)
+                if shell_exited(&t.shell) then
+                    shell_reset(&t.shell)
+                    pterm_begin(i)
+                end
+            end
+            if t.used then shell_pump(&t.shell) end
+        end
+    end
+end

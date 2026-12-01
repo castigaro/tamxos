@@ -1,0 +1,186 @@
+-- Source files of one compilation: TamFS names with `/`, a file table, path joining and the read hook the driver uses.
+
+use "strings.tmxl"
+use "diag.tmxl"
+
+const SRC_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const SRC_BUFFER_CAP: u64 = 262144
+const SRC_PATH_CAP: u64 = 256
+
+record SrcFile
+    name   : u64
+    parsed : bool
+end
+
+proc src_read_unset(name: @u8, len: u64, buf: @u8, cap: u64) -> u64 in compile
+    return SRC_NONE
+end
+
+-- (name, len, buf, cap) → bytes read, SRC_NONE when the file is absent.
+static src_read : proc(@u8, u64, @u8, u64) -> u64 in compile in compile = src_read_unset
+
+arena src_files : [SrcFile; 256] in compile
+static src_buffer : [u8; 262144] in compile
+static src_buffer_len : u64 in compile
+static src_path : [u8; 256] in compile
+
+proc src_reset() in any
+    src_buffer_len <- 0
+end
+
+proc src_file_count_() -> u64 in compile
+    return arena.used(src_files)
+end
+
+-- Normalizes `path` into `out`: drops empty and `.` segments, resolves `..`, strips a leading `/`; returns the length, 0 when `..` climbs above the root.
+proc src_normalize(path: @u8, len: u64, out: @u8, cap: u64) -> u64 in any
+    var olen: u64 = 0
+    var i: u64 = 0
+    while i < len do
+        var j = i
+        while j < len and path[j] != '/' do
+            j <- j + 1
+        end
+        seg_len = j - i
+        if seg_len == 0 or (seg_len == 1 and path[i] == '.') then
+            i <- j + 1
+            continue
+        end
+        if seg_len == 2 and path[i] == '.' and path[i + 1] == '.' then
+            if olen == 0 then
+                return 0
+            end
+            olen <- olen - 1
+            while olen > 0 and out[olen - 1] != '/' do
+                olen <- olen - 1
+            end
+            i <- j + 1
+            continue
+        end
+        if olen + seg_len + 1 > cap then
+            return 0
+        end
+        for k in 0 .. seg_len do
+            out[olen + k] <- path[i + k]
+        end
+        olen <- olen + seg_len
+        out[olen] <- '/'
+        olen <- olen + 1
+        i <- j + 1
+    end
+    if olen > 0 and out[olen - 1] == '/' then
+        olen <- olen - 1
+    end
+    return olen
+end
+
+-- Joins a relative path to the directory of `base` (everything up to its last `/`) and normalizes; an absolute `rel` ignores the base.
+proc src_join(base: @u8, base_len: u64, rel: @u8, rel_len: u64, out: @u8, cap: u64) -> u64 in any
+    var tmp: [u8; 512]
+    var n: u64 = 0
+    if rel_len > 0 and rel[0] == '/' then
+        n <- 0
+    else
+        var dir_len = base_len
+        while dir_len > 0 and base[dir_len - 1] != '/' do
+            dir_len <- dir_len - 1
+        end
+        if dir_len > 256 then
+            return 0
+        end
+        for i in 0 .. dir_len do
+            tmp[i] <- base[i]
+        end
+        n <- dir_len
+    end
+    if n + rel_len > 512 then
+        return 0
+    end
+    for i in 0 .. rel_len do
+        tmp[n + i] <- rel[i]
+    end
+    n <- n + rel_len
+    return src_normalize(&tmp[0], n, out, cap)
+end
+
+-- Returns the 1-based index of the file with this (normalized) name, 0 when it was never added.
+proc src_find(name: @u8, len: u64) -> u64 in compile
+    for i in 0 .. arena.used(src_files) do
+        if str_ref_equal(src_files[i].name, name, len) then
+            return i + 1
+        end
+    end
+    return 0
+end
+
+-- Adds a file by its normalized name once; returns its 1-based index, 0 when the table or the arena is full.
+proc src_add(name: @u8, len: u64) -> u64 in compile
+    found = src_find(name, len)
+    if found != 0 then
+        return found
+    end
+    f = arena.new(src_files)
+    if f == 0 then
+        return 0
+    end
+    r = str_add(name, len)
+    if r == STR_NONE then
+        return 0
+    end
+    f.name <- r
+    return arena.used(src_files)
+end
+
+proc src_file_name(index: u64) -> u64 in compile
+    return src_files[index - 1].name
+end
+
+proc src_file_parsed(index: u64) -> bool in compile
+    return src_files[index - 1].parsed
+end
+
+proc src_mark_parsed(index: u64) in compile
+    src_files[index - 1].parsed <- true
+end
+
+-- Reads a file into the shared buffer; returns false and records an error when it is missing or too large.
+proc src_read_file(index: u64) -> bool in compile
+    r = src_file_name(index)
+    n = src_read(str_ptr(r), str_len(r), &src_buffer[0], SRC_BUFFER_CAP)
+    if n == SRC_NONE then
+        diag_begin(index, 0)
+        diag_text("cannot read ")
+        diag_ref(r)
+        return diag_end()
+    end
+    if n >= SRC_BUFFER_CAP then
+        diag_begin(index, 0)
+        diag_text("file too large: ")
+        diag_ref(r)
+        return diag_end()
+    end
+    src_buffer_len <- n
+    return true
+end
+
+proc src_text() -> @u8 in any
+    return &src_buffer[0]
+end
+
+proc src_text_len() -> u64 in any
+    return src_buffer_len
+end
+
+-- Joins `rel` to the directory of file `index` and adds the result; returns the new file's index or 0.
+proc src_add_relative(index: u64, rel: @u8, rel_len: u64) -> u64 in compile
+    base = src_file_name(index)
+    n = src_join(str_ptr(base), str_len(base), rel, rel_len, &src_path[0], SRC_PATH_CAP)
+    if n == 0 then
+        diag_begin(index, 0)
+        diag_text("bad path ")
+        diag_bytes(rel, rel_len)
+        diag_end()
+        return 0
+    end
+    return src_add(&src_path[0], n)
+end

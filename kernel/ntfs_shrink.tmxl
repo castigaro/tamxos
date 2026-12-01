@@ -1,0 +1,1207 @@
+-- The shrink of an NTFS partition (M30): checks that every cluster has one owner and that $Bitmap agrees, copies what lies past the new end into free clusters below it, rewrites the run lists, $Bitmap and the boot sectors through the undo log of shrink.tmxl, checks the result and shortens the partition; ntfs info runs the check alone.
+
+use "ntfsw.tmxl"
+use "shrink.tmxl"
+
+-- The phases of the check.
+const NS_P_RECORDS: u64 = 1
+const NS_P_BITMAP: u64 = 2
+const NS_P_PLAN: u64 = 3
+const NS_P_DONE: u64 = 4
+
+-- The parts of the rewrite, in this order.
+const NS_W_OPEN: u64 = 0
+const NS_W_RECORDS: u64 = 1
+const NS_W_BITMAP: u64 = 2
+const NS_W_BOOT: u64 = 3
+const NS_W_END: u64 = 4
+
+const NS_MOVES_MAX: u64 = 32768
+const NS_FREES_MAX: u64 = 64
+const NS_STEP_RECORDS: u64 = 256
+const NS_STEP_WRITES: u64 = 16
+const NS_STEP_CHUNKS: u64 = 32
+const NS_COPY_BYTES: u64 = 262144
+const NS_Q_MAX: u64 = 16
+const NS_MIN_CLUSTERS: u64 = 2048
+const NS_MIB_SECTORS: u64 = 2048
+const NS_MFT: u64 = 0
+const NS_MIRR: u64 = 1
+const NS_VOLUME: u64 = 3
+const NS_BITMAP: u64 = 6
+const NS_BADCLUS: u64 = 8
+const NS_WHY_CAP: u64 = 192
+
+-- The request: ntfs info stops after the check, a shrink truncates $Bitmap and $BadClus and moves what lies past the new end.
+static ns_info : bool in fs
+static ns_truncate : bool in fs
+static ns_ok : bool in fs
+static ns_mapped : bool in fs
+static ns_phase : u64 in fs
+static ns_w : u64 in fs
+static ns_dev : u64 in fs
+static ns_first : u64 in fs
+static ns_sectors : u64 in fs
+static ns_spc : u64 in fs
+static ns_clusters : u64 in fs
+static ns_new_clusters : u64 in fs
+static ns_recs : u64 in fs
+static ns_i : u64 in fs
+static ns_used : u64 in fs
+static ns_in_use : u64 in fs
+static ns_hint : u64 in fs
+static ns_piece : u64 in fs
+static ns_fail_len : u64 in fs
+
+-- The owners found, one bit per cluster, in memory from e4_take.
+static ns_own : @u8 in fs
+
+-- The pieces to move: their record and attribute offset, first VCN, old and new LCN and length, in the order of the records.
+static ns_mv_rec : @u64 in fs
+static ns_mv_aoff : @u64 in fs
+static ns_mv_vcn : @u64 in fs
+static ns_mv_old : @u64 in fs
+static ns_mv_new : @u64 in fs
+static ns_mv_len : @u64 in fs
+static ns_nmv : u64 in fs
+static ns_cur : u64 in fs
+static ns_total_move : u64 in fs
+static ns_done : u64 in fs
+static ns_mv_i : u64 in fs
+static ns_mv_j : u64 in fs
+
+-- The tail clusters of $Bitmap that the smaller bitmap no longer needs.
+static ns_fr_lcn : [u64; 64] in fs
+static ns_fr_len : [u64; 64] in fs
+static ns_nfree : u64 in fs
+
+-- The records the rewrite changes, in order.
+static ns_chg : @u64 in fs
+static ns_nchg : u64 in fs
+static ns_chg_i : u64 in fs
+
+-- The new $Bitmap, and where the MFT, its mirror and $Bitmap lie afterwards.
+static ns_bmp_bytes : u64 in fs
+static ns_bmp_clusters : u64 in fs
+static ns_mft_new : NtfsRuns in fs
+static ns_bmp_new : NtfsRuns in fs
+static ns_mft_lcn_old : u64 in fs
+static ns_mft_lcn_new : u64 in fs
+static ns_mirr_old : u64 in fs
+static ns_mirr_new : u64 in fs
+static ns_bchunk : u64 in fs
+
+-- The batch of sector writes waiting for their undo records; the data lies in sh_q_data.
+static ns_q_sector : [u64; 16] in fs
+static ns_q_count : [u64; 16] in fs
+static ns_q_log : [bool; 16] in fs
+static ns_nq : u64 in fs
+
+static ns_runs : NtfsRuns in fs
+static ns_rec : [u8; 4096] in fs
+static ns_rec2 : [u8; 4096] in fs
+static ns_abuf : [u8; 4096] in fs
+static ns_chunk : [u8; 4096] in fs
+static ns_want : [u8; 4096] in fs
+static ns_boot : [u8; 512] in fs
+static ns_label : [u8; 128] in fs
+static ns_label_len : u64 in fs
+static ns_refusal : [u8; 192] in fs
+static ns_refusal_len : u64 in fs
+static ns_out : [u8; 2048] in fs
+static ns_out_len : u64 in fs
+
+-- Messages
+
+proc ns_bad(s: str) -> bool in fs
+    ns_ok <- false
+    return e4_bad(s)
+end
+
+proc ns_bad_n(a: str, n: u64, b: str) -> bool in fs
+    ns_ok <- false
+    return e4_bad_n(a, n, b)
+end
+
+-- Keeps the reason why a shrink would be refused, for the report of ntfs info; the check goes on.
+proc ns_refuse(s: str) in fs
+    if ns_refusal_len == 0 then ns_refusal_len <- blkdev_put_str(&ns_refusal[0], NS_WHY_CAP, 0, s) end
+end
+
+-- The partition's sector of cluster lcn.
+proc ns_sector(lcn: u64) -> u64 in fs
+    return ns_first + lcn * ns_spc
+end
+
+-- The size in MiB the data needs at least: the used clusters and a twentieth more.
+proc ns_smallest_mib() -> u64 in fs
+    bytes = ns_used * ntfs_cluster
+    return (bytes + bytes / 20) / 1048576 + 1
+end
+
+-- Free clusters below the new end
+
+-- The first free run of need clusters below the new end, searched once around from the hint; NTFS_NONE when there is none.
+proc ns_find(need: u64) -> u64 in fs
+    var c = ns_hint
+    var seen: u64 = 0
+    var run: u64 = 0
+    var start: u64 = 0
+    while seen < ns_new_clusters + need do
+        if c >= ns_new_clusters then
+            c <- 0
+            run <- 0
+        end
+        if run == 0 and c % 8 == 0 and c + 8 <= ns_new_clusters and ns_own[c / 8] == 0xFF then
+            c <- c + 8
+            seen <- seen + 8
+            continue
+        end
+        if e4_bit(ns_own, c) then
+            run <- 0
+        else
+            if run == 0 then start <- c end
+            run <- run + 1
+            if run == need then return start end
+        end
+        c <- c + 1
+        seen <- seen + 1
+    end
+    return NTFS_NONE
+end
+
+-- The first free run from the hint, at most max clusters long, its length in ns_piece; NTFS_NONE when nothing below the new end is free.
+proc ns_find_piece(max: u64) -> u64 in fs
+    var c = ns_hint
+    var seen: u64 = 0
+    while seen < ns_new_clusters do
+        if c >= ns_new_clusters then c <- 0 end
+        if c % 8 == 0 and c + 8 <= ns_new_clusters and ns_own[c / 8] == 0xFF then
+            c <- c + 8
+            seen <- seen + 8
+            continue
+        end
+        if e4_bit(ns_own, c) then
+            c <- c + 1
+            seen <- seen + 1
+            continue
+        end
+        start = c
+        var n: u64 = 0
+        while c < ns_new_clusters and n < max and not e4_bit(ns_own, c) do
+            n <- n + 1
+            c <- c + 1
+        end
+        ns_piece <- n
+        return start
+    end
+    return NTFS_NONE
+end
+
+proc ns_take(start: u64, n: u64) in fs
+    for c in start .. start + n do e4_set(ns_own, c) end
+    ns_hint <- start + n
+end
+
+-- Moves
+
+proc ns_move_add(rec: u64, aoff: u64, vcn: u64, old: u64, len: u64) -> bool in fs
+    if ns_nmv == NS_MOVES_MAX then return ns_bad("too many pieces lie past the new end; defragment the volume in Windows first") end
+    k = ns_nmv
+    ns_mv_rec[k] <- rec
+    ns_mv_aoff[k] <- aoff
+    ns_mv_vcn[k] <- vcn
+    ns_mv_old[k] <- old
+    ns_mv_new[k] <- NTFS_NONE
+    ns_mv_len[k] <- len
+    ns_nmv <- k + 1
+    ns_total_move <- ns_total_move + len
+    return true
+end
+
+-- Makes room for one more move right after move k.
+proc ns_move_insert(k: u64) -> bool in fs
+    if ns_nmv == NS_MOVES_MAX then return ns_bad("too many pieces lie past the new end; defragment the volume in Windows first") end
+    var j = ns_nmv
+    while j > k + 1 do
+        ns_mv_rec[j] <- ns_mv_rec[j - 1]
+        ns_mv_aoff[j] <- ns_mv_aoff[j - 1]
+        ns_mv_vcn[j] <- ns_mv_vcn[j - 1]
+        ns_mv_old[j] <- ns_mv_old[j - 1]
+        ns_mv_new[j] <- ns_mv_new[j - 1]
+        ns_mv_len[j] <- ns_mv_len[j - 1]
+        j <- j - 1
+    end
+    ns_nmv <- ns_nmv + 1
+    return true
+end
+
+-- Finds a new place below the new end for every move, in one piece where there is one, else in pieces; the MFT and its mirror only in one piece.
+proc ns_plan() -> bool in fs
+    ns_hint <- 0
+    ns_fail_len <- NTFS_NONE
+    var m: u64 = 0
+    while m < ns_nmv do
+        len = ns_mv_len[m]
+        -- A run that was not there for a shorter piece is not there for a longer one either.
+        var s = NTFS_NONE
+        if len < ns_fail_len then
+            s <- ns_find(len)
+            if s == NTFS_NONE then ns_fail_len <- len end
+        end
+        if s != NTFS_NONE then
+            ns_mv_new[m] <- s
+            ns_take(s, len)
+            m <- m + 1
+            continue
+        end
+        if ns_mv_rec[m] <= NS_MIRR then return ns_bad_n("the MFT or its mirror cannot be moved in one piece; the smallest size is about ", ns_smallest_mib(), " MiB") end
+        p = ns_find_piece(len)
+        if p == NTFS_NONE then return ns_bad_n("the data does not fit below the new end; the smallest size is about ", ns_smallest_mib(), " MiB") end
+        n = ns_piece
+        ns_take(p, n)
+        ns_mv_new[m] <- p
+        if n < len then
+            if not ns_move_insert(m) then return false end
+            ns_mv_len[m] <- n
+            ns_mv_rec[m + 1] <- ns_mv_rec[m]
+            ns_mv_aoff[m + 1] <- ns_mv_aoff[m]
+            ns_mv_vcn[m + 1] <- ns_mv_vcn[m] + n
+            ns_mv_old[m + 1] <- ns_mv_old[m] + n
+            ns_mv_new[m + 1] <- NTFS_NONE
+            ns_mv_len[m + 1] <- len - n
+        end
+        m <- m + 1
+    end
+    return true
+end
+
+-- The new place of cluster lcn, the same when nothing moved it.
+proc ns_map(lcn: u64) -> u64 in fs
+    for m in 0 .. ns_nmv do
+        if lcn >= ns_mv_old[m] and lcn < ns_mv_old[m] + ns_mv_len[m] then return ns_mv_new[m] + lcn - ns_mv_old[m] end
+    end
+    return lcn
+end
+
+-- Run lists
+
+-- Puts move m into the runs of r: the run that holds its old place splits around the moved piece.
+proc ns_apply(r: @NtfsRuns, m: u64) -> bool in fs
+    v = ns_mv_vcn[m]
+    o = ns_mv_old[m]
+    l = ns_mv_len[m]
+    var k: u64 = 0
+    while k < r.n and not (v >= r.vcn[k] and v < r.vcn[k] + r.len[k]) do k <- k + 1 end
+    if k == r.n or r.lcn[k] == NTFS_SPARSE or r.lcn[k] + v - r.vcn[k] != o or v + l > r.vcn[k] + r.len[k] then return ns_bad("the run lists changed under the shrink") end
+    pre = v - r.vcn[k]
+    post = r.vcn[k] + r.len[k] - v - l
+    var extra: u64 = 0
+    if pre > 0 then extra <- extra + 1 end
+    if post > 0 then extra <- extra + 1 end
+    if r.n + extra > r.cap then return ns_bad("a run list has too many pieces") end
+    var j = r.n
+    while j > k + 1 do
+        r.vcn[j - 1 + extra] <- r.vcn[j - 1]
+        r.lcn[j - 1 + extra] <- r.lcn[j - 1]
+        r.len[j - 1 + extra] <- r.len[j - 1]
+        j <- j - 1
+    end
+    var at = k
+    if pre > 0 then
+        r.len[k] <- pre
+        at <- k + 1
+    end
+    r.vcn[at] <- v
+    r.lcn[at] <- ns_mv_new[m]
+    r.len[at] <- l
+    if post > 0 then
+        r.vcn[at + 1] <- v + l
+        r.lcn[at + 1] <- o + l
+        r.len[at + 1] <- post
+    end
+    r.n <- r.n + extra
+    return true
+end
+
+-- Puts every move whose old place lies in the runs of r into them.
+proc ns_apply_lcn(r: @NtfsRuns) -> bool in fs
+    for m in 0 .. ns_nmv do
+        o = ns_mv_old[m]
+        for k in 0 .. r.n do
+            if r.lcn[k] != NTFS_SPARSE and o >= r.lcn[k] and o < r.lcn[k] + r.len[k] then
+                if not ns_apply(r, m) then return false end
+                break
+            end
+        end
+    end
+    return true
+end
+
+-- Cuts the runs of r at VCN keep.
+proc ns_cut(r: @NtfsRuns, keep: u64) in fs
+    var n: u64 = 0
+    while n < r.n and r.vcn[n] < keep do
+        if r.vcn[n] + r.len[n] > keep then r.len[n] <- keep - r.vcn[n] end
+        n <- n + 1
+    end
+    r.n <- n
+end
+
+-- Joins runs that follow each other on the disk, or holes that follow each other.
+proc ns_merge(r: @NtfsRuns) in fs
+    var n: u64 = 0
+    for k in 0 .. r.n do
+        if n > 0 and r.vcn[n - 1] + r.len[n - 1] == r.vcn[k] and ((r.lcn[n - 1] == NTFS_SPARSE and r.lcn[k] == NTFS_SPARSE) or (r.lcn[n - 1] != NTFS_SPARSE and r.lcn[n - 1] + r.len[n - 1] == r.lcn[k])) then
+            r.len[n - 1] <- r.len[n - 1] + r.len[k]
+        else
+            r.vcn[n] <- r.vcn[k]
+            r.lcn[n] <- r.lcn[k]
+            r.len[n] <- r.len[k]
+            n <- n + 1
+        end
+    end
+    r.n <- n
+end
+
+proc ns_runs_copy(to: @NtfsRuns, from: @NtfsRuns) in fs
+    to.n <- from.n
+    to.cap <- 4096
+    to.size <- from.size
+    to.init <- from.init
+    to.flags <- from.flags
+    to.cu <- from.cu
+    to.resident <- from.resident
+    for k in 0 .. from.n do
+        to.vcn[k] <- from.vcn[k]
+        to.lcn[k] <- from.lcn[k]
+        to.len[k] <- from.len[k]
+    end
+end
+
+-- Records
+
+-- The VCN count the attribute at a of record no keeps: the new $Bitmap's clusters, the new volume for $BadClus:$Bad, NTFS_NONE for every other.
+proc ns_keep_of(no: u64, a: @u8) -> u64 in fs
+    if not ns_truncate or ntfs_r32(a, 0) != NTFS_A_DATA or ntfs_r64(a, 0x10) != 0 then return NTFS_NONE end
+    if no == NS_BITMAP and a[9] == 0 then return ns_bmp_clusters end
+    if no == NS_BADCLUS and ntfs_attr_named(a, "$Bad") then return ns_new_clusters end
+    return NTFS_NONE
+end
+
+-- Reads record no into out with its fixups undone: from the table as the volume has it, or after the copy from where the rewrite puts it.
+proc ns_rec_read(no: u64, out: @u8) -> bool in fs
+    rs = ntfs_rec_size
+    if ns_mapped then
+        lcn = ntfs_lcn(&ns_mft_new, no * rs / ntfs_cluster)
+        if lcn == NTFS_SPARSE then return ns_bad_n("record ", no, ": not in the MFT") end
+        if not blkdev_read(ns_dev, ns_sector(lcn) + no * rs % ntfs_cluster / BLK_SECTOR, rs / BLK_SECTOR, out) then return ns_bad_n("record ", no, ": read error") end
+    elif not ntfs_stream_read(&ntfs_mft, no * rs, out, rs) then
+        return ns_bad_n("record ", no, ": read error")
+    end
+    if out[0] != 'F' or out[1] != 'I' or out[2] != 'L' or out[3] != 'E' then return ns_bad_n("record ", no, ": not a record") end
+    if not ntfs_fixup(out, rs) then return ns_bad_n("record ", no, ": damaged") end
+    return true
+end
+
+-- Queues the record at p as record no where the rewrite puts it, and records 0 to 3 for the mirror too.
+proc ns_rec_put(no: u64, p: @u8) -> bool in fs
+    rs = ntfs_rec_size
+    ntw_protect(p, rs)
+    vcn = no * rs / ntfs_cluster
+    off = no * rs % ntfs_cluster / BLK_SECTOR
+    old = ntfs_lcn(&ntfs_mft, vcn)
+    new = ntfs_lcn(&ns_mft_new, vcn)
+    if old == NTFS_SPARSE or new == NTFS_SPARSE then return ns_bad_n("record ", no, ": not in the MFT") end
+    if not ns_q_put(ns_sector(old) + off, ns_sector(new) + off, rs / BLK_SECTOR, p) then return false end
+    if no < 4 then
+        if not ns_q_put(ns_sector(ns_mirr_old) + no * rs / BLK_SECTOR, ns_sector(ns_mirr_new) + no * rs / BLK_SECTOR, rs / BLK_SECTOR, p) then return false end
+    end
+    return true
+end
+
+-- Builds the attribute at offset at of the original record (ns_rec2) with its moved and cut runs into out; its length, 0 when it does not fit.
+proc ns_attr_new(no: u64, at: u64, keep: u64, out: @u8, cap: u64) -> u64 in fs
+    o = &ns_rec2[0]
+    a = &o[at]
+    len = ntfs_r32(a, 4)
+    ro = ntfs_r16(a, 0x20)
+    if ro < 0x40 or ro >= len then
+        ns_bad_n("record ", no, ": damaged")
+        return 0
+    end
+    ntfs_runs_clear(&ns_runs)
+    ns_runs.cap <- 4096
+    if not ntfs_runs_decode(&ns_runs, &a[ro], len - ro, ntfs_r64(a, 0x10)) then
+        ns_bad_n("record ", no, ": run list damaged")
+        return 0
+    end
+    while ns_cur < ns_nmv and ns_mv_rec[ns_cur] == no and ns_mv_aoff[ns_cur] == at do
+        if not ns_apply(&ns_runs, ns_cur) then return 0 end
+        ns_cur <- ns_cur + 1
+    end
+    if keep != NTFS_NONE then ns_cut(&ns_runs, keep) end
+    ns_merge(&ns_runs)
+    rl = ntw_runs_encode(&ns_runs, &ns_abuf[0], 4096)
+    if rl == 0 then
+        ns_bad_n("record ", no, ": the run list is too long")
+        return 0
+    end
+    nl = ntw_align8(ro + rl)
+    if nl > cap then
+        ns_bad_n("record ", no, ": no room for the run list of a moved file; defragment it in Windows first")
+        return 0
+    end
+    mem.set(out, 0, nl)
+    mem.copy(out, a, ro)
+    mem.copy(&out[ro], &ns_abuf[0], rl)
+    ntw_w32(out, 4, nl)
+    if keep != NTFS_NONE then
+        var last: u64 = 0
+        if ns_runs.n > 0 then last <- ns_runs.vcn[ns_runs.n - 1] + ns_runs.len[ns_runs.n - 1] - 1 end
+        ntw_w64(out, 0x18, last)
+        if no == NS_BITMAP then
+            ntw_w64(out, 0x28, ns_bmp_clusters * ntfs_cluster)
+            ntw_w64(out, 0x30, ns_bmp_bytes)
+            ntw_w64(out, 0x38, ns_bmp_bytes)
+        else
+            -- $Bad spans the volume; each size that said so says the new volume.
+            for f in 0 .. 3 do
+                if ntfs_r64(out, 0x28 + f * 8) == ns_clusters * ntfs_cluster then ntw_w64(out, 0x28 + f * 8, ns_new_clusters * ntfs_cluster) end
+            end
+        end
+    end
+    return nl
+end
+
+-- Builds record no anew in ns_rec: every attribute as it was, those with moved or cut runs with their new run lists.
+proc ns_rebuild(no: u64) -> bool in fs
+    if not ns_rec_read(no, &ns_rec2[0]) then return false end
+    o = &ns_rec2[0]
+    p = &ns_rec[0]
+    rs = ntfs_rec_size
+    used = ntfs_r32(o, 0x18)
+    first = ntfs_r16(o, 0x14)
+    if used > rs or first > used then return ns_bad_n("record ", no, ": damaged") end
+    mem.set(p, 0, rs)
+    mem.copy(p, o, first)
+    while ns_cur < ns_nmv and ns_mv_rec[ns_cur] < no do ns_cur <- ns_cur + 1 end
+    var at = first
+    var out = first
+    while at + 8 <= used do
+        ty = ntfs_r32(o, at)
+        if ty == NTFS_A_END then
+            if out + 8 > rs then return ns_bad_n("record ", no, ": no room") end
+            mem.copy(&p[out], &o[at], 8)
+            out <- out + 8
+            break
+        end
+        if at + 16 > used then return ns_bad_n("record ", no, ": damaged") end
+        len = ntfs_r32(o, at + 4)
+        if len < 16 or at + len > used then return ns_bad_n("record ", no, ": damaged") end
+        keep = ns_keep_of(no, &o[at])
+        moved = ns_cur < ns_nmv and ns_mv_rec[ns_cur] == no and ns_mv_aoff[ns_cur] == at
+        if o[at + 8] != 0 and (moved or keep != NTFS_NONE) then
+            nl = ns_attr_new(no, at, keep, &p[out], rs - 8 - out)
+            if nl == 0 then return false end
+            out <- out + nl
+        else
+            if out + len > rs - 8 then return ns_bad_n("record ", no, ": no room") end
+            mem.copy(&p[out], &o[at], len)
+            out <- out + len
+        end
+        at <- at + len
+    end
+    ntw_w32(p, 0x18, out)
+    return true
+end
+
+-- Sets or clears the dirty flag of $Volume where the rewrite puts it.
+proc ns_dirty(flag: bool) -> bool in fs
+    p = &ns_rec[0]
+    if not ns_rec_read(NS_VOLUME, p) then return false end
+    a = ntfs_attr(p, NTFS_A_VOLINFO, "", NTFS_NONE)
+    if a == 0 or p[a + 8] != 0 then return ns_bad("$Volume has no volume information") end
+    v = a + ntfs_r16(p, a + 0x14)
+    var f = ntfs_r16(p, v + 0x0A)
+    if flag then f <- f | 1 else f <- f & 0xFFFE end
+    ntw_w16(p, v + 0x0A, f)
+    return ns_rec_put(NS_VOLUME, p)
+end
+
+-- The batch
+
+-- Queues count sectors of data for new; when they replace old contents the volume still uses (new is old), those go into the undo log first.
+proc ns_q_put(old: u64, new: u64, count: u64, data: @u8) -> bool in fs
+    if ns_nq == NS_Q_MAX and not ns_q_flush() then return false end
+    k = ns_nq
+    ns_q_sector[k] <- new
+    ns_q_count[k] <- count
+    ns_q_log[k] <- old == new
+    mem.copy(&sh_q_data[k * 4096], data, count * BLK_SECTOR)
+    ns_nq <- k + 1
+    return true
+end
+
+-- Logs the old contents of every queued write that the volume uses, then writes the batch and flushes the disk.
+proc ns_q_flush() -> bool in fs
+    if ns_nq == 0 then return true end
+    var n: u64 = 0
+    for k in 0 .. ns_nq do
+        if ns_q_log[k] then
+            if not blkdev_read(ns_dev, ns_q_sector[k], ns_q_count[k], &sh_old[0]) then return ns_bad_n("sector ", ns_q_sector[k], ": read error") end
+            n <- n + sh_record_at(&sh_logbuf[n], ns_q_sector[k], ns_q_count[k], &sh_old[0])
+        end
+    end
+    if n != 0 then
+        if not shrink_log_put(sh_log_off, &sh_logbuf[0], n) then return ns_bad("cannot write the undo log") end
+        sh_log_off <- sh_log_off + n
+    end
+    for k in 0 .. ns_nq do
+        if not blkdev_write(ns_dev, ns_q_sector[k], ns_q_count[k], &sh_q_data[k * 4096]) then return ns_bad_n("sector ", ns_q_sector[k], ": write error") end
+    end
+    if not blkdev_flush(ns_dev) then return ns_bad("cannot flush the disk") end
+    ns_nq <- 0
+    sh_batches <- sh_batches + 1
+    if shrink_stop_after != 0 and sh_batches == shrink_stop_after then shrink_stop() end
+    return true
+end
+
+-- The check
+
+-- Takes the owners of record no's non-resident attributes and notes what lies past the new end.
+proc ns_walk_record(no: u64) -> bool in fs
+    p = &ns_rec[0]
+    rs = ntfs_rec_size
+    if not ntfs_stream_read(&ntfs_mft, no * rs, p, rs) then return ns_bad_n("record ", no, ": read error") end
+    if p[0] != 'F' or p[1] != 'I' or p[2] != 'L' or p[3] != 'E' then return true end
+    if not ntfs_fixup(p, rs) then return ns_bad_n("record ", no, ": damaged") end
+    if ntfs_r16(p, 0x16) & 1 == 0 then return true end
+    ns_in_use <- ns_in_use + 1
+    used = ntfs_r32(p, 0x18)
+    if used > rs then return ns_bad_n("record ", no, ": damaged") end
+    var at = ntfs_r16(p, 0x14)
+    while at + 16 <= used do
+        ty = ntfs_r32(p, at)
+        if ty == NTFS_A_END then break end
+        len = ntfs_r32(p, at + 4)
+        if len < 16 or at + len > used then return ns_bad_n("record ", no, ": damaged") end
+        if p[at + 8] != 0 then
+            ro = ntfs_r16(p, at + 0x20)
+            if ro >= len then return ns_bad_n("record ", no, ": damaged") end
+            ntfs_runs_clear(&ns_runs)
+            ns_runs.cap <- 4096
+            if not ntfs_runs_decode(&ns_runs, &p[at + ro], len - ro, ntfs_r64(p, at + 0x10)) then return ns_bad_n("record ", no, ": run list damaged") end
+            keep = ns_keep_of(no, &p[at])
+            for k in 0 .. ns_runs.n do
+                lcn = ns_runs.lcn[k]
+                vcn = ns_runs.vcn[k]
+                l = ns_runs.len[k]
+                if lcn != NTFS_SPARSE then
+                    if lcn + l > ns_clusters then return ns_bad_n("record ", no, ": a run reaches past the volume") end
+                    for c in lcn .. lcn + l do
+                        if e4_bit(ns_own, c) then return ns_bad_n("cluster ", c, " has two owners; let Windows check the volume") end
+                        e4_set(ns_own, c)
+                    end
+                    ns_used <- ns_used + l
+                    -- The part a cut attribute gives up is freed later, not moved.
+                    var eff = l
+                    if keep != NTFS_NONE then
+                        if vcn >= keep then
+                            eff <- 0
+                        elif vcn + l > keep then
+                            eff <- keep - vcn
+                        end
+                        if eff < l then
+                            if ns_nfree == NS_FREES_MAX then return ns_bad("$Bitmap lies in too many pieces") end
+                            ns_fr_lcn[ns_nfree] <- lcn + eff
+                            ns_fr_len[ns_nfree] <- l - eff
+                            ns_nfree <- ns_nfree + 1
+                        end
+                    end
+                    if eff > 0 and lcn + eff > ns_new_clusters then
+                        if no == NS_BADCLUS then return ns_bad("bad clusters lie past the new end") end
+                        var start = lcn
+                        var v = vcn
+                        var n = eff
+                        if lcn < ns_new_clusters then
+                            start <- ns_new_clusters
+                            v <- vcn + ns_new_clusters - lcn
+                            n <- lcn + eff - ns_new_clusters
+                        end
+                        if not ns_move_add(no, at, v, start, n) then return false end
+                    end
+                end
+            end
+        end
+        at <- at + len
+    end
+    return true
+end
+
+-- Compares $Bitmap with the owners found; false at the first cluster that differs.
+proc ns_bitmap_check() -> bool in fs
+    bytes = (ns_clusters + 7) / 8
+    var at: u64 = 0
+    while at < bytes do
+        var n = bytes - at
+        if n > 4096 then n <- 4096 end
+        if not ntfs_stream_read(&ntw_bmp, at, &ns_chunk[0], n) then return ns_bad("cannot read $Bitmap") end
+        for k in 0 .. n do
+            var want = ns_own[at + k] as u64
+            var have = ns_chunk[k] as u64
+            if at + k == bytes - 1 and ns_clusters % 8 != 0 then
+                mask = (1 << (ns_clusters % 8)) - 1
+                want <- want & mask
+                have <- have & mask
+            end
+            if want != have then
+                var c = (at + k) * 8
+                while c < ns_clusters and want >> (c % 8) & 1 == have >> (c % 8) & 1 do c <- c + 1 end
+                return ns_bad_n("cluster ", c, ": $Bitmap and the files disagree; let Windows check the volume")
+            end
+        end
+        at <- at + n
+    end
+    return true
+end
+
+-- Puts record 6 and 8 into the list of changed records, which the moves fill in order.
+proc ns_changed_list() in fs
+    ns_nchg <- 0
+    var m: u64 = 0
+    var extra: u64 = 6
+    while m < ns_nmv or extra <= NS_BADCLUS do
+        var next = NTFS_NONE
+        if m < ns_nmv then next <- ns_mv_rec[m] end
+        if extra <= NS_BADCLUS and extra < next then next <- extra end
+        ns_chg[ns_nchg] <- next
+        ns_nchg <- ns_nchg + 1
+        while m < ns_nmv and ns_mv_rec[m] == next do m <- m + 1 end
+        if extra == next then
+            if extra == NS_BITMAP then extra <- NS_BADCLUS else extra <- NS_BADCLUS + 1 end
+        end
+    end
+end
+
+-- Every changed record must still fit when its run lists are rewritten.
+proc ns_fit() -> bool in fs
+    ns_cur <- 0
+    for k in 0 .. ns_nchg do
+        if not ns_rebuild(ns_chg[k]) then return false end
+    end
+    return true
+end
+
+-- Does the next share of the check; false once it is done or has failed.
+proc ns_check_step() -> bool in fs
+    if ns_phase == NS_P_RECORDS then
+        var n: u64 = 0
+        while ns_i < ns_recs and n < NS_STEP_RECORDS do
+            if not ns_walk_record(ns_i) then return false end
+            ns_i <- ns_i + 1
+            n <- n + 1
+        end
+        if ns_i == ns_recs then ns_phase <- NS_P_BITMAP end
+        return true
+    end
+    if ns_phase == NS_P_BITMAP then
+        if not ns_bitmap_check() then return false end
+        for f in 0 .. ns_nfree do
+            for c in ns_fr_lcn[f] .. ns_fr_lcn[f] + ns_fr_len[f] do e4_clr(ns_own, c) end
+            ns_used <- ns_used - ns_fr_len[f]
+        end
+        if ns_info or not ns_truncate then
+            ns_phase <- NS_P_DONE
+            return false
+        end
+        ns_phase <- NS_P_PLAN
+        return true
+    end
+    if ns_phase == NS_P_PLAN then
+        if not ns_plan() then return false end
+        ns_changed_list()
+        if not ns_fit() then return false end
+        ns_phase <- NS_P_DONE
+    end
+    return false
+end
+
+-- The copy
+
+-- Copies the next share of the moved clusters into their new places and reads them back.
+proc ns_copy_step() -> bool in fs
+    per = NS_COPY_BYTES / ntfs_cluster
+    while ns_mv_i < ns_nmv do
+        len = ns_mv_len[ns_mv_i]
+        if ns_mv_j < len then
+            var n = len - ns_mv_j
+            if n > per then n <- per end
+            from = ns_sector(ns_mv_old[ns_mv_i] + ns_mv_j)
+            to = ns_sector(ns_mv_new[ns_mv_i] + ns_mv_j)
+            count = n * ns_spc
+            if not blkdev_read(ns_dev, from, count, &sh_copy[0]) then return ns_bad_n("sector ", from, ": read error") end
+            if not blkdev_write(ns_dev, to, count, &sh_copy[0]) then return ns_bad_n("sector ", to, ": write error") end
+            if not blkdev_read(ns_dev, to, count, &sh_back[0]) then return ns_bad_n("sector ", to, ": read error") end
+            for k in 0 .. count * BLK_SECTOR do
+                if sh_back[k] != sh_copy[k] then return ns_bad_n("sector ", to + k / BLK_SECTOR, ": reads back differently") end
+            end
+            ns_mv_j <- ns_mv_j + n
+            ns_done <- ns_done + n
+            return true
+        end
+        ns_mv_i <- ns_mv_i + 1
+        ns_mv_j <- 0
+    end
+    if not blkdev_flush(ns_dev) then return ns_bad("cannot flush the disk") end
+    return false
+end
+
+-- The rewrite
+
+-- Where the MFT, its mirror and $Bitmap lie once the moves are in place.
+proc ns_new_places() -> bool in fs
+    ns_mft_new.cap <- 4096
+    if not ntfs_record(0, &ns_rec2[0]) or not ntfs_stream(0, &ns_rec2[0], NTFS_A_DATA, "", &ns_mft_new) then return ns_bad("cannot read the MFT's runs") end
+    if not ns_apply_lcn(&ns_mft_new) then return false end
+    ns_runs_copy(&ns_bmp_new, &ntw_bmp)
+    if not ns_apply_lcn(&ns_bmp_new) then return false end
+    ns_cut(&ns_bmp_new, ns_bmp_clusters)
+    ns_mft_lcn_old <- ntfs_r64(&ntfs_boot[0], 0x30)
+    ns_mirr_old <- ntfs_r64(&ntfs_boot[0], 0x38)
+    ns_mft_lcn_new <- ns_map(ns_mft_lcn_old)
+    ns_mirr_new <- ns_map(ns_mirr_old)
+    if ns_mft_lcn_new != ntfs_lcn(&ns_mft_new, 0) then return ns_bad("the MFT's first cluster is lost") end
+    return true
+end
+
+-- The bytes the new $Bitmap holds from byte at on, n of them: the owners below the new end, and ones past it.
+proc ns_bmp_bytes_at(at: u64, n: u64, out: @u8) in fs
+    full = ns_new_clusters / 8
+    for k in 0 .. n do
+        i = at + k
+        if i < full then
+            out[k] <- ns_own[i]
+        elif i == full and ns_new_clusters % 8 != 0 then
+            out[k] <- ns_own[i] | ~(((1 << (ns_new_clusters % 8)) - 1) as u8)
+        else
+            out[k] <- 0xFF
+        end
+    end
+end
+
+-- Writes chunk j of the new $Bitmap where it differs from what lies there.
+proc ns_bmp_chunk(j: u64) -> bool in fs
+    at = j * ns_bchunk
+    var n = ns_bmp_bytes - at
+    if n > ns_bchunk then n <- ns_bchunk end
+    sectors = (n + BLK_SECTOR - 1) / BLK_SECTOR
+    vcn = at / ntfs_cluster
+    off = at % ntfs_cluster / BLK_SECTOR
+    old = ntfs_lcn(&ntw_bmp, vcn)
+    new = ntfs_lcn(&ns_bmp_new, vcn)
+    if old == NTFS_SPARSE or new == NTFS_SPARSE then return ns_bad("$Bitmap has a hole") end
+    if not blkdev_read(ns_dev, ns_sector(new) + off, sectors, &ns_chunk[0]) then return ns_bad("cannot read $Bitmap") end
+    mem.copy(&ns_want[0], &ns_chunk[0], sectors * BLK_SECTOR)
+    ns_bmp_bytes_at(at, n, &ns_want[0])
+    var same = true
+    for k in 0 .. sectors * BLK_SECTOR do
+        if ns_want[k] != ns_chunk[k] then
+            same <- false
+            break
+        end
+    end
+    if same then return true end
+    return ns_q_put(ns_sector(old) + off, ns_sector(new) + off, sectors, &ns_want[0])
+end
+
+-- The boot sector with the new sector count and the places of the MFT and its mirror, at the start and as the backup at the new end.
+proc ns_boot_sectors() -> bool in fs
+    if not blkdev_read(ns_dev, ns_first, 1, &ns_boot[0]) then return ns_bad("cannot read the boot sector") end
+    b = &ns_boot[0]
+    if not ntfs_is_boot(b) then return ns_bad("the boot sector changed under the shrink") end
+    ntw_w64(b, 0x28, sh_new_sectors - 1)
+    ntw_w64(b, 0x30, ns_mft_lcn_new)
+    ntw_w64(b, 0x38, ns_mirr_new)
+    if not ns_q_put(ns_first, ns_first, 1, b) then return false end
+    last = ns_first + sh_new_sectors - 1
+    return ns_q_put(last, last, 1, b)
+end
+
+-- Does the next share of the rewrite; false once it is done or has failed.
+proc ns_write_step() -> bool in fs
+    if ns_w == NS_W_OPEN then
+        sh_log_off <- SH_LOG_FIRST
+        ns_nq <- 0
+        sh_batches <- 0
+        if not sh_log_header(SH_LOG_WRITING) then return ns_bad("cannot write the undo log") end
+        if not ns_new_places() then return false end
+        ns_mapped <- true
+        if not ns_dirty(true) then return false end
+        ns_cur <- 0
+        ns_chg_i <- 0
+        ns_w <- NS_W_RECORDS
+    elif ns_w == NS_W_RECORDS then
+        var n: u64 = 0
+        while ns_chg_i < ns_nchg and n < NS_STEP_WRITES do
+            no = ns_chg[ns_chg_i]
+            if not ns_rebuild(no) or not ns_rec_put(no, &ns_rec[0]) then return false end
+            ns_chg_i <- ns_chg_i + 1
+            n <- n + 1
+        end
+        if ns_chg_i == ns_nchg then
+            ns_w <- NS_W_BITMAP
+            ns_i <- 0
+        end
+    elif ns_w == NS_W_BITMAP then
+        chunks = (ns_bmp_bytes + ns_bchunk - 1) / ns_bchunk
+        var n: u64 = 0
+        while ns_i < chunks and n < NS_STEP_CHUNKS do
+            if not ns_bmp_chunk(ns_i) then return false end
+            ns_i <- ns_i + 1
+            n <- n + 1
+        end
+        if ns_i == chunks then ns_w <- NS_W_BOOT end
+    elif ns_w == NS_W_BOOT then
+        if not ns_boot_sectors() or not ns_dirty(false) or not ns_q_flush() then return false end
+        ns_w <- NS_W_END
+    end
+    return ns_w != NS_W_END
+end
+
+-- The result
+
+-- Mounts the volume at its new size for the check of the result.
+proc ns_remount() -> bool in fs
+    ntfs_hold <- false
+    ntfs_umount()
+    r = ntfs_mount(ns_dev, ns_first, sh_new_sectors)
+    ntfs_hold <- true
+    if r != NTFS_OK then return ns_bad_n("the result does not mount (", r, ")") end
+    if ntfs_clusters != ns_new_clusters then return ns_bad("the result has the wrong size") end
+    if ntfs_dirty then return ns_bad("the result is marked dirty") end
+    if not ntw_maps() then return ns_bad("the result's layout is not sound") end
+    if not ntw_log_clean() then return ns_bad("the result's log is not clean") end
+    ns_clusters <- ntfs_clusters
+    ns_new_clusters <- ns_clusters
+    ns_recs <- ntfs_mft.init / ntfs_rec_size
+    ns_truncate <- false
+    ns_mapped <- false
+    ns_nmv <- 0
+    ns_nfree <- 0
+    ns_used <- 0
+    ns_in_use <- 0
+    mem.set(ns_own, 0, (ns_clusters + 7) / 8)
+    ns_phase <- NS_P_RECORDS
+    ns_i <- 0
+    return true
+end
+
+-- True when the mirror holds records 0 to 3 as the MFT has them.
+proc ns_mirror_ok() -> bool in fs
+    rs = ntfs_rec_size
+    mirr = ntfs_r64(&ntfs_boot[0], 0x38)
+    if mirr >= ntfs_clusters then return ns_bad("the mirror lies past the volume") end
+    for no in 0 .. 4 do
+        if not ntfs_stream_read(&ntfs_mft, no * rs, &ns_rec[0], rs) then return ns_bad_n("record ", no, ": read error") end
+        if not blkdev_read(ns_dev, ns_sector(mirr) + no * rs / BLK_SECTOR, rs / BLK_SECTOR, &ns_rec2[0]) then return ns_bad("cannot read the mirror") end
+        for k in 0 .. rs do
+            if ns_rec[k] != ns_rec2[k] then return ns_bad_n("record ", no, " differs from its mirror") end
+        end
+    end
+    return true
+end
+
+proc ns_finish() in fs
+    ntfs_umount()
+    ntfs_hold <- false
+end
+
+-- Lets the volume go when the shell of a check went away.
+proc ntshrink_abort() in fs
+    ns_finish()
+end
+
+-- Starting
+
+-- The volume's label from $Volume, for the report.
+proc ns_read_label() in fs
+    ns_label_len <- 0
+    p = &ns_rec[0]
+    if not ntfs_record(NTFS_VOLUME, p) then return end
+    a = ntfs_attr(p, NTFS_A_VOLNAME, "", NTFS_NONE)
+    if a == 0 or p[a + 8] != 0 then return end
+    vl = ntfs_r32(p, a + 0x10)
+    vo = ntfs_r16(p, a + 0x14)
+    if vl > 256 or a + vo + vl > ntfs_rec_size then return end
+    ns_label_len <- ntfs_utf8(&p[a + vo], vl / 2, &ns_label[0], 128)
+end
+
+-- Mounts the partition and takes the memory for the check; the volume's state goes to the refusal in info mode and stops a shrink.
+proc ns_open(dev: u64, first: u64, sectors: u64) -> bool in fs
+    ns_ok <- true
+    ns_refusal_len <- 0
+    e4_why_len <- 0
+    ns_recs <- 0
+    ns_dev <- dev
+    ns_first <- first
+    ns_sectors <- sectors
+    if not blkdev_read(dev, first, 1, &ns_boot[0]) then return ns_bad("cannot read the partition") end
+    if not ntfs_is_boot(&ns_boot[0]) then return ns_bad("no NTFS file system") end
+    ntfs_hold <- false
+    ntfs_umount()
+    r = ntfs_mount(dev, first, sectors)
+    if r != NTFS_OK then return ns_bad_n("the NTFS file system does not mount (", r, ")") end
+    ntfs_hold <- true
+    ns_spc <- ntfs_cluster / BLK_SECTOR
+    ns_clusters <- ntfs_clusters
+    ns_new_clusters <- ns_clusters
+    ns_recs <- ntfs_mft.init / ntfs_rec_size
+    ns_read_label()
+    if ntfs_hibernated then
+        ns_refuse("Windows is hibernated or has fast startup on; shut it down fully")
+    elif ntfs_dirty then
+        ns_refuse("Windows did not shut the volume down cleanly; let it check the volume and shut down")
+    elif not ntw_maps() then
+        ns_refuse("the volume has a layout the shrink does not handle")
+    elif not ntw_log_clean() then
+        ns_refuse("$LogFile is not clean; start Windows and shut it down fully")
+    end
+    if ns_refusal_len != 0 and not ns_info then
+        e4_why_len <- blkdev_put_bytes(&e4_why[0], E4_WHY_CAP, 0, &ns_refusal[0], ns_refusal_len)
+        ns_ok <- false
+        return false
+    end
+    own = e4_take((ns_clusters + 7) / 8 + 8)
+    mv = e4_take(NS_MOVES_MAX * 48)
+    chg = e4_take(NS_MOVES_MAX * 8 + 64)
+    if own == 0 or mv == 0 or chg == 0 then return ns_bad("out of memory") end
+    ns_own <- trust @u8 own
+    ns_mv_rec <- trust @u64 mv
+    ns_mv_aoff <- trust @u64 (mv + NS_MOVES_MAX * 8)
+    ns_mv_vcn <- trust @u64 (mv + NS_MOVES_MAX * 16)
+    ns_mv_old <- trust @u64 (mv + NS_MOVES_MAX * 24)
+    ns_mv_new <- trust @u64 (mv + NS_MOVES_MAX * 32)
+    ns_mv_len <- trust @u64 (mv + NS_MOVES_MAX * 40)
+    ns_chg <- trust @u64 chg
+    ns_nmv <- 0
+    ns_nfree <- 0
+    ns_total_move <- 0
+    ns_used <- 0
+    ns_in_use <- 0
+    ns_mapped <- false
+    ns_phase <- NS_P_RECORDS
+    ns_i <- 0
+    return true
+end
+
+-- Starts the check of ntfs info; false with the reason when the partition holds no NTFS volume that mounts.
+proc ntshrink_info_begin(dev: u64, first: u64, sectors: u64) -> bool in fs
+    ns_info <- true
+    ns_truncate <- false
+    sh_stage <- SH_FAILED
+    if not ns_open(dev, first, sectors) then
+        ns_finish()
+        return false
+    end
+    sh_stage <- SH_CHECK
+    return true
+end
+
+-- Checks the request and starts the check and plan of a shrink of the partition to at most new_sectors, rounded down to whole MiB.
+proc ntshrink_begin(dev: u64, number: u64, first: u64, sectors: u64, signature: u64, new_sectors: u64) -> bool in fs
+    ns_info <- false
+    ns_truncate <- true
+    sh_stage <- SH_FAILED
+    if not ns_open(dev, first, sectors) then
+        ns_finish()
+        return false
+    end
+    want = new_sectors / NS_MIB_SECTORS * NS_MIB_SECTORS
+    if want < NS_MIN_CLUSTERS * ns_spc + NS_MIB_SECTORS then
+        ns_finish()
+        return ns_bad("the new size is too small")
+    end
+    if want >= sectors then
+        ns_finish()
+        return ns_bad("the new size is not smaller than the partition")
+    end
+    clusters = (want - 1) / ns_spc
+    if clusters >= ns_clusters then
+        ns_finish()
+        return ns_bad("the new size is not smaller than the file system")
+    end
+    sh_dev <- dev
+    sh_number <- number
+    sh_first <- first
+    sh_sectors <- sectors
+    sh_signature <- signature
+    sh_old_blocks <- ns_clusters
+    sh_new_blocks <- clusters
+    sh_new_sectors <- want
+    ns_new_clusters <- clusters
+    ns_bmp_bytes <- ntw_align8((clusters + 7) / 8)
+    ns_bmp_clusters <- (ns_bmp_bytes + ntfs_cluster - 1) / ntfs_cluster
+    ns_bchunk <- ntfs_cluster
+    if ns_bchunk > 4096 then ns_bchunk <- 4096 end
+    sh_stage <- SH_CHECK
+    return true
+end
+
+-- Does the next share of the check or shrink; false once it has ended, which shrink_stage tells.
+proc ntshrink_step() -> bool in fs
+    st = sh_stage
+    if st == SH_CHECK then
+        if ns_check_step() then return true end
+        if not ns_ok then
+            sh_stage <- SH_FAILED
+            ns_finish()
+            return false
+        end
+        if ns_info then
+            sh_stage <- SH_DONE
+            ns_finish()
+            return false
+        end
+        ns_mv_i <- 0
+        ns_mv_j <- 0
+        ns_done <- 0
+        sh_stage <- SH_COPY
+        return true
+    end
+    if st == SH_COPY then
+        if ns_copy_step() then return true end
+        if not ns_ok then
+            sh_stage <- SH_FAILED
+            ns_finish()
+            return false
+        end
+        ns_w <- NS_W_OPEN
+        sh_stage <- SH_WRITE
+        return true
+    end
+    if st == SH_WRITE then
+        if ns_write_step() then return true end
+        if ns_w != NS_W_END then
+            sh_stage <- SH_FAILED
+            ns_finish()
+            return false
+        end
+        if not ns_remount() then
+            shrink_after_bad_check()
+            ns_finish()
+            return false
+        end
+        sh_stage <- SH_RECHECK
+        return true
+    end
+    if st == SH_RECHECK then
+        if ns_check_step() then return true end
+        if not ns_ok or not ns_mirror_ok() then
+            shrink_after_bad_check()
+            ns_finish()
+            return false
+        end
+        if not sh_shorten() or not sh_log_header(SH_LOG_COMPLETE) then
+            sh_stage <- SH_FAILED
+            ns_finish()
+            return false
+        end
+        sh_stage <- SH_DONE
+        ns_finish()
+        return false
+    end
+    return false
+end
+
+-- How far the current stage is, in percent.
+proc ntshrink_percent() -> u64 in fs
+    if sh_stage == SH_COPY then
+        if ns_total_move == 0 then return 100 end
+        return ns_done * 100 / ns_total_move
+    end
+    if ns_recs == 0 or ns_phase != NS_P_RECORDS then return 100 end
+    return ns_i * 100 / ns_recs
+end
+
+-- The clusters a shrink moves, in MiB.
+proc ntshrink_move_mib() -> u64 in fs
+    return ns_total_move * ntfs_cluster / 1048576
+end
+
+-- The report
+
+proc ns_s(s: str) in fs
+    ns_out_len <- blkdev_put_str(&ns_out[0], 2048, ns_out_len, s)
+end
+
+proc ns_d(v: u64) in fs
+    ns_out_len <- blkdev_put_dec(&ns_out[0], 2048, ns_out_len, v)
+end
+
+proc ns_b(p: @u8, n: u64) in fs
+    ns_out_len <- blkdev_put_bytes(&ns_out[0], 2048, ns_out_len, p, n)
+end
+
+proc ns_mib(clusters: u64) in fs
+    ns_d(clusters * ntfs_cluster / 1048576)
+    ns_s(" MiB")
+end
+
+-- The lines ntfs info prints for the partition named name; their length.
+proc ntshrink_report(name: @u8, n: u64) -> u64 in fs
+    ns_out_len <- 0
+    ns_s("ntfs ")
+    ns_b(name, n)
+    ns_s(": ")
+    if sh_stage == SH_FAILED and ns_recs == 0 then
+        ns_b(e4_why_text(), e4_why_size())
+        ns_s("\n")
+        return ns_out_len
+    end
+    ns_s("label \"")
+    ns_b(&ns_label[0], ns_label_len)
+    ns_s("\", ")
+    ns_d(ntfs_cluster)
+    ns_s("-byte clusters, ")
+    ns_d(ntfs_rec_size)
+    ns_s("-byte records\n  size ")
+    ns_mib(ns_clusters)
+    ns_s(", used ")
+    ns_mib(ns_used)
+    ns_s(", ")
+    ns_d(ns_in_use)
+    ns_s(" of ")
+    ns_d(ns_recs)
+    ns_s(" records in use\n  state: ")
+    if ntfs_hibernated then
+        ns_s("hibernated or fast startup; shut Windows down fully\n")
+    elif ntfs_dirty then
+        ns_s("dirty; let Windows check the volume\n")
+    else
+        ns_s("clean\n")
+    end
+    if sh_stage != SH_DONE then
+        ns_s("  check: ")
+        ns_b(e4_why_text(), e4_why_size())
+        ns_s("\n  shrink: refused\n")
+        return ns_out_len
+    end
+    ns_s("  check: every cluster has one owner and $Bitmap agrees\n  smallest size: ")
+    ns_d(ns_smallest_mib())
+    ns_s(" MiB, in whole MiB\n  shrink: ")
+    if ns_refusal_len != 0 then
+        ns_s("refused, ")
+        ns_b(&ns_refusal[0], ns_refusal_len)
+    elif ns_smallest_mib() * NS_MIB_SECTORS >= ns_clusters * ns_spc then
+        ns_s("not possible, the volume is too full")
+    else
+        ns_s("possible")
+    end
+    ns_s("\n")
+    return ns_out_len
+end
+
+proc ntshrink_report_text() -> @u8 in fs
+    return &ns_out[0]
+end

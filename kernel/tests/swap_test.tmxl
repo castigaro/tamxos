@@ -1,0 +1,199 @@
+-- Host test of swap.tmxl on a RAM disk of 8 MiB and a tree of frames from a test pmm: the size rules, the setting, the file and its guard, pages out and back with their contents, a broken seal, and stopping.
+
+use "../swap.tmxl"
+
+const T_ARENA_SIZE: u64 = 2101248
+const T_FRAMES: u64 = 512
+const T_TABLE_SIZE: u64 = 65536
+const T_BASE: u64 = 0xFFFF800000000000
+const T_SIZE: u64 = 0x40000000
+const T_LO: u64 = 0xFFFF800000010000
+const T_DISK_SIZE: u64 = 8388608
+const T_DISK_SECTORS: u64 = T_DISK_SIZE / BLK_SECTOR
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+static t_heaps: [WinHeap; 2]
+static t_disk : [u8; T_DISK_SIZE] in fs
+static t_info_swap: SwapInfo
+
+proc t_disk_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > T_DISK_SECTORS then return false end
+    mem.copy(buf, &t_disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc t_disk_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > T_DISK_SECTORS then return false end
+    mem.copy(&t_disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+-- The leaf entry for va in the test's tree, 0 when a level is missing.
+proc t_leaf(root: u64, va: u64) -> u64 in any
+    var table = root
+    var shift: u64 = 39
+    loop
+        entry = (trust @u64 table)[(va >> shift) & 0x1FF]
+        if entry & WIN_PRESENT == 0 or shift == 12 then return entry end
+        table <- entry & WIN_ADDR
+        shift <- shift - 9
+    end
+    return 0
+end
+
+proc t_mib(s: str) -> u64 in any
+    return swap_parse_mib(&s.bytes[0], s.len)
+end
+
+-- Fills the frame of the page at va with the byte v.
+proc t_paint(root: u64, va: u64, v: u8) in any
+    f = trust @u8 (t_leaf(root, va) & WIN_ADDR)
+    mem.set(f, v, 4096)
+end
+
+-- True when the page at va is present and every byte of it is v.
+proc t_painted(root: u64, va: u64, v: u8) -> bool in any
+    e = t_leaf(root, va)
+    if e & WIN_PRESENT == 0 then return false end
+    f = trust @u8 (e & WIN_ADDR)
+    for i in 0 .. 4096 do
+        if f[i] != v then return false end
+    end
+    return true
+end
+
+proc kmain(u: u64) -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- T_FRAMES * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    if not pmm_init(&t_info, KERNEL_LOAD) then return 1 end
+    root = pmm_alloc_table()
+    if root == 0 or not win_setup(root, &t_heaps[0], 2, T_BASE, T_SIZE, false) then return 1 end
+    enter win do
+        win_low <- 4
+    end
+    -- 2: sizes in MiB.
+    if t_mib("1") != 1 or t_mib("8192") != 8192 or t_mib("0") != 0 or t_mib("8193") != 0 or t_mib("64k") != 0 or t_mib("") != 0 then return 2 end
+    var r: u64 = 0
+    enter fs do
+        r <- t_rules()
+    end
+    if r != 0 then return r end
+    enter fs do
+        r <- t_file()
+    end
+    if r != 0 then return r end
+    r <- t_pages(root)
+    if r != 0 then return r end
+    enter fs do
+        r <- t_stop()
+    end
+    return r
+end
+
+-- 3 to 5: the disk, the setting in /etc/swap and the size rules.
+proc t_rules() -> u64 in fs
+    blk_sectors <- T_DISK_SECTORS
+    blk_read <- t_disk_read
+    blk_write <- t_disk_write
+    if not fs_format(T_DISK_SECTORS) then return 3 end
+    if swap_setting() != SWAP_SET_AUTO then return 3 end
+    -- 4: /etc/swap holds off, a size, or 0 for the rule of half the RAM.
+    if not swap_store(SWAP_SET_OFF) or swap_setting() != SWAP_SET_OFF then return 4 end
+    if not swap_store(64) or swap_setting() != 64 then return 4 end
+    if not swap_store(SWAP_SET_AUTO) or swap_setting() != SWAP_SET_AUTO then return 4 end
+    -- 5: none by the rule on a volume below 16 GiB, off, or on a live stick; a size is cut to a quarter of the free space and refused below 1 MiB.
+    if swap_target(SWAP_SET_AUTO, 0) != 0 or swap_why != SWAP_WHY_SMALL then return 5 end
+    if swap_target(SWAP_SET_OFF, 0) != 0 or swap_why != SWAP_WHY_OFF then return 5 end
+    live_on <- true
+    if swap_target(1, 0) != 0 or swap_why != SWAP_WHY_LIVE then return 5 end
+    live_on <- false
+    quarter = fs_free_blocks() / 4
+    if swap_target(1, 0) != SWAP_LEAST_BLOCKS or swap_target(64, 0) != quarter or swap_target(64, 100) != (fs_free_blocks() + 100) / 4 then return 5 end
+    return 0
+end
+
+-- 6 and 7: the file and its guard.
+proc t_file() -> u64 in fs
+    -- 6: on with 1 MiB: the file has its blocks, extents in order and a slot per block.
+    if not swap_start_fs(1) or not swap_is_on or swap_blocks != SWAP_LEAST_BLOCKS or swap_next == 0 then return 6 end
+    if win_swap_slots() != SWAP_LEAST_BLOCKS or swap_file_blocks() != SWAP_LEAST_BLOCKS then return 6 end
+    if swap_sector_of(0) == FS_NONE or swap_sector_of(SWAP_LEAST_BLOCKS - 1) == FS_NONE or swap_sector_of(SWAP_LEAST_BLOCKS) != FS_NONE then return 6 end
+    if swap_sector_of(0) < fs_block_sector(fs_data_block) then return 6 end
+    -- 7: nothing writes, cuts, renames or removes the file meanwhile.
+    var b: [u8; 4]
+    users_sys_begin()
+    p = &SWAP_PATH.bytes[0]
+    n = SWAP_PATH.len
+    w = fs_write(p, n, 0, &b[0], 4)
+    c = fs_truncate(p, n, 0)
+    d = fs_delete(p, n)
+    m = fs_rename(p, n, &SWAP_ETC.bytes[0], SWAP_ETC.len)
+    users_sys_end()
+    if w or c or d or m or swap_file_blocks() != SWAP_LEAST_BLOCKS then return 7 end
+    return 0
+end
+
+-- 8 to 11: pages out and back.
+proc t_pages(root: u64) -> u64 in any
+    -- 8: a heap of 32 pages, the first 16 filled and painted.
+    if not win_grow(0, T_LO, T_LO + 32 * WIN_PAGE) or win_fill(T_BASE, T_LO) != 16 then return 8 end
+    for k in 0 .. 16 do
+        t_paint(root, T_LO + k * WIN_PAGE, (k + 1) as u8)
+    end
+    -- 9: four pages out: their entries hold slots, the disk holds no plain copy, the room stays.
+    room = pmm_free_frames()
+    if swap_evict(T_BASE, 4) != 4 or win_heap_swapped(0) != 4 or win_heap_present(0) != 12 or pmm_free_frames() != room then return 9 end
+    if t_leaf(root, T_LO) & WIN_SWAPPED == 0 or t_leaf(root, T_LO + 3 * WIN_PAGE) & WIN_SWAPPED == 0 or t_leaf(root, T_LO + 4 * WIN_PAGE) & WIN_PRESENT == 0 then return 9 end
+    var plain = true
+    enter fs do
+        s = swap_sector_of(t_leaf(root, T_LO) >> 12)
+        for i in 0 .. 4096 do
+            if t_disk[s * BLK_SECTOR + i] != 1 then plain <- false end
+        end
+    end
+    if plain then return 9 end
+    -- 10: back with their contents, in place; a fault on one now fills nothing.
+    if swap_page_in(T_BASE, T_LO + 8) != SWAP_IN_DONE or swap_page_in(T_BASE, T_LO + 2 * WIN_PAGE) != SWAP_IN_DONE then return 10 end
+    if not t_painted(root, T_LO, 1) or not t_painted(root, T_LO + 2 * WIN_PAGE, 3) or win_heap_swapped(0) != 2 then return 10 end
+    if swap_page_in(T_BASE, T_LO + 20 * WIN_PAGE) != SWAP_IN_DONE or win_present(T_LO + 20 * WIN_PAGE) then return 10 end
+    if win_fill(T_BASE, T_LO + WIN_PAGE) != WIN_IN_SLOT then return 10 end
+    -- 11: a changed byte on the disk breaks the seal, and the page stays in its slot.
+    e = t_leaf(root, T_LO + WIN_PAGE)
+    enter fs do
+        s = swap_sector_of(e >> 12)
+        t_disk[s * BLK_SECTOR + 100] <- t_disk[s * BLK_SECTOR + 100] xor 1
+    end
+    if swap_page_in(T_BASE, T_LO + WIN_PAGE) != SWAP_IN_BAD or t_leaf(root, T_LO + WIN_PAGE) != e then return 11 end
+    if swap_page_in(T_BASE, T_LO + 3 * WIN_PAGE) != SWAP_IN_DONE or not t_painted(root, T_LO + 3 * WIN_PAGE, 4) then return 11 end
+    swap_info(&t_info_swap)
+    if not t_info_swap.on or t_info_swap.used != 1 or t_info_swap.outs != 4 or t_info_swap.ins != 3 or t_info_swap.bad != 1 then return 11 end
+    return 0
+end
+
+-- 12 and 13: stopping.
+proc t_stop() -> u64 in fs
+    -- 12: not while a page is in the swap; after the heap's cut it stops, the file stays and may change again.
+    if swap_stop_fs() or not swap_is_on then return 12 end
+    win_cut(0, T_LO)
+    if not swap_stop_fs() or swap_is_on or win_swap_slots() != 0 or swap_file_blocks() != SWAP_LEAST_BLOCKS then return 12 end
+    -- 13: with swap off in /etc/swap a start gives the file's blocks back.
+    if not swap_store(SWAP_SET_OFF) then return 13 end
+    if swap_start_fs(swap_setting()) or swap_why != SWAP_WHY_OFF or swap_file_blocks() != 0 then return 13 end
+    return 0
+end

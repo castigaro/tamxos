@@ -1,0 +1,175 @@
+-- The guest's memory through guest@ (M61, ADR 0088): the only readers and writers of guest physical memory, each converting its one guest@ pointer and walking the guest's EPT tables page by page, and the layouts the device models read through paths.
+
+use "guest.tmxl"
+use "ept.tmxl"
+
+-- A descriptor of a split virtqueue as it lies in the guest.
+record VirtqDescG
+    addr  : u64
+    len   : u32
+    flags : u16
+    next  : u16
+end
+
+-- The available ring as it lies in the guest: its flags, the index the guest publishes next and the heads, as many as the queue has.
+record VirtqAvailG
+    flags : u16
+    idx   : u16
+    ring  : [u16; 0]
+end
+
+-- One element of the used ring: the head of the chain handed back and the bytes written into it.
+record VirtqUsedElemG
+    id  : u32
+    len : u32
+end
+
+-- The used ring as it lies in the guest: its flags, the index the device publishes and the elements, as many as the queue has.
+record VirtqUsedG
+    flags : u16
+    idx   : u16
+    ring  : [VirtqUsedElemG; 0]
+end
+
+-- The header of a virtio-blk request: the operation, a reserved word and the first sector.
+record VirtioBlkReqG
+    kind     : u32
+    reserved : u32
+    sector   : u64
+end
+
+-- The 10-byte header of a legacy virtio-net packet without mergeable buffers.
+record VirtioNetHdrG
+    flags       : u8
+    gso_type    : u8
+    hdr_len     : u16
+    gso_size    : u16
+    csum_start  : u16
+    csum_offset : u16
+end
+
+-- The 44-byte header of a virtio-vsock packet.
+record VsockHdrG
+    src_cid   : u64
+    dst_cid   : u64
+    src_port  : u32
+    dst_port  : u32
+    len       : u32
+    kind      : u16
+    op        : u16
+    flags     : u32
+    buf_alloc : u32
+    fwd_cnt   : u32
+end
+
+-- The host address of guest physical gpa, 0 when its page is not mapped.
+proc gm_at(g: @Guest, gpa: u64) -> u64 in any
+    f = ept_host_frame(g.ept, gpa)
+    if f == 0 then return 0 end
+    return f + (gpa & (VM_PAGE - 1))
+end
+
+-- Copies n bytes from guest physical gpa into dst page by page; false when a page is not mapped.
+proc gm_in(g: @Guest, gpa: u64, dst: @u8, n: u64) -> bool in any
+    var done: u64 = 0
+    while done < n do
+        at = gpa + done
+        h = gm_at(g, at)
+        if h == 0 then return false end
+        var piece = VM_PAGE - (at & (VM_PAGE - 1))
+        if piece > n - done then piece <- n - done end
+        mem.copy(&dst[done], trust @u8 h, piece)
+        done <- done + piece
+    end
+    return true
+end
+
+-- Copies n bytes from src to guest physical gpa page by page; false when a page is not mapped, with the pages before it written.
+proc gm_out(g: @Guest, gpa: u64, src: @u8, n: u64) -> bool in any
+    var done: u64 = 0
+    while done < n do
+        at = gpa + done
+        h = gm_at(g, at)
+        if h == 0 then return false end
+        var piece = VM_PAGE - (at & (VM_PAGE - 1))
+        if piece > n - done then piece <- n - done end
+        mem.copy(trust @u8 h, &src[done], piece)
+        done <- done + piece
+    end
+    return true
+end
+
+-- Reads n bytes (1 to 8) little-endian at guest physical gpa, zero-extended into v^; false when a page is not mapped.
+proc gm_value_in(g: @Guest, gpa: u64, n: u64, v: @u64) -> bool in any
+    var b: [u8; 8]
+    if n > 8 or not gm_in(g, gpa, &b[0], n) then return false end
+    var r: u64 = 0
+    for i in 0 .. 8 do
+        if i < n then r <- r | ((b[i] as u64) << (i * 8)) end
+    end
+    v^ <- r
+    return true
+end
+
+-- Writes the low n bytes (1 to 8) of v little-endian at guest physical gpa; false when a page is not mapped.
+proc gm_value_out(g: @Guest, gpa: u64, n: u64, v: u64) -> bool in any
+    var b: [u8; 8]
+    if n > 8 then return false end
+    for i in 0 .. 8 do b[i] <- ((v >> (i * 8)) & 0xFF) as u8 end
+    return gm_out(g, gpa, &b[0], n)
+end
+
+-- Reads the byte at p into v^; false when its page is not mapped.
+proc gm_rd8(g: @Guest, p: guest@u8, v: @u64) -> bool in any
+    return gm_value_in(g, trust u64 p, 1, v)
+end
+
+-- Reads the 16-bit value at p little-endian into v^; false when a page is not mapped.
+proc gm_rd16(g: @Guest, p: guest@u16, v: @u64) -> bool in any
+    return gm_value_in(g, trust u64 p, 2, v)
+end
+
+-- Reads the 32-bit value at p little-endian into v^; false when a page is not mapped.
+proc gm_rd32(g: @Guest, p: guest@u32, v: @u64) -> bool in any
+    return gm_value_in(g, trust u64 p, 4, v)
+end
+
+-- Reads the 64-bit value at p little-endian into v^; false when a page is not mapped.
+proc gm_rd64(g: @Guest, p: guest@u64, v: @u64) -> bool in any
+    return gm_value_in(g, trust u64 p, 8, v)
+end
+
+-- Writes the low byte of v at p; false when its page is not mapped.
+proc gm_wr8(g: @Guest, p: guest@u8, v: u64) -> bool in any
+    return gm_value_out(g, trust u64 p, 1, v)
+end
+
+-- Writes the low 16 bits of v little-endian at p; false when a page is not mapped.
+proc gm_wr16(g: @Guest, p: guest@u16, v: u64) -> bool in any
+    return gm_value_out(g, trust u64 p, 2, v)
+end
+
+-- Writes the low 32 bits of v little-endian at p; false when a page is not mapped.
+proc gm_wr32(g: @Guest, p: guest@u32, v: u64) -> bool in any
+    return gm_value_out(g, trust u64 p, 4, v)
+end
+
+-- Writes v little-endian at p; false when a page is not mapped.
+proc gm_wr64(g: @Guest, p: guest@u64, v: u64) -> bool in any
+    return gm_value_out(g, trust u64 p, 8, v)
+end
+
+-- Copies n bytes from the guest at p into dst; false when a page is not mapped.
+proc gm_copy_in(g: @Guest, p: guest@u8, dst: @u8, n: u64) -> bool in any
+    return gm_in(g, trust u64 p, dst, n)
+end
+
+-- Copies n bytes from src into the guest at p; false when a page is not mapped, with the pages before it written.
+proc gm_copy_out(g: @Guest, p: guest@u8, src: @u8, n: u64) -> bool in any
+    return gm_out(g, trust u64 p, src, n)
+end
+
+-- The host address of the byte at p, 0 when its page is not mapped; only for the few places that must touch a page directly.
+proc gm_host(g: @Guest, p: guest@u8) -> u64 in any
+    return gm_at(g, trust u64 p)
+end

@@ -1,0 +1,905 @@
+-- The shell command vm (M58, ADR 0083; M59a, M59b, M60a): whether the processor runs guests, the guests with their entries, the start of the first guest and of a Linux kernel, the end of a guest, its console, the input typed into it and the disk images of the guests; M60b: the guests' network cards; M61: vm ask and the guests' vsock and shared memory; M62: the PCI functions handed to a guest; M64a: vm stream.
+
+use "vmfwd.tmxl"
+use "vm.tmxl"
+use "vmboot.tmxl"
+use "vmargs.tmxl"
+
+-- The bytes of the console vm output shows by default.
+const SHELL_VM_OUTPUT: u64 = 4096
+-- The bytes of the console handed to the shell's output at a time.
+const SHELL_VM_PIECE: u64 = 4096
+const SHELL_VM_USAGE: str = "usage: vm [hello | start <name> [<MiB>] [pci <bdf>|none] [shm <MiB>] [forward <port>|none] | default <name> [<words>|none] | stop <id> | output <id> [<bytes>] | send <id> [<text>] | console <id> | disk <name> <MiB> | ask <id> <text> | stream <id> <request> | vsock <id>]"
+-- The answer to a shm size vm start does not take (M64b).
+const SHELL_VM_SHM_SIZES: str = "vm: shm 1, 2, 4, 8, 16, 32 or 64 MiB"
+const SHELL_VM_FORWARD_PORTS: str = "vm: forward 1 to 65535, at most four"
+-- The key that leaves vm console, Ctrl+].
+const SHELL_VM_LEAVE: u8 = 0x1D
+-- The largest disk image vm disk makes, in MiB.
+const SHELL_VM_DISK_MAX: u64 = 65536
+
+-- One line per guest in use: slot, process id, the entry's state, the kind, the exits, the interrupts injected, the disk in MiB with its reads and writes when it has one, the network card's MAC with the frames received and sent when it has one, the vsock's open connections with its packets and the shared memory's MiB with the share's id when it has them, the PCI functions handed to it (M62) with their expansion ROMs' shadows (0.50.0), the memory in KiB and the bytes its console received.
+proc shell_vm_list(s: @Shell) in any
+    var found = false
+    for k in 0 .. VM_SLOTS do
+        g = &vm_guests[k]
+        if g.used then
+            found <- true
+            shell_puts(s, "guest ")
+            shell_put_dec(s, k)
+            shell_puts(s, " pid ")
+            if g.entry < proc_slots then
+                p = &procs[g.entry]
+                shell_put_dec(s, p.pid)
+                shell_putc(s, ' ')
+                shell_put_state(s, p)
+            else
+                shell_puts(s, "0 none     ")
+            end
+            if g.kind == VM_KIND_LINUX then shell_puts(s, "linux ") else shell_puts(s, "hello ") end
+            shell_puts(s, "exits ")
+            shell_put_dec(s, g.exits)
+            shell_puts(s, " irq ")
+            shell_put_dec(s, g.injected)
+            if g.blk.sectors != 0 then
+                shell_puts(s, " disk ")
+                shell_put_dec(s, g.blk.sectors / 2048)
+                shell_puts(s, "M blk ")
+                shell_put_dec(s, g.blk.reads)
+                shell_putc(s, '/')
+                shell_put_dec(s, g.blk.writes)
+            end
+            if g.net.tap != 0 then
+                shell_puts(s, " net ")
+                shell_vm_put_mac(s, &g.net.mac[0])
+                shell_puts(s, " rx ")
+                shell_put_dec(s, g.net.rx_frames)
+                shell_puts(s, " tx ")
+                shell_put_dec(s, g.net.tx_frames)
+            end
+            if g.vsock.cid != 0 then
+                shell_puts(s, " vsock ")
+                shell_put_dec(s, vmvsock_open_count(g))
+                shell_puts(s, " rx ")
+                shell_put_dec(s, g.vsock.rx_packets)
+                shell_puts(s, " tx ")
+                shell_put_dec(s, g.vsock.tx_packets)
+            end
+            if g.shm.share != 0 then
+                shell_puts(s, " shm ")
+                shell_put_dec(s, g.shm.pages * VM_PAGE / VM_MIB)
+                shell_puts(s, "M id ")
+                shell_put_dec(s, vmshm_id(g))
+            end
+            var fi: u64 = 0
+            var fport = vmfwd_port_of(k, 0)
+            while fport != 0 and fi < VM_FWD_MAX do
+                shell_puts(s, " fwd ")
+                shell_put_dec(s, fport)
+                shell_puts(s, " conns ")
+                shell_put_dec(s, vmfwd_conns_of(k, fport))
+                fi <- fi + 1
+                fport <- vmfwd_port_of(k, fi)
+            end
+            var listed = false
+            for i in 0 .. VM_PASS_MAX do
+                h = g.pass_host[i]
+                if h != 0 and h <= pci_count() then
+                    if listed then shell_putc(s, ',') else shell_puts(s, " pci ") end
+                    listed <- true
+                    d = pci_device(h - 1)
+                    shell_vm_put_bdf(s, d.bus as u64 << 16 | d.dev as u64 << 8 | d.func as u64)
+                end
+            end
+            for i in 0 .. VM_PASS_MAX do
+                n = vm_pass_slot_of(g, g.pass_host[i])
+                if g.pass_host[i] != 0 and n != VM_NONE and g.pci.devs[n % VM_PCI_DEVS].pass_rom_size != 0 then
+                    shell_puts(s, " rom ")
+                    shell_put_dec(s, g.pci.devs[n % VM_PCI_DEVS].pass_rom_size / 1024)
+                    shell_putc(s, 'K')
+                end
+            end
+            if listed then
+                shell_puts(s, " irq ")
+                shell_put_dec(s, atomic.load(&g.pass_irqs))
+                shell_putc(s, '/')
+                shell_put_dec(s, g.pass_injected)
+            end
+            if g.kicks != 0 then
+                shell_puts(s, " woken ")
+                shell_put_dec(s, g.kicks)
+            end
+            shell_putc(s, ' ')
+            shell_put_dec(s, g.frames * VM_PAGE / 1024)
+            shell_puts(s, "K con ")
+            shell_put_dec(s, g.con_total)
+            shell_newline(s)
+        end
+    end
+    if not found then shell_line(s, "no guests") end
+end
+
+-- Writes a MAC address in capitals with colons, as Linux' ifconfig shows it.
+proc shell_vm_put_mac(s: @Shell, mac: @u8) in any
+    for i in 0 .. 6 do
+        if i != 0 then shell_putc(s, ':') end
+        shell_put_hex_upper(s, mac[i] as u64, 2)
+    end
+end
+
+-- Reports a refused start with the messages vm hello and vm start share; false for the codes only vm start has.
+proc shell_vm_start_fail(s: @Shell, rc: u64) -> bool in any
+    if rc == VM_START_NO_VMX then
+        shell_fail(s, "no vt-x with ept and unrestricted guests")
+    elif rc == VM_START_NO_CORE then
+        shell_fail(s, "no core for guests")
+    elif rc == VM_START_FULL then
+        shell_fail(s, "too many guests")
+    elif rc == VM_START_PROCS then
+        shell_fail(s, "too many processes")
+    elif rc == VM_START_MEM then
+        shell_fail(s, "not enough memory")
+    elif rc == VM_START_NO_TAP then
+        shell_fail(s, "no free tap")
+    else
+        return false
+    end
+    return true
+end
+
+-- Starts the first guest for the shell's user and reports it like start.
+proc shell_vm_hello(s: @Shell) in thread
+    var pid: u64 = 0
+    rc = vm_start_hello(s.uid, s.admin, &pid)
+    if rc == VM_START_OK then
+        shell_puts(s, "started ")
+        shell_put_dec(s, pid)
+        shell_line(s, " vm hello")
+    elif not shell_vm_start_fail(s, rc) then
+        shell_fail(s, "not enough memory")
+    end
+end
+
+-- Writes the function bdf (bus << 16 | dev << 8 | func) as pci lists it, 00:1f.3.
+proc shell_vm_put_bdf(s: @Shell, bdf: u64) in any
+    shell_put_hex_bytes(s, (bdf >> 16) & 0xFF, 2)
+    shell_putc(s, ':')
+    shell_put_hex_bytes(s, (bdf >> 8) & 0x1F, 2)
+    shell_putc(s, '.')
+    shell_put_hex_bytes(s, bdf & 7, 1)
+end
+
+-- Reports a start refused over a device (M62), naming it where the message does; false for the other codes.
+proc shell_vm_device_fail(s: @Shell, rc: u64, bdf: u64) -> bool in any
+    if rc == VM_START_NO_DEVICE then
+        shell_fail(s, "no such device")
+    elif rc == VM_START_NO_IOMMU then
+        shell_fail(s, "no iommu for the device")
+    elif rc == VM_START_IOMMU then
+        shell_fail(s, "iommu refused the device")
+    elif rc == VM_START_DEVICE_BUSY or rc == VM_START_DEVICE or rc == VM_START_NO_MSI then
+        shell_puts(s, "vm: device ")
+        shell_vm_put_bdf(s, bdf)
+        if rc == VM_START_DEVICE_BUSY then
+            shell_puts(s, " in use by ")
+            x = vm_pci_index(bdf)
+            if x == VM_NONE then shell_line(s, "tamxos") else shell_line(s, pci_owner_name(pci_device(x).owner)) end
+        elif rc == VM_START_NO_MSI then
+            shell_line(s, " has no msi")
+        else
+            shell_line(s, " cannot be handed over")
+        end
+    else
+        return false
+    end
+    return true
+end
+
+-- Reads the words from at on as pci <bdf> pairs, at most VM_PASS_MAX, and one shm <MiB> among them (M64b) into devs; false with shm_bad set for a shm word without a size vmshm_mib_ok takes, false for anything else that stands there.
+-- Prints vm: /<path>: <why> for a file of a guest's set.
+proc shell_vm_path_fail(s: @Shell, path: @u8, len: u64, why: str) in any
+    shell_puts(s, "vm: /")
+    shell_emit(s, path, len)
+    shell_puts(s, ": ")
+    shell_line(s, why)
+end
+
+-- Reads /vm/<name>/start, the set's defaults for vm start (M65), with the shell's rights into a; true without the file or with a sound one, false after saying what is wrong with it.
+proc shell_vm_defaults(s: @Shell, name: @u8, n: u64, a: @VmStartArgs) -> bool in thread
+    vmargs_init(a)
+    var path: [u8; 64]
+    len = vmboot_path(&path[0], name, n, "start")
+    var text: [u8; 256]
+    var got: u64 = 0
+    var too_long = false
+    enter fs do
+        users_enter(s.uid, s.admin)
+        if fs_exists(&path[0], len) then
+            size = fs_size(&path[0], len)
+            if size != FS_NONE and size > VMARGS_FILE_MAX then
+                too_long <- true
+            elif size != FS_NONE and size > 0 then
+                got <- fs_read(&path[0], len, 0, &text[0], size)
+            end
+        end
+        users_leave()
+    end
+    if too_long then
+        shell_vm_path_fail(s, &path[0], len, "longer than 256 bytes")
+        return false
+    end
+    code = vmargs_parse(&text[0], got, a)
+    if code != VMARGS_OK then
+        shell_vm_path_fail(s, &path[0], len, vmargs_text(code))
+        return false
+    end
+    return true
+end
+
+-- vm start <name> [<MiB>] [pci <bdf>|none]... [shm <MiB>]: starts the Linux kernel in /vm/<name>/ with MiB of memory (VM_LINUX_MIB by default) for the shell's user, handing it the PCI functions named (M62) and a shared memory of the size named (M64b, VM_SHM_MIB by default); the words /vm/<name>/start holds count as named unless the line names one of their kind (M65); a function the scan did not find and a shm size not taken are refused before the start.
+proc shell_vm_start(s: @Shell, at: u64) in thread
+    name_end = shell_word_end(s, at)
+    if at >= s.arg_end or not vmboot_name_ok(&s.line[at], name_end - at) then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    var base: VmStartArgs
+    if not shell_vm_defaults(s, &s.line[at], name_end - at, &base) then return end
+    var over: VmStartArgs
+    next = shell_next_word(s, name_end)
+    var rest: u64 = 0
+    if next < s.arg_end then rest <- s.arg_end - next end
+    code = vmargs_parse(&s.line[next], rest, &over)
+    if code != VMARGS_OK then
+        if code == VMARGS_SHM then shell_line(s, SHELL_VM_SHM_SIZES) elif code == VMARGS_FORWARD then shell_line(s, SHELL_VM_FORWARD_PORTS) else shell_line(s, SHELL_VM_USAGE) end
+        return
+    end
+    vmargs_merge(&base, &over)
+    var mib = base.mib
+    if mib == 0 then mib <- VM_LINUX_MIB end
+    devs = &base.devs
+    for i in 0 .. devs.n do
+        if vm_pci_index(devs.bdf[i % VM_PASS_MAX]) == VM_NONE then
+            shell_fail(s, "no such device")
+            return
+        end
+    end
+    -- A port of TamXOs opened for a guest is an admin's doing (M74).
+    if devs.fwd_n > 0 and not s.admin then
+        shell_fail(s, "forward needs an admin")
+        return
+    end
+    var pid: u64 = 0
+    rc = vm_start_linux(&s.line[at], name_end - at, mib, s.uid, s.admin, devs, &pid)
+    if rc == VM_START_OK then
+        shell_puts(s, "started ")
+        shell_put_dec(s, pid)
+        shell_puts(s, " vm ")
+        shell_emit(s, &s.line[at], name_end - at)
+        shell_newline(s)
+    elif shell_vm_start_fail(s, rc) then
+        return
+    elif shell_vm_device_fail(s, rc, devs.bdf[devs.failed % VM_PASS_MAX]) then
+        return
+    elif rc == VM_START_PORT_TAKEN then
+        shell_puts(s, "vm: port ")
+        shell_put_dec(s, devs.fwd[devs.failed % VM_FWD_MAX])
+        shell_line(s, " is taken")
+    elif rc == VM_START_BAD_KERNEL then
+        shell_fail(s, "not a linux kernel")
+    elif rc == VM_START_TOO_BIG then
+        shell_puts(s, "vm: kernel too big for ")
+        shell_put_dec(s, mib)
+        shell_line(s, " MiB")
+    else
+        shell_puts(s, "vm: no kernel at /vm/")
+        shell_emit(s, &s.line[at], name_end - at)
+        shell_line(s, "/kernel")
+    end
+end
+
+proc shell_vm_no_defaults(s: @Shell, name: @u8, n: u64) in any
+    shell_puts(s, "vm: no defaults for ")
+    shell_emit(s, name, n)
+    shell_newline(s)
+end
+
+-- vm default <name> [<words>|none]: shows, writes or removes /vm/<name>/start, the words vm start takes for the set without being told (M65), with the shell's rights; the words are checked like a command line's and written in one form.
+proc shell_vm_default(s: @Shell, at: u64) in thread
+    name_end = shell_word_end(s, at)
+    if at >= s.arg_end or not vmboot_name_ok(&s.line[at], name_end - at) then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    name = &s.line[at]
+    n = name_end - at
+    var path: [u8; 64]
+    len = vmboot_path(&path[0], name, n, "start")
+    rest = shell_next_word(s, name_end)
+    var text: [u8; 256]
+    var got: u64 = 0
+    var exists = false
+    var ok = true
+    var why: u64 = 0
+    if rest >= s.arg_end then
+        enter fs do
+            users_enter(s.uid, s.admin)
+            exists <- fs_exists(&path[0], len)
+            if exists then
+                size = fs_size(&path[0], len)
+                if size != FS_NONE and size <= VMARGS_FILE_MAX then got <- fs_read(&path[0], len, 0, &text[0], size) end
+            end
+            users_leave()
+        end
+        if not exists then
+            shell_vm_no_defaults(s, name, n)
+            return
+        end
+        while got > 0 and vmargs_blank(text[got - 1]) do got <- got - 1 end
+        shell_puts(s, "/")
+        shell_emit(s, &path[0], len)
+        shell_puts(s, ": ")
+        shell_emit(s, &text[0], got)
+        shell_newline(s)
+        return
+    end
+    rest_end = shell_word_end(s, rest)
+    if rest_end == s.arg_end and shell_word_at(s, rest, rest_end, "none") then
+        enter fs do
+            users_enter(s.uid, s.admin)
+            exists <- fs_exists(&path[0], len)
+            if exists then
+                ok <- fs_delete(&path[0], len)
+                if not ok then why <- fs_error() end
+            end
+            users_leave()
+        end
+        if not exists then
+            shell_vm_no_defaults(s, name, n)
+        elif not ok then
+            shell_vm_path_fail(s, &path[0], len, fs_error_text(why))
+        else
+            shell_puts(s, "removed /")
+            shell_emit(s, &path[0], len)
+            shell_newline(s)
+        end
+        return
+    end
+    var a: VmStartArgs
+    code = vmargs_parse(&s.line[rest], s.arg_end - rest, &a)
+    if code != VMARGS_OK then
+        if code == VMARGS_SHM then shell_line(s, SHELL_VM_SHM_SIZES) elif code == VMARGS_FORWARD then shell_line(s, SHELL_VM_FORWARD_PORTS) else shell_line(s, SHELL_VM_USAGE) end
+        return
+    end
+    got <- vmargs_format(&a, &text[0], VMARGS_FILE_MAX - 1)
+    if got == 0 then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    text[got] <- 10
+    enter fs do
+        users_enter(s.uid, s.admin)
+        ok <- fs_truncate(&path[0], len, 0) and fs_write(&path[0], len, 0, &text[0], got + 1)
+        if not ok then why <- fs_error() end
+        users_leave()
+    end
+    if not ok then
+        shell_vm_path_fail(s, &path[0], len, fs_error_text(why))
+        return
+    end
+    shell_puts(s, "/")
+    shell_emit(s, &path[0], len)
+    shell_puts(s, ": ")
+    shell_emit(s, &text[0], got)
+    shell_newline(s)
+end
+
+-- vm disk <name> <MiB>: makes /vm/<name>/disk as a sparse image of MiB (1 to SHELL_VM_DISK_MAX) with the shell user's rights by writing one zero byte at its last position.
+proc shell_vm_disk(s: @Shell, at: u64) in thread
+    name_end = shell_word_end(s, at)
+    next = shell_next_word(s, name_end)
+    if at >= s.arg_end or next >= s.arg_end then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    size_end = shell_word_end(s, next)
+    mib = shell_dec_at(s, next, size_end)
+    if size_end != s.arg_end or mib == 0 or mib > SHELL_VM_DISK_MAX or not vmboot_name_ok(&s.line[at], name_end - at) then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    var path: [u8; 64]
+    len = vmboot_path(&path[0], &s.line[at], name_end - at, "disk")
+    var zero: u8 = 0
+    var exists = false
+    var ok = false
+    var why: u64 = 0
+    enter fs do
+        users_enter(s.uid, s.admin)
+        exists <- fs_exists(&path[0], len)
+        if not exists then
+            ok <- fs_write(&path[0], len, mib * 1048576 - 1, &zero, 1)
+            if not ok then why <- fs_error() end
+        end
+        users_leave()
+    end
+    if exists then
+        shell_fail(s, "disk exists")
+        return
+    end
+    if not ok then
+        shell_puts(s, "vm: /")
+        shell_emit(s, &path[0], len)
+        shell_puts(s, ": ")
+        shell_line(s, fs_error_text(why))
+        return
+    end
+    shell_puts(s, "disk /")
+    shell_emit(s, &path[0], len)
+    shell_puts(s, ": ")
+    shell_put_dec(s, mib)
+    shell_line(s, " MiB")
+end
+
+-- vm stop <id>: ends the guest with that process id, as kill does for a program.
+proc shell_vm_stop(s: @Shell, at: u64) in thread
+    id_end = shell_word_end(s, at)
+    pid = shell_dec_at(s, at, id_end)
+    if at >= s.arg_end or id_end != s.arg_end or pid == 0 then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    i = proc_find(pid)
+    if i == PROC_NONE or procs[i].guest == 0 or procs[i].state == PROC_DONE then
+        shell_fail(s, "no such guest")
+        return
+    end
+    if procs[i].uid != s.uid and not s.admin then
+        shell_fail(s, "permission denied")
+        return
+    end
+    proc_kill_index(i)
+    shell_puts(s, "stopped ")
+    shell_put_dec(s, pid)
+    shell_newline(s)
+end
+
+-- vm output <id> [<bytes>]: the last bytes of the console of the guest with that process id, as the guest wrote them, also after it ended until its slot is used again.
+-- vm vsock <id> (M72): the vsock connections of a guest with their credit, for the connector's diagnosis: per slot the state, the ports, the bytes waiting to go out, the packets owed, the bytes sent and acknowledged, the guest's buffer and its count, and the bytes waiting to be read; then the packets both ways and the ones dropped.
+proc shell_vm_vsock_state(s: @Shell, st: u64) in thread
+    if st == VM_VSOCK_FREE then
+        shell_puts(s, "free")
+    elif st == VM_VSOCK_CONNECTING then
+        shell_puts(s, "connecting")
+    elif st == VM_VSOCK_OPEN then
+        shell_puts(s, "open")
+    elif st == VM_VSOCK_CLOSED then
+        shell_puts(s, "closed")
+    elif st == VM_VSOCK_REFUSED then
+        shell_puts(s, "refused")
+    else
+        shell_put_dec(s, st)
+    end
+end
+
+proc shell_vm_vsock(s: @Shell, at: u64) in thread
+    id_end = shell_word_end(s, at)
+    pid = shell_dec_at(s, at, id_end)
+    if at >= s.arg_end or pid == 0 or id_end != s.arg_end then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    k = vm_slot_of(pid)
+    if k == VM_NONE then
+        shell_line(s, "vm: no guest")
+        return
+    end
+    v = &vm_guests[k % VM_SLOTS].vsock
+    for i in 0 .. VM_VSOCK_CONNS do
+        c = &v.conns[i]
+        shell_put_dec(s, i)
+        shell_putc(s, ' ')
+        shell_vm_vsock_state(s, c.state)
+        shell_puts(s, " ports ")
+        shell_put_dec(s, c.local_port)
+        shell_putc(s, '>')
+        shell_put_dec(s, c.peer_port)
+        shell_puts(s, " out ")
+        shell_put_dec(s, c.out_n)
+        shell_puts(s, " pending ")
+        shell_put_dec(s, c.pending)
+        shell_puts(s, " tx ")
+        shell_put_dec(s, c.tx_cnt)
+        shell_puts(s, " fwd ")
+        shell_put_dec(s, c.fwd_cnt)
+        shell_puts(s, " peer_alloc ")
+        shell_put_dec(s, c.peer_buf_alloc)
+        shell_puts(s, " peer_fwd ")
+        shell_put_dec(s, c.peer_fwd_cnt)
+        shell_puts(s, " in ")
+        shell_put_dec(s, c.in_tail - c.in_head)
+        shell_newline(s)
+    end
+    shell_puts(s, "rx ")
+    shell_put_dec(s, v.rx_packets)
+    shell_puts(s, " tx ")
+    shell_put_dec(s, v.tx_packets)
+    shell_puts(s, " dropped ")
+    shell_put_dec(s, v.dropped)
+    shell_newline(s)
+end
+
+proc shell_vm_output(s: @Shell, at: u64) in thread
+    id_end = shell_word_end(s, at)
+    pid = shell_dec_at(s, at, id_end)
+    if at >= s.arg_end or pid == 0 then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    var want = SHELL_VM_OUTPUT
+    next = shell_next_word(s, id_end)
+    if next < s.arg_end then
+        size_end = shell_word_end(s, next)
+        want <- shell_dec_at(s, next, size_end)
+        if size_end != s.arg_end or want == 0 then
+            shell_line(s, SHELL_VM_USAGE)
+            return
+        end
+        if want > VM_CON_CAP then want <- VM_CON_CAP end
+    elif id_end != s.arg_end then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    k = vm_slot_of(pid)
+    if k == VM_NONE then
+        shell_fail(s, "no such guest")
+        return
+    end
+    if vm_uids[k] != s.uid and not s.admin then
+        shell_fail(s, "permission denied")
+        return
+    end
+    g = &vm_guests[k]
+    var n = vm_con_len(g)
+    if n > want then n <- want end
+    total = g.con_total
+    if shell_vm_emit(s, g, total - n, total, 10) != 10 then shell_newline(s) end
+end
+
+-- Prints the ring bytes number from to below to of the guest in pieces, flushing when the output buffer is full; the last byte printed, or last when none.
+proc shell_vm_emit(s: @Shell, g: @Guest, from: u64, to: u64, last: u8) -> u8 in any
+    var at = from
+    var end_byte = last
+    while at < to do
+        at_ring = at % VM_CON_CAP
+        var m = to - at
+        if m > SHELL_VM_PIECE then m <- SHELL_VM_PIECE end
+        if m > VM_CON_CAP - at_ring then m <- VM_CON_CAP - at_ring end
+        if s.olen + m > SHELL_OBUF then shell_flush(s) end
+        shell_emit(s, &g.con[at_ring], m)
+        end_byte <- g.con[at_ring + m - 1]
+        at <- at + m
+    end
+    return end_byte
+end
+
+-- The slot of the running guest whose process id stands at s.line[at .. id_end] and that the shell's user may reach (its owner or an admin); prints why not and gives VM_NONE.
+proc shell_vm_running(s: @Shell, at: u64, id_end: u64) -> u64 in any
+    pid = shell_dec_at(s, at, id_end)
+    k = vm_slot_of(pid)
+    if k == VM_NONE or not shell_vm_alive(k, pid) then
+        shell_fail(s, "no such guest")
+        return VM_NONE
+    end
+    if vm_uids[k % VM_SLOTS] != s.uid and not s.admin then
+        shell_fail(s, "permission denied")
+        return VM_NONE
+    end
+    return k
+end
+
+-- True while slot k holds the guest with process id pid and its entry has not ended.
+proc shell_vm_alive(k: u64, pid: u64) -> bool in any
+    if vm_pids[k % VM_SLOTS] != pid then return false end
+    g = &vm_guests[k % VM_SLOTS]
+    if not g.used or g.entry >= proc_slots then return false end
+    p = &procs[g.entry]
+    return p.pid == pid and p.state != PROC_DONE
+end
+
+-- vm send <id> [<text>]: types the rest of the line after the id and a newline into the guest's serial port, all or nothing.
+proc shell_vm_send(s: @Shell, at: u64) in any
+    id_end = shell_word_end(s, at)
+    if at >= s.arg_end or shell_dec_at(s, at, id_end) == 0 then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    k = shell_vm_running(s, at, id_end)
+    if k == VM_NONE then return end
+    g = &vm_guests[k % VM_SLOTS]
+    text = shell_next_word(s, id_end)
+    var n: u64 = 0
+    if text < s.arg_end then n <- s.arg_end - text end
+    if VM_RX_CAP - vmserial_rx_len(&g.serial) < n + 1 then
+        shell_fail(s, "input full")
+        return
+    end
+    for i in 0 .. n do vmserial_push(g, s.line[text + i]) end
+    vmserial_push(g, 10)
+end
+
+-- vm console <id>: prints the last SHELL_VM_OUTPUT bytes of the guest's console and follows it in SHELL_INPUT_VM, where keys go to the guest until Ctrl+].
+proc shell_vm_console(s: @Shell, at: u64) in any
+    id_end = shell_word_end(s, at)
+    if at >= s.arg_end or id_end != s.arg_end or shell_dec_at(s, at, id_end) == 0 then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    k = shell_vm_running(s, at, id_end)
+    if k == VM_NONE then return end
+    g = &vm_guests[k % VM_SLOTS]
+    total = atomic.load(&g.con_total)
+    var n = total
+    if n > SHELL_VM_OUTPUT then n <- SHELL_VM_OUTPUT end
+    s.vm_pid <- shell_dec_at(s, at, id_end)
+    s.vm_slot <- k
+    s.vm_last <- shell_vm_emit(s, g, total - n, total, 10)
+    s.vm_seen <- total
+    s.input <- SHELL_INPUT_VM
+end
+
+-- True while the shell shows a guest's console, which an SSH session keeps open after the peer's end of input.
+proc shell_in_console(s: @Shell) -> bool in any
+    return s.input == SHELL_INPUT_VM
+end
+
+-- Prints what the guest wrote since the last step, at most SHELL_VM_PIECE bytes, from the oldest byte the ring still holds when the cursor fell behind it; ends the mode with false once the guest ended and everything was printed.
+proc shell_vm_step(s: @Shell) -> bool in any
+    k = s.vm_slot % VM_SLOTS
+    if vm_pids[k] != s.vm_pid then
+        shell_vm_leave(s, "vm: guest ended")
+        return false
+    end
+    g = &vm_guests[k]
+    alive = shell_vm_alive(k, s.vm_pid)
+    total = atomic.load(&g.con_total)
+    if total > VM_CON_CAP and s.vm_seen < total - VM_CON_CAP then s.vm_seen <- total - VM_CON_CAP end
+    var to = total
+    if to > s.vm_seen + SHELL_VM_PIECE then to <- s.vm_seen + SHELL_VM_PIECE end
+    s.vm_last <- shell_vm_emit(s, g, s.vm_seen, to, s.vm_last)
+    s.vm_seen <- to
+    if not alive and to == total then
+        shell_vm_leave(s, "vm: guest ended")
+        return false
+    end
+    return true
+end
+
+-- Takes a key in vm console: Ctrl+] leaves, the line feed right after the command's carriage return is dropped, every other byte goes to the guest's serial port (dropped when its FIFO is full).
+proc shell_vm_key(s: @Shell, c: u8) in any
+    after_cr = s.last_cr
+    s.last_cr <- false
+    if c == SHELL_VM_LEAVE then
+        shell_vm_leave(s, "vm: console closed")
+        return
+    end
+    if c == 10 and after_cr then return end
+    k = s.vm_slot % VM_SLOTS
+    if not shell_vm_alive(k, s.vm_pid) then return end
+    vmserial_push(&vm_guests[k], c)
+end
+
+-- Ends vm console with a line saying why, on a line of its own, then the prompt or the end of a one-shot shell.
+proc shell_vm_leave(s: @Shell, why: str) in any
+    s.input <- SHELL_INPUT_LINE
+    if s.vm_last != 10 then shell_newline(s) end
+    shell_line(s, why)
+    if s.once then
+        s.exited <- true
+    else
+        shell_prompt(s)
+    end
+end
+
+proc shell_cmd_vm(s: @Shell) in thread
+    word_end = shell_first_end(s)
+    rest = shell_next_word(s, word_end)
+    if s.arg_end == s.arg_start then
+        if vmx_ready() then shell_line(s, "vmx: ready") else shell_line(s, "vmx: not available") end
+        shell_vm_list(s)
+    elif shell_word_at(s, s.arg_start, s.arg_end, "hello") then
+        shell_vm_hello(s)
+    elif shell_word_at(s, s.arg_start, word_end, "start") then
+        shell_vm_start(s, rest)
+    elif shell_word_at(s, s.arg_start, word_end, "default") then
+        shell_vm_default(s, rest)
+    elif shell_word_at(s, s.arg_start, word_end, "stop") then
+        shell_vm_stop(s, rest)
+    elif shell_word_at(s, s.arg_start, word_end, "output") then
+        shell_vm_output(s, rest)
+    elif shell_word_at(s, s.arg_start, word_end, "vsock") then
+        shell_vm_vsock(s, rest)
+    elif shell_word_at(s, s.arg_start, word_end, "send") then
+        shell_vm_send(s, rest)
+    elif shell_word_at(s, s.arg_start, word_end, "console") then
+        shell_vm_console(s, rest)
+    elif shell_word_at(s, s.arg_start, word_end, "disk") then
+        shell_vm_disk(s, rest)
+    elif shell_word_at(s, s.arg_start, word_end, "ask") then
+        shell_vm_ask(s, rest)
+    elif shell_word_at(s, s.arg_start, word_end, "stream") then
+        shell_vm_stream(s, rest)
+    else
+        shell_line(s, SHELL_VM_USAGE)
+    end
+end
+
+-- vm ask <id> <text>: sends the rest of the line as one request to the daemon of the guest with that process id and prints its answer as the shell's job; a shell that steps its job itself waits here, letting a halted guest take what arrives.
+proc shell_vm_ask(s: @Shell, at: u64) in thread
+    id_end = shell_word_end(s, at)
+    pid = shell_dec_at(s, at, id_end)
+    text = shell_next_word(s, id_end)
+    if at >= s.arg_end or pid == 0 or text >= s.arg_end then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    s.vm_msg_n <- vm_ask_frame(&s.vm_msg[0], &s.line[text], s.arg_end - text)
+    if not vm_ask_begin(&s.vm_ask, pid, s.uid, s.admin, VM_ASK_ANSWER_MAX) then
+        shell_vm_ask_fail(s, s.vm_ask.code)
+        return
+    end
+    s.vm_last <- 10
+    s.job <- SHELL_JOB_ASK
+    s.input <- SHELL_INPUT_BUSY
+    if s.pumped then return end
+    while shell_vm_ask_step(s) do
+        if not s.vm_ask.moved then
+            vm_ask_nudge(s.vm_ask.k)
+            cpu.pause()
+        end
+    end
+end
+
+-- Prints bytes of a guest's answer, a line feed without a carriage return before it as a line end of the terminal, and keeps the last byte.
+proc shell_vm_text(s: @Shell, p: @u8, n: u64) in any
+    if s.olen + 2 * n > SHELL_OBUF then shell_flush(s) end
+    var from: u64 = 0
+    var prev = s.vm_last
+    for k in 0 .. n do
+        c = p[k]
+        if c == 10 and prev != 13 then
+            if k > from then shell_emit(s, &p[from], k - from) end
+            shell_newline(s)
+            from <- k + 1
+        end
+        prev <- c
+    end
+    if n > from then shell_emit(s, &p[from], n - from) end
+    s.vm_last <- prev
+end
+
+-- Steps vm ask: prints the answer's bytes as they come and, at the end, the line end or why it failed; false once the request is done.
+proc shell_vm_ask_step(s: @Shell) -> bool in any
+    a = &s.vm_ask
+    var buf: [u8; 512]
+    m = vm_ask_step(a, &s.vm_msg[0], s.vm_msg_n, &buf[0], 512)
+    if m != 0 then shell_vm_text(s, &buf[0], m) end
+    if a.phase != VM_ASK_DONE then return true end
+    if s.vm_last != 10 then shell_newline(s) end
+    if a.code != VM_ASK_OK then shell_vm_ask_fail(s, a.code) end
+    s.job <- SHELL_JOB_NONE
+    shell_pump_end(s)
+    return false
+end
+
+-- Prints why a request to a guest's daemon failed.
+proc shell_vm_ask_fail(s: @Shell, code: u64) in any
+    if code == VM_ASK_NO_GUEST then
+        shell_line(s, "vm: no guest")
+    elif code == VM_ASK_NO_DAEMON then
+        shell_line(s, "vm: no daemon")
+    elif code == VM_ASK_TIMEOUT then
+        shell_line(s, "vm: timeout")
+    elif code == VM_ASK_TOO_BIG then
+        shell_line(s, "vm: answer too big")
+    elif code == VM_ASK_NO_STREAM then
+        shell_line(s, "vm: no free stream")
+    else
+        shell_line(s, "vm: busy")
+    end
+end
+
+-- Ends a request of vm ask or a stream of vm stream that its shell leaves unfinished, so its connection does not hold the guest's daemon.
+proc shell_vm_ask_abort(s: @Shell) in any
+    if s.vm_stream != 0 then
+        vm_stream_close(s.vm_stream - 1)
+        s.vm_stream <- 0
+    end
+    if s.job != SHELL_JOB_ASK and s.job != SHELL_JOB_STREAM then return end
+    if s.job == SHELL_JOB_ASK then vm_ask_end(&s.vm_ask, VM_ASK_TIMEOUT) end
+    s.job <- SHELL_JOB_NONE
+    s.input <- SHELL_INPUT_LINE
+end
+
+-- The request as typed: the shell took the double quotes out of the line and marked the bytes that stood inside, so a quote goes back at every change of that mark, which gives a JSON body its quotes back; two quoted words in a row or an empty pair are not told apart.
+proc shell_vm_stream_text(s: @Shell, text: u64, out: @u8, cap: u64) -> u64 in any
+    var n: u64 = 0
+    var inside: bool = false
+    for i in text .. s.arg_end do
+        q = s.quoted[i & 255] != 0
+        if q != inside then
+            if n < cap then out[n] <- '"' end
+            n <- n + 1
+            inside <- q
+        end
+        if n < cap then out[n] <- s.line[i & 255] end
+        n <- n + 1
+    end
+    if inside then
+        if n < cap then out[n] <- '"' end
+        n <- n + 1
+    end
+    return n
+end
+
+-- vm stream <id> <request>: opens a stream with the rest of the line as the request to the daemon of the guest with that process id and prints every frame as a line as it arrives, as the shell's job; a shell that steps its job itself waits here, letting a halted guest take what arrives.
+proc shell_vm_stream(s: @Shell, at: u64) in thread
+    id_end = shell_word_end(s, at)
+    pid = shell_dec_at(s, at, id_end)
+    text = shell_next_word(s, id_end)
+    if at >= s.arg_end or pid == 0 or text >= s.arg_end then
+        shell_line(s, SHELL_VM_USAGE)
+        return
+    end
+    var h: u64 = 0
+    var req: [u8; 520]
+    n = shell_vm_stream_text(s, text, &req[0], 520)
+    code = vm_stream_open(VM_STREAM_SHELL, pid, s.uid, s.admin, &req[0], n, &h)
+    if code != VM_ASK_OK then
+        shell_vm_ask_fail(s, code)
+        return
+    end
+    s.vm_stream <- h + 1
+    s.vm_last <- 10
+    s.job <- SHELL_JOB_STREAM
+    s.input <- SHELL_INPUT_BUSY
+    if s.pumped then return end
+    while shell_vm_stream_step(s) do
+        st = vm_stream_at(h)
+        if not st.a.moved then
+            vm_ask_nudge(st.a.k)
+            cpu.pause()
+        end
+    end
+end
+
+-- Steps vm stream: prints a frame's bytes as they come with a line end after each frame and, at the end, how many frames came or why the stream failed; false once it is done.
+proc shell_vm_stream_step(s: @Shell) -> bool in any
+    if s.vm_stream == 0 then
+        s.job <- SHELL_JOB_NONE
+        shell_pump_end(s)
+        return false
+    end
+    st = vm_stream_at(s.vm_stream - 1)
+    var buf: [u8; 512]
+    m = vm_stream_step(st, &buf[0], 512)
+    if m != 0 then shell_vm_text(s, &buf[0], m) end
+    if st.frame_end and s.vm_last != 10 then
+        shell_newline(s)
+        s.vm_last <- 10
+    end
+    if st.a.phase != VM_ASK_DONE then return true end
+    if s.vm_last != 10 then shell_newline(s) end
+    if st.a.code == VM_ASK_OK then
+        shell_puts(s, "vm: stream ended, ")
+        shell_put_dec(s, st.frames)
+        shell_line(s, " frames")
+    else
+        shell_vm_ask_fail(s, st.a.code)
+    end
+    vm_stream_close(s.vm_stream - 1)
+    s.vm_stream <- 0
+    s.job <- SHELL_JOB_NONE
+    shell_pump_end(s)
+    return false
+end

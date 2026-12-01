@@ -1,0 +1,377 @@
+-- Host test of acpi.tmxl: the RSDP checksums, the XSDT and RSDT walk through a fake acpi_table_at, the MADT, MCFG, HPET and FADT parsers and the _S5_ search, all on tables built in memory.
+
+use "../acpi.tmxl"
+
+-- Fake physical addresses FAKE_BASE and up map into tb.
+const FAKE_BASE: u64 = 0x10000
+const TB_SIZE: u64 = 8192
+const AT_MADT: u64 = 0
+const AT_FADT: u64 = 512
+const AT_MCFG: u64 = 1024
+const AT_HPET: u64 = 1536
+const AT_DSDT: u64 = 2048
+const AT_FADT1: u64 = 2560
+const AT_BROKEN: u64 = 3072
+const AT_ROOT: u64 = 4096
+const AT_RSDP: u64 = 6144
+
+static tb : [u8; 8192]
+-- A MADT of a large machine: four local APIC entries and 300 x2APIC entries, and the room its ids get.
+static big : [u8; 8192]
+static big_ids : [u32; 512]
+
+proc big_room(n: u64) -> u64 in any
+    if n > 2048 then return 0 end
+    return trust u64 &big_ids[0]
+end
+
+proc big_put32(off: u64, v: u32) in any
+    for i in 0 .. 4 do big[off + i] <- ((v >> (8 * i as u32)) & 0xFF) as u8 end
+end
+
+-- Local APIC entries for ids 0 to 3, the last disabled, then x2APIC entries for ids 0 to 299 with 150 disabled.
+proc build_big_madt() -> u64 in any
+    big[0] <- 'A'
+    big[1] <- 'P'
+    big[2] <- 'I'
+    big[3] <- 'C'
+    big_put32(36, 0xFEE00000)
+    big_put32(40, 1)
+    var off: u64 = 44
+    for i in 0 .. 4 do
+        big[off] <- 0
+        big[off + 1] <- 8
+        big[off + 2] <- i as u8
+        big[off + 3] <- i as u8
+        var flags: u32 = 1
+        if i == 3 then flags <- 0 end
+        big_put32(off + 4, flags)
+        off <- off + 8
+    end
+    for i in 0 .. 300 do
+        big[off] <- 9
+        big[off + 1] <- 16
+        big[off + 2] <- 0
+        big[off + 3] <- 0
+        big_put32(off + 4, i as u32)
+        var flags: u32 = 1
+        if i == 150 then flags <- 0 end
+        big_put32(off + 8, flags)
+        big_put32(off + 12, i as u32)
+        off <- off + 16
+    end
+    big_put32(4, off as u32)
+    var sum: u64 = 0
+    for i in 0 .. off do sum <- sum + big[i] as u64 end
+    big[9] <- ((256 - sum % 256) % 256) as u8
+    return off
+end
+
+proc fake_at(phys: u64) -> @u8 in any
+    if phys < FAKE_BASE or phys >= FAKE_BASE + TB_SIZE then return trust @u8 0 end
+    return &tb[phys - FAKE_BASE]
+end
+
+proc put8(off: u64, v: u8) in any
+    tb[off] <- v
+end
+
+proc put16(off: u64, v: u16) in any
+    tb[off] <- v as u8
+    tb[off + 1] <- (v >> 8) as u8
+end
+
+proc put32(off: u64, v: u32) in any
+    put16(off, v as u16)
+    put16(off + 2, (v >> 16) as u16)
+end
+
+proc put64(off: u64, v: u64) in any
+    put32(off, v as u32)
+    put32(off + 4, (v >> 32) as u32)
+end
+
+proc put_str(off: u64, s: str) in any
+    for i in 0 .. s.len do
+        tb[off + i] <- s.bytes[i]
+    end
+end
+
+-- Sets the byte at off + at so that the n bytes from off add up to zero.
+proc fix_sum(off: u64, n: u64, at: u64) in any
+    tb[off + at] <- 0
+    var sum: u8 = 0
+    for i in 0 .. n do
+        sum <- sum + tb[off + i]
+    end
+    tb[off + at] <- 0 - sum
+end
+
+-- Writes a zeroed table header with signature, length and revision.
+proc header(off: u64, sig: str, len: u64, rev: u8) in any
+    mem.set(&tb[off], 0, len)
+    put_str(off, sig)
+    put32(off + 4, len as u32)
+    put8(off + 8, rev)
+end
+
+proc seal(off: u64) in any
+    fix_sum(off, acpi_u32(&tb[off + 4]) as u64, 9)
+end
+
+proc build_rsdp(rev: u8, rsdt: u32, xsdt: u64) in any
+    mem.set(&tb[AT_RSDP], 0, 36)
+    put_str(AT_RSDP, "RSD PTR ")
+    put_str(AT_RSDP + 9, "TAMXOS")
+    put8(AT_RSDP + 15, rev)
+    put32(AT_RSDP + 16, rsdt)
+    fix_sum(AT_RSDP, 20, 8)
+    if rev >= 2 then
+        put32(AT_RSDP + 20, 36)
+        put64(AT_RSDP + 24, xsdt)
+        fix_sum(AT_RSDP, 36, 32)
+    end
+end
+
+-- Two local APICs (the second disabled), one I/O APIC, IRQ 0 to GSI 2, IRQ 9 level and active high, and a 64-bit local APIC address.
+proc build_madt() in any
+    o = AT_MADT
+    header(o, "APIC", 44 + 8 + 8 + 12 + 10 + 10 + 12, 3)
+    put32(o + 36, 0xFEE00000)
+    put32(o + 40, 1)
+    var e = o + 44
+    put8(e, 0)
+    put8(e + 1, 8)
+    put8(e + 2, 0)
+    put8(e + 3, 0)
+    put32(e + 4, 1)
+    e <- e + 8
+    put8(e, 0)
+    put8(e + 1, 8)
+    put8(e + 2, 1)
+    put8(e + 3, 1)
+    put32(e + 4, 0)
+    e <- e + 8
+    put8(e, 1)
+    put8(e + 1, 12)
+    put8(e + 2, 7)
+    put32(e + 4, 0xFEC00000)
+    put32(e + 8, 0)
+    e <- e + 12
+    put8(e, 2)
+    put8(e + 1, 10)
+    put8(e + 2, 0)
+    put8(e + 3, 0)
+    put32(e + 4, 2)
+    put16(e + 8, 0)
+    e <- e + 10
+    put8(e, 2)
+    put8(e + 1, 10)
+    put8(e + 2, 0)
+    put8(e + 3, 9)
+    put32(e + 4, 9)
+    put16(e + 8, 0x000D)
+    e <- e + 10
+    put8(e, 5)
+    put8(e + 1, 12)
+    put64(e + 4, 0x1FEE00000)
+    seal(o)
+end
+
+proc build_mcfg() in any
+    o = AT_MCFG
+    header(o, "MCFG", 60, 1)
+    put64(o + 44, 0xB0000000)
+    put16(o + 52, 0)
+    put8(o + 54, 0)
+    put8(o + 55, 255)
+    seal(o)
+end
+
+proc build_hpet() in any
+    o = AT_HPET
+    header(o, "HPET", 56, 1)
+    put32(o + 36, 0x8086A201)
+    put8(o + 40, 0)
+    put64(o + 44, 0xFED00000)
+    seal(o)
+end
+
+-- A FADT of revision 1 with 116 bytes: no reset register and no X_ fields.
+proc build_fadt1() in any
+    o = AT_FADT1
+    header(o, "FACP", 116, 1)
+    put32(o + 40, (FAKE_BASE + AT_DSDT) as u32)
+    put32(o + 48, 0xB2)
+    put8(o + 52, 0xF1)
+    put32(o + 64, 0x604)
+    put32(o + 112, 0x400)
+    seal(o)
+end
+
+-- A FADT of revision 6 with 276 bytes whose X_ fields differ from the legacy ones.
+proc build_fadt6() in any
+    o = AT_FADT
+    header(o, "FACP", 276, 6)
+    put32(o + 40, 0x5000)
+    put32(o + 48, 0xB2)
+    put8(o + 52, 0xF1)
+    put32(o + 64, 0x604)
+    put32(o + 68, 0)
+    put32(o + 112, 0x400)
+    put8(o + 116, 1)
+    put8(o + 117, 8)
+    put64(o + 120, 0xCF9)
+    put8(o + 128, 6)
+    put64(o + 140, FAKE_BASE + AT_DSDT)
+    put8(o + 172, 1)
+    put8(o + 173, 16)
+    put64(o + 176, 0x1004)
+    put8(o + 184, 1)
+    put8(o + 185, 16)
+    put64(o + 188, 0x1008)
+    seal(o)
+end
+
+-- A DSDT whose body holds the given AML bytes after some unrelated ones.
+proc build_dsdt(aml: str) in any
+    o = AT_DSDT
+    header(o, "DSDT", 36 + 4 + aml.len, 1)
+    put_str(o + 36, "\x10\x5F\x53\x42")
+    put_str(o + 40, aml)
+    seal(o)
+end
+
+proc build_root(sig: str, width: u64, a: u64, b: u64, c: u64) in any
+    o = AT_ROOT
+    header(o, sig, 36 + 3 * width, 1)
+    if width == 8 then
+        put64(o + 36, a)
+        put64(o + 44, b)
+        put64(o + 52, c)
+    else
+        put32(o + 36, a as u32)
+        put32(o + 40, b as u32)
+        put32(o + 44, c as u32)
+    end
+    seal(o)
+end
+
+const QEMU_S5: str = "\x08\x5F\x53\x35\x5F\x12\x06\x04\x00\x00\x00\x00"
+const BYTE_S5: str = "\x08\x5C\x5F\x53\x35\x5F\x12\x08\x04\x0A\x05\x0A\x07\x00\x00"
+const NO_S5: str = "\x08\x5F\x53\x34\x5F\x12\x06\x04\x00\x00\x00\x00"
+const BAD_S5: str = "\x08\x5F\x53\x35\x5F\x12\x06\x04\x0B\x00\x00\x00"
+const CUT_S5: str = "\x08\x5F\x53\x35\x5F\x12\x06\x04\x0A"
+
+proc kmain(u: u64) -> u64 in boot
+    acpi_table_at <- fake_at
+
+    -- 1-3: an RSDP of revision 0 and of revision 2 is accepted, a bad checksum or a bad extended checksum is refused.
+    build_rsdp(0, 0x12345678, 0)
+    if not acpi_parse_rsdp(&tb[AT_RSDP]) then return 1 end
+    if acpi_revision != 0 or acpi_root_addr != 0x12345678 or acpi_root_xsdt then return 1 end
+    tb[AT_RSDP + 16] <- tb[AT_RSDP + 16] + 1
+    if acpi_parse_rsdp(&tb[AT_RSDP]) then return 2 end
+    build_rsdp(2, 0x1000, 0x123456789A)
+    if not acpi_parse_rsdp(&tb[AT_RSDP]) then return 3 end
+    if acpi_revision != 2 or acpi_root_addr != 0x123456789A or not acpi_root_xsdt then return 3 end
+    tb[AT_RSDP + 33] <- 1
+    if acpi_parse_rsdp(&tb[AT_RSDP]) then return 3 end
+    build_rsdp(2, 0x1000, 0x123456789A)
+    tb[AT_RSDP] <- 'X'
+    if acpi_parse_rsdp(&tb[AT_RSDP]) then return 3 end
+
+    -- 4-6: the MADT counts enabled local APICs, keeps the I/O APIC and the overrides, and the 64-bit address override wins.
+    build_madt()
+    if not acpi_parse_madt(&tb[AT_MADT]) then return 4 end
+    if acpi_cpu_count != 1 or acpi_lapic_base != 0x1FEE00000 or not acpi_has_8259 then return 4 end
+    if acpi_ioapic_count != 1 or acpi_ioapics[0].id != 7 or acpi_ioapics[0].addr != 0xFEC00000 or acpi_ioapics[0].gsi_base != 0 then return 5 end
+    if acpi_isa_gsi[0] != 2 or acpi_isa_flags[0] != 0 or acpi_isa_gsi[9] != 9 or acpi_isa_flags[9] != 0x000D then return 6 end
+    if acpi_isa_gsi[1] != 1 or acpi_isa_flags[1] != 0 or acpi_isa_gsi[15] != 15 then return 6 end
+    tb[AT_MADT + 50] <- tb[AT_MADT + 50] + 1
+    if acpi_parse_madt(&tb[AT_MADT]) or acpi_ioapic_count != 0 or acpi_isa_gsi[0] != 0 or acpi_lapic_base != 0xFEE00000 then return 6 end
+
+    -- 26-29: a large machine's MADT: every enabled processor once, local APIC and x2APIC entries alike, in memory from the hook; without it the first 16.
+    build_big_madt()
+    acpi_ids_alloc <- big_room
+    if not acpi_parse_madt(&big[0]) then return 26 end
+    if acpi_cpu_ids_count != 299 or acpi_cpu_count != 299 or acpi_cpu_ids != &big_ids[0] then return 27 end
+    if acpi_cpu_ids[0] != 0 or acpi_cpu_ids[2] != 2 or acpi_cpu_ids[3] != 3 or acpi_cpu_ids[149] != 149 then return 28 end
+    if acpi_cpu_ids[150] != 151 or acpi_cpu_ids[298] != 299 then return 28 end
+    acpi_ids_alloc <- acpi_no_alloc
+    if not acpi_parse_madt(&big[0]) or acpi_cpu_ids_count != 16 or acpi_cpu_ids[15] != 15 then return 29 end
+
+    -- 7-8: the MCFG's segment 0 window and the HPET's base.
+    build_mcfg()
+    if not acpi_parse_mcfg(&tb[AT_MCFG]) then return 7 end
+    if acpi_mcfg_base != 0xB0000000 or acpi_mcfg_bus_start != 0 or acpi_mcfg_bus_end != 255 then return 7 end
+    build_hpet()
+    if not acpi_parse_hpet(&tb[AT_HPET]) or acpi_hpet_base != 0xFED00000 then return 8 end
+    if acpi_parse_mcfg(&tb[AT_HPET]) or acpi_mcfg_base != 0 then return 8 end
+
+    -- 9-10: a FADT of revision 1 gives the legacy fields and no reset register; one of revision 6 lets its X_ fields win.
+    build_fadt1()
+    if not acpi_parse_fadt(&tb[AT_FADT1]) then return 9 end
+    if acpi_pm1a_cnt != 0x604 or acpi_pm1b_cnt != 0 or acpi_smi_cmd != 0xB2 or acpi_enable_value != 0xF1 then return 9 end
+    if acpi_reset_space != 0xFF or acpi_dsdt != FAKE_BASE + AT_DSDT then return 9 end
+    build_fadt6()
+    if not acpi_parse_fadt(&tb[AT_FADT]) then return 10 end
+    if acpi_pm1a_cnt != 0x1004 or acpi_pm1b_cnt != 0x1008 or acpi_dsdt != FAKE_BASE + AT_DSDT then return 10 end
+    if acpi_reset_space != 1 or acpi_reset_addr != 0xCF9 or acpi_reset_value != 6 then return 10 end
+
+    -- 11-14: _S5_ as QEMU emits it, with byte prefixes, without the name, with another element and cut short.
+    if not acpi_find_s5(&QEMU_S5.bytes[0], QEMU_S5.len) or not acpi_s5_found or acpi_s5_typa != 0 or acpi_s5_typb != 0 then return 11 end
+    if not acpi_find_s5(&BYTE_S5.bytes[0], BYTE_S5.len) or acpi_s5_typa != 5 or acpi_s5_typb != 7 then return 12 end
+    if acpi_find_s5(&NO_S5.bytes[0], NO_S5.len) or acpi_s5_found then return 13 end
+    if acpi_find_s5(&BAD_S5.bytes[0], BAD_S5.len) or acpi_find_s5(&CUT_S5.bytes[0], CUT_S5.len) then return 14 end
+
+    -- 15-16: an XSDT with a MADT, a FADT and a MCFG is walked, and the FADT's DSDT gives _S5_.
+    build_madt()
+    build_fadt6()
+    build_mcfg()
+    build_dsdt(BYTE_S5)
+    acpi_hpet_base <- 1
+    build_root("XSDT", 8, FAKE_BASE + AT_MADT, FAKE_BASE + AT_FADT, FAKE_BASE + AT_MCFG)
+    if not acpi_parse_root(&tb[AT_ROOT]) or not acpi_root_xsdt or acpi_table_count != 3 then return 15 end
+    if acpi_cpu_count != 1 or acpi_pm1a_cnt != 0x1004 or acpi_mcfg_base != 0xB0000000 or acpi_hpet_base != 0 then return 15 end
+    if not acpi_s5_found or acpi_s5_typa != 5 or acpi_s5_typb != 7 then return 16 end
+
+    -- 17-18: an RSDT with a HPET, a FADT of revision 1 and a table with a broken checksum; the broken one is skipped.
+    header(AT_BROKEN, "MCFG", 60, 1)
+    put64(AT_BROKEN + 44, 0xC0000000)
+    seal(AT_BROKEN)
+    tb[AT_BROKEN + 50] <- 1
+    build_hpet()
+    build_fadt1()
+    build_dsdt(QEMU_S5)
+    build_root("RSDT", 4, FAKE_BASE + AT_HPET, FAKE_BASE + AT_FADT1, FAKE_BASE + AT_BROKEN)
+    if not acpi_parse_root(&tb[AT_ROOT]) or acpi_root_xsdt or acpi_table_count != 3 then return 17 end
+    if acpi_hpet_base != 0xFED00000 or acpi_mcfg_base != 0 or acpi_pm1a_cnt != 0x604 or acpi_cpu_count != 0 then return 18 end
+    if not acpi_s5_found or acpi_s5_typa != 0 or acpi_reset_space != 0xFF then return 18 end
+
+    -- 19: a root table with a bad checksum or an unknown signature is refused.
+    tb[AT_ROOT + 40] <- tb[AT_ROOT + 40] + 1
+    if acpi_parse_root(&tb[AT_ROOT]) then return 19 end
+    build_root("FOOT", 4, 0, 0, 0)
+    if acpi_parse_root(&tb[AT_ROOT]) then return 19 end
+
+    -- 20: a table whose length runs past ACPI_TABLE_MAX is refused before its checksum is read.
+    put32(AT_MADT + 4, 0x7FFFFFFF)
+    if acpi_parse_madt(&tb[AT_MADT]) then return 20 end
+
+    -- 21-23: acpi_init takes the RSDP from acpi_rsdp_hint and never searches low memory, which a host test could not read.
+    build_madt()
+    build_fadt6()
+    build_mcfg()
+    build_root("XSDT", 8, FAKE_BASE + AT_MADT, FAKE_BASE + AT_FADT, FAKE_BASE + AT_MCFG)
+    build_rsdp(2, 0, FAKE_BASE + AT_ROOT)
+    acpi_rsdp_hint <- FAKE_BASE + AT_RSDP
+    if not acpi_init() or not acpi_present or not acpi_root_xsdt then return 21 end
+    if acpi_table_count != 3 or acpi_cpu_count != 1 or acpi_mcfg_base != 0xB0000000 then return 21 end
+    tb[AT_RSDP] <- 'X'
+    if acpi_init() or acpi_present or acpi_cpu_count != 0 then return 22 end
+    acpi_rsdp_hint <- FAKE_BASE + TB_SIZE
+    if acpi_init() or acpi_present then return 23 end
+    acpi_rsdp_hint <- 0
+    return 0
+end

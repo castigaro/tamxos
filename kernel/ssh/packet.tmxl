@@ -1,0 +1,182 @@
+-- SSH binary packet protocol over the TCP API, plain before NEWKEYS and chacha20-poly1305@openssh.com after.
+
+use "wire.tmxl"
+use "random.tmxl"
+use "../crypto/chacha20.tmxl"
+use "../crypto/poly1305.tmxl"
+use "../net/sock.tmxl"
+use "../progress.tmxl"
+
+const SSH_IN_CAP: u64 = 36864
+const SSH_PAYLOAD_CAP: u64 = 34816
+const SSH_OUT_CAP: u64 = 65536
+const SSH_TAG_LEN: u64 = 16
+
+record SshPacketState
+    conn        : u64
+    in_buf      : [u8; SSH_IN_CAP]
+    in_len      : u64
+    payload     : [u8; SSH_PAYLOAD_CAP]
+    payload_len : u64
+    out_buf     : [u8; SSH_OUT_CAP]
+    out_len     : u64
+    recv_seq    : u32
+    send_seq    : u32
+    recv_crypt  : bool
+    send_crypt  : bool
+    recv_key    : [secret u8; 64]
+    send_key    : [secret u8; 64]
+    failed      : bool
+end
+
+static ssh_pkt_build : [u8; SSH_PAYLOAD_CAP + 64]
+static ssh_pkt_poly_key : [secret u8; 64]
+static ssh_pkt_nonce : [u8; 8]
+
+proc ssh_packet_reset(p: @SshPacketState, conn: u64) in any
+    p.conn <- conn
+    p.in_len <- 0
+    p.payload_len <- 0
+    p.out_len <- 0
+    p.recv_seq <- 0
+    p.send_seq <- 0
+    p.recv_crypt <- false
+    p.send_crypt <- false
+    p.failed <- false
+end
+
+-- Pulls whatever TCP has into the input buffer.
+proc ssh_packet_fill(p: @SshPacketState) in any
+    if p.in_len >= SSH_IN_CAP then return end
+    n = sock_recv(p.conn, &p.in_buf[p.in_len], SSH_IN_CAP - p.in_len)
+    if n > 0 then
+        random_add(cpu.rdtsc())
+        io_progress_add(n)
+    end
+    p.in_len <- p.in_len + n
+end
+
+proc ssh_packet_consume(p: @SshPacketState, n: u64) in any
+    if n >= p.in_len then
+        p.in_len <- 0
+        return
+    end
+    mem.copy(&p.in_buf[0], &p.in_buf[n], p.in_len - n)
+    p.in_len <- p.in_len - n
+end
+
+proc ssh_nonce(seq: u32) in any
+    for i in 0 .. 4 do ssh_pkt_nonce[i] <- 0 end
+    ssh_pkt_nonce[4] <- (seq >> 24) as u8
+    ssh_pkt_nonce[5] <- (seq >> 16) as u8
+    ssh_pkt_nonce[6] <- (seq >> 8) as u8
+    ssh_pkt_nonce[7] <- seq as u8
+end
+
+-- Takes one complete packet from the input buffer into `payload`; returns false when none is complete.
+proc ssh_packet_recv(p: @SshPacketState) -> bool in any
+    if p.in_len < 4 then return false end
+    var len_bytes: [u8; 4]
+    mem.copy(&len_bytes[0], &p.in_buf[0], 4)
+    if p.recv_crypt then
+        ssh_nonce(p.recv_seq)
+        chacha20_xor(&p.recv_key[32], 0, &ssh_pkt_nonce[0], &len_bytes[0], 4)
+    end
+    packet_len = len_bytes[0] as u64 << 24 | len_bytes[1] as u64 << 16 | len_bytes[2] as u64 << 8 | len_bytes[3] as u64
+    if packet_len < 5 or packet_len > SSH_PAYLOAD_CAP + 255 then
+        p.failed <- true
+        return false
+    end
+    var total = 4 + packet_len
+    if p.recv_crypt then total <- total + SSH_TAG_LEN end
+    if p.in_len < total then return false end
+    if p.recv_crypt then
+        ssh_nonce(p.recv_seq)
+        chacha20_block(&p.recv_key[0], 0, 0, ssh_nonce_word(0), ssh_nonce_word(1), &ssh_pkt_poly_key[0])
+        if not poly1305_verify(&ssh_pkt_poly_key[0], &p.in_buf[0], 4 + packet_len, &p.in_buf[4 + packet_len]) then
+            p.failed <- true
+            return false
+        end
+        chacha20_xor(&p.recv_key[0], 1, &ssh_pkt_nonce[0], &p.in_buf[4], packet_len)
+    end
+    padding = p.in_buf[4] as u64
+    if padding + 1 > packet_len then
+        p.failed <- true
+        return false
+    end
+    -- The length is checked before it is kept, so a refused packet leaves no length past the buffer behind.
+    plen = packet_len - 1 - padding
+    if plen > SSH_PAYLOAD_CAP then
+        p.failed <- true
+        return false
+    end
+    p.payload_len <- plen
+    mem.copy(&p.payload[0], &p.in_buf[5], p.payload_len)
+    ssh_packet_consume(p, total)
+    p.recv_seq <- p.recv_seq + 1
+    return true
+end
+
+proc ssh_nonce_word(i: u64) -> u32 in any
+    b = i * 4
+    return ssh_pkt_nonce[b] as u32 | ssh_pkt_nonce[b + 1] as u32 << 8 | ssh_pkt_nonce[b + 2] as u32 << 16 | ssh_pkt_nonce[b + 3] as u32 << 24
+end
+
+-- Frames, pads, encrypts and queues one payload; returns false when the output buffer is full.
+proc ssh_packet_send(p: @SshPacketState, payload: @u8, len: u64) -> bool in any
+    if len > SSH_PAYLOAD_CAP then return false end
+    var padding: u64 = 4
+    var aligned: u64 = 0
+    if p.send_crypt then
+        aligned <- 1 + len + padding
+    else
+        aligned <- 4 + 1 + len + padding
+    end
+    while aligned % 8 != 0 do
+        padding <- padding + 1
+        aligned <- aligned + 1
+    end
+    packet_len = 1 + len + padding
+    var total = 4 + packet_len
+    if p.send_crypt then total <- total + SSH_TAG_LEN end
+    if p.out_len + total > SSH_OUT_CAP then return false end
+    b = &ssh_pkt_build[0]
+    b[0] <- (packet_len >> 24) as u8
+    b[1] <- (packet_len >> 16) as u8
+    b[2] <- (packet_len >> 8) as u8
+    b[3] <- packet_len as u8
+    b[4] <- padding as u8
+    mem.copy(&b[5], payload, len)
+    random_bytes(&b[5 + len], padding)
+    if p.send_crypt then
+        ssh_nonce(p.send_seq)
+        chacha20_block(&p.send_key[0], 0, 0, ssh_nonce_word(0), ssh_nonce_word(1), &ssh_pkt_poly_key[0])
+        chacha20_xor(&p.send_key[32], 0, &ssh_pkt_nonce[0], &b[0], 4)
+        chacha20_xor(&p.send_key[0], 1, &ssh_pkt_nonce[0], &b[4], packet_len)
+        poly1305_mac(&ssh_pkt_poly_key[0], &b[0], 4 + packet_len, trust secret@u8 &b[4 + packet_len])
+    end
+    mem.copy(&p.out_buf[p.out_len], b, total)
+    p.out_len <- p.out_len + total
+    p.send_seq <- p.send_seq + 1
+    return true
+end
+
+-- Hands queued bytes to TCP as far as its send ring accepts them.
+proc ssh_packet_flush(p: @SshPacketState) in any
+    if p.out_len == 0 then return end
+    n = sock_send(p.conn, &p.out_buf[0], p.out_len)
+    if n == 0 then return end
+    if n >= p.out_len then
+        p.out_len <- 0
+        return
+    end
+    mem.copy(&p.out_buf[0], &p.out_buf[n], p.out_len - n)
+    p.out_len <- p.out_len - n
+end
+
+proc ssh_packet_queue_raw(p: @SshPacketState, data: @u8, len: u64) -> bool in any
+    if p.out_len + len > SSH_OUT_CAP then return false end
+    mem.copy(&p.out_buf[p.out_len], data, len)
+    p.out_len <- p.out_len + len
+    return true
+end

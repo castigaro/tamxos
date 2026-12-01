@@ -1,0 +1,324 @@
+-- Host test of the TamFS 3 journal around the crash test: a change split into several transactions keeps a prefix under crashes, in-place commits after a record survive a remount, the journal wraps many times, a replay is reported, fs_tail_free and fs_area_blank work, fs_check counts every kind of fault, and a file system too small for a journal works without one.
+
+use "fs_crash.tmxl"
+
+const DEPTH: u64 = 30
+const OP_DEEP: u64 = 0
+const OP_TAIL: u64 = 1
+const TAIL: u64 = 10
+const MANY: u64 = 200
+
+static deep : [u8; 128] in fs
+static deep_len : u64 in fs
+static src : [u8; 8192] in fs
+static dst : [u8; 8192] in fs
+static name_buf : [u8; 8] in fs
+static log_buf : [u8; 256] in fs
+static log_len : u64 in fs
+-- Free blocks of the TamFS 2 image make_v2 built.
+static v2_free : u64 in fs
+
+proc cap_log(p: @u8, n: u64) in fs
+    for i in 0 .. n do
+        if log_len < 256 then
+            log_buf[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+end
+
+proc log_is(text: str) -> bool in fs
+    return log_len == text.len and fs_same(&log_buf[0], &text.bytes[0], text.len)
+end
+
+-- Number of nested "p" directories that exist.
+proc deep_reached() -> u64 in fs
+    var st: FsStat
+    var k: u64 = 0
+    while k < DEPTH do
+        if not fs_stat(&deep[0], 2 * k + 1, &st) or st.kind != FS_KIND_DIR then return k end
+        k <- k + 1
+    end
+    return k
+end
+
+proc run_op(op: u64) -> bool in fs
+    if op == OP_DEEP then return fs_write(&deep[0], deep_len, 0, &src[0], 10) end
+    return fs_tail_free(TAIL)
+end
+
+-- The deep write leaves a prefix of its directories and the file only at its end; the shrink is all or nothing.
+proc op_state(op: u64) -> u64 in fs
+    if fs_size(&"keep".bytes[0], 4) != 5000 then return BROKEN end
+    if op == OP_DEEP then
+        reached = deep_reached()
+        size = fs_size(&deep[0], deep_len)
+        if reached == 0 then return OLD end
+        if reached == DEPTH and size == 10 then return NEW end
+        if size == FS_NONE then return PART end
+        return BROKEN
+    end
+    if fs_blocks() == DISK_SECTORS / FS_BLOCK_SECTORS then return OLD end
+    if fs_blocks() == DISK_SECTORS / FS_BLOCK_SECTORS - TAIL then return NEW end
+    return BROKEN
+end
+
+proc gen(i: u64) -> u64 in fs
+    name_buf[0] <- 'm'
+    name_buf[1] <- (i / 100 % 10) as u8 + '0'
+    name_buf[2] <- (i / 10 % 10) as u8 + '0'
+    name_buf[3] <- (i % 10) as u8 + '0'
+    return 4
+end
+
+proc clean() -> bool in fs
+    var c: FsCheck
+    return fs_check(&c) and c.faults == 0 and fsck(&disk[0]) == FSCK_OK
+end
+
+-- Mounts the corrupted disk and compares what fs_check counts.
+proc faults_are(unref: u64, unmarked: u64, twice: u64, entries: u64, inodes: u64) -> bool in fs
+    if not fs_mount() then return false end
+    var c: FsCheck
+    if not fs_check(&c) then return false end
+    if c.unreferenced != unref or c.unmarked != unmarked or c.twice != twice or c.bad_entries != entries or c.bad_inodes != inodes then return false end
+    return c.faults == unref + unmarked + twice + entries + inodes
+end
+
+proc disk_super() -> @TamSuper in fs
+    return trust @TamSuper &disk[0]
+end
+
+-- Inode n of the first table block on the disk.
+proc disk_inode(n: u64) -> @TamInode in fs
+    return trust @TamInode &disk[2 * FS_BLOCK + n * FS_INODE_SIZE]
+end
+
+proc flip_bit(b: u64) in fs
+    disk[FS_BLOCK + b / 8] <- (disk[FS_BLOCK + b / 8] as u64 xor (1 << (b % 8))) as u8
+end
+
+-- Turns the mounted TamFS 3 file system, or a fresh one, into TamFS 2 by hand: the old magic, no journal fields and the journal's blocks free.
+proc make_v2(fresh: bool) -> bool in fs
+    if fresh and not fs_format(DISK_SECTORS) then return false end
+    if not fs_mounted() then return false end
+    if fs_size(&"v2/a".bytes[0], 4) != 6000 then
+        if not fs_write(&"v2/a".bytes[0], 4, 0, &src[100], 6000) or not fs_write(&"b".bytes[0], 1, 0, &src[200], 300) then return false end
+    end
+    if not fs_mount() then return false end
+    sb = disk_super()
+    start = sb.journal_start
+    count = sb.journal_blocks
+    for k in 0 .. count do
+        flip_bit(start + k)
+    end
+    v2_free <- fs_free_blocks() + count
+    mem.copy(&disk[0], &"TAMFS002".bytes[0], 8)
+    sb.journal_start <- 0
+    sb.journal_blocks <- 0
+    sb.journal_head <- 0
+    sb.journal_seq <- 0
+    fs_set_base(0)
+    return true
+end
+
+proc v2_files() -> bool in fs
+    if fs_read(&"v2/a".bytes[0], 4, 0, &dst[0], 8192) != 6000 or not fs_same(&dst[0], &src[100], 6000) then return false end
+    return fs_read(&"b".bytes[0], 1, 0, &dst[0], 8192) == 300 and fs_same(&dst[0], &src[200], 300)
+end
+
+proc t_main(u: u64) -> u64 in fs
+    crash_setup()
+    crash_run <- run_op
+    crash_state <- op_state
+    fs_log <- cap_log
+    for i in 0 .. 8192 do
+        src[i] <- (i * 13 + 5) as u8
+    end
+    for k in 0 .. DEPTH do
+        deep[2 * k] <- 'p'
+        deep[2 * k + 1] <- '/'
+    end
+    deep[2 * DEPTH] <- 'f'
+    deep_len <- 2 * DEPTH + 1
+
+    -- 1: the deep write needs more blocks than one transaction of this journal holds and commits in several.
+    if not fs_format(DISK_SECTORS) or not fs_write(&"keep".bytes[0], 4, 0, &src[0], 5000) or not fs_mount() then return 1 end
+    mem.copy(&base[0], &disk[0], DISK_SIZE)
+    seq0 = fs_j_seq
+    if not run_op(OP_DEEP) or fs_j_seq < seq0 + 2 or op_state(OP_DEEP) != NEW or not clean() then return 1 end
+
+    -- 2: crashed after every third number of writes it keeps a prefix of its directories and recovers the same way after a crash of the recovery.
+    crash_step <- 3
+    r = crash_op(OP_DEEP, 1)
+    crash_step <- 1
+    if r != 0 then return 20 + r end
+
+    -- 3: a single block changed in one sector after a record goes home in place, and a remount does not replay the older image over it.
+    mem.copy(&disk[0], &base[0], DISK_SIZE)
+    if not fs_mount() then return 3 end
+    if not fs_write(&"m".bytes[0], 1, 0, &src[0], 100) then return 3 end
+    w0 = blk_write_count
+    if not fs_chmod(&"m".bytes[0], 1, 0b110000) or blk_write_count != w0 + 2 then return 3 end
+    w1 = blk_write_count
+    if not fs_chmod(&"m".bytes[0], 1, 0b100000) or blk_write_count != w1 + 1 then return 3 end
+    if not fs_mount() or fs_journal_replays() != 0 then return 3 end
+    var st: FsStat
+    if not fs_stat(&"m".bytes[0], 1, &st) or st.mode != 0b100000 or not clean() then return 3 end
+    if not fs_write(&"m".bytes[0], 1, 0, &src[1], 100) or not fs_write(&"m".bytes[0], 1, 0, &src[2], 100) or not fs_mount() then return 3 end
+    if fs_read(&"m".bytes[0], 1, 0, &dst[0], 100) != 100 or not fs_same(&dst[0], &src[2], 100) then return 3 end
+
+    -- 4: two hundred files written and deleted wrap the journal many times; after each remount the files written so far are intact.
+    mem.copy(&disk[0], &base[0], DISK_SIZE)
+    if not fs_mount() then return 4 end
+    var wraps: u64 = 0
+    var last = fs_j_pos
+    for i in 0 .. MANY do
+        n = gen(i)
+        if not fs_write(&name_buf[0], n, 0, &src[i], 3000) then return 4 end
+        if i % 2 == 1 then
+            p = gen(i - 1)
+            if not fs_delete(&name_buf[0], p) then return 4 end
+        end
+        if fs_j_pos < last then wraps <- wraps + 1 end
+        last <- fs_j_pos
+        if i % 37 == 0 then
+            if not fs_mount() or not clean() then return 4 end
+            last <- fs_j_pos
+        end
+    end
+    if wraps < 10 or not fs_mount() or not clean() or fs_count() != 1 + MANY / 2 then return 4 end
+    for i in 0 .. MANY do
+        if i % 2 == 1 then
+            n = gen(i)
+            if fs_read(&name_buf[0], n, 0, &dst[0], 8192) != 3000 or not fs_same(&dst[0], &src[i], 3000) then return 4 end
+        end
+    end
+
+    -- 5: a crash after the record and part of its checkpoint is replayed at the next mount, which says so.
+    mem.copy(&disk[0], &base[0], DISK_SIZE)
+    if not fs_mount() then return 5 end
+    arm(3, TEAR_NONE)
+    fs_write(&"r".bytes[0], 1, 0, &src[0], 100)
+    armed <- false
+    if not hit then return 5 end
+    log_len <- 0
+    if not fs_mount() or fs_journal_replays() != 1 or not log_is("fs: journal replayed 1 transaction") then return 5 end
+    if fs_size(&"r".bytes[0], 1) != 100 or not clean() then return 5 end
+    log_len <- 0
+    if not fs_mount() or fs_journal_replays() != 0 or log_len != 0 then return 5 end
+
+    -- 6: fs_tail_free shrinks by a free tail in one transaction, also under crashes, and refuses a used tail or too much.
+    mem.copy(&disk[0], &base[0], DISK_SIZE)
+    if not fs_mount() then return 6 end
+    free = fs_free_blocks()
+    if not fs_tail_free(0) or fs_blocks() != 512 then return 6 end
+    if not fs_tail_free(TAIL) or fs_blocks() != 512 - TAIL or fs_free_blocks() != free - TAIL then return 6 end
+    if not fs_mount() or fs_blocks() != 512 - TAIL or fs_free_blocks() != free - TAIL or not clean() then return 6 end
+    if fs_tail_free(510) or fs_error() != FS_E_NO_SPACE or fs_blocks() != 512 - TAIL then return 6 end
+    r6 = crash_op(OP_TAIL, 1)
+    if r6 != 0 then return 60 + r6 end
+    mem.copy(&disk[0], &base[0], DISK_SIZE)
+    if not fs_mount() then return 6 end
+    var pieces: u64 = 0
+    while fs_write(&"fill".bytes[0], 4, pieces * 4096, &src[0], 4096) do
+        pieces <- pieces + 1
+    end
+    if fs_free_blocks() != 0 or fs_tail_free(1) or fs_error() != FS_E_NO_SPACE or fs_blocks() != 512 then return 6 end
+
+    -- 7: the area is blank when its first and last block are zero, wherever the file system starts.
+    mem.set(&disk[0], 0, DISK_SIZE)
+    if not fs_area_blank() then return 7 end
+    disk[DISK_SIZE - 1] <- 1
+    if fs_area_blank() then return 7 end
+    disk[DISK_SIZE - 1] <- 0
+    if not fs_format(DISK_SECTORS) or fs_area_blank() then return 7 end
+    mem.set(&disk[0], 0, DISK_SIZE)
+    fs_set_base(16)
+    if not fs_area_blank() then return 7 end
+    disk[16 * BLK_SECTOR + 4095] <- 9
+    if fs_area_blank() then return 7 end
+    fs_set_base(0)
+
+    -- 8: fs_check counts a used block nobody references, a referenced free block, a block of two files, a broken entry and an inode no entry names.
+    mem.copy(&disk[0], &base[0], DISK_SIZE)
+    if not fs_mount() or not fs_mkdir(&"dir".bytes[0], 3) or not fs_write(&"two".bytes[0], 3, 0, &src[0], 100) or not fs_mount() then return 8 end
+    if not faults_are(0, 0, 0, 0, 0) then return 8 end
+    mem.copy(&base[0], &disk[0], DISK_SIZE)
+    keep_block = disk_inode(2).ext[0].start as u64
+    flip_bit(500)
+    if not faults_are(1, 0, 0, 0, 0) then return 81 end
+    mem.copy(&disk[0], &base[0], DISK_SIZE)
+    flip_bit(keep_block)
+    if not faults_are(0, 1, 0, 0, 0) then return 82 end
+    mem.copy(&disk[0], &base[0], DISK_SIZE)
+    two = disk_inode(4)
+    lost = two.ext[0].start as u64
+    two.ext[0].start <- keep_block as u32
+    if not faults_are(1, 0, 1, 0, 0) or lost == keep_block then return 83 end
+    mem.copy(&disk[0], &base[0], DISK_SIZE)
+    root_dir = disk_inode(1).ext[0].start as u64
+    disk[root_dir * FS_BLOCK + 6] <- '/'
+    if not faults_are(0, 0, 0, 1, 1) then return 84 end
+    mem.copy(&disk[0], &base[0], DISK_SIZE)
+    mem.set(&disk[root_dir * FS_BLOCK + 2 * FS_DIRENT_SIZE], 0, FS_DIRENT_SIZE)
+    if not faults_are(0, 0, 0, 0, 1) then return 85 end
+
+    -- 10: a TamFS 2 disk gets its journal in the first free run at mount and says so; its files stay.
+    if not make_v2(true) then return 10 end
+    mem.copy(&base[0], &disk[0], DISK_SIZE)
+    log_len <- 0
+    if not fs_mount() or fs_version() != 3 or fs_journal_blocks() != 64 or disk_super().journal_start != 3 then return 10 end
+    if not log_is("fs: upgraded TamFS 2 to 3 (journal of 64 blocks)") or not v2_files() or fs_free_blocks() != v2_free - 64 or not clean() then return 10 end
+    log_len <- 0
+    if not fs_mount() or log_len != 0 or fs_version() != 3 then return 10 end
+
+    -- 11: a crash anywhere in the upgrade leaves TamFS 2 or TamFS 3, and the next mount finishes with nothing lost or leaked.
+    var n: u64 = 0
+    var done = false
+    while not done do
+        for how in 0 .. TEARS do
+            mem.copy(&disk[0], &base[0], DISK_SIZE)
+            arm(n, how)
+            fs_mount()
+            armed <- false
+            done <- not hit
+            v3 = fs_same(&disk[0], &"TAMFS003".bytes[0], 8)
+            if not v3 and not fs_same(&disk[0], &"TAMFS002".bytes[0], 8) then return 11 end
+            if not fs_mount() or fs_version() != 3 or not v2_files() or fs_free_blocks() != v2_free - 64 or not clean() then return 11 end
+        end
+        n <- n + 1
+        if n > 100 then return 11 end
+    end
+
+    -- 12: without a free run of 64 blocks the disk stays TamFS 2, says so at every mount and works read and write.
+    if not make_v2(true) then return 12 end
+    if not fs_mount() or not fs_mount() or not fs_write(&"fill".bytes[0], 4, 0, &src[0], 4096) then return 12 end
+    while fs_write(&"fill".bytes[0], 4, fs_size(&"fill".bytes[0], 4), &src[0], 4096) do
+    end
+    if not fs_mount() then return 12 end
+    if not make_v2(false) then return 12 end
+    for k in 0 .. 4 do
+        flip_bit(3 + 16 * k)
+    end
+    log_len <- 0
+    if not fs_mount() or fs_version() != 2 or fs_journal_blocks() != 0 then return 12 end
+    if not log_is("fs: TamFS 2 kept without a journal, no free run of 64 blocks") then return 12 end
+    if not fs_write(&"x".bytes[0], 1, 0, &src[0], 8192) or not fs_mount() or fs_version() != 2 or fs_size(&"x".bytes[0], 1) != 8192 then return 12 end
+    if not faults_are(4, 0, 0, 0, 0) then return 12 end
+
+    -- 9: a file system of 128 blocks is too small for a journal and works without one.
+    mem.set(&disk[0], 0, DISK_SIZE)
+    if not fs_format(1024) or fs_journal_blocks() != 0 or disk_super().journal_blocks != 0 then return 9 end
+    if not fs_write(&"a/b".bytes[0], 3, 0, &src[0], 5000) or not fs_mount() or fs_size(&"a/b".bytes[0], 3) != 5000 or not clean() then return 9 end
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

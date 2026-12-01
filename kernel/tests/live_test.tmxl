@@ -1,0 +1,178 @@
+-- Host test of the live stick (M52b): the mode sector, the RAM disk over the TamFS window with its frames and the stick behind it, stick persist and the wipe, the raw undo log of shrink, and the setup block of an install.
+
+use "../live.tmxl"
+use "../setupblock.tmxl"
+use "../shrinklog.tmxl"
+
+-- A stick of 4 MiB: the mode sector at 8190 lies before the TamFS window, which starts at 8192 sectors here only when the disk is large enough, so the test uses a window of its own.
+const DISK_SECTORS: u64 = 8192 + 2048
+const WIN_LO: u64 = 8192
+const WIN_HI: u64 = 8192 + 2048
+const POOL_FRAMES: u64 = 64
+
+static disk : [u8; 5242880] in fs
+static pool : [u8; 266240] in fs
+static pool_used : u64 in fs
+static pool_freed : u64 in fs
+static table : [u64; 256] in fs
+static buf : [u8; 8192] in fs
+static hash : [u8; 128] in fs
+static logbuf : [u8; 2048] in fs
+
+proc ram_read(sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > DISK_SECTORS then return false end
+    mem.copy(b, &disk[sector * 512], count * 512)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > DISK_SECTORS then return false end
+    mem.copy(&disk[sector * 512], b, count * 512)
+    return true
+end
+
+-- Frames from the static pool, 4 KiB aligned, until it is used up.
+proc pool_frame() -> u64 in fs
+    if pool_used == POOL_FRAMES then return 0 end
+    base = (trust u64 &pool[0] + 4095) & ~4095
+    f = base + pool_used * 4096
+    pool_used <- pool_used + 1
+    mem.set(trust @u8 f, 0, 4096)
+    return f
+end
+
+proc pool_free(f: u64) in fs
+    pool_freed <- pool_freed + 1
+end
+
+proc all_bytes(at: u64, n: u64, v: u8) -> bool in fs
+    for i in 0 .. n do
+        if disk[at + i] != v then return false end
+    end
+    return true
+end
+
+proc flush_ok() -> bool in fs
+    return true
+end
+
+proc t_main(u: u64) -> u64 in fs
+    blk_read <- ram_read
+    blk_write <- ram_write
+    blk_sectors <- DISK_SECTORS
+    blk_device_sectors <- DISK_SECTORS
+    live_frame <- pool_frame
+    live_free <- pool_free
+
+    -- 1: the mode sector: none, then live, persistent and wipe, each read back; another text is none.
+    if live_read_mode() != LIVE_NONE then return 1 end
+    if not live_write_mode(LIVE_LIVE) or live_read_mode() != LIVE_LIVE then return 1 end
+    if not live_write_mode(LIVE_PERSISTENT) or live_read_mode() != LIVE_PERSISTENT then return 1 end
+    if not live_write_mode(LIVE_WIPE) or live_read_mode() != LIVE_WIPE then return 1 end
+    disk[LIVE_MODE_SECTOR * 512 + 30] <- 'x'
+    if live_read_mode() != LIVE_NONE then return 1 end
+    if not live_write_mode(LIVE_NONE) or not all_bytes(LIVE_MODE_SECTOR * 512, 512, 0) then return 1 end
+
+    -- 2: the RAM disk: writes into the window go to frames, the stick stays untouched; outside it they reach the stick; a block never written reads as zeros.
+    mem.set(&disk[WIN_LO * 512], 0x5A, 2048 * 512)
+    live_use(&table[0], 256, WIN_LO, WIN_HI)
+    mem.set(&buf[0], 0, 4096)
+    if not blk_read(WIN_LO, 8, &buf[0]) then return 2 end
+    for i in 0 .. 4096 do
+        if buf[i] != 0 then return 2 end
+    end
+    mem.set(&buf[0], 0xA1, 1024)
+    if not blk_write(WIN_LO + 3, 2, &buf[0]) or live_used != 1 or live_bytes() != 4096 then return 2 end
+    if not all_bytes(WIN_LO * 512, 2048 * 512, 0x5A) then return 2 end
+    mem.set(&buf[0], 0, 4096)
+    if not blk_read(WIN_LO, 8, &buf[0]) then return 2 end
+    for i in 0 .. 4096 do
+        var want: u8 = 0
+        if i >= 1536 and i < 2560 then want <- 0xA1 end
+        if buf[i] != want then return 2 end
+    end
+    mem.set(&buf[0], 0x33, 512)
+    if not blk_write(100, 1, &buf[0]) or not all_bytes(100 * 512, 512, 0x33) then return 2 end
+    -- A transfer across the window's end splits between frames and the stick.
+    mem.set(&buf[0], 0x44, 1024)
+    if not blk_write(WIN_LO - 1, 2, &buf[0]) or not all_bytes((WIN_LO - 1) * 512, 512, 0x44) or not all_bytes(WIN_LO * 512, 512, 0x5A) then return 2 end
+    -- The raw way passes the RAM disk.
+    if not live_raw_read(WIN_LO, 1, &buf[0]) or buf[0] != 0x5A then return 2 end
+
+    -- 3: with no frame left a write into a new block fails.
+    saved = pool_used
+    pool_used <- POOL_FRAMES
+    if blk_write(WIN_LO + 64, 1, &buf[0]) then return 3 end
+    pool_used <- saved
+
+    -- 4: the raw undo log of shrink lives in the stick's window, past the RAM disk: put, get, a second piece, reset, and the busy test.
+    shrinklog_use_raw(WIN_LO, WIN_HI, live_raw_read, live_raw_write, flush_ok)
+    if shrinklog_raw_busy() then return 4 end
+    n = "sd0p1"
+    shrinklog_use(&n.bytes[0], n.len)
+    for i in 0 .. 1500 do logbuf[i] <- (i * 7) as u8 end
+    if not shrink_log_put(0, &logbuf[0], 1000) or not shrink_log_put(1000, &logbuf[1000], 500) then return 4 end
+    if not shrinklog_raw_busy() or shrinklog_raw_len() != 1500 then return 4 end
+    mem.set(&logbuf[0], 0, 2048)
+    if shrink_log_get(300, &logbuf[0], 2000) != 1200 then return 4 end
+    for i in 0 .. 1200 do
+        if logbuf[i] != ((i + 300) * 7) as u8 then return 4 end
+    end
+    -- The log went onto the stick, not into the RAM disk's frames.
+    if live_used != 1 or disk[WIN_LO * 512] != 'T' or disk[WIN_LO * 512 + 24] != 's' then return 4 end
+    if not shrink_log_reset() or shrinklog_raw_busy() then return 4 end
+    shrinklog_raw <- false
+
+    -- 5: stick persist copies only the written blocks onto the stick and takes the RAM disk away.
+    mem.set(&disk[WIN_LO * 512], 0x5A, 2048 * 512)
+    if not live_persist() or live_on or pool_freed != 1 then return 5 end
+    if not all_bytes(WIN_LO * 512, 512, 0x44) or not all_bytes(WIN_LO * 512 + 512, 1024, 0) then return 5 end
+    if not all_bytes(WIN_LO * 512 + 1536, 1024, 0xA1) or not all_bytes(WIN_LO * 512 + 2560, 1536, 0) then return 5 end
+    if not all_bytes((WIN_LO + 8) * 512, 512, 0x5A) then return 5 end
+    -- Writes reach the stick directly now.
+    mem.set(&buf[0], 0x66, 512)
+    if not blk_write(WIN_LO + 9, 1, &buf[0]) or not all_bytes((WIN_LO + 9) * 512, 512, 0x66) then return 5 end
+
+    -- 6: the wipe of a stick that stick live turned back: zeros over the window in steps, then the stick is live.
+    live_use(&table[0], 256, WIN_LO, WIN_HI)
+    mem.set(trust @u8 &table[0], 0, 256 * 8)
+    live_write_mode(LIVE_WIPE)
+    live_wipe_start()
+    var rounds: u64 = 0
+    while live_wiping and rounds < 100 do
+        live_wipe_poll()
+        rounds <- rounds + 1
+    end
+    if live_wiping or rounds != 4 or not all_bytes(WIN_LO * 512, 2048 * 512, 0) or live_read_mode() != LIVE_LIVE then return 6 end
+
+    -- 7: the setup block: an owner is kept, built, written 8 sectors into a TamFS area, read back and wiped by the boot.
+    hn = users_make_hash(&"a password".bytes[0], 10, &hash[0])
+    if setupblock_set(&"1bad".bytes[0], 4, &hash[0], hn, false, 0) then return 7 end
+    if not setupblock_set(&"testuser".bytes[0], 8, &hash[0], hn, true, 3) then return 7 end
+    len = setupblock_build()
+    if len == 0 or setupblock_buf[0] != 'T' then return 7 end
+    area = 1000
+    if not ram_write(area + SETUPBLOCK_OFFSET, SETUPBLOCK_SECTORS, &setupblock_buf[0]) then return 7 end
+    setupblock_name_len <- 0
+    setupblock_encrypt <- false
+    setupblock_access <- 0
+    if not setupblock_take(area) or not setupblock_found then return 7 end
+    if setupblock_name_len != 8 or setupblock_name[0] != 't' or setupblock_name[7] != 'r' then return 7 end
+    if setupblock_hash_len != hn or not setupblock_encrypt or setupblock_access != 3 then return 7 end
+    for i in 0 .. hn do
+        if setupblock_hash[i] != hash[i] then return 7 end
+    end
+    if not all_bytes((area + SETUPBLOCK_OFFSET) * 512, SETUPBLOCK_SECTORS * 512, 0) then return 7 end
+    -- Without the block the boot finds nothing.
+    if setupblock_take(area) or setupblock_found then return 7 end
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

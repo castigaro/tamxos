@@ -1,0 +1,243 @@
+-- A mixer for programs (M78): voices of mono 8-bit or 16-bit samples, each with its own gains and pitch, mixed into 48 kHz stereo for sys_audio; the program owns the AudioMix record.
+
+use "/lib/sys.tmxl"
+
+const AM_RATE: u64 = 48000
+const AM_VOICES: u64 = 16
+-- The mixer stays this far ahead of the clock.
+const AM_LEAD_MS: u64 = 60
+-- Frames mixed at most per call.
+const AM_FRAMES: u64 = 4096
+-- Unsigned 8-bit samples with 128 as silence, and signed little-endian 16-bit ones.
+const AM_U8: u64 = 0
+const AM_S16: u64 = 1
+-- The gain that plays a sample at its own level.
+const AM_UNITY: i32 = 256
+const AM_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+record AmVoice
+    data    : @u8
+    len     : u64
+    pos     : u64
+    step    : u64
+    format  : u64
+    left    : i32
+    right   : i32
+    handle  : u64
+    looping : bool
+    busy    : bool
+end
+
+-- The voices, the clock of what was sent, and the sums and bytes of the frames being mixed.
+record AudioMix
+    voice    : [AmVoice; AM_VOICES]
+    voices   : u64
+    next     : u64
+    dest     : u64
+    start_ms : u64
+    frames   : u64
+    acc      : [i32; 8192]
+    out      : [u8; 16384]
+end
+
+-- Clears the mixer for the given number of voices, at most AM_VOICES.
+proc am_init(m: @AudioMix, voices: u64) in any
+    var n = voices
+    if n == 0 or n > AM_VOICES then n <- AM_VOICES end
+    m.voices <- n
+    m.next <- 1
+    m.dest <- 0
+    m.start_ms <- 0
+    m.frames <- 0
+    for i in 0 .. AM_VOICES do
+        m.voice[i].busy <- false
+        m.voice[i].handle <- 0
+    end
+end
+
+-- Opens the program's sound at 48 kHz stereo where dest says (SYS_AUDIO_SPEAKERS, SYS_AUDIO_VIEWERS); the destinations that play, 0 for none.
+proc am_start(m: @AudioMix, dest: u64) -> u64 in any
+    m.dest <- sys_audio_start_to(AM_RATE, 2, dest)
+    m.start_ms <- sys_uptime_ms()
+    m.frames <- 0
+    return m.dest
+end
+
+proc am_stop(m: @AudioMix) in any
+    if m.dest != 0 then sys_audio_stop() end
+    m.dest <- 0
+end
+
+-- The step in 16.16 at the output rate for samples recorded at rate per second.
+proc am_step(rate: u64) -> u64 in any
+    return (rate << 16) / AM_RATE
+end
+
+-- Gains of 0 to AM_UNITY for a volume of 0 to 256 and a pan of 0 (left) to 256 (right); the middle plays both sides at the volume.
+proc am_pan(vol: i32, pan: i32, left: @i32, right: @i32) in any
+    var v = vol
+    if v < 0 then v <- 0 end
+    if v > 256 then v <- 256 end
+    var p = pan
+    if p < 0 then p <- 0 end
+    if p > 256 then p <- 256 end
+    var l = (256 - p) * 2
+    var r = p * 2
+    if l > 256 then l <- 256 end
+    if r > 256 then r <- 256 end
+    left^ <- v * l / 256
+    right^ <- v * r / 256
+end
+
+-- A free voice, else the one that started longest ago; AM_NONE when the mixer has none.
+proc am_voice(m: @AudioMix) -> u64 in any
+    var best = AM_NONE
+    for i in 0 .. m.voices do
+        if not m.voice[i].busy then return i end
+        if best == AM_NONE or m.voice[i].handle < m.voice[best].handle then best <- i end
+    end
+    return best
+end
+
+-- Plays len samples of data on voice i at step (16.16) with the gains and returns the voice's new handle, which tells a reused voice apart.
+proc am_play_on(m: @AudioMix, i: u64, data: @u8, len: u64, format: u64, step: u64, left: i32, right: i32, looping: bool) -> u64 in any
+    if i >= m.voices or len == 0 then return 0 end
+    v = &m.voice[i]
+    v.data <- data
+    v.len <- len
+    v.pos <- 0
+    v.step <- step
+    v.format <- format
+    v.left <- left
+    v.right <- right
+    v.looping <- looping
+    v.busy <- true
+    v.handle <- m.next
+    m.next <- m.next + 1
+    return v.handle
+end
+
+-- Plays samples recorded at rate on a free voice or the oldest, with a volume of 0 to 256 and a pan of 0 to 256; the handle, 0 when nothing plays.
+proc am_play(m: @AudioMix, data: @u8, len: u64, format: u64, rate: u64, vol: i32, pan: i32) -> u64 in any
+    i = am_voice(m)
+    if i == AM_NONE then return 0 end
+    var l: i32 = 0
+    var r: i32 = 0
+    am_pan(vol, pan, &l, &r)
+    return am_play_on(m, i, data, len, format, am_step(rate), l, r, false)
+end
+
+-- The voice that plays the handle, AM_NONE when the sound ended or another took its voice.
+proc am_find(m: @AudioMix, h: u64) -> u64 in any
+    if h == 0 then return AM_NONE end
+    for i in 0 .. m.voices do
+        if m.voice[i].busy and m.voice[i].handle == h then return i end
+    end
+    return AM_NONE
+end
+
+proc am_playing(m: @AudioMix, h: u64) -> bool in any
+    return am_find(m, h) != AM_NONE
+end
+
+proc am_set_gains(m: @AudioMix, h: u64, left: i32, right: i32) in any
+    i = am_find(m, h)
+    if i == AM_NONE then return end
+    m.voice[i].left <- left
+    m.voice[i].right <- right
+end
+
+proc am_set_step(m: @AudioMix, h: u64, step: u64) in any
+    i = am_find(m, h)
+    if i == AM_NONE then return end
+    m.voice[i].step <- step
+end
+
+proc am_silence(m: @AudioMix, h: u64) in any
+    i = am_find(m, h)
+    if i == AM_NONE then return end
+    m.voice[i].busy <- false
+end
+
+proc am_silence_all(m: @AudioMix) in any
+    for i in 0 .. AM_VOICES do m.voice[i].busy <- false end
+end
+
+-- The sample of voice v at index k as a signed 16-bit value.
+proc am_sample(v: @AmVoice, k: u64) -> i32 in any
+    if v.format == AM_S16 then
+        var s = (v.data[k * 2] as u32 | (v.data[k * 2 + 1] as u32) << 8) as i32
+        if s >= 32768 then s <- s - 65536 end
+        return s
+    end
+    return (v.data[k] as i32 - 128) << 8
+end
+
+-- Mixes n frames, at most AM_FRAMES, of every voice into acc as sums of left and right; acc starts from 0, so a synthesizer can add to it before am_send.
+proc am_mix(m: @AudioMix, n: u64) in any
+    var frames = n
+    if frames > AM_FRAMES then frames <- AM_FRAMES end
+    for k in 0 .. frames * 2 do m.acc[k] <- 0 end
+    for i in 0 .. m.voices do
+        v = &m.voice[i]
+        if v.busy then
+            for f in 0 .. frames do
+                var k = v.pos >> 16
+                if k >= v.len then
+                    if not v.looping then
+                        v.busy <- false
+                        break
+                    end
+                    v.pos <- v.pos % (v.len << 16)
+                    k <- v.pos >> 16
+                end
+                s = am_sample(v, k)
+                m.acc[f * 2] <- m.acc[f * 2] + ((s * v.left) >> 8)
+                m.acc[f * 2 + 1] <- m.acc[f * 2 + 1] + ((s * v.right) >> 8)
+                v.pos <- v.pos + v.step
+            end
+        end
+    end
+end
+
+-- Clamps n frames of acc into 16-bit samples and hands them to the system; the bytes the system took.
+proc am_send(m: @AudioMix, n: u64) -> u64 in any
+    var frames = n
+    if frames > AM_FRAMES then frames <- AM_FRAMES end
+    for k in 0 .. frames * 2 do
+        var s = m.acc[k]
+        if s > 32767 then s <- 32767 end
+        if s < -32768 then s <- -32768 end
+        m.out[k * 2] <- (s & 0xFF) as u8
+        m.out[k * 2 + 1] <- ((s >> 8) & 0xFF) as u8
+    end
+    m.frames <- m.frames + frames
+    if m.dest == 0 then return 0 end
+    return sys_audio_put(&m.out[0], frames * 4)
+end
+
+-- The frames to mix at now_ms after am_start to stay AM_LEAD_MS ahead, at most AM_FRAMES; after a long stall it skips what it missed.
+proc am_due_at(m: @AudioMix, now_ms: u64) -> u64 in any
+    want = (now_ms + AM_LEAD_MS) * AM_RATE / 1000
+    if want <= m.frames then return 0 end
+    var n = want - m.frames
+    if n > AM_RATE then
+        m.frames <- want - AM_FRAMES
+        n <- AM_FRAMES
+    end
+    if n > AM_FRAMES then n <- AM_FRAMES end
+    return n
+end
+
+proc am_due(m: @AudioMix) -> u64 in any
+    if m.dest == 0 then return 0 end
+    return am_due_at(m, sys_uptime_ms() - m.start_ms)
+end
+
+-- Mixes and sends what the clock asks for; a program with a synthesizer calls am_due, am_mix, its render into acc and am_send instead.
+proc am_pump(m: @AudioMix) in any
+    n = am_due(m)
+    if n == 0 then return end
+    am_mix(m, n)
+    am_send(m, n)
+end

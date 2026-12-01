@@ -1,0 +1,468 @@
+-- One pane of the file manager: its directory, the entries read through sys_dir, the sort order, the filter and the mask, the marks and the list widget.
+
+use "/lib/sys.tmxl"
+use "/lib/ui/ui.tmxl"
+use "/lib/ui/keys.tmxl"
+use "/lib/ui/widgets.tmxl"
+
+const FM_ENTRIES: u64 = 1024
+const FM_RAW_CAP: u64 = 65536
+const FM_SORT_NAME: u64 = 0
+const FM_SORT_SIZE: u64 = 1
+const FM_SORT_DATE: u64 = 2
+const FM_TEXT_MAX: u64 = 32
+-- The width of the button at the right of the path row that goes up a directory.
+const FM_UP_W: u64 = 28
+
+-- One entry of a listing: where its name lies in the raw text, its kind, size and stamp, and whether it is marked.
+record FmEntry
+    off    : u64
+    nlen   : u64
+    kind   : u64
+    size   : u64
+    stamp  : u64
+    marked : bool
+end
+
+record FmPane
+    x          : u64
+    y          : u64
+    w          : u64
+    h          : u64
+    id         : u64
+    path       : [u8; 256]
+    path_len   : u64
+    raw        : [u8; 65536]
+    raw_len    : u64
+    all        : [FmEntry; 1024]
+    count      : u64
+    order      : [u64; 1024]
+    shown      : u64
+    sort       : u64
+    filter     : [u8; 32]
+    filter_len : u64
+    mask       : [u8; 32]
+    mask_len   : u64
+    list       : UiList
+    total_kib  : u64
+    free_kib   : u64
+    err        : u64
+    cut        : bool
+end
+
+-- The two panes, so that the list widgets' hooks can find them by id.
+static fm_panes : [FmPane; 2]
+-- The space answer, which a request may not point into a local.
+static fm_space : Space
+
+proc fm_pane(id: u64) -> @FmPane in any
+    return &fm_panes[id]
+end
+
+-- The text of a row: the name, cut to the columns, with the size or a slash at the right.
+proc fm_items(id: u64, index: u64, buf: @u8, cap: u64) -> u64 in any
+    p = fm_pane(id)
+    if index >= p.shown then return 0 end
+    e = &p.all[p.order[index]]
+    cols = p.list.w / UI_GLYPH_W
+    if cols < 12 then return 0 end
+    var right: [u8; 24]
+    var rn: u64 = 0
+    if e.kind == FILE_KIND_DIR then
+        right[0] <- '/'
+        rn <- 1
+    elif e.kind == FILE_KIND_LINK then
+        rn <- ui_copy_str(&right[0], 24, "->")
+    elif e.kind == FILE_KIND_FILE then
+        rn <- ui_put_dec(&right[0], 0, e.size)
+    else
+        right[0] <- '?'
+        rn <- 1
+    end
+    var name_cols = cols - rn - 1
+    var n = e.nlen
+    if n > name_cols then n <- name_cols end
+    if n > cap then n <- cap end
+    mem.copy(buf, &p.raw[e.off], n)
+    var k = n
+    while k < cols - rn do
+        if k < cap then buf[k] <- ' ' end
+        k <- k + 1
+    end
+    for i in 0 .. rn do
+        if k + i < cap then buf[k + i] <- right[i] end
+    end
+    k <- k + rn
+    if k > cap then k <- cap end
+    return k
+end
+
+proc fm_marked(id: u64, index: u64) -> bool in any
+    p = fm_pane(id)
+    if index >= p.shown then return false end
+    return p.all[p.order[index]].marked
+end
+
+proc fm_pane_init(p: @FmPane, id: u64, x: u64, y: u64, w: u64, h: u64) in any
+    p.id <- id
+    p.x <- x
+    p.y <- y
+    p.w <- w
+    p.h <- h
+    p.path[0] <- '/'
+    p.path_len <- 1
+    p.count <- 0
+    p.shown <- 0
+    p.sort <- FM_SORT_NAME
+    p.filter_len <- 0
+    p.mask_len <- 0
+    p.err <- 0
+    p.cut <- false
+    ui_list_init(&p.list, x + 2, y + 26, w - 4, h - 28, id, fm_items, fm_marked)
+end
+
+-- Moves the pane to a new place and size, keeping its directory and its cursor.
+proc fm_pane_place(p: @FmPane, x: u64, y: u64, w: u64, h: u64) in any
+    p.x <- x
+    p.y <- y
+    p.w <- w
+    p.h <- h
+    p.list.x <- x + 2
+    p.list.y <- y + 26
+    p.list.w <- w - 4
+    p.list.h <- h - 28
+    ui_list_clamp(&p.list)
+end
+
+-- Sets the pane's directory; paths are kept from the root with a leading slash, so the kernel never resolves them against the program's working directory.
+proc fm_pane_set_path(p: @FmPane, path: @u8, n: u64) in any
+    var count = n
+    if count > 254 then count <- 254 end
+    var skip: u64 = 0
+    while skip < count and path[skip] == '/' do skip <- skip + 1 end
+    p.path[0] <- '/'
+    mem.copy(&p.path[1], &path[skip], count - skip)
+    p.path_len <- 1 + count - skip
+end
+
+-- Joins a directory and a name into out: the root takes the name after its slash.
+proc fm_join(dir: @u8, dn: u64, name: @u8, nn: u64, out: @u8, cap: u64) -> u64 in any
+    var n = dn
+    if dn + 1 + nn > cap then return 0 end
+    mem.copy(out, dir, dn)
+    if not (dn == 1 and dir[0] == '/') then
+        out[dn] <- '/'
+        n <- dn + 1
+    end
+    mem.copy(&out[n], name, nn)
+    return n + nn
+end
+
+-- The directory above the pane's; the root stays the root.
+proc fm_pane_up(p: @FmPane) -> bool in any
+    if p.path_len <= 1 then return false end
+    var n = p.path_len
+    while n > 1 and p.path[n - 1] != '/' do n <- n - 1 end
+    if n > 1 then n <- n - 1 end
+    p.path_len <- n
+    return true
+end
+
+-- The full path of entry index (of the shown order) into out.
+proc fm_pane_full(p: @FmPane, index: u64, out: @u8, cap: u64) -> u64 in any
+    if index >= p.shown then return 0 end
+    e = &p.all[p.order[index]]
+    return fm_join(&p.path[0], p.path_len, &p.raw[e.off], e.nlen, out, cap)
+end
+
+-- The name of entry index into out.
+proc fm_pane_name(p: @FmPane, index: u64, out: @u8, cap: u64) -> u64 in any
+    if index >= p.shown then return 0 end
+    e = &p.all[p.order[index]]
+    var n = e.nlen
+    if n > cap then n <- cap end
+    mem.copy(out, &p.raw[e.off], n)
+    return n
+end
+
+proc fm_pane_entry(p: @FmPane, index: u64) -> @FmEntry in any
+    return &p.all[p.order[index]]
+end
+
+-- Parses the raw listing "<kind> <size> <stamp> <name>" into the entries.
+proc fm_pane_parse(p: @FmPane) in any
+    p.count <- 0
+    var at: u64 = 0
+    while at < p.raw_len and p.count < FM_ENTRIES do
+        var e = at
+        while e < p.raw_len and p.raw[e] != 10 do e <- e + 1 end
+        if e > at + 6 then
+            ent = &p.all[p.count]
+            c = p.raw[at]
+            ent.kind <- FILE_KIND_OTHER
+            if c == 'f' then ent.kind <- FILE_KIND_FILE end
+            if c == 'd' then ent.kind <- FILE_KIND_DIR end
+            if c == 'l' then ent.kind <- FILE_KIND_LINK end
+            var i = at + 2
+            var size: u64 = 0
+            while i < e and p.raw[i] != ' ' do
+                size <- size * 10 + (p.raw[i] - '0') as u64
+                i <- i + 1
+            end
+            i <- i + 1
+            var stamp: u64 = 0
+            while i < e and p.raw[i] != ' ' do
+                stamp <- stamp * 10 + (p.raw[i] - '0') as u64
+                i <- i + 1
+            end
+            i <- i + 1
+            if i <= e then
+                ent.size <- size
+                ent.stamp <- stamp
+                ent.off <- i
+                ent.nlen <- e - i
+                ent.marked <- false
+                p.count <- p.count + 1
+            end
+        end
+        at <- e + 1
+    end
+end
+
+-- True when the name matches the mask: a plain text as a substring, "*.ext" as an ending, "a*" as a start.
+proc fm_mask_matches(mask: @u8, mn: u64, name: @u8, nn: u64) -> bool in any
+    if mn == 0 then return true end
+    if mask[0] == '*' then
+        rest = mn - 1
+        if rest == 0 then return true end
+        if nn < rest then return false end
+        return ui_bytes_equal(&mask[1], rest, &name[nn - rest], rest)
+    end
+    if mask[mn - 1] == '*' then
+        rest = mn - 1
+        if nn < rest then return false end
+        return ui_bytes_equal(mask, rest, name, rest)
+    end
+    if nn < mn then return false end
+    for s in 0 .. nn - mn + 1 do
+        if ui_bytes_equal(mask, mn, &name[s], mn) then return true end
+    end
+    return false
+end
+
+-- True when the name starts with the filter, ignoring the case.
+proc fm_filter_matches(filter: @u8, fn: u64, name: @u8, nn: u64) -> bool in any
+    if fn == 0 then return true end
+    if nn < fn then return false end
+    for i in 0 .. fn do
+        var a = filter[i]
+        var b = name[i]
+        if a >= 'A' and a <= 'Z' then a <- a + 32 end
+        if b >= 'A' and b <= 'Z' then b <- b + 32 end
+        if a != b then return false end
+    end
+    return true
+end
+
+-- Negative when entry a sorts before entry b: directories first, then by the pane's key, names deciding ties.
+proc fm_entry_compare(p: @FmPane, a: u64, b: u64) -> i64 in any
+    ea = &p.all[a]
+    eb = &p.all[b]
+    da = ea.kind == FILE_KIND_DIR
+    db = eb.kind == FILE_KIND_DIR
+    if da and not db then return 0 - 1 end
+    if db and not da then return 1 end
+    if p.sort == FM_SORT_SIZE and ea.size != eb.size then
+        if ea.size > eb.size then return 0 - 1 end
+        return 1
+    end
+    if p.sort == FM_SORT_DATE and ea.stamp != eb.stamp then
+        if ea.stamp > eb.stamp then return 0 - 1 end
+        return 1
+    end
+    return ui_compare(&p.raw[ea.off], ea.nlen, &p.raw[eb.off], eb.nlen)
+end
+
+-- Builds the shown order from the entries through the filter and the mask, sorted by insertion.
+proc fm_pane_arrange(p: @FmPane) in any
+    p.shown <- 0
+    for i in 0 .. p.count do
+        e = &p.all[i]
+        name = &p.raw[e.off]
+        var keep = fm_filter_matches(&p.filter[0], p.filter_len, name, e.nlen)
+        if keep and e.kind != FILE_KIND_DIR then keep <- fm_mask_matches(&p.mask[0], p.mask_len, name, e.nlen) end
+        if keep then
+            var k = p.shown
+            while k > 0 and fm_entry_compare(p, i, p.order[k - 1]) < 0 do
+                p.order[k] <- p.order[k - 1]
+                k <- k - 1
+            end
+            p.order[k] <- i
+            p.shown <- p.shown + 1
+        end
+    end
+    ui_list_set_count(&p.list, p.shown)
+end
+
+-- Reads the pane's directory and the volume's space; false with the error kept when the listing failed.
+proc fm_pane_read(p: @FmPane) -> bool in any
+    var r: DirReq
+    r.path <- &p.path[0]
+    r.path_len <- p.path_len
+    r.buf <- &p.raw[0]
+    r.cap <- FM_RAW_CAP
+    n = sys_dir(&r)
+    if n == SYS_FAIL then
+        p.err <- sys_errno()
+        p.raw_len <- 0
+        p.count <- 0
+        fm_pane_arrange(p)
+        return false
+    end
+    p.err <- 0
+    p.cut <- sys_errno() == SYS_E_NO_SPACE
+    p.raw_len <- n
+    fm_pane_parse(p)
+    fm_pane_arrange(p)
+    var sr: SpaceReq
+    sr.path <- &p.path[0]
+    sr.path_len <- p.path_len
+    sr.out <- &fm_space
+    p.total_kib <- 0
+    p.free_kib <- 0
+    if sys_space(&sr) then
+        p.total_kib <- fm_space.total
+        p.free_kib <- fm_space.free
+    end
+    return true
+end
+
+-- Reads again and puts the cursor on the entry with the name when it is there.
+proc fm_pane_reread(p: @FmPane, name: @u8, nn: u64) in any
+    cursor = p.list.cursor
+    fm_pane_read(p)
+    if nn > 0 then
+        for i in 0 .. p.shown do
+            e = &p.all[p.order[i]]
+            if ui_bytes_equal(&p.raw[e.off], e.nlen, name, nn) then
+                p.list.cursor <- i
+                ui_list_clamp(&p.list)
+                return
+            end
+        end
+    end
+    p.list.cursor <- cursor
+    ui_list_clamp(&p.list)
+end
+
+-- Enters the directory under the cursor; false when the cursor is not on one.
+proc fm_pane_enter(p: @FmPane) -> bool in any
+    if p.list.cursor >= p.shown then return false end
+    e = fm_pane_entry(p, p.list.cursor)
+    if e.kind != FILE_KIND_DIR then return false end
+    var full: [u8; 256]
+    n = fm_join(&p.path[0], p.path_len, &p.raw[e.off], e.nlen, &full[0], 256)
+    if n == 0 then return false end
+    fm_pane_set_path(p, &full[0], n)
+    p.filter_len <- 0
+    fm_pane_read(p)
+    p.list.cursor <- 0
+    p.list.top <- 0
+    return true
+end
+
+-- Goes up and puts the cursor on the directory just left.
+proc fm_pane_leave(p: @FmPane) -> bool in any
+    var last: [u8; 256]
+    var n = p.path_len
+    var s = n
+    while s > 0 and p.path[s - 1] != '/' do s <- s - 1 end
+    mem.copy(&last[0], &p.path[s], n - s)
+    if not fm_pane_up(p) then return false end
+    p.filter_len <- 0
+    fm_pane_reread(p, &last[0], n - s)
+    return true
+end
+
+-- The button that goes up from the pane's directory, at the right of its path row.
+proc fm_pane_up_button(p: @FmPane, b: @UiButton) in any
+    ui_button_init(b, p.x + p.w - FM_UP_W - 3, p.y + 2, FM_UP_W, 12, "..")
+end
+
+-- True when x, y lies on the up button; the root has none.
+proc fm_pane_up_hit(p: @FmPane, x: u64, y: u64) -> bool in any
+    if p.path_len <= 1 then return false end
+    var b: UiButton
+    fm_pane_up_button(p, &b)
+    return ui_button_hit(&b, x, y)
+end
+
+proc fm_pane_toggle_mark(p: @FmPane) in any
+    if p.list.cursor >= p.shown then return end
+    e = fm_pane_entry(p, p.list.cursor)
+    e.marked <- not e.marked
+end
+
+proc fm_pane_marked_count(p: @FmPane) -> u64 in any
+    var n: u64 = 0
+    for i in 0 .. p.shown do
+        if p.all[p.order[i]].marked then n <- n + 1 end
+    end
+    return n
+end
+
+proc fm_pane_clear_marks(p: @FmPane) in any
+    for i in 0 .. p.count do p.all[i].marked <- false end
+end
+
+-- The path into out, for the header and the dialogs.
+proc fm_pane_shown_path(p: @FmPane, out: @u8, cap: u64) -> u64 in any
+    var n = p.path_len
+    if n > cap then n <- cap end
+    mem.copy(out, &p.path[0], n)
+    return n
+end
+
+-- Draws the frame, the path, the space and the list; focused brightens the frame.
+proc fm_pane_draw(u: @Ui, p: @FmPane, focused: bool) in any
+    var edge = UI_BORDER
+    if focused then edge <- UI_ACCENT end
+    ui_fill(u, p.x, p.y, p.w, 24, UI_BG)
+    ui_frame(u, p.x, p.y, p.w, p.h, edge)
+    var text: [u8; 300]
+    n = fm_pane_shown_path(p, &text[0], 256)
+    var cols = (p.w - 8) / UI_GLYPH_W
+    if p.path_len > 1 then cols <- (p.w - 12 - FM_UP_W) / UI_GLYPH_W end
+    var fg = UI_TEXT_DIM
+    if focused then fg <- UI_TEXT end
+    ui_text_cols(u, p.x + 4, p.y + 3, &text[0], n, cols, fg, UI_BG)
+    if p.path_len > 1 then
+        var up: UiButton
+        fm_pane_up_button(p, &up)
+        ui_button_draw(u, &up, false)
+    end
+    var k: u64 = 0
+    if p.err != 0 then
+        k <- ui_copy_str(&text[0], 300, sys_error_text(p.err))
+    else
+        k <- ui_put_dec(&text[0], 0, p.shown)
+        k <- k + ui_copy_str(&text[k], 60, " entries")
+        if p.total_kib > 0 then
+            k <- k + ui_copy_str(&text[k], 60, ", ")
+            k <- ui_put_dec(&text[0], k, p.free_kib)
+            k <- k + ui_copy_str(&text[k], 60, " of ")
+            k <- ui_put_dec(&text[0], k, p.total_kib)
+            k <- k + ui_copy_str(&text[k], 60, " KiB free")
+        end
+        if p.sort == FM_SORT_SIZE then k <- k + ui_copy_str(&text[k], 60, ", by size") end
+        if p.sort == FM_SORT_DATE then k <- k + ui_copy_str(&text[k], 60, ", by date") end
+        if p.mask_len > 0 then
+            k <- k + ui_copy_str(&text[k], 60, ", mask ")
+            mem.copy(&text[k], &p.mask[0], p.mask_len)
+            k <- k + p.mask_len
+        end
+        if p.cut then k <- k + ui_copy_str(&text[k], 60, " (cut)") end
+    end
+    ui_text_cols(u, p.x + 4, p.y + 14, &text[0], k, cols, UI_TEXT_DIM, UI_BG)
+    ui_list_draw(u, &p.list, focused)
+end

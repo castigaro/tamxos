@@ -1,0 +1,208 @@
+-- Host test of deskcore.tmxl, the desktop's side on the first core: shell windows with real shells, exit and logout, the clipboard, a shell window opened for a program in its directory, and the events, flushes and kill of a program window, all through the entries that viewers and proc use, on a 320x200 framebuffer held in a static arena.
+
+use "desk_outside.tmxl"
+
+const W: u32 = 320
+const H: u32 = 200
+
+static pixels : [u32; 64000]
+-- The RAM picture the desktop moves into while a viewer has it (0.67.0).
+static t_ram : [u32; 64000]
+static t_px : [u32; 800]
+static t_procs : [Process; 8]
+static t_ended : u64
+
+proc t_clock() -> u64 in any
+    return 0
+end
+
+proc t_viewers_ended() in thread
+    t_ended <- t_ended + 1
+end
+
+proc keys(s: str) in thread
+    for i in 0 .. s.len do
+        desk_remote_key(s.bytes[i])
+    end
+end
+
+proc t_count() -> u64 in any
+    var n: u64 = 0
+    enter desk do
+        n <- desk_count
+    end
+    return n
+end
+
+proc t_top() -> u64 in any
+    var n: u64 = 0
+    enter desk do
+        n <- desk_top()
+    end
+    return n
+end
+
+-- The character at row and col of window i's terminal.
+proc t_char(i: u64, row: u64, col: u64) -> u8 in any
+    var c: u8 = 0
+    enter desk do
+        t = desk_win_term(i)
+        c <- t.chars[row * t.cols + col]
+    end
+    return c
+end
+
+proc t_cursor(i: u64, row: @u64, col: @u64) in any
+    var r: u64 = 0
+    var c: u64 = 0
+    enter desk do
+        t = desk_win_term(i)
+        r <- t.row
+        c <- t.col
+    end
+    row^ <- r
+    col^ <- c
+end
+
+-- True when window i's terminal holds s at row from column 0.
+proc t_row_is(i: u64, row: u64, s: str) -> bool in any
+    for k in 0 .. s.len do
+        if t_char(i, row, k as u64) != s.bytes[k] then return false end
+    end
+    return true
+end
+
+proc kmain(u: u64) -> u64 in boot
+    clock_source <- t_clock
+    desk_ended_remote <- t_viewers_ended
+    desk_test_pools()
+    desk_test_fb(&pixels[0], W * 4, W, H)
+    desk_test_lend(&t_ram[0], 64000)
+    desktop_init()
+
+    -- 1: a viewer joins and Enter opens a shell window whose shell, on the first core, writes the banner and the prompt into it.
+    if desk_remote_join(7) != DESKTOP_JOIN_OK or t_count() != 0 then return 1 end
+    desk_remote_key(13)
+    if t_count() != 1 or t_top() != 0 or desk_shell_gens[0] == 0 then return 1 end
+    if t_char(0, 0, 0) != 'T' or t_char(0, 1, 0) != 't' or t_char(0, 1, 7) != '/' then return 1 end
+    var row: u64 = 0
+    var col: u64 = 0
+    t_cursor(0, &row, &col)
+    if row != 1 or col != 10 then return 1 end
+
+    -- 2: typed bytes reach the shell, which echoes them and answers the line; user 7 is not in the user database, so the answer is a refusal.
+    keys("echo hi\r")
+    if not t_row_is(0, 1, "tamxos:/$ echo hi") or not t_row_is(0, 2, "not logged in") then return 2 end
+
+    -- 3: exit ends the shell and closes its window; Enter opens a fresh one.
+    keys("exit\r")
+    if t_count() != 0 or desk_shell_gens[0] != 0 then return 3 end
+    desk_remote_key(13)
+    if t_count() != 1 or desk_shell_gens[0] == 0 or not t_row_is(0, 1, "tamxos:/$ ") then return 3 end
+
+    -- 4: logout ends the session for everybody: the viewers hear of it and every shell is logged out.
+    keys("logout\r")
+    if t_count() != 0 or desk_test_user() != USERS_NONE or desk_test_joins() != 0 or t_ended != 1 then return 4 end
+    if desk_shell_gens[0] != 0 or desk_shells[0].uid != USERS_NONE then return 4 end
+
+    -- 5: Shift+Insert types the clipboard into the shell window.
+    if desk_remote_join(7) != DESKTOP_JOIN_OK then return 5 end
+    desk_remote_key(13)
+    proc_clip_put(&"ab".bytes[0], 2)
+    keys("\x1b[2;2~")
+    if not t_row_is(0, 1, "tamxos:/$ ab") then return 5 end
+
+    -- 6: a program's request opens a shell window whose shell starts in the program's directory.
+    if not desk_open_shell_at(7, false, &"/tmp".bytes[0], 4) or t_count() != 2 then return 6 end
+    desktop_poll()
+    if desk_shell_gens[1] == 0 or desk_shells[1].cwd_len == 0 or desk_shells[1].cwd[desk_shells[1].cwd_len - 1] != 'p' then return 6 end
+    if desk_open_shell_at(8, false, &"/tmp".bytes[0], 4) or t_count() != 2 then return 6 end
+    -- 6: a shell window that follows a guest's console is pumped, and a guest that is gone ends its mode.
+    sv = desk_shells[1]
+    sv.input <- SHELL_INPUT_VM
+    sv.vm_pid <- 99
+    sv.vm_slot <- 0
+    sv.vm_last <- 10
+    desktop_poll()
+    if sv.input != SHELL_INPUT_LINE then return 6 end
+
+    -- 7: a program window: proc's entries draw it, the focus and the keys reach the process as events on the first core.
+    procs <- &t_procs[0]
+    proc_slots <- 8
+    for k in 0 .. 8 do t_procs[k].owner <- PROC_NONE end
+    pr = &procs[0]
+    pr.used <- true
+    pr.pid <- 77
+    pr.state <- PROC_READY
+    pr.ev_n <- 0
+    pr.ev_head <- 0
+    pr.win <- PROC_NONE
+    for k in 0 .. 800 do t_px[k] <- 0x123456 end
+    pi = proc_win_open(77, &t_px[0], 40, 20, &"pg".bytes[0], 2, 7, false)
+    if pi == DESK_NONE or t_top() != pi or t_count() != 3 then return 7 end
+    pr.win <- pi
+    desktop_poll()
+    if pr.ev_n != 1 or pr.ev[0] != PROC_EV_FOCUS or pr.ev[1] != 1 then return 7 end
+    desk_remote_key('x')
+    if pr.ev_n != 2 or pr.ev[4] != PROC_EV_KEY or pr.ev[5] != 'x' as u64 then return 7 end
+    t_px[0] <- 0xABCDEF
+    proc_win_flush(pi, 0, 0, 1, 1)
+    -- Two shell windows before it put the window at 64,80, its pixels one further in and below the title bar.
+    if desk_test_read(65, 81 + DESKTOP_TITLE_H) != 0xABCDEF or desk_test_read(66, 81 + DESKTOP_TITLE_H) != 0x123456 then return 7 end
+
+    -- 8: the last leave ends the session and the first core kills the process with a window.
+    desk_remote_leave()
+    if t_count() != 0 or pr.state != PROC_DONE or pr.outcome != PROC_END_KILLED then return 8 end
+    if desk_shell_gens[0] != 0 or desk_shell_gens[1] != 0 or t_ended != 1 then return 8 end
+
+    -- 9: a selection dragged with a viewer's mouse goes into the clipboard on the release and reaches the hook (M65); a viewer's paste fills the clipboard without the hook and types it into the shell window.
+    proc_clip_hook <- t_clip_hook
+    if desk_remote_join(7) != DESKTOP_JOIN_OK then return 9 end
+    desk_remote_key(13)
+    if t_count() != 1 or not t_row_is(0, 1, "tamxos:/$ ") then return 9 end
+    var x0: u32 = 0
+    var y1: u32 = 0
+    enter desk do
+        tq = desk_win_term(0)
+        x0 <- tq.x
+        y1 <- tq.y + 10
+    end
+    desk_remote_mouse(x0 + 2, y1 + 3, 1)
+    desk_remote_mouse(x0 + 8 * 5 + 2, y1 + 3, 1)
+    if t_hook_len != 0 then return 9 end
+    desk_remote_mouse(x0 + 8 * 5 + 2, y1 + 3, 0)
+    var clip: [u8; 16]
+    if proc_clip_get(&clip[0], 16) != 6 or clip[0] != 't' or clip[5] != 's' or t_hook_len != 6 or t_hook[1] != 'a' then return 9 end
+    desk_remote_paste(&"echo ok".bytes[0], 7)
+    if not t_row_is(0, 1, "tamxos:/$ echo ok") or t_hook_len != 6 or proc_clip_get(&clip[0], 16) != 7 then return 9 end
+    desk_remote_key(13)
+    if not t_row_is(0, 2, "not logged in") then return 9 end
+    desk_remote_leave()
+    if t_count() != 0 then return 9 end
+
+    -- 10: a shortcut opens a shell window whose shell types the command and runs it (M65b); the join asked for the user's file, which this test has not, so the text is set by hand.
+    if desk_remote_join(7) != DESKTOP_JOIN_OK or t_count() != 0 then return 10 end
+    enter desk do
+        desk_shortcuts_set(7, &"Hi echo hi\n".bytes[0], 11)
+    end
+    desk_shortcut_run(0, 7)
+    desktop_poll()
+    if t_count() != 1 or not t_row_is(0, 1, "tamxos:/$ echo hi") or not t_row_is(0, 2, "not logged in") then return 10 end
+    desk_shortcut_run(1, 7)
+    desktop_poll()
+    if t_count() != 1 then return 10 end
+    desk_remote_leave()
+    if t_count() != 0 then return 10 end
+    return 0
+end
+
+-- What the clipboard's hook was told (M65).
+static t_hook : [u8; 16]
+static t_hook_len : u64
+
+proc t_clip_hook(p: @u8, n: u64) in any
+    var k = n
+    if k > 16 then k <- 16 end
+    mem.copy(&t_hook[0], p, k)
+    t_hook_len <- n
+end

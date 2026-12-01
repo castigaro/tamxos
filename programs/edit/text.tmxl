@@ -1,0 +1,862 @@
+-- The editor's text: a gap buffer with its line index, the cursor and the selection, and the undo history of changes grouped by action; its memory comes from an Alloc, and nothing else here calls the kernel.
+
+use "/lib/ui/utf8.tmxl"
+use "/lib/alloc.tmxl"
+
+-- Line starts are kept in 32 bits, so a text stays below 4 GiB.
+const ED_TEXT_MAX: u64 = 0xFFFFFFFF
+const ED_TEXT_START: u64 = 65536
+const ED_LINES_START: u64 = 4096
+const ED_UNDO_BYTES: u64 = 32768
+const ED_UNDO_RECS: u64 = 1024
+const ED_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const ED_INDENT: u64 = 4
+
+const ED_INS: u64 = 1
+const ED_DEL: u64 = 2
+
+-- One change: bytes inserted at pos or removed from there, kept at at in the undo bytes, with the action it belongs to.
+record EdUndo
+    kind  : u64
+    pos   : u64
+    len   : u64
+    at    : u64
+    group : u64
+end
+
+-- A text: the heap its blocks come from, the bytes with a gap at the cursor of the last change in a block of cap bytes, the line starts (4 bytes each) and which lines are asm bodies in blocks of lines_cap lines, the cursor with the selection's other end in anchor, the column kept for up and down, the view's first line and column, the changed flag, and the undo history whose first done records end at undo_at.
+record EdText
+    heap      : @Alloc
+    got       : Grant
+    buf       : @u8
+    cap       : u64
+    gap       : u64
+    gap_end   : u64
+    len       : u64
+    lines     : @u8
+    asm_line  : @u8
+    lines_cap : u64
+    line_n    : u64
+    lines_ok  : bool
+    cursor   : u64
+    anchor   : u64
+    want_col : u64
+    top      : u64
+    left     : u64
+    changed  : bool
+    undo     : [EdUndo; 1024]
+    undo_n   : u64
+    undo_at  : u64
+    ubytes   : [u8; 32768]
+    ubytes_n : u64
+    group    : u64
+    typing   : bool
+    -- Set when the last change could not be kept in the history, which was cleared.
+    lost     : bool
+end
+
+-- Makes t an empty text on the heap with room for its first lines; false when the heap refuses, with nothing taken.
+proc ed_init(t: @EdText, heap: @Alloc) -> bool in any
+    t.heap <- heap
+    t.cap <- 0
+    t.lines_cap <- 0
+    t.line_n <- 0
+    t.gap <- 0
+    t.gap_end <- 0
+    t.len <- 0
+    t.lines_ok <- false
+    t.cursor <- 0
+    t.anchor <- 0
+    t.want_col <- 0
+    t.top <- 0
+    t.left <- 0
+    t.changed <- false
+    t.undo_n <- 0
+    t.undo_at <- 0
+    t.ubytes_n <- 0
+    t.group <- 0
+    t.typing <- false
+    t.lost <- false
+    return ed_lines_room(t, ED_LINES_START)
+end
+
+-- Gives the text's blocks back to its heap; the text is empty afterwards and needs ed_init again.
+proc ed_free(t: @EdText) in any
+    if t.cap > 0 then alloc_give(t.heap, t.buf) end
+    if t.lines_cap > 0 then
+        alloc_give(t.heap, t.lines)
+        alloc_give(t.heap, t.asm_line)
+    end
+    t.cap <- 0
+    t.lines_cap <- 0
+    t.line_n <- 0
+    t.gap <- 0
+    t.gap_end <- 0
+    t.len <- 0
+    t.lines_ok <- false
+end
+
+-- Makes the gap hold at least n bytes, moving the text into a block about twice as large; false when the text would pass ED_TEXT_MAX or the heap refuses.
+proc ed_room(t: @EdText, n: u64) -> bool in any
+    if n <= t.gap_end - t.gap then return true end
+    if n > ED_TEXT_MAX - t.len then return false end
+    var size = t.cap * 2
+    if size < t.len + n + ED_TEXT_START then size <- t.len + n + ED_TEXT_START end
+    if size > ED_TEXT_MAX then size <- ED_TEXT_MAX end
+    alloc_take(t.heap, size, &t.got)
+    match t.got
+    case granted(p) then
+        tail = t.cap - t.gap_end
+        if t.gap > 0 then mem.copy(p, t.buf, t.gap) end
+        if tail > 0 then mem.copy(&p[size - tail], &t.buf[t.gap_end], tail) end
+        if t.cap > 0 then alloc_give(t.heap, t.buf) end
+        t.buf <- p
+        t.cap <- size
+        t.gap_end <- size - tail
+        return true
+    case refused then
+        return false
+    end
+    return false
+end
+
+-- Makes the line index hold at least n lines; false when the heap refuses, with the old index kept.
+proc ed_lines_room(t: @EdText, n: u64) -> bool in any
+    if n <= t.lines_cap then return true end
+    var size = t.lines_cap * 2
+    if size < n then size <- n end
+    alloc_take(t.heap, size * 4, &t.got)
+    match t.got
+    case granted(p) then
+        alloc_take(t.heap, size, &t.got)
+        match t.got
+        case granted(q) then
+            if t.lines_cap > 0 then
+                mem.copy(p, t.lines, t.line_n * 4)
+                mem.copy(q, t.asm_line, t.line_n)
+                alloc_give(t.heap, t.lines)
+                alloc_give(t.heap, t.asm_line)
+            end
+            t.lines <- p
+            t.asm_line <- q
+            t.lines_cap <- size
+            return true
+        case refused then
+            alloc_give(t.heap, p)
+            return false
+        end
+    case refused then
+        return false
+    end
+    return false
+end
+
+-- The start of line k from the index.
+proc ed_lget(t: @EdText, k: u64) -> u64 in any
+    p = &t.lines[k * 4]
+    return p[0] as u64 | (p[1] as u64) << 8 | (p[2] as u64) << 16 | (p[3] as u64) << 24
+end
+
+proc ed_lset(t: @EdText, k: u64, v: u64) in any
+    p = &t.lines[k * 4]
+    p[0] <- v as u8
+    p[1] <- (v >> 8) as u8
+    p[2] <- (v >> 16) as u8
+    p[3] <- (v >> 24) as u8
+end
+
+proc ed_at(t: @EdText, i: u64) -> u8 in any
+    if i < t.gap then return t.buf[i] end
+    return t.buf[i + t.gap_end - t.gap]
+end
+
+-- The start of the UTF-8 character before pos; a broken byte counts alone.
+proc ed_prev(t: @EdText, pos: u64) -> u64 in any
+    if pos == 0 then return 0 end
+    var p = pos - 1
+    while p > 0 and pos - p < 4 and ui_utf8_cont(ed_at(t, p)) do p <- p - 1 end
+    if pos - p > 1 and ui_utf8_want(ed_at(t, p)) == pos - p then return p end
+    return pos - 1
+end
+
+-- The start of the UTF-8 character after the one at pos.
+proc ed_next(t: @EdText, pos: u64) -> u64 in any
+    if pos >= t.len then return t.len end
+    want = ui_utf8_want(ed_at(t, pos))
+    var k: u64 = 1
+    while k < want and pos + k < t.len and ui_utf8_cont(ed_at(t, pos + k)) do k <- k + 1 end
+    if k < want then return pos + 1 end
+    return pos + k
+end
+
+-- Copies n bytes from pos into out.
+proc ed_copy(t: @EdText, pos: u64, n: u64, out: @u8) in any
+    for i in 0 .. n do out[i] <- ed_at(t, pos + i) end
+end
+
+proc ed_move_gap(t: @EdText, pos: u64) in any
+    if pos < t.gap then
+        var k = t.gap - pos
+        while k > 0 do
+            k <- k - 1
+            t.gap_end <- t.gap_end - 1
+            t.gap <- t.gap - 1
+            t.buf[t.gap_end] <- t.buf[t.gap]
+        end
+    elif pos > t.gap then
+        k = pos - t.gap
+        mem.copy(&t.buf[t.gap], &t.buf[t.gap_end], k)
+        t.gap <- t.gap + k
+        t.gap_end <- t.gap_end + k
+    end
+end
+
+-- Inserts without history; false when there is no memory for the bytes.
+proc ed_raw_insert(t: @EdText, pos: u64, p: @u8, n: u64) -> bool in any
+    if not ed_room(t, n) then return false end
+    var k: u64 = 0
+    if t.lines_ok then k <- ed_line_of(t, pos) end
+    ed_move_gap(t, pos)
+    mem.copy(&t.buf[t.gap], p, n)
+    t.gap <- t.gap + n
+    t.len <- t.len + n
+    if t.lines_ok then ed_lines_inserted(t, k, pos, n) end
+    t.changed <- true
+    return true
+end
+
+proc ed_raw_delete(t: @EdText, pos: u64, n: u64) in any
+    if t.lines_ok then ed_lines_deleted(t, pos, n) end
+    ed_move_gap(t, pos)
+    t.gap_end <- t.gap_end + n
+    t.len <- t.len - n
+    if t.lines_ok then
+        k = ed_line_of(t, pos)
+        ed_marks_from(t, k, k)
+    end
+    t.changed <- true
+end
+
+-- Fits the index to n bytes inserted at pos on line k: later lines move by n and every line feed among the bytes starts a line; a refused index is rebuilt later.
+proc ed_lines_inserted(t: @EdText, k: u64, pos: u64, n: u64) in any
+    var m: u64 = 0
+    for i in pos .. pos + n do
+        if ed_at(t, i) == 10 then m <- m + 1 end
+    end
+    if m > 0 and not ed_lines_room(t, t.line_n + m) then
+        t.lines_ok <- false
+        return
+    end
+    var j = t.line_n
+    while j > k + 1 do
+        j <- j - 1
+        ed_lset(t, j + m, ed_lget(t, j) + n)
+        t.asm_line[j + m] <- t.asm_line[j]
+    end
+    var w = k + 1
+    for i in pos .. pos + n do
+        if ed_at(t, i) == 10 then
+            ed_lset(t, w, i + 1)
+            w <- w + 1
+        end
+    end
+    t.line_n <- t.line_n + m
+    ed_marks_from(t, k, k + m)
+end
+
+-- Fits the index to the n bytes at pos going, before they go: the lines that start inside them go and later lines move back by n.
+proc ed_lines_deleted(t: @EdText, pos: u64, n: u64) in any
+    k = ed_line_of(t, pos)
+    gone = ed_line_of(t, pos + n) - k
+    for j in k + 1 + gone .. t.line_n do
+        ed_lset(t, j - gone, ed_lget(t, j) - n)
+        t.asm_line[j - gone] <- t.asm_line[j]
+    end
+    t.line_n <- t.line_n - gone
+end
+
+-- Marks asm bodies again from line k on, as far as line until and then up to the first line that keeps its mark: 0 outside a body, 1 in it, 2 the end line that closes it, 3 the asm line that opens it.
+proc ed_marks_from(t: @EdText, k: u64, until: u64) in any
+    var body = k > 0 and (t.asm_line[k - 1] == 1 or t.asm_line[k - 1] == 3)
+    for j in k .. t.line_n do
+        a = ed_lget(t, j)
+        b = ed_line_end(t, j)
+        var m: u8 = 0
+        if body then
+            if ed_line_is(t, a, b, 1) then
+                body <- false
+                m <- 2
+            else
+                m <- 1
+            end
+        elif ed_line_is(t, a, b, 2) then
+            body <- true
+            m <- 3
+        end
+        if j > until and t.asm_line[j] == m then return end
+        t.asm_line[j] <- m
+    end
+end
+
+-- Empties the text and makes buf hold at least n bytes for a read that ed_take then takes; false when the heap refuses.
+proc ed_load_room(t: @EdText, n: u64) -> bool in any
+    t.gap <- 0
+    t.gap_end <- t.cap
+    t.len <- 0
+    t.lines_ok <- false
+    return ed_room(t, n)
+end
+
+-- Takes the n bytes a read put at the start of buf as the text; a carriage return before a line feed goes, so the text is LF only; true when one went.
+proc ed_take(t: @EdText, n: u64) -> bool in any
+    var count = n
+    if count > t.cap then count <- t.cap end
+    var crlf = false
+    var j: u64 = 0
+    for i in 0 .. count do
+        c = t.buf[i]
+        if c == 13 and i + 1 < count and t.buf[i + 1] == 10 then
+            crlf <- true
+        else
+            t.buf[j] <- c
+            j <- j + 1
+        end
+    end
+    t.gap <- j
+    t.gap_end <- t.cap
+    t.len <- j
+    t.lines_ok <- false
+    t.changed <- false
+    return crlf
+end
+
+-- Moves the gap behind the text, so that buf holds it in one piece for a write.
+proc ed_flat(t: @EdText) -> @u8 in any
+    ed_move_gap(t, t.len)
+    return &t.buf[0]
+end
+
+-- Line index
+
+-- True when the bytes of [a, b) are the word end alone, or asm proc's header; kind 1 checks for end, 2 for a line that starts with asm.
+proc ed_line_is(t: @EdText, a: u64, b: u64, kind: u64) -> bool in any
+    var i = a
+    var e = b
+    while i < e and (ed_at(t, i) == ' ' or ed_at(t, i) == 9) do i <- i + 1 end
+    if kind == 1 then
+        while e > i and (ed_at(t, e - 1) == ' ' or ed_at(t, e - 1) == 9 or ed_at(t, e - 1) == 13) do e <- e - 1 end
+        return e - i == 3 and ed_at(t, i) == 'e' and ed_at(t, i + 1) == 'n' and ed_at(t, i + 2) == 'd'
+    end
+    if e - i < 4 then return false end
+    return ed_at(t, i) == 'a' and ed_at(t, i + 1) == 's' and ed_at(t, i + 2) == 'm' and ed_at(t, i + 3) == ' '
+end
+
+-- Rebuilds the line starts and the asm marks after a load or a refused index; when the heap refuses more lines, the last one indexed runs to the end.
+proc ed_lines(t: @EdText) in any
+    if t.lines_ok then return end
+    ed_lset(t, 0, 0)
+    var n: u64 = 1
+    for i in 0 .. t.len do
+        if ed_at(t, i) == 10 and (n < t.lines_cap or ed_lines_room(t, n + 1)) then
+            ed_lset(t, n, i + 1)
+            n <- n + 1
+        end
+    end
+    t.line_n <- n
+    t.lines_ok <- true
+    ed_marks_from(t, 0, t.line_n)
+end
+
+proc ed_line_count(t: @EdText) -> u64 in any
+    ed_lines(t)
+    return t.line_n
+end
+
+proc ed_line_start(t: @EdText, k: u64) -> u64 in any
+    ed_lines(t)
+    if k >= t.line_n then return t.len end
+    return ed_lget(t, k)
+end
+
+-- The position of the line feed that ends line k, or the end of the text.
+proc ed_line_end(t: @EdText, k: u64) -> u64 in any
+    if k + 1 < t.line_n then return ed_lget(t, k + 1) - 1 end
+    return t.len
+end
+
+proc ed_line_of(t: @EdText, pos: u64) -> u64 in any
+    ed_lines(t)
+    var lo: u64 = 0
+    var hi = t.line_n
+    while hi - lo > 1 do
+        mid = (lo + hi) / 2
+        if ed_lget(t, mid) <= pos then lo <- mid else hi <- mid end
+    end
+    return lo
+end
+
+-- The column of pos: the characters between its line's start and it.
+proc ed_col_of(t: @EdText, pos: u64) -> u64 in any
+    var p = ed_line_start(t, ed_line_of(t, pos))
+    var col: u64 = 0
+    while p < pos do
+        p <- ed_next(t, p)
+        col <- col + 1
+    end
+    return col
+end
+
+-- The position at column col of line k, or the line's end when it is shorter.
+proc ed_pos_at(t: @EdText, k: u64, col: u64) -> u64 in any
+    var p = ed_line_start(t, k)
+    b = ed_line_end(t, k)
+    var left = col
+    while left > 0 and p < b do
+        p <- ed_next(t, p)
+        left <- left - 1
+    end
+    if p > b then return b end
+    return p
+end
+
+-- Selection
+
+proc ed_has_sel(t: @EdText) -> bool in any
+    return t.cursor != t.anchor
+end
+
+proc ed_sel_a(t: @EdText) -> u64 in any
+    if t.anchor < t.cursor then return t.anchor end
+    return t.cursor
+end
+
+proc ed_sel_b(t: @EdText) -> u64 in any
+    if t.anchor > t.cursor then return t.anchor end
+    return t.cursor
+end
+
+-- Moves the cursor; with extend the selection grows, without it the selection goes.
+proc ed_set_cursor(t: @EdText, pos: u64, extend: bool) in any
+    var p = pos
+    if p > t.len then p <- t.len end
+    t.cursor <- p
+    if not extend then t.anchor <- p end
+    t.want_col <- ed_col_of(t, p)
+    t.typing <- false
+end
+
+proc ed_select_all(t: @EdText) in any
+    t.anchor <- 0
+    t.cursor <- t.len
+    t.typing <- false
+end
+
+-- Undo history
+
+-- Starts a new action: changes until the next one undo together.
+proc ed_begin(t: @EdText) in any
+    t.group <- t.group + 1
+    t.typing <- false
+end
+
+-- Drops the oldest action, so that need more bytes and one more record fit.
+proc ed_undo_drop_oldest(t: @EdText) in any
+    if t.undo_n == 0 then return end
+    g = t.undo[0].group
+    var k: u64 = 0
+    while k < t.undo_n and t.undo[k].group == g do k <- k + 1 end
+    var bytes: u64 = 0
+    if k < t.undo_n then bytes <- t.undo[k].at else bytes <- t.ubytes_n end
+    mem.copy(&t.ubytes[0], &t.ubytes[bytes], t.ubytes_n - bytes)
+    t.ubytes_n <- t.ubytes_n - bytes
+    for i in k .. t.undo_n do
+        t.undo[i - k].kind <- t.undo[i].kind
+        t.undo[i - k].pos <- t.undo[i].pos
+        t.undo[i - k].len <- t.undo[i].len
+        t.undo[i - k].at <- t.undo[i].at - bytes
+        t.undo[i - k].group <- t.undo[i].group
+    end
+    t.undo_n <- t.undo_n - k
+    if t.undo_at >= k then t.undo_at <- t.undo_at - k else t.undo_at <- 0 end
+end
+
+-- Records a change whose bytes are at p; a change too large for the history clears it.
+proc ed_record(t: @EdText, kind: u64, pos: u64, p: @u8, n: u64) in any
+    -- A new change forgets what could be redone.
+    if t.undo_at < t.undo_n then
+        t.ubytes_n <- t.undo[t.undo_at].at
+        t.undo_n <- t.undo_at
+    end
+    if n > ED_UNDO_BYTES then
+        t.undo_n <- 0
+        t.undo_at <- 0
+        t.ubytes_n <- 0
+        t.lost <- true
+        return
+    end
+    while t.undo_n > 0 and (t.undo_n == ED_UNDO_RECS or t.ubytes_n + n > ED_UNDO_BYTES) do ed_undo_drop_oldest(t) end
+    u = &t.undo[t.undo_n]
+    u.kind <- kind
+    u.pos <- pos
+    u.len <- n
+    u.at <- t.ubytes_n
+    u.group <- t.group
+    mem.copy(&t.ubytes[t.ubytes_n], p, n)
+    t.ubytes_n <- t.ubytes_n + n
+    t.undo_n <- t.undo_n + 1
+    t.undo_at <- t.undo_n
+end
+
+-- Inserts at pos with history; false when the text is full.
+proc ed_insert_at(t: @EdText, pos: u64, p: @u8, n: u64) -> bool in any
+    if n == 0 then return true end
+    if not ed_raw_insert(t, pos, p, n) then return false end
+    ed_record(t, ED_INS, pos, p, n)
+    return true
+end
+
+proc ed_delete_at(t: @EdText, pos: u64, n: u64) in any
+    if n == 0 then return end
+    var tmp: [u8; 4096]
+    if n <= 4096 then
+        ed_copy(t, pos, n, &tmp[0])
+        ed_record(t, ED_DEL, pos, &tmp[0], n)
+    else
+        -- Long deletions are recorded through the history's own bytes when they fit, else they clear it.
+        if t.undo_at < t.undo_n then
+            t.ubytes_n <- t.undo[t.undo_at].at
+            t.undo_n <- t.undo_at
+        end
+        if n > ED_UNDO_BYTES then
+            t.undo_n <- 0
+            t.undo_at <- 0
+            t.ubytes_n <- 0
+            t.lost <- true
+        else
+            while t.undo_n > 0 and (t.undo_n == ED_UNDO_RECS or t.ubytes_n + n > ED_UNDO_BYTES) do ed_undo_drop_oldest(t) end
+            u = &t.undo[t.undo_n]
+            u.kind <- ED_DEL
+            u.pos <- pos
+            u.len <- n
+            u.at <- t.ubytes_n
+            u.group <- t.group
+            ed_copy(t, pos, n, &t.ubytes[t.ubytes_n])
+            t.ubytes_n <- t.ubytes_n + n
+            t.undo_n <- t.undo_n + 1
+            t.undo_at <- t.undo_n
+        end
+    end
+    ed_raw_delete(t, pos, n)
+end
+
+-- Removes the selection, as part of the current action.
+proc ed_delete_sel(t: @EdText) in any
+    if not ed_has_sel(t) then return end
+    a = ed_sel_a(t)
+    ed_delete_at(t, a, ed_sel_b(t) - a)
+    t.cursor <- a
+    t.anchor <- a
+end
+
+-- Replaces the selection by the bytes as one action and puts the cursor after them; false when the text is full.
+proc ed_insert(t: @EdText, p: @u8, n: u64) -> bool in any
+    ed_begin(t)
+    ed_delete_sel(t)
+    if not ed_insert_at(t, t.cursor, p, n) then return false end
+    ed_set_cursor(t, t.cursor + n, false)
+    return true
+end
+
+-- Types one character, an ASCII or Latin-1 byte that goes in as UTF-8: a run of typing without other keys between undoes as one action.
+proc ed_type(t: @EdText, c: u8) -> bool in any
+    var b: [u8; 2]
+    n = ui_utf8_put(&b[0], c)
+    if ed_has_sel(t) or not t.typing or c == ' ' then ed_begin(t) end
+    ed_delete_sel(t)
+    var merged = false
+    if t.typing and t.undo_n > 0 and t.undo_at == t.undo_n then
+        u = &t.undo[t.undo_n - 1]
+        if u.kind == ED_INS and u.group == t.group and u.pos + u.len == t.cursor and t.ubytes_n + n <= ED_UNDO_BYTES then
+            if not ed_raw_insert(t, t.cursor, &b[0], n) then return false end
+            mem.copy(&t.ubytes[t.ubytes_n], &b[0], n)
+            t.ubytes_n <- t.ubytes_n + n
+            u.len <- u.len + n
+            merged <- true
+        end
+    end
+    if not merged then
+        if not ed_insert_at(t, t.cursor, &b[0], n) then return false end
+    end
+    ed_set_cursor(t, t.cursor + n, false)
+    t.typing <- true
+    return true
+end
+
+proc ed_backspace(t: @EdText) in any
+    ed_begin(t)
+    if ed_has_sel(t) then
+        ed_delete_sel(t)
+    elif t.cursor > 0 then
+        p = ed_prev(t, t.cursor)
+        ed_delete_at(t, p, t.cursor - p)
+        t.cursor <- p
+    end
+    ed_set_cursor(t, t.cursor, false)
+end
+
+proc ed_delete_forward(t: @EdText) in any
+    ed_begin(t)
+    if ed_has_sel(t) then
+        ed_delete_sel(t)
+    elif t.cursor < t.len then
+        ed_delete_at(t, t.cursor, ed_next(t, t.cursor) - t.cursor)
+    end
+    ed_set_cursor(t, t.cursor, false)
+end
+
+-- The count of spaces and tabs that start line k.
+proc ed_indent_of(t: @EdText, k: u64) -> u64 in any
+    a = ed_line_start(t, k)
+    b = ed_line_end(t, k)
+    var i = a
+    while i < b and (ed_at(t, i) == ' ' or ed_at(t, i) == 9) do i <- i + 1 end
+    return i - a
+end
+
+-- Enter: a line feed and the indentation of the line it splits, up to the cursor.
+proc ed_newline(t: @EdText) -> bool in any
+    var buf: [u8; 257]
+    k = ed_line_of(t, ed_sel_a(t))
+    a = ed_line_start(t, k)
+    var n = ed_indent_of(t, k)
+    if a + n > ed_sel_a(t) then n <- ed_sel_a(t) - a end
+    if n > 256 then n <- 256 end
+    buf[0] <- 10
+    ed_copy(t, a, n, &buf[1])
+    return ed_insert(t, &buf[0], n + 1)
+end
+
+-- Tab and Shift+Tab: with a selection over lines, every line moves by ED_INDENT spaces; without, Tab fills to the next stop and Shift+Tab takes the current line back.
+proc ed_indent(t: @EdText, back: bool) -> bool in any
+    var spaces: [u8; 4]
+    mem.set(&spaces[0], ' ', ED_INDENT)
+    first = ed_line_of(t, ed_sel_a(t))
+    var last = ed_line_of(t, ed_sel_b(t))
+    if ed_has_sel(t) and last > first and ed_sel_b(t) == ed_line_start(t, last) then last <- last - 1 end
+    if not back and not (ed_has_sel(t) and last > first) then
+        col = ed_col_of(t, t.cursor)
+        return ed_insert(t, &spaces[0], ED_INDENT - col % ED_INDENT)
+    end
+    ed_begin(t)
+    whole = ed_has_sel(t)
+    var k = first
+    while k <= last do
+        a = ed_line_start(t, k)
+        if back then
+            var n = ed_indent_of(t, k)
+            if n > ED_INDENT then n <- ED_INDENT end
+            var spaces_only: u64 = 0
+            while spaces_only < n and ed_at(t, a + spaces_only) == ' ' do spaces_only <- spaces_only + 1 end
+            if spaces_only > 0 then ed_delete_at(t, a, spaces_only) end
+        elif ed_line_end(t, k) > a then
+            if not ed_insert_at(t, a, &spaces[0], ED_INDENT) then return false end
+        end
+        k <- k + 1
+    end
+    if whole then
+        t.anchor <- ed_line_start(t, first)
+        t.cursor <- ed_line_end(t, last)
+    else
+        t.cursor <- ed_pos_at(t, first, ed_indent_of(t, first))
+        t.anchor <- t.cursor
+    end
+    t.typing <- false
+    return true
+end
+
+-- Applies record i backwards (undo) or forwards (redo); the cursor goes to the change.
+proc ed_apply(t: @EdText, i: u64, back: bool) in any
+    u = &t.undo[i]
+    insert = (u.kind == ED_INS) != back
+    if insert then
+        ed_raw_insert(t, u.pos, &t.ubytes[u.at], u.len)
+        t.cursor <- u.pos + u.len
+    else
+        ed_raw_delete(t, u.pos, u.len)
+        t.cursor <- u.pos
+    end
+    t.anchor <- t.cursor
+end
+
+-- Undoes the last action; false when there is none.
+proc ed_undo(t: @EdText) -> bool in any
+    if t.undo_at == 0 then return false end
+    g = t.undo[t.undo_at - 1].group
+    while t.undo_at > 0 and t.undo[t.undo_at - 1].group == g do
+        t.undo_at <- t.undo_at - 1
+        ed_apply(t, t.undo_at, true)
+    end
+    ed_set_cursor(t, t.cursor, false)
+    t.group <- t.group + 1
+    return true
+end
+
+proc ed_redo(t: @EdText) -> bool in any
+    if t.undo_at >= t.undo_n then return false end
+    g = t.undo[t.undo_at].group
+    while t.undo_at < t.undo_n and t.undo[t.undo_at].group == g do
+        ed_apply(t, t.undo_at, false)
+        t.undo_at <- t.undo_at + 1
+    end
+    ed_set_cursor(t, t.cursor, false)
+    t.group <- t.group + 1
+    return true
+end
+
+-- Moving
+
+-- Letters, digits, the underscore and every byte of a UTF-8 character, so that umlauts belong to their word.
+proc ed_is_word(c: u8) -> bool in any
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c >= 0x80
+end
+
+-- The start of the word before pos, or the end of the word after it.
+proc ed_word_left(t: @EdText, pos: u64) -> u64 in any
+    var p = pos
+    while p > 0 and not ed_is_word(ed_at(t, p - 1)) do p <- p - 1 end
+    while p > 0 and ed_is_word(ed_at(t, p - 1)) do p <- p - 1 end
+    return p
+end
+
+proc ed_word_right(t: @EdText, pos: u64) -> u64 in any
+    var p = pos
+    while p < t.len and not ed_is_word(ed_at(t, p)) do p <- p + 1 end
+    while p < t.len and ed_is_word(ed_at(t, p)) do p <- p + 1 end
+    return p
+end
+
+-- Moves the cursor up or down by lines, keeping the wanted column.
+proc ed_move_lines(t: @EdText, up: bool, n: u64, extend: bool) in any
+    k = ed_line_of(t, t.cursor)
+    var target = k + n
+    if up then
+        if n > k then target <- 0 else target <- k - n end
+    end
+    if target >= ed_line_count(t) then target <- ed_line_count(t) - 1 end
+    want = t.want_col
+    ed_set_cursor(t, ed_pos_at(t, target, want), extend)
+    t.want_col <- want
+end
+
+-- Home goes to the first non-blank of the line, from there to the line's start.
+proc ed_home(t: @EdText, extend: bool) in any
+    k = ed_line_of(t, t.cursor)
+    a = ed_line_start(t, k)
+    first = a + ed_indent_of(t, k)
+    if t.cursor == first then ed_set_cursor(t, a, extend) else ed_set_cursor(t, first, extend) end
+end
+
+proc ed_end(t: @EdText, extend: bool) in any
+    ed_set_cursor(t, ed_line_end(t, ed_line_of(t, t.cursor)), extend)
+end
+
+proc ed_goto_line(t: @EdText, line: u64) in any
+    var k: u64 = 0
+    if line > 0 then k <- line - 1 end
+    if k >= ed_line_count(t) then k <- ed_line_count(t) - 1 end
+    ed_set_cursor(t, ed_line_start(t, k), false)
+end
+
+-- Searching
+
+-- True when the pattern stands at pos.
+proc ed_match_at(t: @EdText, pos: u64, pat: @u8, n: u64) -> bool in any
+    if n == 0 or pos + n > t.len then return false end
+    for i in 0 .. n do
+        if ed_at(t, pos + i) != pat[i] then return false end
+    end
+    return true
+end
+
+-- The next place of the pattern from pos on, or the last before pos backwards, wrapping around; ED_NONE when it is nowhere.
+proc ed_find(t: @EdText, pat: @u8, n: u64, pos: u64, forward: bool) -> u64 in any
+    if n == 0 or n > t.len then return ED_NONE end
+    last = t.len - n
+    if forward then
+        var p = pos
+        if p > last then p <- 0 end
+        for k in 0 .. last + 1 do
+            if ed_match_at(t, p, pat, n) then return p end
+            p <- p + 1
+            if p > last then p <- 0 end
+        end
+        return ED_NONE
+    end
+    var p = last
+    if pos > 0 and pos - 1 <= last then p <- pos - 1 end
+    for k in 0 .. last + 1 do
+        if ed_match_at(t, p, pat, n) then return p end
+        if p == 0 then p <- last else p <- p - 1 end
+    end
+    return ED_NONE
+end
+
+-- Replaces every place of the pattern as one action; the count replaced.
+proc ed_replace_all(t: @EdText, pat: @u8, n: u64, rep: @u8, rn: u64) -> u64 in any
+    if n == 0 then return 0 end
+    ed_begin(t)
+    var count: u64 = 0
+    var pos: u64 = 0
+    while pos + n <= t.len do
+        if ed_match_at(t, pos, pat, n) then
+            ed_delete_at(t, pos, n)
+            if not ed_insert_at(t, pos, rep, rn) then return count end
+            pos <- pos + rn
+            count <- count + 1
+        else
+            pos <- pos + 1
+        end
+    end
+    ed_set_cursor(t, t.cursor, false)
+    return count
+end
+
+-- Brackets
+
+-- The bracket that matches the one at pos, ED_NONE when pos holds none or it has no partner within the text.
+proc ed_match_bracket(t: @EdText, pos: u64) -> u64 in any
+    if pos >= t.len then return ED_NONE end
+    c = ed_at(t, pos)
+    var open: u8 = 0
+    var close: u8 = 0
+    var forward = true
+    if c == '(' or c == ')' then
+        open <- '('
+        close <- ')'
+    elif c == '[' or c == ']' then
+        open <- '['
+        close <- ']'
+    else
+        return ED_NONE
+    end
+    if c == close then forward <- false end
+    var depth: u64 = 0
+    var p = pos
+    loop
+        b = ed_at(t, p)
+        if b == open then
+            if forward then depth <- depth + 1 else depth <- depth - 1 end
+        elif b == close then
+            if forward then depth <- depth - 1 else depth <- depth + 1 end
+        end
+        if depth == 0 then return p end
+        if forward then
+            p <- p + 1
+            if p >= t.len then return ED_NONE end
+        else
+            if p == 0 then return ED_NONE end
+            p <- p - 1
+        end
+    end
+    return ED_NONE
+end

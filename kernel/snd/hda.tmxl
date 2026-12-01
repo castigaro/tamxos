@@ -1,0 +1,728 @@
+-- The HD Audio controller (M70, ADR 0102): TamXOs' own sound driver for the speakers. Polled from the main loop, no domain: the audio service feeds a ring on the first core, and the poll copies it into the controller's cyclic DMA buffer ahead of the link position, silence when the ring is empty; the codec is set up once through CORB and RIRB, from its audio function group to an output pin and the converter behind it. Register access, mapping and the log sit behind hooks, so the host test runs against a controller model.
+
+use "../pci.tmxl"
+use "../klog.tmxl"
+
+-- PCI class and subclass of an HD Audio controller.
+const HDA_CLASS: u8 = 0x04
+const HDA_SUBCLASS: u8 = 0x03
+-- The controller's registers.
+const HDA_GCAP: u64 = 0x00
+const HDA_GCTL: u64 = 0x08
+const HDA_STATESTS: u64 = 0x0E
+const HDA_INTCTL: u64 = 0x20
+const HDA_CORBLBASE: u64 = 0x40
+const HDA_CORBUBASE: u64 = 0x44
+const HDA_CORBWP: u64 = 0x48
+const HDA_CORBRP: u64 = 0x4A
+const HDA_CORBCTL: u64 = 0x4C
+const HDA_CORBSIZE: u64 = 0x4E
+const HDA_RIRBLBASE: u64 = 0x50
+const HDA_RIRBUBASE: u64 = 0x54
+const HDA_RIRBWP: u64 = 0x58
+const HDA_RINTCNT: u64 = 0x5A
+const HDA_RIRBCTL: u64 = 0x5C
+const HDA_RIRBSTS: u64 = 0x5D
+const HDA_RIRBSIZE: u64 = 0x5E
+const HDA_DPLBASE: u64 = 0x70
+const HDA_DPUBASE: u64 = 0x74
+-- The stream descriptors from 0x80, 0x20 each, the input ones first.
+const HDA_SD_BASE: u64 = 0x80
+const HDA_SD_SIZE: u64 = 0x20
+const HDA_SD_CTL: u64 = 0x00
+const HDA_SD_LPIB: u64 = 0x04
+const HDA_SD_CBL: u64 = 0x08
+const HDA_SD_LVI: u64 = 0x0C
+const HDA_SD_FMT: u64 = 0x12
+const HDA_SD_BDPL: u64 = 0x18
+const HDA_SD_BDPU: u64 = 0x1C
+-- Bits.
+const HDA_GCTL_CRST: u32 = 1
+const HDA_RP_RST: u32 = 0x8000
+const HDA_CTL_RUN: u8 = 0x02
+-- RIRBCTL's response interrupt control and RIRBSTS's response flag: the controller counts responses up to RINTCNT and goes on only once the flag is cleared, so the driver sets the control with the global interrupt enable off and clears the flag after every response.
+const HDA_RIRB_RINTCTL: u8 = 0x01
+const HDA_RIRBSTS_RINTFL: u8 = 0x01
+const HDA_SD_SRST: u32 = 1
+const HDA_SD_RUN: u32 = 2
+-- The stream number this driver uses, and its format: 48 kHz, 16 bits, two channels.
+const HDA_STREAM: u32 = 1
+const HDA_RATE: u64 = 48000
+const HDA_CHANNELS: u64 = 2
+const HDA_FORMAT: u32 = 0x0011
+-- The same bit as PROC_AUDIO_SPEAKERS in the audio service: a start that asks for the speakers.
+const HDA_DEST_SPEAKERS: u64 = 0x200
+-- The DMA area: CORB and RIRB in one page, the BDL in the next, then the cyclic buffer of HDA_BDL_ENTRIES pieces of HDA_PIECE bytes; a page of slack for the alignment.
+const HDA_RING_ENTRIES: u64 = 256
+const HDA_BDL_ENTRIES: u64 = 8
+const HDA_PIECE: u64 = 16384
+const HDA_BUF: u64 = 131072
+const HDA_CORB_OFF: u64 = 0
+const HDA_RIRB_OFF: u64 = 1024
+const HDA_BDL_OFF: u64 = 4096
+const HDA_BUF_OFF: u64 = 8192
+const HDA_MAP_SIZE: u64 = 0x4000
+-- How far the poll fills ahead of the link position (about 300 ms), the most bytes it copies at once, and the ring the sound a program sends waits in.
+const HDA_AHEAD: u64 = 57344
+const HDA_CHUNK: u64 = 4096
+const HDA_SW_RING: u64 = 262144
+-- How many spins a wait on a register allows.
+const HDA_SPINS: u64 = 2000000
+-- The verbs with a 12-bit code and an 8-bit payload, and the two with a 4-bit code and a 16-bit payload.
+const HDA_VERB_GET_PARAM: u32 = 0xF00
+const HDA_VERB_GET_CONN: u32 = 0xF02
+const HDA_VERB_GET_CONFIG: u32 = 0xF1C
+const HDA_VERB_SET_SELECT: u32 = 0x701
+const HDA_VERB_SET_POWER: u32 = 0x705
+const HDA_VERB_SET_STREAM: u32 = 0x706
+const HDA_VERB_SET_PIN: u32 = 0x707
+const HDA_VERB_SET_EAPD: u32 = 0x70C
+const HDA_VERB4_FORMAT: u32 = 0x2
+const HDA_VERB4_AMP: u32 = 0x3
+-- The parameters.
+const HDA_PARAM_VENDOR: u32 = 0x00
+const HDA_PARAM_NODES: u32 = 0x04
+const HDA_PARAM_FG_TYPE: u32 = 0x05
+const HDA_PARAM_WIDGET: u32 = 0x09
+const HDA_PARAM_PIN_CAPS: u32 = 0x0C
+const HDA_PARAM_IN_AMP: u32 = 0x0D
+const HDA_PARAM_CONN_LEN: u32 = 0x0E
+const HDA_PARAM_OUT_AMP: u32 = 0x12
+-- Widget types and caps bits.
+const HDA_WIDGET_OUTPUT: u32 = 0
+const HDA_WIDGET_MIXER: u32 = 2
+const HDA_WIDGET_SELECTOR: u32 = 3
+const HDA_WIDGET_PIN: u32 = 4
+const HDA_WCAP_IN_AMP: u32 = 0x2
+const HDA_WCAP_OUT_AMP: u32 = 0x4
+const HDA_WCAP_CONN_LIST: u32 = 0x100
+const HDA_PINCAP_OUTPUT: u32 = 0x10
+const HDA_PINCAP_EAPD: u32 = 0x10000
+-- A path from a pin to its converter has at most this many widgets.
+const HDA_PATH_MAX: u64 = 4
+const HDA_NO_RESPONSE: u32 = 0xFFFFFFFF
+const HDA_MSG_CAP: u64 = 160
+
+-- The one controller the driver runs: whether it is up, released to a guest or failed, which PCI function (its bdf as bus << 8 | dev << 3 | func, and the vendor and device), the registers' base, the stream counts, the output stream descriptor's address, the CORB and RIRB sizes and the RIRB read pointer, the codec's address and vendor, the function group, the pin with its kind, the converter and the path between them, and the playback: running, the bytes filled into the buffer and played by the link, the last link position, the bytes of silence filled while a program's ring was empty, and the starts.
+record HdaCtrl
+    present   : bool
+    released  : bool
+    failed    : bool
+    bdf       : u64
+    vendor_id : u16
+    device_id : u16
+    base      : u64
+    oss       : u64
+    iss       : u64
+    sd        : u64
+    corb_size : u64
+    rirb_size : u64
+    rirb_rp   : u64
+    codec     : u32
+    vendor    : u32
+    afg       : u32
+    pin       : u32
+    pin_kind  : u32
+    dac       : u32
+    path      : [u32; 4]
+    path_n    : u64
+    running   : bool
+    fill      : u64
+    played    : u64
+    lpib_last : u64
+    silence   : u64
+    starts    : u64
+end
+
+static hda : HdaCtrl
+static hda_dma : [u8; 143360]
+static hda_dma_base : u64
+-- The sound a program sent and not yet copied into the buffer, by position.
+static hda_ring : [u8; 262144]
+static hda_w : u64
+static hda_r : u64
+static hda_on : bool
+static hda_msg : [u8; 160]
+static hda_msg_len : u64
+
+-- Register access, mapping and the log behind hooks for the host test.
+proc hda_mmio_rd32(addr: u64) -> u32 in any
+    p = trust mmio@u32 addr
+    return p[0]
+end
+
+proc hda_mmio_wr32(addr: u64, v: u32) in any
+    p = trust mmio@u32 addr
+    p[0] <- v
+end
+
+proc hda_mmio_rd16(addr: u64) -> u16 in any
+    p = trust mmio@u16 addr
+    return p[0]
+end
+
+proc hda_mmio_wr16(addr: u64, v: u16) in any
+    p = trust mmio@u16 addr
+    p[0] <- v
+end
+
+proc hda_mmio_rd8(addr: u64) -> u8 in any
+    p = trust mmio@u8 addr
+    return p[0]
+end
+
+proc hda_mmio_wr8(addr: u64, v: u8) in any
+    p = trust mmio@u8 addr
+    p[0] <- v
+end
+
+proc hda_map_real(phys: u64, size: u64) -> bool in any
+    return pci_map_uncached(phys, size)
+end
+
+proc hda_klog(p: @u8, n: u64) in any
+    klog_bytes(p, n)
+end
+
+static hda_rd32 : proc(u64) -> u32 = hda_mmio_rd32
+static hda_wr32 : proc(u64, u32) = hda_mmio_wr32
+static hda_rd16 : proc(u64) -> u16 = hda_mmio_rd16
+static hda_wr16 : proc(u64, u16) = hda_mmio_wr16
+static hda_rd8 : proc(u64) -> u8 = hda_mmio_rd8
+static hda_wr8 : proc(u64, u8) = hda_mmio_wr8
+static hda_map : proc(u64, u64) -> bool = hda_map_real
+static hda_log : proc(@u8, u64) = hda_klog
+
+-- Messages: "hda: " and the words, ended with a line feed into the log.
+
+proc hda_msg_reset() in any
+    hda_msg_len <- 0
+    hda_msg_str("hda: ")
+end
+
+proc hda_msg_str(s: str) in any
+    for i in 0 .. s.len do
+        if hda_msg_len < HDA_MSG_CAP then
+            hda_msg[hda_msg_len % HDA_MSG_CAP] <- s.bytes[i]
+            hda_msg_len <- hda_msg_len + 1
+        end
+    end
+end
+
+proc hda_msg_dec(v: u64) in any
+    var d: [u8; 20]
+    var n: u64 = 0
+    var x = v
+    loop
+        d[19 - n % 20] <- ('0' as u64 + x % 10) as u8
+        n <- n + 1
+        x <- x / 10
+        if x == 0 or n >= 20 then break end
+    end
+    for i in 0 .. n do
+        if hda_msg_len < HDA_MSG_CAP then
+            hda_msg[hda_msg_len % HDA_MSG_CAP] <- d[(20 - n + i) % 20]
+            hda_msg_len <- hda_msg_len + 1
+        end
+    end
+end
+
+proc hda_msg_hex(v: u64, digits: u64) in any
+    for i in 0 .. digits do
+        d = (v >> ((digits - 1 - i) * 4)) & 0xF
+        if hda_msg_len < HDA_MSG_CAP then
+            if d < 10 then
+                hda_msg[hda_msg_len % HDA_MSG_CAP] <- ('0' as u64 + d) as u8
+            else
+                hda_msg[hda_msg_len % HDA_MSG_CAP] <- ('a' as u64 + d - 10) as u8
+            end
+            hda_msg_len <- hda_msg_len + 1
+        end
+    end
+end
+
+proc hda_msg_bdf() in any
+    hda_msg_hex(hda.bdf >> 8, 2)
+    hda_msg_str(":")
+    hda_msg_hex((hda.bdf >> 3) & 0x1F, 2)
+    hda_msg_str(".")
+    hda_msg_hex(hda.bdf & 7, 1)
+end
+
+proc hda_msg_end() in any
+    if hda_msg_len < HDA_MSG_CAP then
+        hda_msg[hda_msg_len % HDA_MSG_CAP] <- 10
+        hda_msg_len <- hda_msg_len + 1
+    end
+    hda_log(&hda_msg[0], hda_msg_len)
+end
+
+-- Gives the controller up with a line "hda: <bdf> <text>"; false, for the callers that return it.
+proc hda_give_up(text: str) -> bool in any
+    hda.failed <- true
+    hda.present <- false
+    hda.running <- false
+    hda_msg_reset()
+    hda_msg_bdf()
+    hda_msg_str(" ")
+    hda_msg_str(text)
+    hda_msg_end()
+    return false
+end
+
+-- Spins until the masked register at off reads want; false after HDA_SPINS spins.
+proc hda_wait32(off: u64, mask: u32, want: u32) -> bool in any
+    for i in 0 .. HDA_SPINS do
+        if hda_rd32(hda.base + off) & mask == want then return true end
+        cpu.pause()
+    end
+    return false
+end
+
+proc hda_wait16(off: u64, mask: u32, want: u32) -> bool in any
+    for i in 0 .. HDA_SPINS do
+        if hda_rd16(hda.base + off) as u32 & mask == want then return true end
+        cpu.pause()
+    end
+    return false
+end
+
+-- The CORB and the RIRB
+
+-- Selects the largest size the ring at off supports (256, 16 or 2 entries) and returns it.
+proc hda_ring_size(off: u64) -> u64 in any
+    cap = hda_rd8(hda.base + off)
+    if cap & 0x40 != 0 then
+        hda_wr8(hda.base + off, (cap & 0xF0) | 2)
+        return 256
+    end
+    if cap & 0x20 != 0 then
+        hda_wr8(hda.base + off, (cap & 0xF0) | 1)
+        return 16
+    end
+    hda_wr8(hda.base + off, cap & 0xF0)
+    return 2
+end
+
+-- Sends one command through the CORB and takes its response from the RIRB; HDA_NO_RESPONSE when none comes.
+proc hda_cmd(cmd: u32) -> u32 in any
+    corb = trust @u32 (hda_dma_base + HDA_CORB_OFF)
+    rirb = trust @u32 (hda_dma_base + HDA_RIRB_OFF)
+    wp = (hda_rd16(hda.base + HDA_CORBWP) as u64 + 1) % hda.corb_size
+    corb[wp] <- cmd
+    hda_wr16(hda.base + HDA_CORBWP, wp as u16)
+    want = (hda.rirb_rp + 1) % hda.rirb_size
+    if not hda_wait16(HDA_RIRBWP, 0xFF, want as u32) then return HDA_NO_RESPONSE end
+    hda.rirb_rp <- want
+    r = rirb[want * 2]
+    hda_wr8(hda.base + HDA_RIRBSTS, HDA_RIRBSTS_RINTFL)
+    return r
+end
+
+-- A verb with a 12-bit code and an 8-bit payload to node nid of the codec.
+proc hda_verb(nid: u32, verb: u32, payload: u32) -> u32 in any
+    return hda_cmd(hda.codec << 28 | nid << 20 | verb << 8 | (payload & 0xFF))
+end
+
+-- A verb with a 4-bit code and a 16-bit payload.
+proc hda_verb4(nid: u32, verb: u32, payload: u32) -> u32 in any
+    return hda_cmd(hda.codec << 28 | nid << 20 | verb << 16 | (payload & 0xFFFF))
+end
+
+proc hda_param(nid: u32, param: u32) -> u32 in any
+    return hda_verb(nid, HDA_VERB_GET_PARAM, param)
+end
+
+-- Starts the RIRB afresh after a response that never came, so a late one cannot shift those after it: the DMA engine stopped, the write pointer reset, the flag cleared, the engine on again, the read pointer at 0.
+proc hda_rirb_resync() in any
+    hda_wr8(hda.base + HDA_RIRBCTL, HDA_RIRB_RINTCTL)
+    hda_wr16(hda.base + HDA_RIRBWP, HDA_RP_RST as u16)
+    hda_wr8(hda.base + HDA_RIRBSTS, HDA_RIRBSTS_RINTFL)
+    hda_wr8(hda.base + HDA_RIRBCTL, HDA_CTL_RUN | HDA_RIRB_RINTCTL)
+    hda.rirb_rp <- 0
+end
+
+proc hda_widget_type(nid: u32) -> u32 in any
+    return (hda_param(nid, HDA_PARAM_WIDGET) >> 20) & 0xF
+end
+
+-- The 0 dB step of an amplifier, from the offset field of its capabilities.
+proc hda_gain(nid: u32, param: u32) -> u32 in any
+    return hda_param(nid, param) & 0x7F
+end
+
+-- The codec
+
+-- How good a pin is as the output: 3 for a speaker, 2 for a line out, 1 for headphones, 0 for no output or no connection.
+proc hda_pin_rank(nid: u32) -> u64 in any
+    config = hda_verb(nid, HDA_VERB_GET_CONFIG, 0)
+    if (config >> 30) & 3 == 1 then return 0 end
+    if hda_param(nid, HDA_PARAM_PIN_CAPS) & HDA_PINCAP_OUTPUT == 0 then return 0 end
+    device = (config >> 20) & 0xF
+    if device == 1 then return 3 end
+    if device == 0 then return 2 end
+    if device == 2 then return 1 end
+    return 0
+end
+
+-- Follows the connection lists from nid towards an audio output, at most HDA_PATH_MAX widgets deep, recording the path; a selector on the way is pointed at the entry taken, a mixer's input for it unmuted; true with hda.dac set.
+proc hda_find_path(nid: u32, depth: u64) -> bool in any
+    if depth >= HDA_PATH_MAX then return false end
+    hda.path[depth % HDA_PATH_MAX] <- nid
+    hda.path_n <- depth + 1
+    caps = hda_param(nid, HDA_PARAM_WIDGET)
+    kind = (caps >> 20) & 0xF
+    if kind == HDA_WIDGET_OUTPUT then
+        hda.dac <- nid
+        return true
+    end
+    if caps & HDA_WCAP_CONN_LIST == 0 then return false end
+    lens = hda_param(nid, HDA_PARAM_CONN_LEN)
+    count = (lens & 0x7F) as u64
+    long = lens & 0x80 != 0
+    var i: u64 = 0
+    while i < count and i < 16 do
+        var entry: u32 = 0
+        if long then
+            r = hda_verb(nid, HDA_VERB_GET_CONN, (i & ~1) as u32)
+            entry <- (r >> ((i % 2) * 16)) & 0x7FFF
+        else
+            r = hda_verb(nid, HDA_VERB_GET_CONN, (i & ~3) as u32)
+            entry <- (r >> ((i % 4) * 8)) & 0x7F
+        end
+        if entry != 0 and hda_find_path(entry, depth + 1) then
+            if kind == HDA_WIDGET_SELECTOR then hda_verb(nid, HDA_VERB_SET_SELECT, i as u32) end
+            if kind == HDA_WIDGET_MIXER and caps & HDA_WCAP_IN_AMP != 0 then
+                hda_verb4(nid, HDA_VERB4_AMP, 0x7000 | ((i as u32) << 8) | hda_gain(nid, HDA_PARAM_IN_AMP))
+            end
+            return true
+        end
+        i <- i + 1
+    end
+    hda.path_n <- depth
+    return false
+end
+
+-- Finds the codec's audio function group and in it the best output pin with a converter behind it, and sets the path up for the stream: power on, output amplifiers at 0 dB, the pin enabled with EAPD, the converter on the stream at the format; false with a message.
+proc hda_codec_setup() -> bool in any
+    hda.vendor <- hda_param(0, HDA_PARAM_VENDOR)
+    -- A codec fresh from the link reset may let the first command pass (the Lenovo's does): the RIRB starts afresh and the question goes out once more.
+    if hda.vendor == HDA_NO_RESPONSE then
+        hda_rirb_resync()
+        hda.vendor <- hda_param(0, HDA_PARAM_VENDOR)
+    end
+    nodes = hda_param(0, HDA_PARAM_NODES)
+    if nodes == HDA_NO_RESPONSE then return hda_give_up("codec does not answer") end
+    start = (nodes >> 16) & 0xFF
+    count = nodes & 0xFF
+    hda.afg <- 0
+    for i in 0 .. 16 do
+        if (i as u32) < count and hda.afg == 0 then
+            nid = start + i as u32
+            if hda_param(nid, HDA_PARAM_FG_TYPE) & 0xFF == 1 then hda.afg <- nid end
+        end
+    end
+    if hda.afg == 0 then return hda_give_up("codec has no audio function group") end
+    hda_verb(hda.afg, HDA_VERB_SET_POWER, 0)
+    sub = hda_param(hda.afg, HDA_PARAM_NODES)
+    wstart = (sub >> 16) & 0xFF
+    wcount = sub & 0xFF
+    var best: u32 = 0
+    var best_rank: u64 = 0
+    for i in 0 .. 128 do
+        if (i as u32) < wcount then
+            nid = wstart + i as u32
+            if hda_widget_type(nid) == HDA_WIDGET_PIN then
+                rank = hda_pin_rank(nid)
+                if rank > best_rank then
+                    best_rank <- rank
+                    best <- nid
+                end
+            end
+        end
+    end
+    if best == 0 then return hda_give_up("codec has no output pin") end
+    hda.pin <- best
+    hda.pin_kind <- (hda_verb(best, HDA_VERB_GET_CONFIG, 0) >> 20) & 0xF
+    hda.path_n <- 0
+    if not hda_find_path(best, 0) then return hda_give_up("codec has no converter behind its output pin") end
+    for k in 0 .. HDA_PATH_MAX do
+        if k < hda.path_n then
+            nid = hda.path[k]
+            hda_verb(nid, HDA_VERB_SET_POWER, 0)
+            if hda_param(nid, HDA_PARAM_WIDGET) & HDA_WCAP_OUT_AMP != 0 then
+                hda_verb4(nid, HDA_VERB4_AMP, 0xB000 | hda_gain(nid, HDA_PARAM_OUT_AMP))
+            end
+        end
+    end
+    var control: u32 = 0x40
+    if hda.pin_kind == 2 then control <- 0xC0 end
+    hda_verb(best, HDA_VERB_SET_PIN, control)
+    if hda_param(best, HDA_PARAM_PIN_CAPS) & HDA_PINCAP_EAPD != 0 then hda_verb(best, HDA_VERB_SET_EAPD, 2) end
+    hda_verb(hda.dac, HDA_VERB_SET_STREAM, HDA_STREAM << 4)
+    hda_verb4(hda.dac, HDA_VERB4_FORMAT, HDA_FORMAT)
+    return true
+end
+
+-- The stream
+
+-- Resets the output stream descriptor and points it at the BDL over the cyclic buffer, the format set, the stream number on it, not running.
+proc hda_stream_setup() in any
+    hda_wr32(hda.sd + HDA_SD_CTL, HDA_SD_SRST)
+    hda_wait32(hda.sd - hda.base + HDA_SD_CTL, HDA_SD_SRST, HDA_SD_SRST)
+    hda_wr32(hda.sd + HDA_SD_CTL, 0)
+    hda_wait32(hda.sd - hda.base + HDA_SD_CTL, HDA_SD_SRST, 0)
+    bdl = trust @u64 (hda_dma_base + HDA_BDL_OFF)
+    for k in 0 .. HDA_BDL_ENTRIES do
+        bdl[k * 2] <- hda_dma_base + HDA_BUF_OFF + k * HDA_PIECE
+        bdl[k * 2 + 1] <- HDA_PIECE
+    end
+    hda_wr32(hda.sd + HDA_SD_CBL, HDA_BUF as u32)
+    hda_wr16(hda.sd + HDA_SD_LVI, (HDA_BDL_ENTRIES - 1) as u16)
+    hda_wr16(hda.sd + HDA_SD_FMT, HDA_FORMAT as u16)
+    hda_wr32(hda.sd + HDA_SD_BDPL, (hda_dma_base + HDA_BDL_OFF) as u32)
+    hda_wr32(hda.sd + HDA_SD_BDPU, ((hda_dma_base + HDA_BDL_OFF) >> 32) as u32)
+    hda_wr32(hda.sd + HDA_SD_CTL, HDA_STREAM << 20)
+    hda.running <- false
+end
+
+-- Starts the stream over a silent buffer; the poll fills it from the ring.
+proc hda_start_stream() in any
+    mem.set(trust @u8 (hda_dma_base + HDA_BUF_OFF), 0, HDA_BUF)
+    hda.fill <- 0
+    hda.played <- 0
+    hda.lpib_last <- 0
+    hda.starts <- hda.starts + 1
+    hda_wr32(hda.sd + HDA_SD_CTL, HDA_STREAM << 20 | HDA_SD_RUN)
+    hda.running <- true
+end
+
+proc hda_stop_stream() in any
+    if not hda.present then return end
+    hda_wr32(hda.sd + HDA_SD_CTL, HDA_STREAM << 20)
+    hda.running <- false
+end
+
+-- The controller
+
+-- Brings the controller of d up: reset, the codec found, CORB and RIRB running, the codec's output path set up, the stream descriptor ready; false with a message when any step fails. The PCI command register is the caller's, since the host test has no port I/O.
+proc hda_setup(d: @PciDevice) -> bool in any
+    hda.failed <- false
+    hda.present <- false
+    hda.running <- false
+    hda.bdf <- (d.bus as u64) << 8 | (d.dev as u64) << 3 | d.func as u64
+    hda.vendor_id <- d.vendor
+    hda.device_id <- d.device
+    bar = pci_bar_address(d, 0)
+    if bar == 0 then return hda_give_up("has no memory BAR") end
+    if not hda_map(bar, HDA_MAP_SIZE) then return hda_give_up("cannot be mapped") end
+    hda.base <- bar
+    gcap = hda_rd16(bar + HDA_GCAP) as u64
+    hda.iss <- (gcap >> 8) & 0xF
+    hda.oss <- (gcap >> 12) & 0xF
+    if hda.oss == 0 then return hda_give_up("has no output stream") end
+    hda.sd <- bar + HDA_SD_BASE + hda.iss * HDA_SD_SIZE
+    hda_wr32(bar + HDA_GCTL, 0)
+    if not hda_wait32(HDA_GCTL, HDA_GCTL_CRST, 0) then return hda_give_up("does not reset") end
+    hda_wr32(bar + HDA_GCTL, HDA_GCTL_CRST)
+    if not hda_wait32(HDA_GCTL, HDA_GCTL_CRST, HDA_GCTL_CRST) then return hda_give_up("does not leave reset") end
+    var codecs: u64 = 0
+    for i in 0 .. HDA_SPINS do
+        codecs <- hda_rd16(bar + HDA_STATESTS) as u64 & 0x7FFF
+        if codecs != 0 then break end
+        cpu.pause()
+    end
+    if codecs == 0 then return hda_give_up("has no codec") end
+    var c: u64 = 0
+    while c < 15 and codecs & (1 << c) == 0 do c <- c + 1 end
+    hda.codec <- c as u32
+    hda_wr32(bar + HDA_INTCTL, 0)
+    hda_wr32(bar + HDA_DPLBASE, 0)
+    hda_wr32(bar + HDA_DPUBASE, 0)
+    mem.set(trust @u8 hda_dma_base, 0, HDA_BUF_OFF)
+    hda_wr8(bar + HDA_CORBCTL, 0)
+    hda_wr8(bar + HDA_RIRBCTL, 0)
+    hda.corb_size <- hda_ring_size(HDA_CORBSIZE)
+    hda.rirb_size <- hda_ring_size(HDA_RIRBSIZE)
+    hda_wr32(bar + HDA_CORBLBASE, (hda_dma_base + HDA_CORB_OFF) as u32)
+    hda_wr32(bar + HDA_CORBUBASE, ((hda_dma_base + HDA_CORB_OFF) >> 32) as u32)
+    hda_wr16(bar + HDA_CORBRP, HDA_RP_RST as u16)
+    hda_wait16(HDA_CORBRP, HDA_RP_RST, HDA_RP_RST)
+    hda_wr16(bar + HDA_CORBRP, 0)
+    hda_wait16(HDA_CORBRP, HDA_RP_RST, 0)
+    hda_wr16(bar + HDA_CORBWP, 0)
+    hda_wr32(bar + HDA_RIRBLBASE, (hda_dma_base + HDA_RIRB_OFF) as u32)
+    hda_wr32(bar + HDA_RIRBUBASE, ((hda_dma_base + HDA_RIRB_OFF) >> 32) as u32)
+    hda_wr16(bar + HDA_RIRBWP, HDA_RP_RST as u16)
+    hda_wr16(bar + HDA_RINTCNT, 1)
+    hda.rirb_rp <- 0
+    hda_wr8(bar + HDA_RIRBSTS, HDA_RIRBSTS_RINTFL)
+    hda_wr8(bar + HDA_RIRBCTL, HDA_CTL_RUN | HDA_RIRB_RINTCTL)
+    hda_wr8(bar + HDA_CORBCTL, HDA_CTL_RUN)
+    if not hda_codec_setup() then return false end
+    hda_stream_setup()
+    hda.present <- true
+    hda.released <- false
+    return true
+end
+
+-- The words for a pin's default device.
+proc hda_pin_kind_text(kind: u32) -> str in any
+    if kind == 1 then return "speaker" end
+    if kind == 0 then return "line out" end
+    if kind == 2 then return "headphones" end
+    return "output"
+end
+
+-- The boot line: the function, the codec and its output path.
+proc hda_announce() in any
+    hda_msg_reset()
+    hda_msg_bdf()
+    hda_msg_str(" ")
+    hda_msg_hex(hda.vendor_id as u64, 4)
+    hda_msg_str(":")
+    hda_msg_hex(hda.device_id as u64, 4)
+    hda_msg_str(" codec ")
+    hda_msg_dec(hda.codec as u64)
+    hda_msg_str(" vendor ")
+    hda_msg_hex(hda.vendor as u64, 8)
+    hda_msg_str(", output pin 0x")
+    hda_msg_hex(hda.pin as u64, 2)
+    hda_msg_str(" (")
+    hda_msg_str(hda_pin_kind_text(hda.pin_kind))
+    hda_msg_str(") through 0x")
+    hda_msg_hex(hda.dac as u64, 2)
+    hda_msg_str(", stream ")
+    hda_msg_dec(HDA_STREAM as u64)
+    hda_msg_str(" at 48 kHz stereo")
+    hda_msg_end()
+end
+
+-- Takes the first HD Audio controller the PCI scan found (the chipset's comes before a graphics card's), claims it and brings it up; "hda: none" without one. A controller that fails is left free for a guest.
+proc hda_init() in boot
+    hda_dma_base <- (trust u64 &hda_dma[0] + 4095) & ~4095
+    hda.present <- false
+    hda.failed <- false
+    var tried = false
+    for i in 0 .. pci_count() do
+        d = pci_device(i)
+        if d.class == HDA_CLASS and d.subclass == HDA_SUBCLASS and not hda.present and not tried then
+            tried <- true
+            command = pci_read32(d.bus, d.dev, d.func, PCI_REG_COMMAND) & 0xFFFF
+            pci_write32(d.bus, d.dev, d.func, PCI_REG_COMMAND, command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE)
+            pci_claim(d)
+            if hda_setup(d) then
+                hda_announce()
+            else
+                pci_set_owner(d, PCI_OWNER_FREE)
+            end
+        end
+    end
+    if not tried then
+        hda_msg_reset()
+        hda_msg_str("none")
+        hda_msg_end()
+    end
+end
+
+proc hda_present() -> bool in any
+    return hda.present
+end
+
+-- True when d is the function the driver runs.
+proc hda_owns(d: @PciDevice) -> bool in any
+    return hda.present and hda.bdf == (d.bus as u64) << 8 | (d.dev as u64) << 3 | d.func as u64
+end
+
+-- Lets the controller go to a guest: the stream stopped, the controller in reset, the driver silent until hda_reclaim; false when d is not its function.
+proc hda_release(d: @PciDevice) -> bool in any
+    if not hda_owns(d) then return false end
+    hda_stop_stream()
+    hda_wr32(hda.base + HDA_GCTL, 0)
+    hda.present <- false
+    hda.released <- true
+    hda_on <- false
+    hda_msg_reset()
+    hda_msg_bdf()
+    hda_msg_str(" released")
+    hda_msg_end()
+    return true
+end
+
+-- Takes the function back after a guest: its BARs and command register as the scan found them, then the setup again; false when it was not released or does not come up.
+proc hda_reclaim(d: @PciDevice) -> bool in any
+    if not hda.released or hda.bdf != (d.bus as u64) << 8 | (d.dev as u64) << 3 | d.func as u64 then return false end
+    for b in 0 .. 6 do
+        pci_write32(d.bus, d.dev, d.func, (PCI_REG_COMMAND as u64 + 12 + 4 * b) as u8, d.bar[b])
+    end
+    command = pci_read32(d.bus, d.dev, d.func, PCI_REG_COMMAND) & 0xFFFF
+    pci_write32(d.bus, d.dev, d.func, PCI_REG_COMMAND, command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE)
+    hda.released <- false
+    if hda_setup(d) then
+        hda_announce()
+        return true
+    end
+    return false
+end
+
+-- The sound's way
+
+-- The audio service's hook, chained after the viewers' by kmain: a start that asks for the speakers at 48 kHz stereo starts the stream, pieces go into the ring, a stop ends it; anything else is ignored.
+proc hda_audio_hook(op: u64, p: @u8, a: u64, b: u64) in any
+    if not hda.present then return end
+    if op == 1 then
+        hda_on <- b & HDA_DEST_SPEAKERS != 0 and a == HDA_RATE and b & 0xFF == HDA_CHANNELS
+        hda_w <- 0
+        hda_r <- 0
+        if hda_on then hda_start_stream() else hda_stop_stream() end
+    elif op == 3 then
+        hda_on <- false
+        hda_stop_stream()
+    elif op == 2 and hda_on then
+        var n = a
+        if n > HDA_SW_RING then n <- HDA_SW_RING end
+        if hda_w - hda_r + n > HDA_SW_RING then hda_r <- (hda_w + n - HDA_SW_RING / 2) & ~3 end
+        var done: u64 = 0
+        while done < n do
+            at = (hda_w + done) % HDA_SW_RING
+            var piece = n - done
+            if piece > HDA_SW_RING - at then piece <- HDA_SW_RING - at end
+            mem.copy(&hda_ring[at], &p[done], piece)
+            done <- done + piece
+        end
+        hda_w <- hda_w + n
+    end
+end
+
+-- Keeps the buffer filled HDA_AHEAD bytes ahead of the link position, from the ring while it has sound and with silence otherwise; from the main loop.
+proc hda_poll() in any
+    if not hda.present or not hda.running then return end
+    lpib = hda_rd32(hda.sd + HDA_SD_LPIB) as u64 % HDA_BUF
+    hda.played <- hda.played + (lpib + HDA_BUF - hda.lpib_last) % HDA_BUF
+    hda.lpib_last <- lpib
+    if hda.played > hda.fill then hda.fill <- hda.played & ~3 end
+    buf = hda_dma_base + HDA_BUF_OFF
+    for guard in 0 .. 64 do
+        if hda.fill - hda.played >= HDA_AHEAD then break end
+        pos = hda.fill % HDA_BUF
+        var n = HDA_CHUNK
+        if n > HDA_BUF - pos then n <- HDA_BUF - pos end
+        avail = hda_w - hda_r
+        if avail != 0 and hda_on then
+            if n > avail then n <- avail end
+            rpos = hda_r % HDA_SW_RING
+            if n > HDA_SW_RING - rpos then n <- HDA_SW_RING - rpos end
+            mem.copy(trust @u8 (buf + pos), &hda_ring[rpos], n)
+            hda_r <- hda_r + n
+        else
+            mem.set(trust @u8 (buf + pos), 0, n)
+            if hda_on then hda.silence <- hda.silence + n end
+        end
+        hda.fill <- hda.fill + n
+    end
+end
+
+-- The bytes a program sent that wait in the ring.
+proc hda_waiting() -> u64 in any
+    return hda_w - hda_r
+end

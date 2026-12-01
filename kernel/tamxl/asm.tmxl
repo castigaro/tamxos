@@ -1,0 +1,1888 @@
+-- Assembler for boot code and asm proc bodies, a port of seed/src/asm (lexer.rs, parser.rs, mod.rs): two passes over the lines, fixed-size branches.
+
+use "x86.tmxl"
+use "lexer.tmxl"
+
+-- Token kinds of the assembler dialect, the seed's Tok.
+const ASM_TK_IDENT: u64 = 1
+const ASM_TK_NUM: u64 = 2
+const ASM_TK_STR: u64 = 3
+const ASM_TK_PUNCT: u64 = 4
+const ASM_TK_HERE: u64 = 5
+const ASM_TK_START: u64 = 6
+const ASM_TK_NEWLINE: u64 = 7
+const ASM_TK_EOF: u64 = 8
+
+-- Punctuation in the order of the seed's PUNCTS table; the colon is lexed separately.
+const ASM_P_SHL: u64 = 1
+const ASM_P_SHR: u64 = 2
+const ASM_P_PLUS: u64 = 3
+const ASM_P_MINUS: u64 = 4
+const ASM_P_STAR: u64 = 5
+const ASM_P_SLASH: u64 = 6
+const ASM_P_PERCENT: u64 = 7
+const ASM_P_AMP: u64 = 8
+const ASM_P_PIPE: u64 = 9
+const ASM_P_CARET: u64 = 10
+const ASM_P_TILDE: u64 = 11
+const ASM_P_LPAREN: u64 = 12
+const ASM_P_RPAREN: u64 = 13
+const ASM_P_LBRACKET: u64 = 14
+const ASM_P_RBRACKET: u64 = 15
+const ASM_P_COMMA: u64 = 16
+const ASM_P_COLON: u64 = 17
+const ASM_P_TABLE: u64 = 16
+
+-- Expression kinds, the seed's Expr; a binary node keeps its operator as an ASM_P_* number.
+const ASM_E_NUM: u64 = 1
+const ASM_E_SYM: u64 = 2
+const ASM_E_HERE: u64 = 3
+const ASM_E_START: u64 = 4
+const ASM_E_NEG: u64 = 5
+const ASM_E_NOT: u64 = 6
+const ASM_E_BIN: u64 = 7
+
+-- Operand kinds, the seed's OperandAst.
+const ASM_O_REG: u64 = 1
+const ASM_O_SREG: u64 = 2
+const ASM_O_CR: u64 = 3
+const ASM_O_MEM: u64 = 4
+const ASM_O_IMM: u64 = 5
+const ASM_O_FAR: u64 = 6
+const ASM_O_XMM: u64 = 7
+
+-- Item kinds, the seed's Item.
+const ASM_I_LABEL: u64 = 1
+const ASM_I_INSTR: u64 = 2
+const ASM_I_DATA: u64 = 3
+const ASM_I_TIMES: u64 = 4
+const ASM_I_ORG: u64 = 5
+const ASM_I_BITS: u64 = 6
+const ASM_I_EQU: u64 = 7
+const ASM_I_ALIGN: u64 = 8
+
+-- Data item kinds, the seed's DataItem.
+const ASM_D_EXPR: u64 = 1
+const ASM_D_STR: u64 = 2
+
+-- Fixup kinds: FIX_REL patches symbol + addend - (blob base + end), FIX_ABS patches symbol + addend.
+const FIX_REL: u64 = 1
+const FIX_ABS: u64 = 2
+
+-- Encoded fields a pending fixup refers to, the seed's FieldSel.
+const ASM_F_IMM: u64 = 1
+const ASM_F_DISP: u64 = 2
+const ASM_F_REL: u64 = 3
+
+const ASM_TOKEN_CAP: u64 = 65536
+const ASM_LINE_CAP: u64 = 8192
+const ASM_SYMBOL_CAP: u64 = 4096
+const ASM_FIXUP_CAP: u64 = 4096
+-- Per-line arenas; a line is parsed again in each pass, slot 0 of each arena is reserved.
+const ASM_EXPR_CAP: u64 = 8192
+const ASM_OPND_CAP: u64 = 64
+const ASM_DATA_CAP: u64 = 4096
+const ASM_ITEM_CAP: u64 = 256
+-- Name ids run from 1 to NAME_CAP; the per-name tables are indexed by id.
+const ASM_NAME_SLOTS: u64 = 32769
+const ASM_NAME_BUF: u64 = 1024
+const ASM_TMP_CAP: u64 = 32
+
+record AsmToken
+    kind : u32
+    line : u32
+    val  : u64
+end
+
+-- One expression node: val is the number or the name id of a symbol, a and b are child nodes.
+record AsmExpr
+    kind : u32
+    op   : u32
+    a    : u32
+    b    : u32
+    val  : i64
+end
+
+-- One operand: reg/width/high for registers, the number for segment and control registers, the memory fields, a and b as expressions.
+record AsmOpnd
+    kind        : u64
+    reg         : u64
+    width       : u64
+    size        : u64
+    base        : u64
+    base_width  : u64
+    index       : u64
+    index_width : u64
+    scale       : u64
+    disp        : u64
+    a           : u64
+    b           : u64
+    high        : bool
+    has_base    : bool
+    base_high   : bool
+    has_index   : bool
+    index_high  : bool
+    rip         : bool
+    wide        : bool
+    spare       : u8
+end
+
+-- One item: name is the label, equ or instruction name, name2 the word after rep or lock, expr the count or value, first/count the operands or data items, sub the item under times.
+record AsmItem
+    kind  : u64
+    name  : u64
+    name2 : u64
+    size  : u64
+    expr  : u64
+    first : u64
+    count : u64
+    sub   : u64
+end
+
+record AsmData
+    kind : u64
+    val  : u64
+end
+
+-- The seed's Val: a value, the name id of an external symbol (0 when none) and the two flags.
+record AsmVal
+    value     : i64
+    sym       : u64
+    has_label : bool
+    unknown   : bool
+end
+
+proc asm_is_extern_unset(p: @u8, n: u64) -> bool in compile
+    return false
+end
+
+-- Names the caller resolves later through fixups (procs and statics of the program).
+static asm_is_extern : proc(@u8, u64) -> bool in compile in compile = asm_is_extern_unset
+
+static asm_toks : [AsmToken; 65536] in compile
+static asm_tok_count : u64 in compile
+static asm_line_no : [u32; 8192] in compile
+static asm_line_tok : [u32; 8192] in compile
+static asm_line_count : u64 in compile
+
+static asm_exprs : [AsmExpr; 8192] in compile
+static asm_expr_count : u64 in compile
+static asm_opnds : [AsmOpnd; 64] in compile
+static asm_opnd_count : u64 in compile
+static asm_datas : [AsmData; 4096] in compile
+static asm_data_count : u64 in compile
+static asm_items : [AsmItem; 256] in compile
+static asm_item_count : u64 in compile
+-- Labels and the item of the current line in source order.
+static asm_top : [u64; 256] in compile
+static asm_top_count : u64 in compile
+
+static aspr_pos : u64 in compile
+static asm_reg_tmp : X86Operand in compile
+static asm_reg_tmp2 : X86Operand in compile
+
+static asm_sym_name : [u64; 4096] in compile
+static asm_sym_value : [i64; 4096] in compile
+static asm_sym_label : [bool; 4096] in compile
+static asm_sym_order : [u32; 4096] in compile
+static asm_sym_count : u64 in compile
+-- Symbol index plus one per name id, 0 when the name is no symbol.
+static asm_name_sym : [u32; 32769] in compile
+-- 1 for names that pass 1 met before they were defined, the seed's forward_refs.
+static asm_name_fwd : [u8; 32769] in compile
+static asm_name_buf : [u8; 1024] in compile
+
+static asm_fix_pos : [u64; 4096] in compile
+static asm_fix_size : [u64; 4096] in compile
+static asm_fix_kind : [u64; 4096] in compile
+static asm_fix_end : [u64; 4096] in compile
+static asm_fix_sym : [u64; 4096] in compile
+static asm_fix_addend : [i64; 4096] in compile
+static asm_fix_count : u64 in compile
+
+-- Fixups an instruction asks for, collected by asm_convert.
+static asm_pend_field : [u64; 64] in compile
+static asm_pend_rel : [bool; 64] in compile
+static asm_pend_sym : [u64; 64] in compile
+static asm_pend_addend : [i64; 64] in compile
+static asm_pend_count : u64 in compile
+
+static asm_ops : [X86Operand; 64] in compile
+static asm_tmp : [u8; 32] in compile
+static asm_enc0 : X86Encoded in compile
+static asm_enc1 : X86Encoded in compile
+
+static asm_file : u64 in compile
+static asm_mode : u64 in compile
+static asm_org : i64 in compile
+static asm_offset : u64 in compile
+static asm_pass : u64 in compile
+static asm_last_global : u64 in compile
+static asm_cur_line : u64 in compile
+static asm_out : @u8 in compile
+static asm_cap : u64 in compile
+static asm_len : u64 in compile
+
+-- Lexer (seed/src/asm/lexer.rs); numbers and quoted literals use lex_parse_number and lex_quoted of lexer.tmxl, as the seed's lang lexer shares them.
+
+proc alx_punct_text(p: u64) -> str in any
+    if p == ASM_P_SHL then return "<<" end
+    if p == ASM_P_SHR then return ">>" end
+    if p == ASM_P_PLUS then return "+" end
+    if p == ASM_P_MINUS then return "-" end
+    if p == ASM_P_STAR then return "*" end
+    if p == ASM_P_SLASH then return "/" end
+    if p == ASM_P_PERCENT then return "%" end
+    if p == ASM_P_AMP then return "&" end
+    if p == ASM_P_PIPE then return "|" end
+    if p == ASM_P_CARET then return "^" end
+    if p == ASM_P_TILDE then return "~" end
+    if p == ASM_P_LPAREN then return "(" end
+    if p == ASM_P_RPAREN then return ")" end
+    if p == ASM_P_LBRACKET then return "[" end
+    if p == ASM_P_RBRACKET then return "]" end
+    if p == ASM_P_COMMA then return "," end
+    if p == ASM_P_COLON then return ":" end
+    return ""
+end
+
+proc alx_push(kind: u64, line: u64, val: u64) -> bool in any
+    if asm_tok_count >= ASM_TOKEN_CAP then
+        return diag_error(asm_file, line, "too many tokens")
+    end
+    t = &asm_toks[asm_tok_count]
+    t.kind <- kind as u32
+    t.line <- line as u32
+    t.val <- val
+    asm_tok_count <- asm_tok_count + 1
+    return true
+end
+
+proc alx_is_name_char(c: u8) -> bool in any
+    return lex_is_alnum(c) or c == '_' or c == '.'
+end
+
+-- Returns the first entry of the PUNCTS table that starts at p, 0 when none does.
+proc alx_punct_at(p: @u8, avail: u64) -> u64 in any
+    for k in 1 .. ASM_P_TABLE + 1 do
+        s = alx_punct_text(k)
+        if s.len <= avail then
+            var same = true
+            for i in 0 .. s.len do
+                if p[i] != s.bytes[i] then
+                    same <- false
+                end
+            end
+            if same then
+                return k
+            end
+        end
+    end
+    return 0
+end
+
+-- Tokenizes src into the token arena, ending with a newline and the end of file; the seed's lex.
+proc alx_lex(src: @u8, len: u64) -> bool in compile
+    asm_tok_count <- 0
+    var i: u64 = 0
+    var line: u64 = 1
+    while i < len do
+        c = src[i]
+        if c == '\n' then
+            if not alx_push(ASM_TK_NEWLINE, line, 0) then return false end
+            line <- line + 1
+            i <- i + 1
+        elif c == ' ' or c == '\t' or c == '\r' then
+            i <- i + 1
+        elif c == '-' and i + 1 < len and src[i + 1] == '-' then
+            while i < len and src[i] != '\n' do
+                i <- i + 1
+            end
+        elif c == '$' then
+            if i + 1 < len and src[i + 1] == '$' then
+                if not alx_push(ASM_TK_START, line, 0) then return false end
+                i <- i + 2
+            else
+                if not alx_push(ASM_TK_HERE, line, 0) then return false end
+                i <- i + 1
+            end
+        elif c == ':' then
+            if not alx_push(ASM_TK_PUNCT, line, ASM_P_COLON) then return false end
+            i <- i + 1
+        elif lex_is_digit(c) then
+            start = i
+            while i < len and (lex_is_alnum(src[i]) or src[i] == '_') do
+                i <- i + 1
+            end
+            var v: u64 = 0
+            if not lex_parse_number(&src[start], i - start, &v) then
+                diag_begin(asm_file, line)
+                diag_text("bad number ")
+                diag_bytes(&src[start], i - start)
+                return diag_end()
+            end
+            if not alx_push(ASM_TK_NUM, line, v) then return false end
+        elif lex_is_alpha(c) or c == '_' or c == '.' then
+            start = i
+            while i < len and alx_is_name_char(src[i]) do
+                i <- i + 1
+            end
+            id = name_intern(&src[start], i - start)
+            if id == 0 then
+                return diag_error(asm_file, line, "too many names")
+            end
+            if not alx_push(ASM_TK_IDENT, line, id) then return false end
+        elif c == '\'' then
+            if not lex_quoted(src, len, i, '\'', false, line, asm_file) then
+                return false
+            end
+            if lex_q_count != 1 then
+                return diag_error(asm_file, line, "character literal must hold one byte")
+            end
+            if not alx_push(ASM_TK_NUM, line, lex_q_first as u64) then return false end
+            i <- lex_q_next
+        elif c == '"' then
+            mark = str_mark()
+            if not lex_quoted(src, len, i, '"', true, line, asm_file) then
+                return false
+            end
+            if not alx_push(ASM_TK_STR, line, str_since(mark)) then return false end
+            i <- lex_q_next
+        else
+            p = alx_punct_at(&src[i], len - i)
+            if p == 0 then
+                diag_begin(asm_file, line)
+                diag_text("unexpected character ")
+                lex_diag_char(c)
+                return diag_end()
+            end
+            if not alx_push(ASM_TK_PUNCT, line, p) then return false end
+            i <- i + alx_punct_text(p).len
+        end
+    end
+    if not alx_push(ASM_TK_NEWLINE, line, 0) then return false end
+    return alx_push(ASM_TK_EOF, line, 0)
+end
+
+-- Parser (seed/src/asm/parser.rs); token access never passes the last token, which is the end of file.
+
+proc aspr_index_at(n: u64) -> u64 in any
+    i = aspr_pos + n
+    if i >= asm_tok_count then
+        return asm_tok_count - 1
+    end
+    return i
+end
+
+proc aspr_kind() -> u64 in any
+    return asm_toks[aspr_pos].kind as u64
+end
+
+proc aspr_val() -> u64 in any
+    return asm_toks[aspr_pos].val
+end
+
+proc aspr_kind_at(n: u64) -> u64 in any
+    return asm_toks[aspr_index_at(n)].kind as u64
+end
+
+proc aspr_val_at(n: u64) -> u64 in any
+    return asm_toks[aspr_index_at(n)].val
+end
+
+proc aspr_line() -> u64 in any
+    return asm_toks[aspr_index_at(0)].line as u64
+end
+
+proc aspr_next() in any
+    if aspr_pos < asm_tok_count - 1 then
+        aspr_pos <- aspr_pos + 1
+    end
+end
+
+proc aspr_is_punct(p: u64) -> bool in any
+    return aspr_kind() == ASM_TK_PUNCT and aspr_val() == p
+end
+
+proc aspr_eat(p: u64) -> bool in any
+    if aspr_is_punct(p) then
+        aspr_next()
+        return true
+    end
+    return false
+end
+
+-- Writes the seed's describe text of token i to the diagnostic.
+proc aspr_describe(i: u64) in compile
+    t = &asm_toks[i]
+    k = t.kind as u64
+    if k == ASM_TK_IDENT then
+        diag_byte('\'')
+        diag_name(t.val)
+        diag_byte('\'')
+    elif k == ASM_TK_NUM then
+        diag_text("number ")
+        x86_diag_signed(t.val as i64)
+    elif k == ASM_TK_STR then
+        diag_text("a string")
+    elif k == ASM_TK_PUNCT then
+        diag_byte('\'')
+        diag_text(alx_punct_text(t.val))
+        diag_byte('\'')
+    elif k == ASM_TK_HERE then
+        diag_text("'$'")
+    elif k == ASM_TK_START then
+        diag_text("'$$'")
+    elif k == ASM_TK_NEWLINE then
+        diag_text("end of line")
+    else
+        diag_text("end of file")
+    end
+end
+
+-- Errors carry the line of the current token, as the seed reports p.line() after the failure.
+proc aspr_error(s: str) -> bool in any
+    return diag_error(asm_file, aspr_line(), s)
+end
+
+proc aspr_error_found(s: str, i: u64) -> bool in compile
+    diag_begin(asm_file, aspr_line())
+    diag_text(s)
+    diag_text(", found ")
+    aspr_describe(i)
+    return diag_end()
+end
+
+proc aspr_expect(p: u64) -> bool in compile
+    if aspr_eat(p) then
+        return true
+    end
+    diag_begin(asm_file, aspr_line())
+    diag_text("expected '")
+    diag_text(alx_punct_text(p))
+    diag_text("', found ")
+    aspr_describe(aspr_pos)
+    return diag_end()
+end
+
+-- Consumes a token and returns its name id, 0 after recording an error for any other token.
+proc aspr_ident() -> u64 in compile
+    i = aspr_pos
+    aspr_next()
+    if asm_toks[i].kind as u64 == ASM_TK_IDENT then
+        return asm_toks[i].val
+    end
+    aspr_error_found("expected a name", i)
+    return 0
+end
+
+-- Per-line arenas.
+
+proc aspr_line_reset() in any
+    asm_expr_count <- 1
+    asm_opnd_count <- 1
+    asm_data_count <- 1
+    asm_item_count <- 1
+    asm_top_count <- 0
+end
+
+proc aspr_expr(kind: u64, op: u64, a: u64, b: u64, val: i64) -> u64 in any
+    if asm_expr_count >= ASM_EXPR_CAP then
+        aspr_error("too many expressions in one line")
+        return 0
+    end
+    id = asm_expr_count
+    e = &asm_exprs[id]
+    e.kind <- kind as u32
+    e.op <- op as u32
+    e.a <- a as u32
+    e.b <- b as u32
+    e.val <- val
+    asm_expr_count <- id + 1
+    return id
+end
+
+proc aspr_item(kind: u64) -> u64 in any
+    if asm_item_count >= ASM_ITEM_CAP then
+        aspr_error("too many items in one line")
+        return 0
+    end
+    id = asm_item_count
+    it = &asm_items[id]
+    it.kind <- kind
+    it.name <- 0
+    it.name2 <- 0
+    it.size <- 0
+    it.expr <- 0
+    it.first <- 0
+    it.count <- 0
+    it.sub <- 0
+    asm_item_count <- id + 1
+    return id
+end
+
+proc aspr_data(kind: u64, val: u64) -> bool in any
+    if asm_data_count >= ASM_DATA_CAP then
+        return aspr_error("too many data items in one line")
+    end
+    d = &asm_datas[asm_data_count]
+    d.kind <- kind
+    d.val <- val
+    asm_data_count <- asm_data_count + 1
+    return true
+end
+
+-- Returns a cleared operand slot, 0 after recording an error.
+proc aspr_opnd(kind: u64) -> u64 in any
+    if asm_opnd_count >= ASM_OPND_CAP then
+        aspr_error("too many operands in one line")
+        return 0
+    end
+    id = asm_opnd_count
+    o = &asm_opnds[id]
+    o.kind <- kind
+    o.reg <- 0
+    o.width <- 0
+    o.size <- SIZE_NONE
+    o.base <- 0
+    o.base_width <- 0
+    o.index <- 0
+    o.index_width <- 0
+    o.scale <- 1
+    o.disp <- 0
+    o.a <- 0
+    o.b <- 0
+    o.high <- false
+    o.has_base <- false
+    o.base_high <- false
+    o.has_index <- false
+    o.index_high <- false
+    o.rip <- false
+    o.wide <- false
+    o.spare <- 0
+    asm_opnd_count <- id + 1
+    return id
+end
+
+proc aspr_top(it: u64) -> bool in any
+    if asm_top_count >= ASM_ITEM_CAP then
+        return aspr_error("too many items in one line")
+    end
+    asm_top[asm_top_count] <- it
+    asm_top_count <- asm_top_count + 1
+    return true
+end
+
+-- Parses the whole token arena once and records the lines that hold items; the seed's parse.
+proc aspr_parse() -> bool in compile
+    asm_line_count <- 0
+    aspr_pos <- 0
+    while aspr_kind() != ASM_TK_EOF do
+        start = aspr_pos
+        no = aspr_line()
+        if not aspr_parse_line() then
+            return false
+        end
+        if asm_top_count > 0 then
+            if asm_line_count >= ASM_LINE_CAP then
+                return diag_error(asm_file, no, "too many lines")
+            end
+            asm_line_no[asm_line_count] <- no as u32
+            asm_line_tok[asm_line_count] <- start as u32
+            asm_line_count <- asm_line_count + 1
+        end
+    end
+    return true
+end
+
+-- Parses labels and at most one item up to the end of the line into the per-line arenas.
+proc aspr_parse_line() -> bool in compile
+    aspr_line_reset()
+    loop
+        k = aspr_kind()
+        if k == ASM_TK_NEWLINE then
+            aspr_next()
+            break
+        end
+        if k == ASM_TK_EOF then
+            break
+        end
+        if k == ASM_TK_IDENT and aspr_kind_at(1) == ASM_TK_PUNCT and aspr_val_at(1) == ASM_P_COLON then
+            name = aspr_ident()
+            aspr_next()
+            it = aspr_item(ASM_I_LABEL)
+            if it == 0 then return false end
+            asm_items[it].name <- name
+            if not aspr_top(it) then return false end
+            continue
+        end
+        it = aspr_parse_item()
+        if it == 0 then return false end
+        if not aspr_top(it) then return false end
+        k2 = aspr_kind()
+        if k2 == ASM_TK_NEWLINE then
+            aspr_next()
+        elif k2 != ASM_TK_EOF then
+            diag_begin(asm_file, aspr_line())
+            diag_text("unexpected ")
+            aspr_describe(aspr_pos)
+            diag_text(" at end of line")
+            return diag_end()
+        end
+        break
+    end
+    return true
+end
+
+-- An item that holds one expression: bits, org, align.
+proc aspr_expr_item(kind: u64) -> u64 in compile
+    e = aspr_parse_expr()
+    if e == 0 then return 0 end
+    it = aspr_item(kind)
+    if it == 0 then return 0 end
+    asm_items[it].expr <- e
+    return it
+end
+
+-- Returns the item id, 0 after recording an error.
+proc aspr_parse_item() -> u64 in compile
+    name = aspr_ident()
+    if name == 0 then return 0 end
+    if name_is(name, "bits") then return aspr_expr_item(ASM_I_BITS) end
+    if name_is(name, "org") then return aspr_expr_item(ASM_I_ORG) end
+    if name_is(name, "align") then return aspr_expr_item(ASM_I_ALIGN) end
+    var size: u64 = 0
+    if name_is(name, "db") then
+        size <- 1
+    elif name_is(name, "dw") then
+        size <- 2
+    elif name_is(name, "dd") then
+        size <- 4
+    elif name_is(name, "dq") then
+        size <- 8
+    end
+    if size != 0 then
+        first = asm_data_count
+        loop
+            if aspr_kind() == ASM_TK_STR then
+                if not aspr_data(ASM_D_STR, aspr_val()) then return 0 end
+                aspr_next()
+            else
+                e = aspr_parse_expr()
+                if e == 0 then return 0 end
+                if not aspr_data(ASM_D_EXPR, e) then return 0 end
+            end
+            if not aspr_eat(ASM_P_COMMA) then
+                break
+            end
+        end
+        it = aspr_item(ASM_I_DATA)
+        if it == 0 then return 0 end
+        d = &asm_items[it]
+        d.size <- size
+        d.first <- first
+        d.count <- asm_data_count - first
+        return it
+    end
+    if name_is(name, "times") then
+        count = aspr_parse_expr()
+        if count == 0 then return 0 end
+        sub = aspr_parse_item()
+        if sub == 0 then return 0 end
+        it = aspr_item(ASM_I_TIMES)
+        if it == 0 then return 0 end
+        asm_items[it].expr <- count
+        asm_items[it].sub <- sub
+        return it
+    end
+    if name_is(name, "rep") or name_is(name, "lock") then
+        second = aspr_ident()
+        if second == 0 then return 0 end
+        return aspr_instr(name, second)
+    end
+    if aspr_kind() == ASM_TK_IDENT and name_is(aspr_val(), "equ") then
+        aspr_next()
+        e = aspr_parse_expr()
+        if e == 0 then return 0 end
+        it = aspr_item(ASM_I_EQU)
+        if it == 0 then return 0 end
+        asm_items[it].name <- name
+        asm_items[it].expr <- e
+        return it
+    end
+    return aspr_instr(name, 0)
+end
+
+-- Parses the operands of an instruction; name2 is the word after rep or lock, or 0.
+proc aspr_instr(name: u64, name2: u64) -> u64 in compile
+    first = asm_opnd_count
+    k = aspr_kind()
+    if k != ASM_TK_NEWLINE and k != ASM_TK_EOF then
+        loop
+            if not aspr_parse_operand() then return 0 end
+            if not aspr_eat(ASM_P_COMMA) then
+                break
+            end
+        end
+    end
+    it = aspr_item(ASM_I_INSTR)
+    if it == 0 then return 0 end
+    d = &asm_items[it]
+    d.name <- name
+    d.name2 <- name2
+    d.first <- first
+    d.count <- asm_opnd_count - first
+    return it
+end
+
+-- Looks a name up as a general-purpose register into op.
+proc aspr_reg(id: u64, op: @X86Operand) -> bool in compile
+    return x86_reg_lookup(name_ptr(id), name_len(id), op)
+end
+
+proc aspr_parse_operand() -> bool in compile
+    var size = SIZE_NONE
+    if aspr_kind() == ASM_TK_IDENT then
+        w = x86_width_lookup(name_ptr(aspr_val()), name_len(aspr_val()))
+        if w != SIZE_NONE then
+            size <- w
+            aspr_next()
+        end
+    end
+    if aspr_is_punct(ASM_P_LBRACKET) then
+        return aspr_parse_mem(size)
+    end
+    if aspr_kind() == ASM_TK_IDENT then
+        id = aspr_val()
+        p = name_ptr(id)
+        n = name_len(id)
+        if x86_reg_lookup(p, n, &asm_reg_tmp) then
+            aspr_next()
+            o = aspr_opnd(ASM_O_REG)
+            if o == 0 then return false end
+            asm_opnds[o].reg <- asm_reg_tmp.reg
+            asm_opnds[o].width <- asm_reg_tmp.width
+            asm_opnds[o].high <- asm_reg_tmp.high
+            return true
+        end
+        sr = x86_sreg_lookup(p, n)
+        if sr != SREG_NONE then
+            aspr_next()
+            o = aspr_opnd(ASM_O_SREG)
+            if o == 0 then return false end
+            asm_opnds[o].reg <- sr
+            return true
+        end
+        if n == 3 and p[0] == 'c' and p[1] == 'r' and p[2] >= '0' and p[2] <= '4' then
+            aspr_next()
+            o = aspr_opnd(ASM_O_CR)
+            if o == 0 then return false end
+            asm_opnds[o].reg <- (p[2] - '0') as u64
+            return true
+        end
+        if (n == 4 or n == 5) and p[0] == 'x' and p[1] == 'm' and p[2] == 'm' and p[3] >= '0' and p[3] <= '9' then
+            var xr = (p[3] - '0') as u64
+            var xok = n == 4
+            if n == 5 and p[3] == '1' and p[4] >= '0' and p[4] <= '5' then
+                xr <- 10 + (p[4] - '0') as u64
+                xok <- true
+            end
+            if xok then
+                aspr_next()
+                o = aspr_opnd(ASM_O_XMM)
+                if o == 0 then return false end
+                asm_opnds[o].reg <- xr
+                return true
+            end
+        end
+    end
+    e = aspr_parse_expr()
+    if e == 0 then return false end
+    if aspr_eat(ASM_P_COLON) then
+        off = aspr_parse_expr()
+        if off == 0 then return false end
+        o = aspr_opnd(ASM_O_FAR)
+        if o == 0 then return false end
+        asm_opnds[o].a <- e
+        asm_opnds[o].b <- off
+        asm_opnds[o].wide <- size == W32
+        return true
+    end
+    if size != SIZE_NONE then
+        return aspr_error("a size keyword must be followed by a memory operand")
+    end
+    o = aspr_opnd(ASM_O_IMM)
+    if o == 0 then return false end
+    asm_opnds[o].a <- e
+    return true
+end
+
+proc aspr_parse_mem(size: u64) -> bool in compile
+    if not aspr_expect(ASM_P_LBRACKET) then return false end
+    var has_base = false
+    var base: u64 = 0
+    var base_width: u64 = 0
+    var base_high = false
+    var has_index = false
+    var index: u64 = 0
+    var index_width: u64 = 0
+    var index_high = false
+    var scale: u64 = 1
+    var rip = false
+    var disp: u64 = 0
+    var negative = false
+    if aspr_kind() == ASM_TK_IDENT and name_is(aspr_val(), "rel") then
+        p1 = aspr_val_at(1)
+        if not (aspr_kind_at(1) == ASM_TK_PUNCT and (p1 == ASM_P_RBRACKET or p1 == ASM_P_PLUS or p1 == ASM_P_MINUS or p1 == ASM_P_STAR)) then
+            aspr_next()
+            rip <- true
+        end
+    end
+    loop
+        var reg_here = false
+        var is_rip = false
+        var scaled_num = false
+        if aspr_kind() == ASM_TK_IDENT then
+            reg_here <- aspr_reg(aspr_val(), &asm_reg_tmp)
+            is_rip <- name_is(aspr_val(), "rip")
+        end
+        if aspr_kind() == ASM_TK_NUM and aspr_kind_at(1) == ASM_TK_PUNCT and aspr_val_at(1) == ASM_P_STAR and aspr_kind_at(2) == ASM_TK_IDENT then
+            scaled_num <- aspr_reg(aspr_val_at(2), &asm_reg_tmp2)
+        end
+        if reg_here then
+            if negative then
+                return aspr_error("registers cannot be subtracted")
+            end
+            aspr_next()
+            if aspr_eat(ASM_P_STAR) then
+                i = aspr_pos
+                aspr_next()
+                if asm_toks[i].kind as u64 != ASM_TK_NUM then
+                    return aspr_error_found("expected a scale", i)
+                end
+                if has_index then
+                    return aspr_error("only one index register is allowed")
+                end
+                has_index <- true
+                index <- asm_reg_tmp.reg
+                index_width <- asm_reg_tmp.width
+                index_high <- asm_reg_tmp.high
+                scale <- asm_toks[i].val & 0xFF
+            elif not has_base then
+                has_base <- true
+                base <- asm_reg_tmp.reg
+                base_width <- asm_reg_tmp.width
+                base_high <- asm_reg_tmp.high
+            elif not has_index then
+                has_index <- true
+                index <- asm_reg_tmp.reg
+                index_width <- asm_reg_tmp.width
+                index_high <- asm_reg_tmp.high
+                scale <- 1
+            else
+                return aspr_error("too many registers in address")
+            end
+        elif scaled_num then
+            if negative then
+                return aspr_error("registers cannot be subtracted")
+            end
+            n = aspr_val() & 0xFF
+            aspr_next()
+            aspr_next()
+            aspr_ident()
+            if has_index then
+                return aspr_error("only one index register is allowed")
+            end
+            has_index <- true
+            index <- asm_reg_tmp2.reg
+            index_width <- asm_reg_tmp2.width
+            index_high <- asm_reg_tmp2.high
+            scale <- n
+        elif is_rip then
+            if negative then
+                return aspr_error("rip cannot be subtracted")
+            end
+            aspr_next()
+            rip <- true
+        else
+            var e = aspr_parse_mul()
+            if e == 0 then return false end
+            if negative then
+                e <- aspr_expr(ASM_E_NEG, 0, e, 0, 0)
+                if e == 0 then return false end
+            end
+            if disp == 0 then
+                disp <- e
+            else
+                disp <- aspr_expr(ASM_E_BIN, ASM_P_PLUS, disp, e, 0)
+                if disp == 0 then return false end
+            end
+        end
+        if aspr_eat(ASM_P_PLUS) then
+            negative <- false
+        elif aspr_eat(ASM_P_MINUS) then
+            negative <- true
+        else
+            break
+        end
+    end
+    if not aspr_expect(ASM_P_RBRACKET) then return false end
+    if rip and has_base then
+        return aspr_error("rip-relative addressing cannot have a base register")
+    end
+    o = aspr_opnd(ASM_O_MEM)
+    if o == 0 then return false end
+    m = &asm_opnds[o]
+    m.size <- size
+    m.has_base <- has_base
+    m.base <- base
+    m.base_width <- base_width
+    m.base_high <- base_high
+    m.has_index <- has_index
+    m.index <- index
+    m.index_width <- index_width
+    m.index_high <- index_high
+    m.scale <- scale
+    m.rip <- rip
+    m.disp <- disp
+    return true
+end
+
+-- Expressions; every procedure returns the node id, 0 after recording an error.
+
+proc aspr_parse_expr() -> u64 in compile
+    return aspr_parse_or()
+end
+
+proc aspr_parse_or() -> u64 in compile
+    var e = aspr_parse_xor()
+    while e != 0 and aspr_eat(ASM_P_PIPE) do
+        r = aspr_parse_xor()
+        if r == 0 then return 0 end
+        e <- aspr_expr(ASM_E_BIN, ASM_P_PIPE, e, r, 0)
+    end
+    return e
+end
+
+proc aspr_parse_xor() -> u64 in compile
+    var e = aspr_parse_and()
+    while e != 0 and aspr_eat(ASM_P_CARET) do
+        r = aspr_parse_and()
+        if r == 0 then return 0 end
+        e <- aspr_expr(ASM_E_BIN, ASM_P_CARET, e, r, 0)
+    end
+    return e
+end
+
+proc aspr_parse_and() -> u64 in compile
+    var e = aspr_parse_shift()
+    while e != 0 and aspr_eat(ASM_P_AMP) do
+        r = aspr_parse_shift()
+        if r == 0 then return 0 end
+        e <- aspr_expr(ASM_E_BIN, ASM_P_AMP, e, r, 0)
+    end
+    return e
+end
+
+proc aspr_parse_shift() -> u64 in compile
+    var e = aspr_parse_add()
+    while e != 0 do
+        var op: u64 = 0
+        if aspr_eat(ASM_P_SHL) then
+            op <- ASM_P_SHL
+        elif aspr_eat(ASM_P_SHR) then
+            op <- ASM_P_SHR
+        else
+            break
+        end
+        r = aspr_parse_add()
+        if r == 0 then return 0 end
+        e <- aspr_expr(ASM_E_BIN, op, e, r, 0)
+    end
+    return e
+end
+
+proc aspr_parse_add() -> u64 in compile
+    var e = aspr_parse_mul()
+    while e != 0 do
+        var op: u64 = 0
+        if aspr_eat(ASM_P_PLUS) then
+            op <- ASM_P_PLUS
+        elif aspr_eat(ASM_P_MINUS) then
+            op <- ASM_P_MINUS
+        else
+            break
+        end
+        r = aspr_parse_mul()
+        if r == 0 then return 0 end
+        e <- aspr_expr(ASM_E_BIN, op, e, r, 0)
+    end
+    return e
+end
+
+proc aspr_parse_mul() -> u64 in compile
+    var e = aspr_parse_unary()
+    while e != 0 do
+        var op: u64 = 0
+        if aspr_eat(ASM_P_STAR) then
+            op <- ASM_P_STAR
+        elif aspr_eat(ASM_P_SLASH) then
+            op <- ASM_P_SLASH
+        elif aspr_eat(ASM_P_PERCENT) then
+            op <- ASM_P_PERCENT
+        else
+            break
+        end
+        r = aspr_parse_unary()
+        if r == 0 then return 0 end
+        e <- aspr_expr(ASM_E_BIN, op, e, r, 0)
+    end
+    return e
+end
+
+proc aspr_parse_unary() -> u64 in compile
+    if aspr_eat(ASM_P_MINUS) then
+        e = aspr_parse_unary()
+        if e == 0 then return 0 end
+        return aspr_expr(ASM_E_NEG, 0, e, 0, 0)
+    end
+    if aspr_eat(ASM_P_TILDE) then
+        e = aspr_parse_unary()
+        if e == 0 then return 0 end
+        return aspr_expr(ASM_E_NOT, 0, e, 0, 0)
+    end
+    if aspr_eat(ASM_P_PLUS) then
+        return aspr_parse_unary()
+    end
+    return aspr_parse_atom()
+end
+
+proc aspr_parse_atom() -> u64 in compile
+    i = aspr_pos
+    aspr_next()
+    t = &asm_toks[i]
+    k = t.kind as u64
+    if k == ASM_TK_NUM then
+        return aspr_expr(ASM_E_NUM, 0, 0, 0, t.val as i64)
+    end
+    if k == ASM_TK_IDENT then
+        return aspr_expr(ASM_E_SYM, 0, 0, 0, t.val as i64)
+    end
+    if k == ASM_TK_HERE then
+        return aspr_expr(ASM_E_HERE, 0, 0, 0, 0)
+    end
+    if k == ASM_TK_START then
+        return aspr_expr(ASM_E_START, 0, 0, 0, 0)
+    end
+    if k == ASM_TK_PUNCT and t.val == ASM_P_LPAREN then
+        e = aspr_parse_expr()
+        if e == 0 then return 0 end
+        if not aspr_expect(ASM_P_RPAREN) then return 0 end
+        return e
+    end
+    aspr_error_found("expected an expression", i)
+    return 0
+end
+
+-- Passes (seed/src/asm/mod.rs).
+
+proc asm_error(s: str) -> bool in any
+    return diag_error(asm_file, asm_cur_line, s)
+end
+
+-- Records "<a>'<name>'<b>" at the current line.
+proc asm_error_name(a: str, name: u64, b: str) -> bool in compile
+    diag_begin(asm_file, asm_cur_line)
+    diag_text(a)
+    diag_byte('\'')
+    diag_name(name)
+    diag_byte('\'')
+    diag_text(b)
+    return diag_end()
+end
+
+-- Gives an encoder error, which x86.tmxl records without a position, the file and line of the current line.
+proc asm_locate(was_ok: bool) -> bool in any
+    if was_ok and not diag_ok() then
+        diag_locate(asm_file, asm_cur_line)
+    end
+    return false
+end
+
+proc asm_starts_with_dot(name: u64) -> bool in compile
+    return name_len(name) > 0 and name_ptr(name)[0] == '.'
+end
+
+-- The seed's full_name: a local label joined to the last global label; intern set adds the name, otherwise 0 means it was never seen.
+proc asm_full_name(name: u64, intern: bool) -> u64 in compile
+    if not asm_starts_with_dot(name) or asm_last_global == 0 then
+        return name
+    end
+    g = asm_last_global
+    gl = name_len(g)
+    nl = name_len(name)
+    if gl + nl > ASM_NAME_BUF then
+        asm_error("label name is too long")
+        return 0
+    end
+    mem.copy(&asm_name_buf[0], name_ptr(g), gl)
+    mem.copy(&asm_name_buf[gl], name_ptr(name), nl)
+    if not intern then
+        return name_find(&asm_name_buf[0], gl + nl)
+    end
+    id = name_intern(&asm_name_buf[0], gl + nl)
+    if id == 0 then
+        asm_error("too many names")
+    end
+    return id
+end
+
+-- Returns the symbol index plus one, 0 when the name is no symbol.
+proc asm_sym_find(name: u64) -> u64 in any
+    if name == 0 or name >= ASM_NAME_SLOTS then
+        return 0
+    end
+    return asm_name_sym[name] as u64
+end
+
+proc asm_sym_add(name: u64, value: i64, is_label: bool) -> bool in any
+    if name >= ASM_NAME_SLOTS then
+        return asm_error("too many names")
+    end
+    if asm_sym_count >= ASM_SYMBOL_CAP then
+        return asm_error("too many symbols")
+    end
+    i = asm_sym_count
+    asm_sym_name[i] <- name
+    asm_sym_value[i] <- value
+    asm_sym_label[i] <- is_label
+    asm_sym_order[i] <- i as u32
+    asm_name_sym[name] <- (i + 1) as u32
+    asm_sym_count <- i + 1
+    return true
+end
+
+proc asm_fixup_add(pos: u64, size: u64, kind: u64, end_pos: u64, sym: u64, addend: i64) -> bool in any
+    if asm_fix_count >= ASM_FIXUP_CAP then
+        return asm_error("too many fixups")
+    end
+    i = asm_fix_count
+    asm_fix_pos[i] <- pos
+    asm_fix_size[i] <- size
+    asm_fix_kind[i] <- kind
+    asm_fix_end[i] <- end_pos
+    asm_fix_sym[i] <- sym
+    asm_fix_addend[i] <- addend
+    asm_fix_count <- i + 1
+    return true
+end
+
+proc asm_here() -> i64 in any
+    return asm_org + asm_offset as i64
+end
+
+proc asm_val_set(v: @AsmVal, value: i64, sym: u64, has_label: bool, unknown: bool) in any
+    v.value <- value
+    v.sym <- sym
+    v.has_label <- has_label
+    v.unknown <- unknown
+end
+
+-- Evaluates expression e into v; the seed's eval.
+proc asm_eval(e: u64, v: @AsmVal) -> bool in compile
+    x = &asm_exprs[e]
+    k = x.kind as u64
+    if k == ASM_E_NUM then
+        asm_val_set(v, x.val, 0, false, false)
+        return true
+    end
+    if k == ASM_E_HERE then
+        asm_val_set(v, asm_here(), 0, false, false)
+        return true
+    end
+    if k == ASM_E_START then
+        asm_val_set(v, asm_org, 0, false, false)
+        return true
+    end
+    if k == ASM_E_SYM then
+        name = x.val as u64
+        s = asm_sym_find(asm_full_name(name, false))
+        if s != 0 then
+            asm_val_set(v, asm_sym_value[s - 1], 0, asm_sym_label[s - 1], false)
+            return true
+        end
+        if not diag_ok() then
+            return false
+        end
+        if asm_is_extern(name_ptr(name), name_len(name)) then
+            asm_val_set(v, 0, name, true, false)
+            return true
+        end
+        if asm_pass == 1 then
+            if name < ASM_NAME_SLOTS then
+                asm_name_fwd[name] <- 1
+            end
+            asm_val_set(v, 0, 0, true, true)
+            return true
+        end
+        return asm_error_name("undefined symbol ", name, "")
+    end
+    if k == ASM_E_NEG then
+        if not asm_eval(x.a as u64, v) then return false end
+        if v.sym != 0 then
+            return asm_error("cannot negate an external symbol")
+        end
+        v.value <- 0 - v.value
+        return true
+    end
+    if k == ASM_E_NOT then
+        if not asm_eval(x.a as u64, v) then return false end
+        if v.sym != 0 then
+            return asm_error("cannot complement an external symbol")
+        end
+        v.value <- ((v.value as u64) xor 0xFFFFFFFFFFFFFFFF) as i64
+        return true
+    end
+    var y: AsmVal
+    if not asm_eval(x.a as u64, v) then return false end
+    if not asm_eval(x.b as u64, &y) then return false end
+    has_label = v.has_label or y.has_label
+    unknown = v.unknown or y.unknown
+    op = x.op as u64
+    a = v.value
+    b = y.value
+    if op == ASM_P_PLUS then
+        if v.sym != 0 and y.sym != 0 then
+            return asm_error("cannot add two external symbols")
+        end
+        var sym = v.sym
+        if sym == 0 then
+            sym <- y.sym
+        end
+        asm_val_set(v, a + b, sym, has_label, unknown)
+        return true
+    end
+    if op == ASM_P_MINUS then
+        if y.sym != 0 then
+            return asm_error("cannot subtract an external symbol")
+        end
+        asm_val_set(v, a - b, v.sym, has_label, unknown)
+        return true
+    end
+    if v.sym != 0 or y.sym != 0 then
+        return asm_error("external symbols only allow + and -")
+    end
+    ua = a as u64
+    ub = b as u64
+    var r: i64 = 0
+    if op == ASM_P_STAR then
+        r <- a * b
+    elif op == ASM_P_SLASH or op == ASM_P_PERCENT then
+        if b == 0 then
+            return asm_error("division by zero")
+        end
+        -- The one overflowing case wraps instead of trapping; the seed panics there.
+        if b == -1 then
+            if op == ASM_P_SLASH then
+                r <- 0 - a
+            end
+        elif op == ASM_P_SLASH then
+            r <- a / b
+        else
+            r <- a % b
+        end
+    elif op == ASM_P_SHL then
+        r <- (ua << (ub & 63)) as i64
+    elif op == ASM_P_SHR then
+        r <- (ua >> (ub & 63)) as i64
+    elif op == ASM_P_AMP then
+        r <- (ua & ub) as i64
+    elif op == ASM_P_PIPE then
+        r <- (ua | ub) as i64
+    else
+        r <- (ua xor ub) as i64
+    end
+    asm_val_set(v, r, 0, has_label, unknown)
+    return true
+end
+
+-- Evaluates a value that must be known in this pass into out; the seed's known.
+proc asm_known(e: u64, out: @i64) -> bool in compile
+    var v: AsmVal
+    if not asm_eval(e, &v) then return false end
+    if v.sym != 0 or v.unknown then
+        return asm_error("this value must be known here; forward references are not allowed")
+    end
+    out^ <- v.value
+    return true
+end
+
+-- Advances by n bytes after checking the output capacity in both passes; pass 2 writes the bytes at p, or zeros when zero is set.
+proc asm_emit(p: @u8, n: u64, zero: bool) -> bool in any
+    if n > asm_cap or asm_offset > asm_cap - n then
+        return asm_error("output buffer is full")
+    end
+    if asm_pass == 2 then
+        if zero then
+            if n > 0 then
+                mem.set(&asm_out[asm_offset], 0, n)
+            end
+        else
+            for i in 0 .. n do
+                asm_out[asm_offset + i] <- p[i]
+            end
+        end
+    end
+    asm_offset <- asm_offset + n
+    return true
+end
+
+proc asm_emit_value(v: i64, size: u64) -> bool in any
+    var ok = true
+    if size == 1 then
+        ok <- v >= -128 and v <= 255
+    elif size == 2 then
+        ok <- v >= -32768 and v <= 65535
+    elif size == 4 then
+        ok <- v >= -2147483648 and v <= 0xFFFFFFFF
+    end
+    if not ok then
+        diag_begin(asm_file, asm_cur_line)
+        diag_text("value ")
+        x86_diag_signed(v)
+        diag_text(" does not fit in ")
+        diag_dec(size)
+        diag_text(" bytes")
+        return diag_end()
+    end
+    var bytes: [u8; 8]
+    u = v as u64
+    for i in 0 .. size do
+        bytes[i] <- ((u >> (i * 8)) & 0xFF) as u8
+    end
+    return asm_emit(&bytes[0], size, false)
+end
+
+-- Parses line li again and runs its items; the seed's do_line without the listing.
+proc asm_do_line(li: u64) -> bool in compile
+    asm_cur_line <- asm_line_no[li] as u64
+    aspr_pos <- asm_line_tok[li] as u64
+    if not aspr_parse_line() then
+        return false
+    end
+    for t in 0 .. asm_top_count do
+        if not asm_do_item(asm_top[t]) then
+            return false
+        end
+    end
+    return true
+end
+
+proc asm_do_label(name: u64) -> bool in compile
+    full = asm_full_name(name, true)
+    if full == 0 then
+        return false
+    end
+    if not asm_starts_with_dot(name) then
+        asm_last_global <- name
+    end
+    value = asm_here()
+    s = asm_sym_find(full)
+    if asm_pass == 1 then
+        if s != 0 then
+            return asm_error_name("duplicate label ", full, "")
+        end
+        return asm_sym_add(full, value, true)
+    end
+    if s == 0 or asm_sym_value[s - 1] != value then
+        return asm_error_name("internal error: label ", full, " moved between passes")
+    end
+    return true
+end
+
+proc asm_do_equ(name: u64, e: u64) -> bool in compile
+    var v: AsmVal
+    if not asm_eval(e, &v) then return false end
+    if v.sym != 0 or v.unknown then
+        return asm_error_name("", name, " must be defined before use with a known value")
+    end
+    if asm_pass == 1 then
+        if asm_sym_find(name) != 0 then
+            return asm_error_name("duplicate symbol ", name, "")
+        end
+        if name < ASM_NAME_SLOTS and asm_name_fwd[name] != 0 then
+            return asm_error_name("", name, " must be defined before use")
+        end
+        return asm_sym_add(name, v.value, v.has_label)
+    end
+    return true
+end
+
+proc asm_do_data(it: @AsmItem) -> bool in compile
+    size = it.size
+    for k in 0 .. it.count do
+        d = &asm_datas[it.first + k]
+        if d.kind == ASM_D_STR then
+            if size != 1 then
+                return asm_error("strings are only allowed with db")
+            end
+            if not asm_emit(str_ptr(d.val), str_len(d.val), false) then return false end
+        else
+            var v: AsmVal
+            if not asm_eval(d.val, &v) then return false end
+            if v.sym != 0 then
+                if asm_pass == 2 then
+                    if not asm_fixup_add(asm_offset, size, FIX_ABS, 0, v.sym, v.value) then return false end
+                end
+                if not asm_emit_value(0, size) then return false end
+            else
+                if not asm_emit_value(v.value, size) then return false end
+            end
+        end
+    end
+    return true
+end
+
+proc asm_do_item(id: u64) -> bool in compile
+    it = &asm_items[id]
+    k = it.kind
+    if k == ASM_I_LABEL then
+        return asm_do_label(it.name)
+    end
+    if k == ASM_I_EQU then
+        return asm_do_equ(it.name, it.expr)
+    end
+    if k == ASM_I_ORG then
+        var org: i64 = 0
+        if not asm_known(it.expr, &org) then return false end
+        asm_org <- org
+        return true
+    end
+    if k == ASM_I_BITS then
+        var bits: i64 = 0
+        if not asm_known(it.expr, &bits) then return false end
+        b = (bits as u64) & 0xFFFFFFFF
+        if b != 16 and b != 32 and b != 64 then
+            return asm_error("bits must be 16, 32 or 64")
+        end
+        asm_mode <- b
+        return true
+    end
+    if k == ASM_I_ALIGN then
+        var n: i64 = 0
+        if not asm_known(it.expr, &n) then return false end
+        if n <= 0 then
+            return asm_error("alignment must be positive")
+        end
+        var r = asm_here() % n
+        if r < 0 then
+            r <- r + n
+        end
+        pad = (n - r) % n
+        return asm_emit(&asm_tmp[0], pad as u64, true)
+    end
+    if k == ASM_I_DATA then
+        return asm_do_data(it)
+    end
+    if k == ASM_I_TIMES then
+        var n: i64 = 0
+        if not asm_known(it.expr, &n) then return false end
+        if n < 0 then
+            return asm_error("times count must not be negative")
+        end
+        sub = it.sub
+        var i: i64 = 0
+        while i < n do
+            if not asm_do_item(sub) then return false end
+            i <- i + 1
+        end
+        return true
+    end
+    return asm_do_instr(it)
+end
+
+-- Records a fixup the current instruction needs in the field it names.
+proc asm_pend(field: u64, rel: bool, sym: u64, addend: i64) in any
+    i = asm_pend_count
+    if i < ASM_OPND_CAP then
+        asm_pend_field[i] <- field
+        asm_pend_rel[i] <- rel
+        asm_pend_sym[i] <- sym
+        asm_pend_addend[i] <- addend
+        asm_pend_count <- i + 1
+    end
+end
+
+-- The seed's convert: turns the operands of an instruction into encoder operands, with has_len once the length from pass 1 is known.
+proc asm_convert(mn: u64, it: @AsmItem, start_abs: i64, has_len: bool, len: u64) -> bool in compile
+    is_branch = mn == MN_JMP or mn == MN_CALL or x86_is_jcc(mn)
+    asm_pend_count <- 0
+    for k in 0 .. 3 do
+        x86_op_clear(&asm_ops[k])
+    end
+    for k in 0 .. it.count do
+        src = &asm_opnds[it.first + k]
+        dst = &asm_ops[k]
+        sk = src.kind
+        if sk == ASM_O_REG then
+            x86_op_reg(dst, src.reg, src.width)
+            dst.high <- src.high
+        elif sk == ASM_O_SREG then
+            x86_op_sreg(dst, src.reg)
+        elif sk == ASM_O_CR then
+            x86_op_cr(dst, src.reg)
+        elif sk == ASM_O_XMM then
+            x86_op_xmm(dst, src.reg)
+        elif sk == ASM_O_IMM then
+            var v: AsmVal
+            if not asm_eval(src.a, &v) then return false end
+            if is_branch then
+                if v.sym != 0 then
+                    if has_len then
+                        x86_op_rel(dst, len as i64)
+                    else
+                        x86_op_rel(dst, 0)
+                    end
+                    asm_pend(ASM_F_REL, true, v.sym, v.value)
+                elif v.unknown then
+                    x86_op_rel(dst, 0)
+                else
+                    x86_op_rel(dst, v.value - start_abs)
+                end
+            elif v.sym != 0 then
+                x86_op_imm_full(dst, 0)
+                asm_pend(ASM_F_IMM, false, v.sym, v.value)
+            elif v.has_label then
+                x86_op_imm_full(dst, v.value)
+            else
+                x86_op_imm(dst, v.value)
+            end
+        elif sk == ASM_O_MEM then
+            var dv: AsmVal
+            has_dv = src.disp != 0
+            if has_dv then
+                if not asm_eval(src.disp, &dv) then return false end
+            end
+            x86_op_clear(dst)
+            dst.kind <- OP_MEM
+            if src.rip then
+                dst.base_kind <- BASE_RIP
+            elif src.has_base then
+                dst.base_kind <- BASE_REG
+                dst.base <- src.base
+                dst.base_width <- src.base_width
+                dst.base_high <- src.base_high
+            end
+            if src.has_index then
+                dst.has_index <- true
+                dst.index <- src.index
+                dst.index_width <- src.index_width
+                dst.index_high <- src.index_high
+                dst.scale <- src.scale
+            end
+            dst.size <- src.size
+            if src.rip then
+                dst.disp_full <- true
+                if has_dv then
+                    if dv.sym != 0 then
+                        asm_pend(ASM_F_DISP, true, dv.sym, dv.value)
+                    elif not dv.unknown and has_len then
+                        dst.disp <- dv.value - (start_abs + len as i64)
+                    end
+                end
+            elif has_dv then
+                if dv.sym != 0 then
+                    dst.disp_full <- true
+                    asm_pend(ASM_F_DISP, false, dv.sym, dv.value)
+                else
+                    dst.disp <- dv.value
+                    dst.disp_full <- dv.has_label
+                end
+            end
+            if not src.rip and not src.has_base and not src.has_index then
+                dst.disp_full <- true
+            end
+        else
+            var seg: i64 = 0
+            if not asm_known(src.a, &seg) then return false end
+            var o: AsmVal
+            if not asm_eval(src.b, &o) then return false end
+            if o.sym != 0 then
+                return asm_error("far jumps cannot target external symbols")
+            end
+            x86_op_far(dst, seg as u64, o.value, src.wide)
+        end
+    end
+    return true
+end
+
+-- Writes the instruction name as the seed prints it: the name, or "rep " or "lock " and the second word.
+proc asm_diag_instr(it: @AsmItem) in compile
+    diag_name(it.name)
+    if it.name2 != 0 then
+        diag_byte(' ')
+        diag_name(it.name2)
+    end
+end
+
+proc asm_mnemonic(it: @AsmItem) -> u64 in compile
+    if it.name2 == 0 then
+        return x86_mn_lookup(name_ptr(it.name), name_len(it.name))
+    end
+    a = name_len(it.name)
+    b = name_len(it.name2)
+    if a + 1 + b > ASM_NAME_BUF then
+        return 0
+    end
+    mem.copy(&asm_name_buf[0], name_ptr(it.name), a)
+    asm_name_buf[a] <- ' '
+    mem.copy(&asm_name_buf[a + 1], name_ptr(it.name2), b)
+    return x86_mn_lookup(&asm_name_buf[0], a + 1 + b)
+end
+
+proc asm_do_instr(it: @AsmItem) -> bool in compile
+    var mn = asm_mnemonic(it)
+    if mn == 0 then
+        diag_begin(asm_file, asm_cur_line)
+        diag_text("unknown instruction '")
+        asm_diag_instr(it)
+        diag_byte('\'')
+        return diag_end()
+    end
+    if mn == MN_JMP and it.count == 1 and asm_opnds[it.first].kind == ASM_O_FAR then
+        mn <- MN_JMP_FAR
+    end
+    start_abs = asm_here()
+    if not asm_convert(mn, it, start_abs, false, 0) then return false end
+    was_ok = diag_ok()
+    if not x86_encode(asm_mode, mn, &asm_ops[0], it.count, &asm_tmp[0], ASM_TMP_CAP, &asm_enc0) then
+        return asm_locate(was_ok)
+    end
+    len = asm_enc0.len
+    if asm_pass == 1 then
+        return asm_emit(&asm_tmp[0], len, false)
+    end
+    if not asm_convert(mn, it, start_abs, true, len) then return false end
+    if not x86_encode(asm_mode, mn, &asm_ops[0], it.count, &asm_tmp[0], ASM_TMP_CAP, &asm_enc1) then
+        return asm_locate(was_ok)
+    end
+    if asm_enc1.len != len then
+        return asm_error("internal error: instruction length changed between passes")
+    end
+    for i in 0 .. asm_pend_count do
+        f = asm_pend_field[i]
+        var pos: u64 = 0
+        var size: u64 = 0
+        if f == ASM_F_IMM then
+            pos <- asm_enc1.imm_pos
+            size <- asm_enc1.imm_size
+        elif f == ASM_F_DISP then
+            pos <- asm_enc1.disp_pos
+            size <- asm_enc1.disp_size
+        else
+            pos <- asm_enc1.rel_pos
+            size <- asm_enc1.rel_size
+        end
+        if size == 0 then
+            return asm_error("internal error: fixup field missing")
+        end
+        var kind = FIX_ABS
+        var end_pos: u64 = 0
+        if asm_pend_rel[i] then
+            kind <- FIX_REL
+            end_pos <- asm_offset + len
+        end
+        if not asm_fixup_add(asm_offset + pos, size, kind, end_pos, asm_pend_sym[i], asm_pend_addend[i]) then return false end
+    end
+    return asm_emit(&asm_tmp[0], len, false)
+end
+
+-- Byte order of two names, as Rust compares strings.
+proc asm_name_less(a: u64, b: u64) -> bool in compile
+    pa = name_ptr(a)
+    pb = name_ptr(b)
+    la = name_len(a)
+    lb = name_len(b)
+    var n = la
+    if lb < n then
+        n <- lb
+    end
+    for i in 0 .. n do
+        if pa[i] != pb[i] then
+            return pa[i] < pb[i]
+        end
+    end
+    return la < lb
+end
+
+proc asm_order_less(i: u64, j: u64) -> bool in compile
+    return asm_name_less(asm_sym_name[asm_sym_order[i] as u64], asm_sym_name[asm_sym_order[j] as u64])
+end
+
+proc asm_order_swap(i: u64, j: u64) in any
+    t = asm_sym_order[i]
+    asm_sym_order[i] <- asm_sym_order[j]
+    asm_sym_order[j] <- t
+end
+
+proc asm_sift_down(start: u64, count: u64) in compile
+    var root = start
+    loop
+        child = root * 2 + 1
+        if child >= count then
+            break
+        end
+        var pick = child
+        if child + 1 < count and asm_order_less(child, child + 1) then
+            pick <- child + 1
+        end
+        if not asm_order_less(root, pick) then
+            break
+        end
+        asm_order_swap(root, pick)
+        root <- pick
+    end
+end
+
+-- Sorts the symbol order by name like the seed's symbols.sort(), with a heap sort.
+proc asm_sort_symbols() in compile
+    n = asm_sym_count
+    if n < 2 then
+        return
+    end
+    var i = n / 2
+    while i > 0 do
+        i <- i - 1
+        asm_sift_down(i, n)
+    end
+    var last = n - 1
+    while last > 0 do
+        asm_order_swap(0, last)
+        asm_sift_down(0, last)
+        last <- last - 1
+    end
+end
+
+-- Clears the symbols and fixups of the previous run.
+proc asm_reset() in any
+    for i in 0 .. asm_sym_count do
+        name = asm_sym_name[i]
+        if name < ASM_NAME_SLOTS then
+            asm_name_sym[name] <- 0
+        end
+    end
+    asm_sym_count <- 0
+    mem.set(&asm_name_fwd[0], 0, ASM_NAME_SLOTS)
+    asm_fix_count <- 0
+    asm_len <- 0
+    asm_tok_count <- 0
+    asm_line_count <- 0
+end
+
+-- Assembles src into out[0 .. cap] with extern names from asm_is_extern; false after recording the error with file and line in diag.
+proc asm_assemble(src: @u8, len: u64, file: u64, mode: u64, org: i64, out: @u8, cap: u64) -> bool in compile
+    asm_reset()
+    asm_file <- file
+    asm_out <- out
+    asm_cap <- cap
+    asm_cur_line <- 0
+    if not alx_lex(src, len) then
+        return false
+    end
+    if not aspr_parse() then
+        return false
+    end
+    var pass1_len: u64 = 0
+    for pass in 1 .. 3 do
+        asm_pass <- pass
+        asm_mode <- mode
+        asm_org <- org
+        asm_offset <- 0
+        asm_last_global <- 0
+        asm_fix_count <- 0
+        for li in 0 .. asm_line_count do
+            if not asm_do_line(li) then
+                return false
+            end
+        end
+        if pass == 1 then
+            pass1_len <- asm_offset
+        elif asm_offset != pass1_len then
+            return diag_error(file, 0, "internal error: size changed between passes")
+        end
+    end
+    asm_len <- asm_offset
+    asm_sort_symbols()
+    return true
+end
+
+-- Results of the last successful asm_assemble; symbols are sorted by name, indices past the end give 0.
+
+proc asm_out_len() -> u64 in any
+    return asm_len
+end
+
+proc asm_symbol_count() -> u64 in any
+    return asm_sym_count
+end
+
+proc asm_symbol_name(i: u64) -> u64 in any
+    if i >= asm_sym_count then
+        return 0
+    end
+    return asm_sym_name[asm_sym_order[i] as u64]
+end
+
+proc asm_symbol_value(i: u64) -> i64 in any
+    if i >= asm_sym_count then
+        return 0
+    end
+    return asm_sym_value[asm_sym_order[i] as u64]
+end
+
+proc asm_fixup_count() -> u64 in any
+    return asm_fix_count
+end
+
+proc asm_fixup_pos(i: u64) -> u64 in any
+    if i >= asm_fix_count then
+        return 0
+    end
+    return asm_fix_pos[i]
+end
+
+proc asm_fixup_kind(i: u64) -> u64 in any
+    if i >= asm_fix_count then
+        return 0
+    end
+    return asm_fix_kind[i]
+end
+
+-- Offset just past the instruction of a FIX_REL fixup, 0 for FIX_ABS.
+proc asm_fixup_end(i: u64) -> u64 in any
+    if i >= asm_fix_count then
+        return 0
+    end
+    return asm_fix_end[i]
+end
+
+proc asm_fixup_size(i: u64) -> u64 in any
+    if i >= asm_fix_count then
+        return 0
+    end
+    return asm_fix_size[i]
+end
+
+proc asm_fixup_symbol(i: u64) -> u64 in any
+    if i >= asm_fix_count then
+        return 0
+    end
+    return asm_fix_sym[i]
+end
+
+proc asm_fixup_addend(i: u64) -> i64 in any
+    if i >= asm_fix_count then
+        return 0
+    end
+    return asm_fix_addend[i]
+end

@@ -1,0 +1,135 @@
+-- Threads for programs (M51, ADR 0066): the lock behind locked and enter, starting and joining, a channel of words, and par_for over the cores.
+
+use "/lib/sys.tmxl"
+
+-- A lock is a shared u64: 0 free, 1 taken, 2 taken with threads waiting, so that giving it back calls the kernel only when someone waits.
+proc lock_take(m: @u64) in any
+    if atomic.cas(m, 0, 1) then return end
+    while atomic.swap(m, 2) != 0 do
+        sys_wait(m, 2)
+    end
+end
+
+proc lock_give(m: @u64) in any
+    if atomic.swap(m, 0) == 2 then sys_wake(m, 1) end
+end
+
+-- The way into a domain (ADR 0069), the same lock: enter d do ... end calls these with the domain's own word.
+proc domain_enter(d: @u64) in any
+    lock_take(d)
+end
+
+proc domain_leave(d: @u64) in any
+    lock_give(d)
+end
+
+-- Starts f(arg) on a thread of its own; the thread's id, 0 when none could start.
+proc thread_start(f: proc(u64) -> u64 in worker, arg: u64) -> u64 in any
+    id = sys_thread(f, arg)
+    if id == SYS_FAIL then return 0 end
+    return id
+end
+
+-- Waits for the thread to end and gives what its entry returned.
+proc thread_join(id: u64) -> u64 in any
+    return sys_join(id)
+end
+
+-- A channel of up to 64 words between threads, behind its own lock; seq changes with every send and receive, so that a full or empty side waits on it.
+const CHAN_CAP: u64 = 64
+
+record Chan
+    lock  : u64
+    head  : u64
+    count : u64
+    seq   : u64
+    items : [u64; 64]
+end
+
+-- Puts v into the channel, waiting while it is full.
+proc chan_send(c: @Chan, v: u64) in any
+    loop
+        lock_take(&c.lock)
+        if c.count < CHAN_CAP then
+            c.items[(c.head + c.count) % CHAN_CAP] <- v
+            c.count <- c.count + 1
+            atomic.add(&c.seq, 1)
+            lock_give(&c.lock)
+            sys_wake(&c.seq, CHAN_CAP)
+            return
+        end
+        s = atomic.load(&c.seq)
+        lock_give(&c.lock)
+        sys_wait(&c.seq, s)
+    end
+end
+
+-- Takes the oldest word out of the channel, waiting while it is empty.
+proc chan_recv(c: @Chan) -> u64 in any
+    loop
+        lock_take(&c.lock)
+        if c.count > 0 then
+            v = c.items[c.head % CHAN_CAP]
+            c.head <- (c.head + 1) % CHAN_CAP
+            c.count <- c.count - 1
+            atomic.add(&c.seq, 1)
+            lock_give(&c.lock)
+            sys_wake(&c.seq, CHAN_CAP)
+            return v
+        end
+        s = atomic.load(&c.seq)
+        lock_give(&c.lock)
+        sys_wait(&c.seq, s)
+    end
+    return 0
+end
+
+-- par_for hands its body and range to its threads under par_lock and the next index through par_next; one par_for runs at a time.
+static par_lock : u64 shared
+static par_body : proc(u64) in worker guarded by par_lock
+static par_n : u64 guarded by par_lock
+static par_next : u64 shared
+static par_ids : [u64; 64]
+
+proc par_none(i: u64) in worker
+end
+
+-- A thread of par_for: takes indexes until the range is used up.
+proc par_worker(k: u64) -> u64 in worker
+    var f: proc(u64) in worker = par_none
+    var n: u64 = 0
+    locked par_lock do
+        f <- par_body
+        n <- par_n
+    end
+    loop
+        i = atomic.add(&par_next, 1)
+        if i >= n then break end
+        f(i)
+    end
+    return 0
+end
+
+-- Runs f(i) for every i in 0 .. n on as many threads as there are cores (at most 64 and at most n) and returns when all are done; false when no thread could start.
+proc par_for(n: u64, f: proc(u64) in worker) -> bool in any
+    locked par_lock do
+        par_body <- f
+        par_n <- n
+    end
+    atomic.store(&par_next, 0)
+    var t = sys_cores()
+    if t > 64 then t <- 64 end
+    if t > n then t <- n end
+    var started: u64 = 0
+    for k in 0 .. t do
+        id = thread_start(par_worker, k)
+        if id != 0 then
+            par_ids[started % 64] <- id
+            started <- started + 1
+        end
+    end
+    for k in 0 .. started do
+        thread_join(par_ids[k % 64])
+    end
+    return started > 0
+end

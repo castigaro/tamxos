@@ -1,0 +1,1019 @@
+-- Host test of tcp.tmxl: a scripted peer drives opens, data, windows, timers, congestion control, window probes, reassembly, echo, closes, error paths and lossy bulk transfers in both directions through tcp_input.
+
+use "../tcp.tmxl"
+
+const PEER_IP: u32 = 0x0A000202
+const PEER_PORT: u16 = 40000
+const PEER_PORT2: u16 = 40001
+const PEER_ISS: u32 = 10000
+const PEER2_ISS: u32 = 50000
+const PEER_WINDOW: u16 = 8192
+const CAP_SLOT: u64 = 1600
+const CAP_SLOTS: u64 = 16
+const T0: u64 = 1000
+const PATTERN_LEN: u64 = 40960
+const LK_PORT: u16 = 40007
+const LK_ISS: u32 = 65000
+const LK_SLOT: u64 = 1500
+const LK_SLOTS: u64 = 128
+const LOSSY_TOTAL: u64 = 204800
+const LOSSY_CHUNK: u64 = 4096
+const LOSSY_ROUNDS_MAX: u64 = 200
+const BP_PORT: u16 = 40015
+const BP_ISS: u32 = 72000
+const BP_MSS: u64 = 1460
+const BP_RTO: u64 = 100
+const BP_TOTAL: u64 = 204800
+const BP_ROUNDS_MAX: u64 = 20000
+const BSD_ROUNDS_LIMIT: u64 = 200
+
+static peer_buf : [u8; 1600] in net
+static peer_corrupt : bool in net
+static peer_window : u16 in net = PEER_WINDOW
+static peer_sent : u64 in net
+static cap_buf : [u8; 25600] in net
+static cap_lens : [u64; 16] in net
+static cap_dsts : [u32; 16] in net
+static cap_count : u64 in net
+static rx_buf : [u8; 64] in net
+static big_buf : [u8; 1460] in net
+static stream_buf : [u8; 17600] in net
+static tx_pattern : [u8; PATTERN_LEN] in net
+static scratch : TcpConn in net
+-- First data sequence number of the connection open_conn opened last.
+static open_data : u32 in net
+-- The lossy link: on/off, the queue towards the peer, what each direction saw and dropped, and the peer's receive state.
+static lk_on : bool in net
+static lk_buf : [u8; 192000] in net
+static lk_lens : [u64; 128] in net
+static lk_head : u64 in net
+static lk_tail : u64 in net
+static lk_out_seen : u64 in net
+static lk_out_dropped : u64 in net
+static lk_in_seen : u64 in net
+static lk_in_dropped : u64 in net
+static lk_base : u32 in net
+static lk_received : u64 in net
+static lk_have : [u8; LOSSY_TOTAL] in net
+static lk_bad : bool in net
+static lk_out_loss : bool in net = true
+static chunk_buf : [u8; 4096] in net
+-- The BSD-style sender for the transfer into TamXOs: stream offsets, windows, duplicate count, timer, counters and what the application has read.
+static bp_conn : u64 in net
+static bp_ack_seq : u32 in net
+static bp_una : u64 in net
+static bp_nxt : u64 in net
+static bp_max : u64 in net
+static bp_wnd : u64 in net
+static bp_cwnd : u64 in net
+static bp_ssthresh : u64 in net
+static bp_dupacks : u64 in net
+static bp_timer_on : bool in net
+static bp_deadline : u64 in net
+static bp_now : u64 in net
+static bp_sent : u64 in net
+static bp_dropped : u64 in net
+static bp_fast : u64 in net
+static bp_timeouts : u64 in net
+static bp_app_off : u64 in net
+static bp_bad : bool in net
+static bp_buf : [u8; 1460] in net
+static app_buf : [u8; 8192] in net
+
+-- Output hook: keeps the last sixteen segments with their destination and length and feeds the lossy link while it is on.
+proc capture(dst: u32, seg: @u8, len: u64) -> bool in net
+    slot = cap_count % CAP_SLOTS
+    var n = len
+    if n > CAP_SLOT then n <- CAP_SLOT end
+    mem.copy(&cap_buf[slot * CAP_SLOT], seg, n)
+    cap_lens[slot] <- len
+    cap_dsts[slot] <- dst
+    cap_count <- cap_count + 1
+    if lk_on then link_put(seg, len) end
+    return true
+end
+
+-- Ring slot of the segment captured back steps before the latest one.
+proc cap_slot(back: u64) -> u64 in net
+    return (cap_count - 1 - back) % CAP_SLOTS
+end
+
+proc cap_seg(back: u64) -> @u8 in net
+    return &cap_buf[cap_slot(back) * CAP_SLOT]
+end
+
+proc cap_hdr(back: u64) -> @TcpHeader in net
+    return trust @TcpHeader cap_seg(back)
+end
+
+proc cap_hlen(back: u64) -> u64 in net
+    return (cap_hdr(back).data_off >> 4) as u64 * 4
+end
+
+proc cap_data(back: u64) -> @u8 in net
+    return &cap_seg(back)[cap_hlen(back)]
+end
+
+-- True when the segment captured back steps before the latest one went to the peer with a valid checksum and the given flags, numbers and payload length.
+proc cap_is_at(back: u64, flags: u8, seq: u32, ack: u32, dlen: u64) -> bool in net
+    if cap_count <= back then return false end
+    h = cap_hdr(back)
+    slot = cap_slot(back)
+    len = cap_lens[slot]
+    if cap_dsts[slot] != PEER_IP or h.flags != flags or h.seq != seq or h.ack != ack then return false end
+    if len != cap_hlen(back) + dlen then return false end
+    sum = checksum_sum(checksum_pseudo(0, net_ip, PEER_IP, 6, len), cap_seg(back), len)
+    return checksum_finish(sum) == 0
+end
+
+proc cap_is(flags: u8, seq: u32, ack: u32, dlen: u64) -> bool in net
+    return cap_is_at(0, flags, seq, ack, dlen)
+end
+
+-- Feeds one segment from the peer into tcp_input; a nonzero mss adds the MSS option.
+proc peer_send(src_port: u16, dst_port: u16, seq: u32, ack: u32, flags: u8, data: @u8, dlen: u64, mss: u16) in net
+    var hlen = TCP_HEADER_LEN
+    if mss != 0 then hlen <- TCP_SYN_HEADER_LEN end
+    seg = &peer_buf[0]
+    h = trust @TcpHeader seg
+    h.src_port <- src_port
+    h.dst_port <- dst_port
+    h.seq <- seq
+    h.ack <- ack
+    h.data_off <- (hlen / 4 << 4) as u8
+    h.flags <- flags
+    h.window <- peer_window
+    h.checksum <- 0
+    h.urgent <- 0
+    if mss != 0 then
+        seg[20] <- 2
+        seg[21] <- 4
+        seg[22] <- (mss >> 8) as u8
+        seg[23] <- (mss & 0xFF) as u8
+    end
+    if dlen > 0 then mem.copy(&seg[hlen], data, dlen) end
+    len = hlen + dlen
+    h.checksum <- checksum_finish(checksum_sum(checksum_pseudo(0, PEER_IP, net_ip, 6, len), seg, len))
+    if peer_corrupt then h.checksum <- h.checksum xor 0x5555 end
+    peer_sent <- peer_sent + 1
+    tcp_input(PEER_IP, net_ip, seg, len)
+end
+
+proc peer_ctl(dst_port: u16, seq: u32, ack: u32, flags: u8) in net
+    peer_send(PEER_PORT, dst_port, seq, ack, flags, 0, 0, 0)
+end
+
+proc peer_data(dst_port: u16, seq: u32, ack: u32, s: str) in net
+    peer_send(PEER_PORT, dst_port, seq, ack, TCP_PSH | TCP_ACK, &s.bytes[0], s.len, 0)
+end
+
+proc mem_eq(a: @u8, b: @u8, n: u64) -> bool in net
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+proc bytes_eq(a: @u8, s: str) -> bool in net
+    return mem_eq(a, &s.bytes[0], s.len)
+end
+
+-- True when the segment captured back steps before the latest one carries the pattern bytes from off of a stream that starts at sequence number base and acknowledges ack.
+proc pattern_seg_ack(back: u64, base: u32, off: u64, dlen: u64, ack: u32) -> bool in net
+    if not cap_is_at(back, TCP_PSH | TCP_ACK, base + off as u32, ack, dlen) then return false end
+    return mem_eq(cap_data(back), &tx_pattern[off], dlen)
+end
+
+proc pattern_seg(back: u64, base: u32, off: u64, dlen: u64) -> bool in net
+    return pattern_seg_ack(back, base, off, dlen, PEER2_ISS + 1)
+end
+
+-- Pure ACK from the second peer port, whose sequence number stays at PEER2_ISS + 1.
+proc peer_ack2(ack: u32) in net
+    peer_send(PEER_PORT2, 7, PEER2_ISS + 1, ack, TCP_ACK, 0, 0, 0)
+end
+
+-- Pure ACK from peer port pport, whose sequence number stays at piss + 1.
+proc peer_ack_from(pport: u16, piss: u32, ack: u32) in net
+    peer_send(pport, 7, piss + 1, ack, TCP_ACK, 0, 0, 0)
+end
+
+proc find_state(st: u64) -> u64 in net
+    for i in 0 .. TCP_MAX_CONNS do
+        if tcp_slot_state(i) == st then return tcp_handle(i) end
+    end
+    return TCP_NONE
+end
+
+-- Opens a connection to port 7 from peer port pport with initial sequence number piss and MSS 1460; TCP_NONE when the handshake fails.
+proc open_conn(pport: u16, piss: u32) -> u64 in net
+    peer_send(pport, 7, piss, 0, TCP_SYN, 0, 0, 1460)
+    h = find_state(TCP_SYN_RECEIVED)
+    if h == TCP_NONE then return TCP_NONE end
+    open_data <- cap_hdr(0).seq + 1
+    peer_ack_from(pport, piss, open_data)
+    if tcp_state(h) != TCP_ESTABLISHED then return TCP_NONE end
+    return h
+end
+
+-- The record behind a live handle.
+proc conn_of(h: u64) -> @TcpConn in net
+    return &tcp_conns[tcp_slot(h)]
+end
+
+-- Acknowledges everything sent until the send ring is empty; false when it does not drain.
+proc drain(h: u64, pport: u16, piss: u32) -> bool in net
+    for k in 0 .. 100 do
+        c = conn_of(h)
+        if c.tx_head == c.tx_tail then return true end
+        peer_ack_from(pport, piss, c.snd_nxt)
+    end
+    return false
+end
+
+-- Byte i of the stream sent over the lossy link.
+proc lossy_byte(i: u64) -> u8 in net
+    return (i * 7 + i / 977) as u8
+end
+
+-- Link towards the peer: loses every tenth segment unless lk_out_loss is off and queues the others for the next round.
+proc link_put(seg: @u8, len: u64) in net
+    lk_out_seen <- lk_out_seen + 1
+    if (lk_out_loss and lk_out_seen % 10 == 0) or lk_tail - lk_head >= LK_SLOTS - 1 or len > LK_SLOT then
+        lk_out_dropped <- lk_out_dropped + 1
+        return
+    end
+    slot = lk_tail % LK_SLOTS
+    mem.copy(&lk_buf[slot * LK_SLOT], seg, len)
+    lk_lens[slot] <- len
+    lk_tail <- lk_tail + 1
+end
+
+-- The peer behind the lossy link: keeps the bytes within its window in any order like a reassembling receiver, checks each against the pattern and answers every data segment with a cumulative ACK, every tenth of which is lost.
+proc link_deliver(seg: @u8, len: u64) in net
+    h = trust @TcpHeader seg
+    hlen = (h.data_off >> 4) as u64 * 4
+    dlen = len - hlen
+    if dlen == 0 then return end
+    seq = h.seq
+    off = (seq - lk_base) as u64
+    for j in 0 .. dlen do
+        at = off + j
+        if at >= lk_received and at < lk_received + 65535 and at < LOSSY_TOTAL then
+            if seg[hlen + j] != lossy_byte(at) then lk_bad <- true end
+            lk_have[at] <- 1
+        end
+    end
+    while lk_received < LOSSY_TOTAL and lk_have[lk_received] != 0 do
+        lk_received <- lk_received + 1
+    end
+    lk_in_seen <- lk_in_seen + 1
+    if lk_in_seen % 10 == 0 then
+        lk_in_dropped <- lk_in_dropped + 1
+        return
+    end
+    peer_send(LK_PORT, 7, LK_ISS + 1, lk_base + lk_received as u32, TCP_ACK, 0, 0, 0)
+end
+
+-- Data from peer port pport to port 7: n pattern bytes from stream offset off, sequence numbers counted from piss + 1.
+proc peer_part(pport: u16, piss: u32, ack: u32, off: u64, n: u64, flags: u8) in net
+    peer_send(pport, 7, piss + 1 + off as u32, ack, flags, &tx_pattern[off], n, 0)
+end
+
+-- Reads everything waiting on h into stream_buf and checks it against the pattern from offset off; false on a mismatch or when the count differs from n.
+proc read_pattern(h: u64, off: u64, n: u64) -> bool in net
+    if tcp_recv(h, &stream_buf[0], 17600) != n then return false end
+    return mem_eq(&stream_buf[0], &tx_pattern[off], n)
+end
+
+-- The application on TamXOs: it reads half of what waits, so the free window changes between segments as when the SSH layer drains the ring.
+proc bp_app_read() in net
+    c = conn_of(bp_conn)
+    avail = c.rx_tail - c.rx_head
+    if avail == 0 then return end
+    n = tcp_recv(bp_conn, &app_buf[0], (avail + 1) / 2)
+    for j in 0 .. n do
+        if app_buf[j] != lossy_byte(bp_app_off + j) then bp_bad <- true end
+    end
+    bp_app_off <- bp_app_off + n
+end
+
+-- The BSD peer sends n bytes from stream offset off and starts its timer; every tenth segment it sends is lost, the others are followed by a read of the application.
+proc bp_send(off: u64, n: u64) in net
+    bp_sent <- bp_sent + 1
+    if not bp_timer_on then
+        bp_timer_on <- true
+        bp_deadline <- bp_now + BP_RTO
+    end
+    if bp_sent % 10 == 0 then
+        bp_dropped <- bp_dropped + 1
+        return
+    end
+    for j in 0 .. n do
+        bp_buf[j] <- lossy_byte(off + j)
+    end
+    peer_send(BP_PORT, 7, BP_ISS + 1 + off as u32, bp_ack_seq, TCP_PSH | TCP_ACK, &bp_buf[0], n, 0)
+    bp_app_read()
+end
+
+-- Sends new data while the smaller of the congestion window and the announced window allows.
+proc bp_output() in net
+    var wnd = bp_cwnd
+    if wnd > bp_wnd then wnd <- bp_wnd end
+    loop
+        if bp_nxt >= BP_TOTAL then break end
+        flight = bp_nxt - bp_una
+        if flight >= wnd then break end
+        var n = BP_TOTAL - bp_nxt
+        if n > BP_MSS then n <- BP_MSS end
+        if n > wnd - flight then n <- wnd - flight end
+        bp_send(bp_nxt, n)
+        bp_nxt <- bp_nxt + n
+        if bp_nxt > bp_max then bp_max <- bp_nxt end
+    end
+end
+
+-- The BSD peer's timeout: half the window as ssthresh, one segment as cwnd, Go-Back-N from the first unacknowledged byte.
+proc bp_timeout() in net
+    bp_timeouts <- bp_timeouts + 1
+    var w = bp_wnd
+    if w > bp_cwnd then w <- bp_cwnd end
+    bp_ssthresh <- w / 2
+    if bp_ssthresh < 2 * BP_MSS then bp_ssthresh <- 2 * BP_MSS end
+    bp_cwnd <- BP_MSS
+    bp_dupacks <- 0
+    bp_nxt <- bp_una
+    bp_deadline <- bp_now + BP_RTO
+    bp_output()
+end
+
+-- The BSD peer's ACK processing (4.4BSD tcp_input): a pure ACK of snd_una with an unchanged window counts as duplicate and the third resends one segment, any other ACK resets the count, new ACKs open the windows.
+proc bp_input(seg: @u8, len: u64) in net
+    h = trust @TcpHeader seg
+    if h.dst_port != BP_PORT then return end
+    hlen = (h.data_off >> 4) as u64 * 4
+    ackv = h.ack
+    ack = (ackv - (BP_ISS + 1)) as u64
+    win = h.window as u64
+    if ack > bp_max then return end
+    if ack > bp_una then
+        if bp_dupacks >= 3 and bp_cwnd > bp_ssthresh then bp_cwnd <- bp_ssthresh end
+        bp_dupacks <- 0
+        bp_una <- ack
+        if bp_nxt < bp_una then bp_nxt <- bp_una end
+        if bp_cwnd < bp_ssthresh then bp_cwnd <- bp_cwnd + BP_MSS else bp_cwnd <- bp_cwnd + BP_MSS * BP_MSS / bp_cwnd end
+        if bp_cwnd > 65535 then bp_cwnd <- 65535 end
+        bp_wnd <- win
+        if bp_una == bp_max then bp_timer_on <- false else bp_deadline <- bp_now + BP_RTO end
+    elif len == hlen and win == bp_wnd and bp_timer_on and ack == bp_una then
+        bp_dupacks <- bp_dupacks + 1
+        if bp_dupacks == 3 then
+            bp_fast <- bp_fast + 1
+            var w = bp_wnd
+            if w > bp_cwnd then w <- bp_cwnd end
+            bp_ssthresh <- w / 2
+            if bp_ssthresh < 2 * BP_MSS then bp_ssthresh <- 2 * BP_MSS end
+            bp_deadline <- bp_now + BP_RTO
+            var n = bp_max - bp_una
+            if n > BP_MSS then n <- BP_MSS end
+            bp_send(bp_una, n)
+            bp_cwnd <- bp_ssthresh + 3 * BP_MSS
+        elif bp_dupacks > 3 then
+            bp_cwnd <- bp_cwnd + BP_MSS
+        end
+    else
+        bp_dupacks <- 0
+        if ack == bp_una and win > bp_wnd then bp_wnd <- win end
+    end
+end
+
+-- Transfers BP_TOTAL bytes from the BSD peer into TamXOs over a link that loses every tenth peer segment, from time start in rounds of one tick; returns the rounds, or TCP_NONE when the transfer fails.
+proc bsd_transfer(start: u64) -> u64 in net
+    bp_now <- start
+    tcp_tick(bp_now)
+    h = open_conn(BP_PORT, BP_ISS)
+    if h == TCP_NONE then return TCP_NONE end
+    bp_conn <- h
+    bp_ack_seq <- open_data
+    bp_wnd <- cap_hdr(0).window as u64
+    bp_cwnd <- 2 * BP_MSS
+    bp_ssthresh <- 65535
+    lk_head <- lk_tail
+    lk_out_loss <- false
+    lk_on <- true
+    var rounds: u64 = 0
+    bp_output()
+    loop
+        stop = lk_tail
+        while lk_head != stop do
+            slot = lk_head % LK_SLOTS
+            lk_head <- lk_head + 1
+            bp_input(&lk_buf[slot * LK_SLOT], lk_lens[slot])
+        end
+        if bp_timer_on and bp_now >= bp_deadline then bp_timeout() end
+        bp_output()
+        bp_app_read()
+        if bp_app_off == BP_TOTAL then break end
+        if bp_bad or tcp_state(h) != TCP_ESTABLISHED or rounds >= BP_ROUNDS_MAX then
+            lk_on <- false
+            return TCP_NONE
+        end
+        rounds <- rounds + 1
+        bp_now <- bp_now + 1
+        tcp_tick(bp_now)
+    end
+    lk_on <- false
+    lk_out_loss <- true
+    return rounds
+end
+
+proc t_main(u: u64) -> u64 in net
+    tcp_output <- capture
+    tcp_tick(T0)
+
+    -- 1: listening is idempotent; a SYN to a closed port gets RST|ACK.
+    if not tcp_listen(7) or not tcp_listen(7) then return 1 end
+    peer_ctl(8, 5000, 0, TCP_SYN)
+    if cap_count != 1 or not cap_is(TCP_RST | TCP_ACK, 0, 5001, 0) then return 1 end
+    if cap_hdr(0).src_port != 8 or cap_hdr(0).dst_port != PEER_PORT then return 1 end
+    if tcp_free_slots() != TCP_MAX_CONNS then return 1 end
+
+    -- 2: a SYN to port 7 gets SYN|ACK with the MSS option and the full receive window and leaves the connection in SYN_RECEIVED.
+    peer_send(PEER_PORT, 7, PEER_ISS, 0, TCP_SYN, 0, 0, 1460)
+    if cap_count != 2 then return 2 end
+    iss = cap_hdr(0).seq
+    if not cap_is(TCP_SYN | TCP_ACK, iss, PEER_ISS + 1, 0) or cap_hlen(0) != 24 then return 2 end
+    syn = cap_seg(0)
+    if syn[20] != 2 or syn[21] != 4 or syn[22] != 0x05 or syn[23] != 0xB4 then return 2 end
+    if cap_hdr(0).window != 16384 or cap_hdr(0).src_port != 7 or cap_hdr(0).dst_port != PEER_PORT then return 2 end
+    id = find_state(TCP_SYN_RECEIVED)
+    if id == TCP_NONE or tcp_accept(7) != TCP_NONE then return 2 end
+
+    -- 3: the final ACK establishes the connection, which tcp_accept hands out once.
+    peer_ctl(7, PEER_ISS + 1, iss + 1, TCP_ACK)
+    if tcp_state(id) != TCP_ESTABLISHED or cap_count != 2 then return 3 end
+    if tcp_accept(7) != id or tcp_accept(7) != TCP_NONE then return 3 end
+
+    -- 4: data is acknowledged and received; two sends put two segments in flight, a zero-tick RTT sample sets the RTO to its floor of 20 ticks and the timeout resends from snd_una.
+    peer_data(7, PEER_ISS + 1, iss + 1, "hello")
+    if cap_count != 3 or not cap_is(TCP_ACK, iss + 1, PEER_ISS + 6, 0) then return 4 end
+    if cap_hdr(0).window != 16384 - 5 then return 4 end
+    if tcp_recv(id, &rx_buf[0], 64) != 5 or not bytes_eq(&rx_buf[0], "hello") then return 4 end
+    if tcp_recv(id, &rx_buf[0], 64) != 0 then return 4 end
+    hello = "HELLO"
+    if tcp_send(id, &hello.bytes[0], hello.len) != 5 or cap_count != 4 then return 4 end
+    if not cap_is(TCP_PSH | TCP_ACK, iss + 1, PEER_ISS + 6, 5) or not bytes_eq(cap_data(0), "HELLO") then return 4 end
+    if cap_hdr(0).window != 16384 then return 4 end
+    world = "WORLD!"
+    if tcp_send(id, &world.bytes[0], world.len) != 6 or cap_count != 5 then return 4 end
+    if not cap_is(TCP_PSH | TCP_ACK, iss + 6, PEER_ISS + 6, 6) or not bytes_eq(cap_data(0), "WORLD!") then return 4 end
+    peer_ctl(7, PEER_ISS + 6, iss + 6, TCP_ACK)
+    if cap_count != 5 then return 4 end
+    tcp_tick(T0 + 19)
+    if cap_count != 5 or tcp_retransmits() != 0 then return 4 end
+    tcp_tick(T0 + 20)
+    if cap_count != 6 or tcp_retransmits() != 1 or tcp_timeouts() != 1 then return 4 end
+    if not cap_is(TCP_PSH | TCP_ACK, iss + 6, PEER_ISS + 6, 6) or not bytes_eq(cap_data(0), "WORLD!") then return 4 end
+    peer_ctl(7, PEER_ISS + 6, iss + 12, TCP_ACK)
+    tcp_tick(T0 + 51)
+    if cap_count != 6 or tcp_retransmits() != 1 then return 4 end
+
+    -- 5: an out-of-order segment is kept for reassembly, delivers nothing yet and is answered with the current ACK.
+    drops = tcp_dropped()
+    peer_data(7, PEER_ISS + 106, iss + 12, "late")
+    if cap_count != 7 or not cap_is(TCP_ACK, iss + 12, PEER_ISS + 6, 0) then return 5 end
+    if tcp_dropped() != drops or tcp_recv(id, &rx_buf[0], 64) != 0 then return 5 end
+
+    -- 6: the echo service sends received bytes back.
+    peer_data(7, PEER_ISS + 6, iss + 12, "ping")
+    if cap_count != 8 or not cap_is(TCP_ACK, iss + 12, PEER_ISS + 10, 0) then return 6 end
+    tcp_echo_poll()
+    if cap_count != 9 or not cap_is(TCP_PSH | TCP_ACK, iss + 12, PEER_ISS + 10, 4) or not bytes_eq(cap_data(0), "ping") then return 6 end
+    peer_ctl(7, PEER_ISS + 10, iss + 16, TCP_ACK)
+    tcp_echo_poll()
+    if cap_count != 9 then return 6 end
+
+    -- 7: passive close through CLOSE_WAIT and LAST_ACK frees the slot.
+    peer_ctl(7, PEER_ISS + 10, iss + 16, TCP_FIN | TCP_ACK)
+    if cap_count != 10 or not cap_is(TCP_ACK, iss + 16, PEER_ISS + 11, 0) then return 7 end
+    if tcp_state(id) != TCP_CLOSE_WAIT or not tcp_peer_closed(id) then return 7 end
+    tcp_close(id)
+    if cap_count != 11 or not cap_is(TCP_FIN | TCP_ACK, iss + 16, PEER_ISS + 11, 0) or tcp_state(id) != TCP_LAST_ACK then return 7 end
+    peer_ctl(7, PEER_ISS + 11, iss + 17, TCP_ACK)
+    if cap_count != 11 or tcp_state(id) != TCP_CLOSED or tcp_free_slots() != TCP_MAX_CONNS then return 7 end
+
+    -- 8: active open: SYN, the peer's SYN|ACK, our ACK.
+    conn = tcp_connect(PEER_IP, 80)
+    if (conn & 0xFF) != (id & 0xFF) or conn == id or cap_count != 12 or tcp_state(conn) != TCP_SYN_SENT then return 8 end
+    iss2 = cap_hdr(0).seq
+    lport = cap_hdr(0).src_port
+    if not cap_is(TCP_SYN, iss2, 0, 0) or cap_hlen(0) != 24 or cap_hdr(0).dst_port != 80 then return 8 end
+    if lport < 49152 or iss2 == iss then return 8 end
+    peer_send(80, lport, 70000, iss2 + 1, TCP_SYN | TCP_ACK, 0, 0, 1460)
+    if cap_count != 13 or not cap_is(TCP_ACK, iss2 + 1, 70001, 0) or tcp_state(conn) != TCP_ESTABLISHED then return 8 end
+    if tcp_accept(80) != TCP_NONE then return 8 end
+
+    -- 9: a segment with a bad checksum is counted and dropped without a reply.
+    bad = tcp_bad_checksum()
+    drops2 = tcp_dropped()
+    x = "x"
+    peer_corrupt <- true
+    peer_send(80, lport, 70001, iss2 + 1, TCP_PSH | TCP_ACK, &x.bytes[0], 1, 0)
+    peer_corrupt <- false
+    if tcp_bad_checksum() != bad + 1 or tcp_dropped() != drops2 + 1 or cap_count != 13 then return 9 end
+    if tcp_recv(conn, &rx_buf[0], 64) != 0 then return 9 end
+
+    -- 10: active close through FIN_WAIT_1, FIN_WAIT_2 and TIME_WAIT, which expires after 200 ticks.
+    tcp_close(conn)
+    if cap_count != 14 or not cap_is(TCP_FIN | TCP_ACK, iss2 + 1, 70001, 0) or tcp_state(conn) != TCP_FIN_WAIT_1 then return 10 end
+    peer_send(80, lport, 70001, iss2 + 2, TCP_ACK, 0, 0, 0)
+    if tcp_state(conn) != TCP_FIN_WAIT_2 or cap_count != 14 then return 10 end
+    peer_send(80, lport, 70001, iss2 + 2, TCP_FIN | TCP_ACK, 0, 0, 0)
+    if cap_count != 15 or not cap_is(TCP_ACK, iss2 + 2, 70002, 0) or tcp_state(conn) != TCP_TIME_WAIT then return 10 end
+    tcp_tick(T0 + 250)
+    if tcp_state(conn) != TCP_TIME_WAIT then return 10 end
+    tcp_tick(T0 + 251)
+    if tcp_state(conn) != TCP_CLOSED or cap_count != 15 then return 10 end
+
+    -- 11: an unanswered SYN is retransmitted eight times, the timeout doubling from 100 ticks up to 6000, then the connection aborts with RST.
+    c3 = tcp_connect(PEER_IP, 81)
+    if c3 == TCP_NONE or not cap_is(TCP_SYN, cap_hdr(0).seq, 0, 0) then return 11 end
+    syn3 = cap_hdr(0).seq
+    base = cap_count
+    retx = tcp_retransmits()
+    var t = T0 + 251
+    var interval: u64 = TCP_RTO_INITIAL
+    for k in 0 .. 8 do
+        t <- t + interval
+        tcp_tick(t - 1)
+        if cap_count != base + k then return 11 end
+        tcp_tick(t)
+        if cap_count != base + k + 1 or not cap_is(TCP_SYN, syn3, 0, 0) then return 11 end
+        interval <- interval * 2
+        if interval > TCP_RTO_MAX then interval <- TCP_RTO_MAX end
+    end
+    if tcp_retransmits() != retx + 8 or tcp_state(c3) != TCP_SYN_SENT or tcp_rto_largest() != TCP_RTO_MAX then return 11 end
+    tcp_tick(t + 5999)
+    if cap_count != base + 8 then return 11 end
+    t <- t + 6000
+    tcp_tick(t)
+    if cap_count != base + 9 or not cap_is(TCP_RST, syn3 + 1, 0, 0) or tcp_state(c3) != TCP_CLOSED then return 11 end
+
+    -- 12: a RST from the peer closes an established connection without a reply.
+    peer_send(PEER_PORT, 7, 20000, 0, TCP_SYN, 0, 0, 0)
+    c4 = find_state(TCP_SYN_RECEIVED)
+    iss4 = cap_hdr(0).seq
+    peer_ctl(7, 20001, iss4 + 1, TCP_ACK)
+    if c4 == TCP_NONE or tcp_state(c4) != TCP_ESTABLISHED then return 12 end
+    before = cap_count
+    peer_ctl(7, 20001, 0, TCP_RST)
+    if tcp_state(c4) != TCP_CLOSED or cap_count != before then return 12 end
+
+    -- 13: the window tracks the free 16 KiB receive ring, excess data is cut off, the ring wraps and the peer MSS limits segments.
+    for i in 0 .. 1460 do
+        big_buf[i] <- (i * 7 + 3) as u8
+    end
+    peer_send(PEER_PORT, 7, 30000, 0, TCP_SYN, 0, 0, 1000)
+    c5 = find_state(TCP_SYN_RECEIVED)
+    iss5 = cap_hdr(0).seq
+    peer_ctl(7, 30001, iss5 + 1, TCP_ACK)
+    if c5 == TCP_NONE or tcp_state(c5) != TCP_ESTABLISHED then return 13 end
+    drops3 = tcp_dropped()
+    for k in 0 .. 11 do
+        peer_send(PEER_PORT, 7, 30001 + (k * 1460) as u32, iss5 + 1, TCP_ACK, &big_buf[0], 1460, 0)
+        if not cap_is(TCP_ACK, iss5 + 1, 30001 + ((k + 1) * 1460) as u32, 0) or cap_hdr(0).window as u64 != 16384 - (k + 1) * 1460 then return 13 end
+    end
+    peer_send(PEER_PORT, 7, 30001 + 16060, iss5 + 1, TCP_ACK, &big_buf[0], 1460, 0)
+    if not cap_is(TCP_ACK, iss5 + 1, 30001 + 16384, 0) or cap_hdr(0).window != 0 or tcp_dropped() != drops3 + 1 then return 13 end
+    before13 = cap_count
+    if tcp_recv(c5, &stream_buf[0], 2000) != 2000 then return 13 end
+    if cap_count != before13 + 1 or not cap_is(TCP_ACK, iss5 + 1, 30001 + 16384, 0) or cap_hdr(0).window != 2000 then return 13 end
+    peer_send(PEER_PORT, 7, 30001 + 16384, iss5 + 1, TCP_ACK, &big_buf[324], 1136, 0)
+    if not cap_is(TCP_ACK, iss5 + 1, 30001 + 17520, 0) or cap_hdr(0).window != 864 then return 13 end
+    if tcp_recv(c5, &stream_buf[2000], 17600) != 15520 then return 13 end
+    for i in 0 .. 17520 do
+        if stream_buf[i] != big_buf[i % 1460] then return 13 end
+    end
+    if tcp_send(c5, &big_buf[0], 1460) != 1460 then return 13 end
+    if not cap_is_at(1, TCP_PSH | TCP_ACK, iss5 + 1, 30001 + 17520, 1000) or not mem_eq(cap_data(1), &big_buf[0], 1000) then return 13 end
+    if not cap_is(TCP_PSH | TCP_ACK, iss5 + 1001, 30001 + 17520, 460) or not mem_eq(cap_data(0), &big_buf[1000], 460) then return 13 end
+    before13b = cap_count
+    peer_ctl(7, 30001 + 17520, iss5 + 1001, TCP_ACK)
+    peer_ctl(7, 30001 + 17520, iss5 + 1461, TCP_ACK)
+    if cap_count != before13b then return 13 end
+
+    -- 14: the initial congestion window caps the flight at ten full segments, an ACK grows it by at most one segment in slow start, and a small peer window limits the flight.
+    for i in 0 .. PATTERN_LEN do
+        tx_pattern[i] <- (i * 13 + i / 1024) as u8
+    end
+    peer_window <- 65535
+    peer_send(PEER_PORT2, 7, PEER2_ISS, 0, TCP_SYN, 0, 0, 1460)
+    c6 = find_state(TCP_SYN_RECEIVED)
+    d6 = cap_hdr(0).seq + 1
+    peer_ack2(d6)
+    if c6 == TCP_NONE or tcp_state(c6) != TCP_ESTABLISHED then return 14 end
+    base14 = cap_count
+    if tcp_send(c6, &tx_pattern[0], 20480) != 20480 or cap_count != base14 + 10 then return 14 end
+    for k in 0 .. 10 do
+        if not pattern_seg(9 - k, d6, k * 1460, 1460) then return 14 end
+    end
+    peer_ack2(d6 + 2920)
+    if cap_count != base14 + 13 then return 14 end
+    for k in 0 .. 3 do
+        if not pattern_seg(2 - k, d6, 14600 + k * 1460, 1460) then return 14 end
+    end
+    peer_ack2(d6 + 14600)
+    if cap_count != base14 + 15 or not pattern_seg(1, d6, 18980, 1460) or not pattern_seg(0, d6, 20440, 40) then return 14 end
+    peer_window <- 4096
+    peer_ack2(d6 + 20480)
+    if cap_count != base14 + 15 then return 14 end
+    if tcp_send(c6, &tx_pattern[20480], 5000) != 5000 or cap_count != base14 + 18 then return 14 end
+    if not pattern_seg(2, d6, 20480, 1460) or not pattern_seg(1, d6, 21940, 1460) or not pattern_seg(0, d6, 23400, 1176) then return 14 end
+    peer_ack2(d6 + 23400)
+    if cap_count != base14 + 19 or not pattern_seg(0, d6, 24576, 904) then return 14 end
+    peer_window <- 65535
+    peer_ack2(d6 + 25480)
+    if cap_count != base14 + 19 then return 14 end
+
+    -- 15: a timeout collapses the window to one segment and resends only the first unacknowledged one, its ACK resends the next two in slow start, and an ACK beyond snd_nxt for data sent before a timeout is taken.
+    s6 = conn_of(c6)
+    t <- t + 1000
+    tcp_tick(t)
+    base15 = cap_count
+    retx15 = tcp_retransmits()
+    if tcp_send(c6, &tx_pattern[25480], 4380) != 4380 or cap_count != base15 + 3 or not pattern_seg(0, d6, 28400, 1460) then return 15 end
+    tcp_tick(t + 19)
+    if cap_count != base15 + 3 then return 15 end
+    tcp_tick(t + 20)
+    if cap_count != base15 + 4 or tcp_retransmits() != retx15 + 1 or not pattern_seg(0, d6, 25480, 1460) then return 15 end
+    if s6.cwnd != 1460 or s6.ssthresh != 2920 then return 15 end
+    if tcp_send(c6, &tx_pattern[29860], 1460) != 1460 or cap_count != base15 + 4 then return 15 end
+    peer_ack2(d6 + 26940)
+    if cap_count != base15 + 6 or s6.cwnd != 2920 then return 15 end
+    if not pattern_seg(1, d6, 26940, 1460) or not pattern_seg(0, d6, 28400, 1460) then return 15 end
+    tcp_tick(t + 39)
+    if cap_count != base15 + 6 then return 15 end
+    tcp_tick(t + 40)
+    if cap_count != base15 + 7 or tcp_retransmits() != retx15 + 2 or not pattern_seg(0, d6, 26940, 1460) then return 15 end
+    drops15 = tcp_dropped()
+    peer_ack2(d6 + 29860)
+    if cap_count != base15 + 8 or tcp_dropped() != drops15 or not pattern_seg(0, d6, 29860, 1460) then return 15 end
+    peer_ack2(d6 + 31320)
+    tcp_tick(t + 300)
+    if cap_count != base15 + 8 or tcp_retransmits() != retx15 + 2 then return 15 end
+
+    -- 16: the third duplicate ACK resends the first unacknowledged segment at once, further duplicates do not.
+    base16 = cap_count
+    retx16 = tcp_retransmits()
+    if tcp_send(c6, &tx_pattern[31320], 2920) != 2920 or cap_count != base16 + 2 then return 16 end
+    peer_ack2(d6 + 31320)
+    peer_ack2(d6 + 31320)
+    if cap_count != base16 + 2 or tcp_retransmits() != retx16 then return 16 end
+    peer_ack2(d6 + 31320)
+    if cap_count != base16 + 3 or tcp_retransmits() != retx16 + 1 or not pattern_seg(0, d6, 31320, 1460) then return 16 end
+    peer_ack2(d6 + 31320)
+    if cap_count != base16 + 3 then return 16 end
+    peer_ack2(d6 + 34240)
+    if cap_count != base16 + 3 then return 16 end
+    tcp_tick(t + 400)
+    if cap_count != base16 + 3 or tcp_retransmits() != retx16 + 1 then return 16 end
+
+    -- 17: the selftest passes next to live connections and the counters match the script.
+    if not tcp_selftest() or tcp_state(c5) != TCP_ESTABLISHED or tcp_state(c6) != TCP_ESTABLISHED then return 17 end
+    if tcp_tx_count() != cap_count or tcp_rx_count() != peer_sent then return 17 end
+
+    -- 18: RTT samples set SRTT and RTTVAR (scaled by 8) and the RTO per RFC 6298, clamped to 20 ... 6000 ticks.
+    sc = &scratch
+    sc.rto <- TCP_RTO_INITIAL
+    tcp_rtt_sample(sc, 30)
+    if sc.srtt != 240 or sc.rttvar != 120 or sc.rto != 90 then return 18 end
+    tcp_rtt_sample(sc, 50)
+    if sc.srtt != 260 or sc.rttvar != 130 or sc.rto != 97 then return 18 end
+    tcp_rtt_sample(sc, 50)
+    if sc.srtt != 277 or sc.rttvar != 132 or sc.rto != 100 then return 18 end
+    sc.rtt_sampled <- false
+    tcp_rtt_sample(sc, 2000)
+    if sc.rto != 6000 then return 18 end
+    tcp_rtt_sample(sc, 9000)
+    if sc.rto != TCP_RTO_MAX then return 18 end
+    sc.rtt_sampled <- false
+    tcp_rtt_sample(sc, 0)
+    if sc.srtt != 0 or sc.rto != TCP_RTO_MIN then return 18 end
+    tcp_rtt_sample(sc, 3)
+    if sc.srtt != 3 or sc.rttvar != 6 or sc.rto != TCP_RTO_MIN then return 18 end
+
+    -- 19: Karn's rule: an ACK of a resent segment gives no sample; each timeout doubles the RTO and a new ACK restores the computed one.
+    t <- t + 1000
+    tcp_tick(t)
+    ha = open_conn(40002, 60000)
+    if ha == TCP_NONE then return 19 end
+    ca = conn_of(ha)
+    da = open_data
+    base19 = cap_count
+    if tcp_send(ha, &tx_pattern[0], 100) != 100 or cap_count != base19 + 1 or not ca.rtt_on or ca.rto != TCP_RTO_INITIAL then return 19 end
+    tcp_tick(t + 99)
+    if cap_count != base19 + 1 then return 19 end
+    tcp_tick(t + 100)
+    if cap_count != base19 + 2 or ca.rtt_on or ca.backoff != 1 or not pattern_seg_ack(0, da, 0, 100, 60001) then return 19 end
+    tcp_tick(t + 299)
+    if cap_count != base19 + 2 then return 19 end
+    tcp_tick(t + 300)
+    if cap_count != base19 + 3 then return 19 end
+    tcp_tick(t + 699)
+    if cap_count != base19 + 3 then return 19 end
+    tcp_tick(t + 700)
+    if cap_count != base19 + 4 or tcp_rto_now(ca) != 800 or ca.retries != 3 then return 19 end
+    tcp_tick(t + 750)
+    peer_ack_from(40002, 60000, da + 100)
+    if ca.rtt_sampled or ca.rto != TCP_RTO_INITIAL or tcp_rto_now(ca) != TCP_RTO_INITIAL or ca.retries != 0 or ca.timer_on then return 19 end
+    if tcp_send(ha, &tx_pattern[100], 100) != 100 or not ca.rtt_on then return 19 end
+    tcp_tick(t + 780)
+    peer_ack_from(40002, 60000, da + 200)
+    if not ca.rtt_sampled or ca.srtt != 240 or ca.rttvar != 120 or ca.rto != 90 then return 19 end
+    base19b = cap_count
+    if tcp_send(ha, &tx_pattern[200], 100) != 100 or cap_count != base19b + 1 then return 19 end
+    tcp_tick(t + 869)
+    if cap_count != base19b + 1 then return 19 end
+    tcp_tick(t + 870)
+    if cap_count != base19b + 2 or tcp_rto_now(ca) != 180 then return 19 end
+    tcp_tick(t + 1049)
+    if cap_count != base19b + 2 then return 19 end
+    tcp_tick(t + 1050)
+    if cap_count != base19b + 3 or tcp_rto_now(ca) != 360 then return 19 end
+    peer_ack_from(40002, 60000, da + 300)
+    if ca.rto != 90 or tcp_rto_now(ca) != 90 or ca.timer_on then return 19 end
+
+    -- 20: slow start grows the window by the acknowledged bytes, at most one segment per ACK; congestion avoidance by MSS * MSS / cwnd.
+    t <- t + 2000
+    tcp_tick(t)
+    hb = open_conn(40003, 61000)
+    if hb == TCP_NONE then return 20 end
+    cb = conn_of(hb)
+    db = open_data
+    if cb.cwnd != 14600 or cb.ssthresh != 65535 then return 20 end
+    base20 = cap_count
+    if tcp_send(hb, &tx_pattern[0], 40960) != 40960 or cap_count != base20 + 10 then return 20 end
+    peer_ack_from(40003, 61000, db + 1460)
+    if cb.cwnd != 16060 or cap_count != base20 + 12 then return 20 end
+    if not pattern_seg_ack(1, db, 14600, 1460, 61001) or not pattern_seg_ack(0, db, 16060, 1460, 61001) then return 20 end
+    peer_ack_from(40003, 61000, db + 4380)
+    if cb.cwnd != 17520 or cap_count != base20 + 15 then return 20 end
+    peer_ack_from(40003, 61000, db + 4880)
+    if cb.cwnd != 18020 then return 20 end
+    cb.ssthresh <- 18020
+    peer_ack_from(40003, 61000, db + 6340)
+    if cb.cwnd != 18138 then return 20 end
+    peer_ack_from(40003, 61000, db + 7800)
+    if cb.cwnd != 18255 then return 20 end
+    if not drain(hb, 40003, 61000) then return 20 end
+
+    -- 21: three duplicate ACKs start fast recovery (ssthresh half the flight, cwnd ssthresh + 3 MSS), later ones inflate it and release new data, a partial ACK resends the next hole and deflates, a full ACK ends recovery at ssthresh.
+    hc = open_conn(40004, 62000)
+    if hc == TCP_NONE then return 21 end
+    cc = conn_of(hc)
+    dc = open_data
+    base21 = cap_count
+    fr21 = tcp_fast_retransmits()
+    if tcp_send(hc, &tx_pattern[0], 17520) != 17520 or cap_count != base21 + 10 then return 21 end
+    peer_ack_from(40004, 62000, dc)
+    peer_ack_from(40004, 62000, dc)
+    if cap_count != base21 + 10 or cc.recovering then return 21 end
+    peer_ack_from(40004, 62000, dc)
+    if cap_count != base21 + 11 or not pattern_seg_ack(0, dc, 0, 1460, 62001) then return 21 end
+    if not cc.recovering or cc.ssthresh != 7300 or cc.cwnd != 11680 or cc.recover != dc + 14600 then return 21 end
+    for k in 0 .. 3 do
+        peer_ack_from(40004, 62000, dc)
+    end
+    if cc.cwnd != 16060 or cap_count != base21 + 12 or not pattern_seg_ack(0, dc, 14600, 1460, 62001) then return 21 end
+    peer_ack_from(40004, 62000, dc)
+    if cc.cwnd != 17520 or cap_count != base21 + 13 or not pattern_seg_ack(0, dc, 16060, 1460, 62001) then return 21 end
+    peer_ack_from(40004, 62000, dc + 4380)
+    if not cc.recovering or cc.cwnd != 14600 or cap_count != base21 + 14 or not pattern_seg_ack(0, dc, 4380, 1460, 62001) then return 21 end
+    peer_ack_from(40004, 62000, dc + 17520)
+    if cc.recovering or cc.cwnd != 7300 or cap_count != base21 + 14 or tcp_fast_retransmits() != fr21 + 2 then return 21 end
+
+    -- 22: a timeout leaves recovery, sets ssthresh to half the flight and cwnd to one segment, a second timeout keeps ssthresh, the ACK of the resent segment restarts slow start with Go-Back-N, and duplicate ACKs below the data sent before the timeout start no fast retransmit (RFC 6582).
+    t <- t + 2000
+    tcp_tick(t)
+    hd = open_conn(40005, 63000)
+    if hd == TCP_NONE then return 22 end
+    cd = conn_of(hd)
+    dd = open_data
+    base22 = cap_count
+    to22 = tcp_timeouts()
+    if tcp_send(hd, &tx_pattern[0], 14600) != 14600 or cap_count != base22 + 10 then return 22 end
+    for k in 0 .. 3 do
+        peer_ack_from(40005, 63000, dd)
+    end
+    if not cd.recovering or cap_count != base22 + 11 then return 22 end
+    tcp_tick(t + 99)
+    if cap_count != base22 + 11 then return 22 end
+    tcp_tick(t + 100)
+    if cap_count != base22 + 12 or not pattern_seg_ack(0, dd, 0, 1460, 63001) or tcp_timeouts() != to22 + 1 then return 22 end
+    if cd.recovering or cd.cwnd != 1460 or cd.ssthresh != 7300 or cd.snd_nxt != dd + 1460 then return 22 end
+    tcp_tick(t + 300)
+    if cap_count != base22 + 13 or cd.cwnd != 1460 or cd.ssthresh != 7300 or tcp_timeouts() != to22 + 2 then return 22 end
+    peer_ack_from(40005, 63000, dd + 1460)
+    if cap_count != base22 + 15 or cd.cwnd != 2920 then return 22 end
+    if not pattern_seg_ack(1, dd, 1460, 1460, 63001) or not pattern_seg_ack(0, dd, 2920, 1460, 63001) then return 22 end
+    for k in 0 .. 3 do
+        peer_ack_from(40005, 63000, dd + 1460)
+    end
+    if cap_count != base22 + 15 or cd.recovering or cd.recover != dd + 14600 then return 22 end
+    if not drain(hd, 40005, 63000) then return 22 end
+
+    -- 23: a zero window starts the persist timer, probes of one byte double their interval until the window opens, and a pure ACK meanwhile carries snd_una.
+    t <- t + 2000
+    tcp_tick(t)
+    he = open_conn(40006, 64000)
+    if he == TCP_NONE then return 23 end
+    ce = conn_of(he)
+    de = open_data
+    pr23 = tcp_probes()
+    if tcp_send(he, &tx_pattern[0], 2000) != 2000 then return 23 end
+    peer_window <- 0
+    peer_ack_from(40006, 64000, de + 2000)
+    base23 = cap_count
+    if tcp_send(he, &tx_pattern[2000], 3000) != 3000 or cap_count != base23 or not ce.persist_on or ce.timer_on or ce.rto != TCP_RTO_MIN then return 23 end
+    tcp_tick(t + 19)
+    if cap_count != base23 then return 23 end
+    tcp_tick(t + 20)
+    if cap_count != base23 + 1 or not pattern_seg_ack(0, de, 2000, 1, 64001) or tcp_probes() != pr23 + 1 then return 23 end
+    peer_ack_from(40006, 64000, de + 2000)
+    if cap_count != base23 + 1 or not ce.persist_on or ce.retries != 0 then return 23 end
+    peer_send(40006, 7, 64001, de + 2000, TCP_PSH | TCP_ACK, &x.bytes[0], 1, 0)
+    if cap_count != base23 + 2 or not cap_is(TCP_ACK, de + 2000, 64002, 0) then return 23 end
+    tcp_tick(t + 59)
+    if cap_count != base23 + 2 then return 23 end
+    tcp_tick(t + 60)
+    if cap_count != base23 + 3 or not pattern_seg_ack(0, de, 2000, 1, 64002) then return 23 end
+    peer_send(40006, 7, 64002, de + 2001, TCP_ACK, 0, 0, 0)
+    if ce.snd_una != de + 2001 or not ce.persist_on or cap_count != base23 + 3 then return 23 end
+    tcp_tick(t + 139)
+    if cap_count != base23 + 3 then return 23 end
+    tcp_tick(t + 140)
+    if cap_count != base23 + 4 or not pattern_seg_ack(0, de, 2001, 1, 64002) or tcp_probes() != pr23 + 3 then return 23 end
+    peer_window <- 65535
+    peer_send(40006, 7, 64002, de + 2001, TCP_ACK, 0, 0, 0)
+    if ce.persist_on or cap_count != base23 + 7 then return 23 end
+    if not pattern_seg_ack(2, de, 2001, 1460, 64002) or not pattern_seg_ack(1, de, 3461, 1460, 64002) or not pattern_seg_ack(0, de, 4921, 79, 64002) then return 23 end
+    peer_send(40006, 7, 64002, de + 5000, TCP_ACK, 0, 0, 0)
+    if ce.timer_on or ce.tx_head != ce.tx_tail then return 23 end
+
+    -- 24: 200 KB pass a link that loses every tenth segment in each direction through a 64 KiB send ring, complete and correct within 200 rounds of one tick each.
+    t <- t + 2000
+    tcp_tick(t)
+    hl = open_conn(LK_PORT, LK_ISS)
+    if hl == TCP_NONE then return 24 end
+    cl = conn_of(hl)
+    lk_base <- open_data
+    lk_on <- true
+    fr24 = tcp_fast_retransmits()
+    var fed: u64 = 0
+    var first = true
+    var rounds: u64 = 0
+    loop
+        loop
+            if fed >= LOSSY_TOTAL then break end
+            var n = LOSSY_TOTAL - fed
+            if n > LOSSY_CHUNK then n <- LOSSY_CHUNK end
+            for j in 0 .. n do
+                chunk_buf[j] <- lossy_byte(fed + j)
+            end
+            got = tcp_send(hl, &chunk_buf[0], n)
+            fed <- fed + got
+            if got < n then break end
+        end
+        if first and fed != TCP_TX_RING_SIZE then return 24 end
+        first <- false
+        stop = lk_tail
+        while lk_head != stop do
+            slot = lk_head % LK_SLOTS
+            lk_head <- lk_head + 1
+            link_deliver(&lk_buf[slot * LK_SLOT], lk_lens[slot])
+        end
+        if lk_received == LOSSY_TOTAL and cl.tx_head == cl.tx_tail then break end
+        if tcp_state(hl) != TCP_ESTABLISHED or rounds >= LOSSY_ROUNDS_MAX then return 24 end
+        rounds <- rounds + 1
+        t <- t + 1
+        tcp_tick(t)
+    end
+    lk_on <- false
+    if lk_bad or lk_out_dropped == 0 or lk_in_dropped == 0 or tcp_fast_retransmits() == fr24 then return 24 end
+
+    -- 25: duplicate ACKs during a gap repeat the last announced window although the application reads in between, and the late gap fill delivers every byte once and in order with one cumulative ACK.
+    t <- t + 2000
+    tcp_tick(t)
+    hr = open_conn(40010, 67000)
+    if hr == TCP_NONE then return 25 end
+    cr = conn_of(hr)
+    dr = open_data
+    drops25 = tcp_dropped()
+    peer_part(40010, 67000, dr, 0, 1000, TCP_PSH | TCP_ACK)
+    if not cap_is(TCP_ACK, dr, 67001 + 1000, 0) or cap_hdr(0).window != 16384 - 1000 then return 25 end
+    base25 = cap_count
+    for k in 0 .. 3 do
+        peer_part(40010, 67000, dr, 2000 + k * 1000, 1000, TCP_PSH | TCP_ACK)
+        if cap_count != base25 + k + 1 or not cap_is(TCP_ACK, dr, 67001 + 1000, 0) or cap_hdr(0).window != 16384 - 1000 then return 25 end
+        if tcp_recv(hr, &stream_buf[k * 300], 300) != 300 or tcp_window(cr) != (16384 - 1000 + (k + 1) * 300) as u16 then return 25 end
+    end
+    if not mem_eq(&stream_buf[0], &tx_pattern[0], 900) or cr.ooo_count != 1 or tcp_dropped() != drops25 then return 25 end
+    peer_part(40010, 67000, dr, 1000, 1000, TCP_PSH | TCP_ACK)
+    if cap_count != base25 + 4 or not cap_is(TCP_ACK, dr, 67001 + 5000, 0) or cap_hdr(0).window != 16384 - 4100 then return 25 end
+    if cr.ooo_count != 0 or tcp_recv(hr, &stream_buf[900], 17600) != 4100 or tcp_recv(hr, &stream_buf[0], 64) != 0 then return 25 end
+    if not mem_eq(&stream_buf[0], &tx_pattern[0], 900) or not mem_eq(&stream_buf[900], &tx_pattern[900], 4100) then return 25 end
+
+    -- 26: repeated and overlapping segments merge into one range, an in-order segment reaching into it takes the whole range, and an old segment only repeats the ACK.
+    hv = open_conn(40011, 68000)
+    if hv == TCP_NONE then return 26 end
+    cv = conn_of(hv)
+    dv = open_data
+    drops26 = tcp_dropped()
+    peer_part(40011, 68000, dv, 2000, 1000, TCP_PSH | TCP_ACK)
+    peer_part(40011, 68000, dv, 2000, 1000, TCP_PSH | TCP_ACK)
+    if cv.ooo_count != 1 or cv.ooo_start[0] != 68001 + 2000 or cv.ooo_end[0] != 68001 + 3000 then return 26 end
+    peer_part(40011, 68000, dv, 2500, 1000, TCP_PSH | TCP_ACK)
+    peer_part(40011, 68000, dv, 4000, 500, TCP_PSH | TCP_ACK)
+    if cv.ooo_count != 2 or cv.ooo_end[0] != 68001 + 3500 or cv.ooo_start[1] != 68001 + 4000 then return 26 end
+    peer_part(40011, 68000, dv, 2900, 1200, TCP_PSH | TCP_ACK)
+    if cv.ooo_count != 1 or cv.ooo_start[0] != 68001 + 2000 or cv.ooo_end[0] != 68001 + 4500 or tcp_dropped() != drops26 then return 26 end
+    peer_part(40011, 68000, dv, 0, 1460, TCP_PSH | TCP_ACK)
+    if not cap_is(TCP_ACK, dv, 68001 + 1460, 0) then return 26 end
+    peer_part(40011, 68000, dv, 1460, 1140, TCP_PSH | TCP_ACK)
+    if not cap_is(TCP_ACK, dv, 68001 + 4500, 0) or cv.ooo_count != 0 or not read_pattern(hv, 0, 4500) then return 26 end
+    base26 = cap_count
+    peer_part(40011, 68000, dv, 0, 1000, TCP_PSH | TCP_ACK)
+    if cap_count != base26 + 1 or not cap_is(TCP_ACK, dv, 68001 + 4500, 0) or tcp_dropped() != drops26 + 1 or tcp_recv(hv, &stream_buf[0], 64) != 0 then return 26 end
+
+    -- 27: eight ranges are kept, a ninth is dropped without touching them, a segment bridging two makes room again, and filling the gaps from the back delivers all bytes intact with one cumulative ACK.
+    hm = open_conn(40012, 69000)
+    if hm == TCP_NONE then return 27 end
+    cm = conn_of(hm)
+    dm = open_data
+    for k in 0 .. 8 do
+        peer_part(40012, 69000, dm, 1000 + k * 1000, 500, TCP_PSH | TCP_ACK)
+    end
+    if cm.ooo_count != 8 then return 27 end
+    drops27 = tcp_dropped()
+    base27 = cap_count
+    peer_part(40012, 69000, dm, 9000, 500, TCP_PSH | TCP_ACK)
+    if cm.ooo_count != 8 or tcp_dropped() != drops27 + 1 or cap_count != base27 + 1 or not cap_is(TCP_ACK, dm, 69001, 0) then return 27 end
+    peer_part(40012, 69000, dm, 1500, 500, TCP_PSH | TCP_ACK)
+    if cm.ooo_count != 7 or cm.ooo_start[0] != 69001 + 1000 or cm.ooo_end[0] != 69001 + 2500 then return 27 end
+    peer_part(40012, 69000, dm, 9000, 500, TCP_PSH | TCP_ACK)
+    if cm.ooo_count != 8 or tcp_dropped() != drops27 + 1 then return 27 end
+    var gap: u64 = 8500
+    loop
+        peer_part(40012, 69000, dm, gap, 500, TCP_PSH | TCP_ACK)
+        if not cap_is(TCP_ACK, dm, 69001, 0) then return 27 end
+        if gap == 2500 then break end
+        gap <- gap - 1000
+    end
+    if cm.ooo_count != 1 or cm.ooo_start[0] != 69001 + 1000 or cm.ooo_end[0] != 69001 + 9500 then return 27 end
+    base27b = cap_count
+    peer_part(40012, 69000, dm, 0, 1000, TCP_PSH | TCP_ACK)
+    if cap_count != base27b + 1 or not cap_is(TCP_ACK, dm, 69001 + 9500, 0) or cm.ooo_count != 0 or not read_pattern(hm, 0, 9500) then return 27 end
+
+    -- 28: a FIN behind a gap waits until the gap fills, alone or on data, and is then taken with the data in one ACK.
+    hf = open_conn(40013, 70000)
+    if hf == TCP_NONE then return 28 end
+    df = open_data
+    peer_part(40013, 70000, df, 1000, 500, TCP_PSH | TCP_ACK | TCP_FIN)
+    if tcp_state(hf) != TCP_ESTABLISHED or tcp_peer_closed(hf) or not cap_is(TCP_ACK, df, 70001, 0) then return 28 end
+    peer_part(40013, 70000, df, 0, 1000, TCP_PSH | TCP_ACK)
+    if tcp_state(hf) != TCP_CLOSE_WAIT or not tcp_peer_closed(hf) or not cap_is(TCP_ACK, df, 70001 + 1501, 0) or not read_pattern(hf, 0, 1500) then return 28 end
+    tcp_close(hf)
+    if not cap_is(TCP_FIN | TCP_ACK, df, 70001 + 1501, 0) then return 28 end
+    peer_send(40013, 7, 70001 + 1501, df + 1, TCP_ACK, 0, 0, 0)
+    if tcp_state(hf) != TCP_CLOSED then return 28 end
+    hg = open_conn(40014, 71000)
+    if hg == TCP_NONE then return 28 end
+    dg = open_data
+    peer_send(40014, 7, 71001 + 1000, dg, TCP_FIN | TCP_ACK, 0, 0, 0)
+    if tcp_state(hg) != TCP_ESTABLISHED or not cap_is(TCP_ACK, dg, 71001, 0) then return 28 end
+    peer_part(40014, 71000, dg, 0, 1000, TCP_PSH | TCP_ACK)
+    if tcp_state(hg) != TCP_CLOSE_WAIT or not cap_is(TCP_ACK, dg, 71001 + 1001, 0) or not read_pattern(hg, 0, 1000) then return 28 end
+    tcp_close(hg)
+    peer_send(40014, 7, 71001 + 1001, dg + 1, TCP_ACK, 0, 0, 0)
+    if tcp_state(hg) != TCP_CLOSED then return 28 end
+
+    -- 29: 200 KB from a BSD-style sender that loses every tenth segment arrive intact within 200 ticks: its fast retransmit sees identical duplicate ACKs and one resend fills each gap, only a loss among the last segments may need its timeout.
+    t <- t + 2000
+    rounds29 = bsd_transfer(t)
+    t <- bp_now
+    if rounds29 == TCP_NONE or rounds29 > BSD_ROUNDS_LIMIT or bp_dropped == 0 or bp_fast == 0 or bp_timeouts > 1 then return 29 end
+
+    -- 30: the selftest still passes and the counters still match the script.
+    if not tcp_selftest() then return 30 end
+    if tcp_tx_count() != cap_count or tcp_rx_count() != peer_sent then return 30 end
+    return 0
+end
+
+-- The test runs inside the domain net.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter net do
+        r <- t_main(u)
+    end
+    return r
+end

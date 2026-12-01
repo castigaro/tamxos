@@ -1,0 +1,490 @@
+-- The editor's pane below the text: the problems of the last check or run, the debug console with the log of the started program, and a terminal with a shell of its own; and check, run, test and stop.
+
+const PANE_PROBLEMS: u64 = 0
+const PANE_CONSOLE: u64 = 1
+const PANE_TERMINAL: u64 = 2
+const PANES: u64 = 3
+const EP_CONSOLE_CAP: u64 = 32768
+const EP_PROBLEMS_MAX: u64 = 8
+const EP_TERM_COLS: u64 = 106
+const EP_TERM_ROWS: u64 = 13
+
+-- One problem: the file from the disk's root with a leading slash, the line, and the text shown for it.
+record EpProblem
+    path_len : u64
+    path     : [u8; 256]
+    line     : u64
+end
+
+static ep_pane : u64 = PANE_CONSOLE
+static ep_problems : [EpProblem; 8]
+static ep_problem_n : u64
+static ep_problem_text : [u8; 4096]
+static ep_problem_len : u64
+static ep_problem_view : UiText
+static ep_console : [u8; 32768]
+static ep_console_len : u64
+static ep_console_view : UiText
+static ep_diag : Diag
+static ep_check : CheckReq
+static ep_spawn : SpawnReq
+static ep_info_req : InfoReq
+static ep_info : ProcInfo
+static ep_log_req : LogReq
+static ep_log_buf : [u8; 4096]
+static ep_shell : ShellReq
+static ep_shell_id : u64 = UI_NONE
+static ep_run_path : [u8; 256]
+static ep_run_len : u64
+static ep_stat_req : StatReq
+static ep_stat : Stat
+
+-- Places the problem list and the console below the text for the window's size, keeping what they hold.
+proc ep_place() in any
+    for k in 0 .. 2 do
+        var v = &ep_problem_view
+        if k == 1 then v <- &ep_console_view end
+        v.y <- edit_pane_y + 14
+        v.w <- edit_w - 8
+    end
+end
+
+proc ep_init() in any
+    ui_text_init(&ep_problem_view, 4, edit_pane_y + 14, edit_w - 8, EDIT_PANE_H - 16)
+    ui_text_init(&ep_console_view, 4, edit_pane_y + 14, edit_w - 8, EDIT_PANE_H - 16)
+    ep_problem_n <- 0
+    ep_problem_len <- 0
+    ep_console_len <- 0
+    ep_problems_show()
+    ui_text_set(&ep_console_view, &ep_console[0], 0)
+end
+
+-- Console
+
+-- Appends bytes to the console; when it is full its older half goes.
+proc ep_console_add(p: @u8, n: u64) in any
+    var count = n
+    if count > EP_CONSOLE_CAP / 2 then count <- EP_CONSOLE_CAP / 2 end
+    if ep_console_len + count > EP_CONSOLE_CAP then
+        half = EP_CONSOLE_CAP / 2
+        mem.copy(&ep_console[0], &ep_console[half], ep_console_len - half)
+        ep_console_len <- ep_console_len - half
+    end
+    mem.copy(&ep_console[ep_console_len], p, count)
+    ep_console_len <- ep_console_len + count
+    ui_text_set(&ep_console_view, &ep_console[0], ep_console_len)
+    rows = ui_text_rows(&ep_console_view)
+    if ep_console_view.lines > rows then ep_console_view.top <- ep_console_view.lines - rows end
+    edit_need(NEED_PANE)
+end
+
+proc ep_console_str(s: str) in any
+    ep_console_add(&s.bytes[0], s.len)
+end
+
+proc ep_console_dec(v: u64) in any
+    var digits: [u8; 20]
+    n = ui_put_dec(&digits[0], 0, v)
+    ep_console_add(&digits[0], n)
+end
+
+-- Problems
+
+proc ep_problems_show() in any
+    ui_text_set(&ep_problem_view, &ep_problem_text[0], ep_problem_len)
+    edit_need(NEED_PANE)
+end
+
+proc ep_problems_clear() in any
+    ep_problem_n <- 0
+    ep_problem_len <- 0
+    for i in 0 .. EDIT_TABS do edit_tabs[i].err_line <- 0 end
+    ep_problems_show()
+    edit_need(NEED_TEXT)
+end
+
+proc ep_problem_put(p: @u8, n: u64) in any
+    var count = n
+    if ep_problem_len + count > 4096 then count <- 4096 - ep_problem_len end
+    mem.copy(&ep_problem_text[ep_problem_len], p, count)
+    ep_problem_len <- ep_problem_len + count
+end
+
+-- Adds a problem at the file and line with its message; a file that is open gets the line underlined.
+proc ep_problem_add(file: @u8, fn: u64, line: u64, msg: @u8, mn: u64) in any
+    if ep_problem_n >= EP_PROBLEMS_MAX then return end
+    pr = &ep_problems[ep_problem_n]
+    -- The compiler names files from the disk's root without the slash.
+    pr.path[0] <- '/'
+    var m = fn
+    if m > 255 then m <- 255 end
+    mem.copy(&pr.path[1], file, m)
+    pr.path_len <- m + 1
+    if fn == 0 then pr.path_len <- 0 end
+    pr.line <- line
+    ep_problem_n <- ep_problem_n + 1
+    var num: [u8; 20]
+    if fn > 0 then
+        ep_problem_put(&pr.path[0], pr.path_len)
+        ep_problem_put(&":".bytes[0], 1)
+        k = ui_put_dec(&num[0], 0, line)
+        ep_problem_put(&num[0], k)
+        ep_problem_put(&": ".bytes[0], 2)
+    end
+    ep_problem_put(msg, mn)
+    ep_problem_put(&"\n".bytes[0], 1)
+    ep_problems_show()
+    if fn > 0 then
+        i = edit_find_tab(&pr.path[0], pr.path_len)
+        if i != UI_NONE then edit_tabs[i].err_line <- line end
+    end
+    edit_need(NEED_TEXT)
+end
+
+-- Opens the file of problem i and puts the cursor on its line.
+proc ep_problem_jump(i: u64) in any
+    if i >= ep_problem_n or ep_problems[i].path_len == 0 then return end
+    pr = &ep_problems[i]
+    if not edit_open_file(&pr.path[0], pr.path_len) then return end
+    tb = &edit_tabs[edit_cur]
+    tb.err_line <- pr.line
+    ed_goto_line(&tb.text, pr.line)
+    edit_focus <- FOCUS_TEXT
+    edit_need(NEED_ALL)
+end
+
+-- Check, run, test, stop
+
+-- The program the active file belongs to: the main.tmxl of its directory when there is one, else the file.
+proc ep_target() -> bool in any
+    tab = edit_tab()
+    if tab == UI_NONE then
+        edit_say("no file open")
+        return false
+    end
+    tb = &edit_tabs[tab]
+    s = edit_name_start(&tb.path[0], tb.path_len)
+    main = "main.tmxl"
+    mem.copy(&ep_run_path[0], &tb.path[0], s)
+    mem.copy(&ep_run_path[s], &main.bytes[0], main.len)
+    ep_stat_req.path <- &ep_run_path[0]
+    ep_stat_req.path_len <- s + main.len
+    ep_stat_req.out <- &ep_stat
+    if sys_stat(&ep_stat_req) and ep_stat.kind == FILE_KIND_FILE then
+        ep_run_len <- s + main.len
+    else
+        mem.copy(&ep_run_path[0], &tb.path[0], tb.path_len)
+        ep_run_len <- tb.path_len
+    end
+    return true
+end
+
+-- Writes the compile error of ep_diag to the problems, the console and the program's own log.
+proc ep_report_diag(what: str) in any
+    ep_problem_add(&ep_diag.file[0], ep_diag.file_len, ep_diag.line, &ep_diag.msg[0], ep_diag.msg_len)
+    sys_print(what)
+    sys_print(": ")
+    if ep_diag.file_len > 0 then
+        sys.write(&ep_diag.file[0], ep_diag.file_len)
+        sys_print(":")
+        sys_print_dec(ep_diag.line)
+        sys_print(": ")
+    end
+    sys.write(&ep_diag.msg[0], ep_diag.msg_len)
+    sys_print("\n")
+end
+
+-- Saves the changed tabs, then checks the program; the result goes to the problems pane.
+proc ep_check_now() in any
+    if not edit_save_all() then return end
+    if not ep_target() then return end
+    ep_problems_clear()
+    ep_check.path <- &ep_run_path[0]
+    ep_check.path_len <- ep_run_len
+    ep_check.flags <- 0
+    ep_check.diag <- &ep_diag
+    if sys_check(&ep_check) then
+        edit_say("check passed")
+        ep_problem_put(&"no problems\n".bytes[0], 12)
+        ep_problems_show()
+        sys_print("check: ok\n")
+    else
+        edit_say("check found a problem")
+        ep_report_diag("check")
+        ep_pane <- PANE_PROBLEMS
+    end
+    edit_need(NEED_ALL)
+end
+
+-- Saves, then starts the program with its log in the console; test runs it without the restriction.
+proc ep_run(test: bool) in any
+    if edit_child != 0 then
+        edit_say("a program runs already; Shift+F5 stops it")
+        return
+    end
+    if not edit_save_all() then return end
+    if not ep_target() then return end
+    ep_problems_clear()
+    ep_spawn.path <- &ep_run_path[0]
+    ep_spawn.path_len <- ep_run_len
+    ep_spawn.args <- &ep_run_path[0]
+    ep_spawn.args_len <- 0
+    ep_spawn.flags <- SPAWN_DEBUG
+    if test then ep_spawn.flags <- SPAWN_DEBUG | SPAWN_TEST end
+    ep_spawn.diag <- &ep_diag
+    ep_pane <- PANE_CONSOLE
+    if test then ep_console_str("test ") else ep_console_str("run ") end
+    ep_console_add(&ep_run_path[0], ep_run_len)
+    ep_console_str("\n")
+    pid = sys_spawn_with(&ep_spawn)
+    if pid == SYS_FAIL then
+        if sys_errno() == SYS_E_COMPILE then
+            ep_report_diag("run")
+            ep_console_str("does not compile, see the problems\n")
+            ep_pane <- PANE_PROBLEMS
+        elif sys_errno() == SYS_E_DENIED then
+            ep_console_str("test is for admins\n")
+        else
+            ep_console_str("cannot start: ")
+            ep_console_str(sys_error_text(sys_errno()))
+            ep_console_str("\n")
+        end
+        edit_need(NEED_ALL)
+        return
+    end
+    edit_child <- pid
+    edit_child_from <- 0
+    sys_print("run: process ")
+    sys_print_dec(pid)
+    sys_print("\n")
+    edit_say("started")
+    edit_need(NEED_ALL)
+end
+
+proc ep_stop() in any
+    if edit_child == 0 then
+        edit_say("nothing runs")
+        return
+    end
+    sys_kill(edit_child)
+    ep_child_news()
+end
+
+-- Takes the child's new log bytes into the console and reports its end with the fault's line.
+proc ep_child_news() in any
+    if edit_child == 0 then return end
+    loop
+        ep_log_req.pid <- edit_child
+        ep_log_req.from <- edit_child_from
+        ep_log_req.buf <- &ep_log_buf[0]
+        ep_log_req.cap <- 4096
+        got = sys_log(&ep_log_req)
+        if got == SYS_FAIL or got == 0 then break end
+        ep_console_add(&ep_log_buf[0], got)
+        edit_child_from <- ep_log_req.next
+    end
+    ep_info_req.pid <- edit_child
+    ep_info_req.out <- &ep_info
+    if not sys_info(&ep_info_req) then
+        edit_child <- 0
+        edit_need(NEED_ALL)
+        return
+    end
+    if ep_info.state != PROC_STATE_ENDED then return end
+    if ep_console_len > 0 and ep_console[ep_console_len - 1] != 10 then ep_console_str("\n") end
+    if ep_info.outcome == PROC_OUT_EXIT then
+        ep_console_str("ended with code ")
+        ep_console_dec(ep_info.code)
+        ep_console_str("\n")
+        sys_print("run: ended with code ")
+        sys_print_dec(ep_info.code)
+        sys_print("\n")
+        edit_say("the program ended")
+    elif ep_info.outcome == PROC_OUT_KILLED then
+        ep_console_str("stopped\n")
+        sys_print("run: stopped\n")
+        edit_say("stopped")
+    else
+        ep_console_str("ended by a fault\n")
+        sys_print("run: ended by a fault\n")
+        edit_say("the program ended by a fault")
+        if ep_info.file_len > 0 then
+            if ep_info.outcome == PROC_OUT_BOUNDS then
+                ep_problem_add(&ep_info.file[0], ep_info.file_len, ep_info.line, &"bounds fault in this procedure".bytes[0], 30)
+            else
+                ep_problem_add(&ep_info.file[0], ep_info.file_len, ep_info.line, &"fault".bytes[0], 5)
+            end
+            ep_problem_jump(ep_problem_n - 1)
+        end
+    end
+    edit_child <- 0
+    edit_need(NEED_ALL)
+end
+
+-- Terminal
+
+proc ep_terminal_open() in any
+    if ep_shell_id != UI_NONE then return end
+    ep_shell.op <- SHELL_OP_OPEN
+    var cols = (edit_w - 8) / UI_GLYPH_W
+    if cols > EP_TERM_COLS then cols <- EP_TERM_COLS end
+    ep_shell.cols <- cols
+    ep_shell.rows <- EP_TERM_ROWS
+    id = sys_shell(&ep_shell)
+    if id == SYS_FAIL then
+        edit_say("no terminal free")
+        return
+    end
+    ep_shell_id <- id
+end
+
+-- Draws the terminal into the window when it shows: a draw with up set draws every cell, a scroll moves the view up or down by lines first.
+proc ep_terminal_draw(u: @Ui, op: u64, up: bool, lines: u64) in any
+    if ep_shell_id == UI_NONE or ep_pane != PANE_TERMINAL or edit_pane_h == 0 then return end
+    ep_shell.op <- op
+    ep_shell.id <- ep_shell_id
+    ep_shell.pixels <- u.pixels
+    ep_shell.width <- u.width
+    ep_shell.height <- u.height
+    ep_shell.x <- 4
+    ep_shell.y <- edit_pane_y + 14
+    ep_shell.cols <- up as u64
+    ep_shell.rows <- lines
+    if sys_shell(&ep_shell) == 1 then ui_mark(u, ep_shell.rx, ep_shell.ry, ep_shell.rw, ep_shell.rh) end
+end
+
+-- Sends bytes to the terminal's shell.
+proc ep_terminal_send(p: @u8, n: u64) in any
+    if ep_shell_id == UI_NONE then return end
+    ep_shell.op <- SHELL_OP_INPUT
+    ep_shell.id <- ep_shell_id
+    ep_shell.data <- p
+    ep_shell.len <- n
+    sys_shell(&ep_shell)
+end
+
+-- A key in the terminal: characters, control keys and the cursor keys as a terminal sends them; Shift+PageUp and PageDown scroll its history.
+proc ep_terminal_key(u: @Ui, k: @UiKey) in any
+    var b: [u8; 8]
+    var n: u64 = 0
+    c = k.code
+    if c == UI_KEY_CHAR then
+        if k.ctrl then
+            b[0] <- k.ch - 'a' + 1
+            n <- 1
+        else
+            n <- ui_utf8_put(&b[0], k.ch)
+        end
+    elif c == UI_KEY_ENTER then
+        b[0] <- 13
+        n <- 1
+    elif c == UI_KEY_TAB then
+        b[0] <- 9
+        n <- 1
+    elif c == UI_KEY_BACKSPACE then
+        b[0] <- 127
+        n <- 1
+    elif c == UI_KEY_ESC then
+        b[0] <- 27
+        n <- 1
+    elif c == UI_KEY_PGUP and k.shift then
+        ep_terminal_draw(u, SHELL_OP_SCROLL, true, EP_TERM_ROWS - 1)
+        return
+    elif c == UI_KEY_PGDN and k.shift then
+        ep_terminal_draw(u, SHELL_OP_SCROLL, false, EP_TERM_ROWS - 1)
+        return
+    else
+        b[0] <- 27
+        b[1] <- '['
+        n <- 3
+        if c == UI_KEY_UP then
+            b[2] <- 'A'
+        elif c == UI_KEY_DOWN then
+            b[2] <- 'B'
+        elif c == UI_KEY_RIGHT then
+            b[2] <- 'C'
+        elif c == UI_KEY_LEFT then
+            b[2] <- 'D'
+        elif c == UI_KEY_HOME then
+            b[2] <- 'H'
+        elif c == UI_KEY_END then
+            b[2] <- 'F'
+        elif c == UI_KEY_DELETE then
+            b[2] <- '3'
+            b[3] <- '~'
+            n <- 4
+        elif c == UI_KEY_PGUP then
+            b[2] <- '5'
+            b[3] <- '~'
+            n <- 4
+        elif c == UI_KEY_PGDN then
+            b[2] <- '6'
+            b[3] <- '~'
+            n <- 4
+        elif c == UI_KEY_INSERT and k.shift then
+            -- Shift+Insert pastes the clipboard, as in a shell window.
+            got = sys_clip_get(&edit_clip[0], 4096)
+            ep_terminal_send(&edit_clip[0], got)
+            return
+        else
+            return
+        end
+    end
+    ep_terminal_send(&b[0], n)
+end
+
+-- Drawing the pane
+
+proc ep_draw(u: @Ui) in any
+    ui_fill(u, 0, edit_pane_y, edit_w, EDIT_PANE_H, UI_BG)
+    var x: u64 = 4
+    narrow = edit_w < EDIT_NARROW_W
+    for i in 0 .. PANES do
+        var name = "Problems"
+        if i == PANE_CONSOLE then
+            name <- "Debug console"
+            if narrow then name <- "Console" end
+        end
+        if i == PANE_TERMINAL then name <- "Terminal" end
+        w = (name.len + 2) * UI_GLYPH_W
+        var bg = UI_PANEL_DIM
+        var fg = UI_TEXT_DIM
+        if i == ep_pane then
+            bg <- UI_PANEL
+            fg <- UI_ACCENT
+            if edit_focus == FOCUS_PANE then fg <- UI_MARK end
+        end
+        ui_fill(u, x, edit_pane_y, w, UI_ROW_H + 2, bg)
+        ui_str(u, x + 8, edit_pane_y + 2, name, fg, bg)
+        if i == PANE_PROBLEMS and ep_problem_n > 0 then
+            ui_dec(u, x + w + 2, edit_pane_y + 2, ep_problem_n, EC_ERROR, UI_BG)
+        end
+        ep_tab_x[i] <- x
+        ep_tab_w[i] <- w
+        x <- x + w + 24
+        if narrow then x <- x - 8 end
+    end
+    if ep_pane == PANE_PROBLEMS then
+        ui_text_draw(u, &ep_problem_view)
+    elif ep_pane == PANE_CONSOLE then
+        ui_text_draw(u, &ep_console_view)
+    else
+        ui_fill(u, 0, edit_pane_y + 13, edit_w, EDIT_PANE_H - 13, UI_BLACK)
+        if ep_shell_id == UI_NONE then
+            ui_str(u, 8, edit_pane_y + 20, "no terminal", UI_TEXT_DIM, UI_BLACK)
+        else
+            ep_terminal_draw(u, SHELL_OP_DRAW, true, 0)
+        end
+    end
+end
+
+static ep_tab_x : [u64; 3]
+static ep_tab_w : [u64; 3]
+
+-- The pane tab under x on the pane's top row, UI_NONE for none.
+proc ep_tab_at(px: u64) -> u64 in any
+    for i in 0 .. PANES do
+        if px >= ep_tab_x[i] and px < ep_tab_x[i] + ep_tab_w[i] then return i end
+    end
+    return UI_NONE
+end

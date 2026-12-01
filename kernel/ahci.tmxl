@@ -1,0 +1,603 @@
+-- AHCI disks: the driver interface of docs/kernel/m20-design.md over SATA ports, polled, with one command slot per port and a static bounce buffer.
+
+use "blk.tmxl"
+use "pci.tmxl"
+use "pit.tmxl"
+use "serial.tmxl"
+
+const AHCI_MAX_DISKS: u64 = 4
+const AHCI_MAX_PORTS: u64 = 32
+const AHCI_SECTOR: u64 = 512
+const AHCI_MAX_COUNT: u64 = 65535
+const AHCI_BOUNCE_SIZE: u64 = 131072
+const AHCI_BOUNCE_SECTORS: u64 = 256
+const AHCI_PRD_BYTES: u64 = 16384
+const AHCI_PRD_MAX: u64 = 8
+const AHCI_MODEL_MAX: u64 = 40
+-- Generic host registers plus 32 port register blocks of 0x80 bytes.
+const AHCI_ABAR_SIZE: u64 = 0x1100
+
+-- Per-disk area of 2 KiB: command list (1 KiB), received FIS (256 B) and one command table with 8 PRDT entries.
+const AHCI_AREA_SIZE: u64 = 2048
+const AHCI_AREA_FIS: u64 = 1024
+const AHCI_AREA_TABLE: u64 = 1280
+const AHCI_TABLE_PRDT: u64 = 0x80
+const AHCI_TABLE_SIZE: u64 = 256
+
+-- Generic host control registers.
+const AHCI_CAP: u64 = 0x00
+const AHCI_GHC: u64 = 0x04
+const AHCI_PI: u64 = 0x0C
+const AHCI_CAP2: u64 = 0x24
+const AHCI_BOHC: u64 = 0x28
+const AHCI_PORTS: u64 = 0x100
+const AHCI_PORT_SIZE: u64 = 0x80
+
+const AHCI_GHC_AE: u32 = 0x80000000
+const AHCI_CAP2_BOH: u32 = 0x1
+const AHCI_BOHC_BOS: u32 = 0x1
+const AHCI_BOHC_OOS: u32 = 0x2
+const AHCI_BOHC_BB: u32 = 0x10
+
+-- Port registers, offsets from the port's block.
+const AHCI_PX_CLB: u64 = 0x00
+const AHCI_PX_CLBU: u64 = 0x04
+const AHCI_PX_FB: u64 = 0x08
+const AHCI_PX_FBU: u64 = 0x0C
+const AHCI_PX_IS: u64 = 0x10
+const AHCI_PX_IE: u64 = 0x14
+const AHCI_PX_CMD: u64 = 0x18
+const AHCI_PX_TFD: u64 = 0x20
+const AHCI_PX_SIG: u64 = 0x24
+const AHCI_PX_SSTS: u64 = 0x28
+const AHCI_PX_SCTL: u64 = 0x2C
+const AHCI_PX_SERR: u64 = 0x30
+const AHCI_PX_CI: u64 = 0x38
+
+const AHCI_CMD_ST: u32 = 0x1
+const AHCI_CMD_SUD: u32 = 0x2
+const AHCI_CMD_POD: u32 = 0x4
+const AHCI_CMD_FRE: u32 = 0x10
+const AHCI_CMD_FR: u32 = 0x4000
+const AHCI_CMD_CR: u32 = 0x8000
+
+-- Task file error, host bus fatal, host bus data and interface fatal error in PxIS.
+const AHCI_IS_ERRORS: u32 = 0x78000000
+const AHCI_TFD_ERR: u32 = 0x01
+const AHCI_TFD_DRQ: u32 = 0x08
+const AHCI_TFD_BSY: u32 = 0x80
+const AHCI_SSTS_DET: u32 = 0xF
+const AHCI_DET_PRESENT: u32 = 3
+const AHCI_SCTL_DET: u32 = 0xF
+const AHCI_DET_COMRESET: u32 = 1
+
+const AHCI_SIG_ATA: u32 = 0x00000101
+const AHCI_SIG_ATAPI: u32 = 0xEB140101
+const AHCI_SIG_NONE: u32 = 0xFFFFFFFF
+
+const AHCI_FIS_H2D: u8 = 0x27
+-- The C bit of a Register H2D FIS marks a command rather than a control update.
+const AHCI_FIS_COMMAND: u8 = 0x80
+const AHCI_FIS_LENGTH: u32 = 5
+const AHCI_HEADER_WRITE: u32 = 0x40
+const AHCI_DEVICE_LBA: u8 = 0x40
+
+const ATA_IDENTIFY: u8 = 0xEC
+const ATA_READ_DMA_EXT: u8 = 0x25
+const ATA_WRITE_DMA_EXT: u8 = 0x35
+const ATA_FLUSH_EXT: u8 = 0xEA
+
+const AHCI_TIMEOUT_MS: u64 = 5000
+const AHCI_STOP_MS: u64 = 500
+const AHCI_HANDOFF_MS: u64 = 2000
+const AHCI_LINK_MS: u64 = 1000
+const AHCI_COMRESET_MS: u64 = 10
+-- Pauses without a tick after which a wait gives up, for the case that the timer does not run.
+const AHCI_STALL_SPINS: u64 = 200000000
+const AHCI_MSG_CAP: u64 = 96
+
+record AhciDisk
+    regs      : u64
+    port      : u64
+    area      : u64
+    sectors   : u64
+    model_len : u64
+    model     : [u8; 40]
+end
+
+proc ahci_mmio_read(addr: u64) -> u32 in fs
+    p = trust mmio@u32 addr
+    return p[0]
+end
+
+proc ahci_mmio_write(addr: u64, value: u32) in fs
+    p = trust mmio@u32 addr
+    p[0] <- value
+end
+
+-- Register access, the mapping, the clock and the log; tests replace them, since a test also runs inside the live kernel.
+static ahci_rd : proc(u64) -> u32 in fs in fs = ahci_mmio_read
+static ahci_wr : proc(u64, u32) in fs in fs = ahci_mmio_write
+static ahci_map : proc(u64, u64) -> bool in fs in fs = fs_map_none
+static ahci_clock : proc() -> u64 in fs in fs = fs_ticks
+static ahci_log : proc(@u8, u64) in fs in fs = fs_klog
+
+static ahci_bounce_raw : [u8; 135168] in fs
+static ahci_area_raw : [u8; 12288] in fs
+static ahci_bounce : u64 in fs
+static ahci_area : u64 in fs
+static ahci_disks : [AhciDisk; 4] in fs
+static ahci_disk_count : u64 in fs
+static ahci_ident : [u8; 512] in fs
+static ahci_requests : u64 in fs
+static ahci_errors : u64 in fs
+static ahci_timeouts : u64 in fs
+static ahci_resets : u64 in fs
+
+static ahci_wait_start : u64 in fs
+static ahci_wait_last : u64 in fs
+static ahci_wait_spins : u64 in fs
+static ahci_wait_limit : u64 in fs
+
+static ahci_msg : [u8; 96] in fs
+static ahci_msg_len : u64 in fs
+
+proc ahci_msg_str(s: str) in fs
+    for i in 0 .. s.len do
+        if ahci_msg_len < AHCI_MSG_CAP then
+            ahci_msg[ahci_msg_len] <- s.bytes[i]
+            ahci_msg_len <- ahci_msg_len + 1
+        end
+    end
+end
+
+proc ahci_msg_bytes(p: @u8, n: u64) in fs
+    for i in 0 .. n do
+        if ahci_msg_len < AHCI_MSG_CAP then
+            ahci_msg[ahci_msg_len] <- p[i]
+            ahci_msg_len <- ahci_msg_len + 1
+        end
+    end
+end
+
+proc ahci_msg_dec(v: u64) in fs
+    var digits: [u8; 20]
+    var d: u64 = 20
+    var x = v
+    loop
+        d <- d - 1
+        digits[d] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    for i in d .. 20 do
+        ahci_msg_bytes(&digits[i], 1)
+    end
+end
+
+-- Appends the low byte of v as 0x and two hex digits.
+proc ahci_msg_hex8(v: u64) in fs
+    ahci_msg_str("0x")
+    for k in 0 .. 2 do
+        nibble = (v >> ((1 - k) * 4)) & 0xF
+        var c: u8 = (nibble as u8) + '0'
+        if nibble >= 10 then c <- (nibble - 10) as u8 + 'a' end
+        ahci_msg_bytes(&c, 1)
+    end
+end
+
+-- Starts a line with "ahci: port <n>".
+proc ahci_msg_port(port: u64) in fs
+    ahci_msg_len <- 0
+    ahci_msg_str("ahci: port ")
+    ahci_msg_dec(port)
+end
+
+proc ahci_msg_end() in fs
+    ahci_log(&ahci_msg[0], ahci_msg_len)
+end
+
+-- Timer ticks that cover ms milliseconds in full: one more than the rounded-up count, since the first tick may come at once; 100 Hz when the timer is not set up.
+proc ahci_ticks(ms: u64) -> u64 in fs
+    var hz = timer_rate()
+    if hz == 0 then hz <- 100 end
+    return (ms * hz + 999) / 1000 + 1
+end
+
+proc ahci_wait_begin(ms: u64) in fs
+    now = ahci_clock()
+    ahci_wait_start <- now
+    ahci_wait_last <- now
+    ahci_wait_spins <- 0
+    ahci_wait_limit <- ahci_ticks(ms)
+end
+
+-- True once the wait's ticks have passed, or the tick has not moved for a very long spin.
+proc ahci_wait_over() -> bool in fs
+    now = ahci_clock()
+    if now != ahci_wait_last then
+        ahci_wait_last <- now
+        ahci_wait_spins <- 0
+    else
+        ahci_wait_spins <- ahci_wait_spins + 1
+        if ahci_wait_spins > AHCI_STALL_SPINS then return true end
+    end
+    if now - ahci_wait_start >= ahci_wait_limit then return true end
+    cpu.pause()
+    return false
+end
+
+proc ahci_wait_clear(addr: u64, mask: u32, ms: u64) -> bool in fs
+    ahci_wait_begin(ms)
+    loop
+        if ahci_rd(addr) & mask == 0 then return true end
+        if ahci_wait_over() then return false end
+    end
+    return false
+end
+
+proc ahci_delay(ms: u64) in fs
+    ahci_wait_begin(ms)
+    while not ahci_wait_over() do
+    end
+end
+
+proc ahci_put32(addr: u64, value: u32) in fs
+    p = trust @u32 addr
+    p^ <- value
+end
+
+proc ahci_put8(addr: u64, value: u8) in fs
+    p = trust @u8 addr
+    p^ <- value
+end
+
+-- Clears ST and FRE and waits for CR and FR to drop; false when the port keeps running.
+proc ahci_port_stop(regs: u64) -> bool in fs
+    cmd = ahci_rd(regs + AHCI_PX_CMD)
+    if cmd & AHCI_CMD_ST != 0 then
+        ahci_wr(regs + AHCI_PX_CMD, cmd & ~AHCI_CMD_ST)
+    end
+    if not ahci_wait_clear(regs + AHCI_PX_CMD, AHCI_CMD_CR, AHCI_STOP_MS) then return false end
+    cmd2 = ahci_rd(regs + AHCI_PX_CMD)
+    if cmd2 & AHCI_CMD_FRE != 0 then
+        ahci_wr(regs + AHCI_PX_CMD, cmd2 & ~AHCI_CMD_FRE)
+    end
+    return ahci_wait_clear(regs + AHCI_PX_CMD, AHCI_CMD_FR, AHCI_STOP_MS)
+end
+
+-- Enables FIS receive, waits for the device to leave BSY and DRQ, then sets ST; false when it stays busy.
+proc ahci_port_start(regs: u64) -> bool in fs
+    if not ahci_wait_clear(regs + AHCI_PX_CMD, AHCI_CMD_CR, AHCI_STOP_MS) then return false end
+    cmd = ahci_rd(regs + AHCI_PX_CMD)
+    ahci_wr(regs + AHCI_PX_CMD, cmd | AHCI_CMD_FRE | AHCI_CMD_SUD | AHCI_CMD_POD)
+    if not ahci_wait_clear(regs + AHCI_PX_TFD, AHCI_TFD_BSY | AHCI_TFD_DRQ, AHCI_LINK_MS) then return false end
+    cmd2 = ahci_rd(regs + AHCI_PX_CMD)
+    ahci_wr(regs + AHCI_PX_CMD, cmd2 | AHCI_CMD_ST)
+    return true
+end
+
+-- Stops the port, points it at the disk's area, clears SERR and IS and starts it again.
+proc ahci_port_setup(d: @AhciDisk) -> bool in fs
+    regs = d.regs
+    if not ahci_port_stop(regs) then return false end
+    mem.set(trust @u8 d.area, 0, AHCI_AREA_SIZE)
+    fis = d.area + AHCI_AREA_FIS
+    ahci_wr(regs + AHCI_PX_CLB, d.area as u32)
+    ahci_wr(regs + AHCI_PX_CLBU, (d.area >> 32) as u32)
+    ahci_wr(regs + AHCI_PX_FB, fis as u32)
+    ahci_wr(regs + AHCI_PX_FBU, (fis >> 32) as u32)
+    ahci_wr(regs + AHCI_PX_IE, 0)
+    ahci_wr(regs + AHCI_PX_SERR, 0xFFFFFFFF)
+    ahci_wr(regs + AHCI_PX_IS, 0xFFFFFFFF)
+    return ahci_port_start(regs)
+end
+
+-- COMRESET through SCTL.DET, then waits for the link, clears the errors and restarts the port.
+proc ahci_port_reset(d: @AhciDisk) -> bool in fs
+    regs = d.regs
+    ahci_resets <- ahci_resets + 1
+    ahci_port_stop(regs)
+    sctl = ahci_rd(regs + AHCI_PX_SCTL) & ~AHCI_SCTL_DET
+    ahci_wr(regs + AHCI_PX_SCTL, sctl | AHCI_DET_COMRESET)
+    ahci_delay(AHCI_COMRESET_MS)
+    ahci_wr(regs + AHCI_PX_SCTL, sctl)
+    ahci_wait_begin(AHCI_LINK_MS)
+    while ahci_rd(regs + AHCI_PX_SSTS) & AHCI_SSTS_DET != AHCI_DET_PRESENT do
+        if ahci_wait_over() then return false end
+    end
+    ahci_wr(regs + AHCI_PX_SERR, 0xFFFFFFFF)
+    ahci_wr(regs + AHCI_PX_IS, 0xFFFFFFFF)
+    return ahci_port_start(regs)
+end
+
+-- Fills command slot 0 and its table: a Register H2D FIS and PRDT entries of 16 KiB over the bounce buffer.
+proc ahci_build(d: @AhciDisk, command: u8, lba: u64, count: u64, bytes: u64, write: bool) in fs
+    table = d.area + AHCI_AREA_TABLE
+    prds = (bytes + AHCI_PRD_BYTES - 1) / AHCI_PRD_BYTES
+    var flags: u32 = AHCI_FIS_LENGTH | (prds as u32) << 16
+    if write then flags <- flags | AHCI_HEADER_WRITE end
+    mem.set(trust @u8 d.area, 0, 32)
+    ahci_put32(d.area, flags)
+    ahci_put32(d.area + 8, table as u32)
+    ahci_put32(d.area + 12, (table >> 32) as u32)
+
+    mem.set(trust @u8 table, 0, AHCI_TABLE_SIZE)
+    var device: u8 = 0
+    if command != ATA_IDENTIFY then device <- AHCI_DEVICE_LBA end
+    ahci_put8(table, AHCI_FIS_H2D)
+    ahci_put8(table + 1, AHCI_FIS_COMMAND)
+    ahci_put8(table + 2, command)
+    ahci_put8(table + 4, lba as u8)
+    ahci_put8(table + 5, (lba >> 8) as u8)
+    ahci_put8(table + 6, (lba >> 16) as u8)
+    ahci_put8(table + 7, device)
+    ahci_put8(table + 8, (lba >> 24) as u8)
+    ahci_put8(table + 9, (lba >> 32) as u8)
+    ahci_put8(table + 10, (lba >> 40) as u8)
+    ahci_put8(table + 12, count as u8)
+    ahci_put8(table + 13, (count >> 8) as u8)
+
+    var left = bytes
+    for k in 0 .. prds do
+        e = table + AHCI_TABLE_PRDT + k * 16
+        addr = ahci_bounce + k * AHCI_PRD_BYTES
+        var n = left
+        if n > AHCI_PRD_BYTES then n <- AHCI_PRD_BYTES end
+        ahci_put32(e, addr as u32)
+        ahci_put32(e + 4, (addr >> 32) as u32)
+        -- The byte count is stored minus one, so bit 0 is always set for an even length.
+        ahci_put32(e + 12, (n - 1) as u32)
+        left <- left - n
+    end
+end
+
+-- Runs one command through slot 0 and polls CI; an error or a timeout logs a line, resets the port and gives false.
+proc ahci_command(d: @AhciDisk, command: u8, lba: u64, count: u64, bytes: u64, write: bool) -> bool in fs
+    regs = d.regs
+    ahci_requests <- ahci_requests + 1
+    var timed_out = false
+    var failed = false
+    if not ahci_wait_clear(regs + AHCI_PX_TFD, AHCI_TFD_BSY | AHCI_TFD_DRQ, AHCI_TIMEOUT_MS) then
+        timed_out <- true
+    else
+        ahci_build(d, command, lba, count, bytes, write)
+        ahci_wr(regs + AHCI_PX_IS, 0xFFFFFFFF)
+        ahci_wr(regs + AHCI_PX_CI, 1)
+        ahci_wait_begin(AHCI_TIMEOUT_MS)
+        loop
+            if ahci_rd(regs + AHCI_PX_IS) & AHCI_IS_ERRORS != 0 then
+                failed <- true
+                break
+            end
+            if ahci_rd(regs + AHCI_PX_CI) & 1 == 0 then break end
+            if ahci_wait_over() then
+                timed_out <- true
+                break
+            end
+        end
+    end
+    tfd = ahci_rd(regs + AHCI_PX_TFD)
+    if not timed_out and tfd & (AHCI_TFD_ERR | AHCI_TFD_DRQ | AHCI_TFD_BSY) != 0 then
+        failed <- true
+    end
+    if timed_out then
+        ahci_timeouts <- ahci_timeouts + 1
+        ahci_msg_port(d.port)
+        ahci_msg_str(" timeout")
+        ahci_msg_end()
+    elif failed then
+        ahci_errors <- ahci_errors + 1
+        ahci_msg_port(d.port)
+        ahci_msg_str(" error, status ")
+        ahci_msg_hex8(tfd as u64)
+        ahci_msg_str(", error ")
+        ahci_msg_hex8((tfd >> 8) as u64)
+        ahci_msg_end()
+    else
+        return true
+    end
+    ahci_port_reset(d)
+    return false
+end
+
+proc ahci_word(id: @u8, w: u64) -> u64 in fs
+    return id[w * 2] as u64 | (id[w * 2 + 1] as u64) << 8
+end
+
+-- Takes the model (words 27 to 46, byte-swapped and trimmed) and the 48-bit size from IDENTIFY data; returns the logical sector size, 0 without 48-bit addressing.
+proc ahci_parse_identify(d: @AhciDisk, id: @u8) -> u64 in fs
+    var text: [u8; 40]
+    for k in 0 .. 20 do
+        text[k * 2] <- id[54 + k * 2 + 1]
+        text[k * 2 + 1] <- id[54 + k * 2]
+    end
+    var first: u64 = 0
+    while first < AHCI_MODEL_MAX and (text[first] == ' ' or text[first] == 0) do
+        first <- first + 1
+    end
+    var last = AHCI_MODEL_MAX
+    while last > first and (text[last - 1] == ' ' or text[last - 1] == 0) do
+        last <- last - 1
+    end
+    d.model_len <- last - first
+    for k in first .. last do
+        d.model[k - first] <- text[k]
+    end
+    d.sectors <- 0
+    if ahci_word(id, 83) & 0x400 == 0 then return 0 end
+    d.sectors <- ahci_word(id, 100) | ahci_word(id, 101) << 16 | ahci_word(id, 102) << 32 | ahci_word(id, 103) << 48
+    w106 = ahci_word(id, 106)
+    if w106 & 0xC000 == 0x4000 and w106 & 0x1000 != 0 then
+        return (ahci_word(id, 117) | ahci_word(id, 118) << 16) * 2
+    end
+    return AHCI_SECTOR
+end
+
+-- Sets up a port with a present link and an ATA device, identifies it and offers it when it has 512-byte sectors.
+proc ahci_probe(abar: u64, port: u64) in fs
+    regs = abar + AHCI_PORTS + port * AHCI_PORT_SIZE
+    if ahci_rd(regs + AHCI_PX_SSTS) & AHCI_SSTS_DET != AHCI_DET_PRESENT then return end
+    sig = ahci_rd(regs + AHCI_PX_SIG)
+    if sig != AHCI_SIG_ATA and sig != AHCI_SIG_NONE then return end
+    d = &ahci_disks[ahci_disk_count]
+    d.regs <- regs
+    d.port <- port
+    d.area <- ahci_area + ahci_disk_count * AHCI_AREA_SIZE
+    d.sectors <- 0
+    d.model_len <- 0
+    if not ahci_port_setup(d) then
+        ahci_port_stop(regs)
+        ahci_msg_port(port)
+        ahci_msg_str(" does not start")
+        ahci_msg_end()
+        return
+    end
+    if ahci_rd(regs + AHCI_PX_SIG) != AHCI_SIG_ATA then
+        ahci_port_stop(regs)
+        return
+    end
+    if not ahci_command(d, ATA_IDENTIFY, 0, 0, AHCI_SECTOR, false) then
+        ahci_port_stop(regs)
+        return
+    end
+    mem.copy(&ahci_ident[0], trust @u8 ahci_bounce, AHCI_SECTOR)
+    size = ahci_parse_identify(d, &ahci_ident[0])
+    if size != AHCI_SECTOR or d.sectors == 0 then
+        ahci_port_stop(regs)
+        ahci_msg_port(port)
+        if size == 0 then
+            ahci_msg_str(" no 48-bit addressing, not offered")
+        else
+            ahci_msg_str(" sector size ")
+            ahci_msg_dec(size)
+            ahci_msg_str(", not offered")
+        end
+        ahci_msg_end()
+        return
+    end
+    ahci_msg_port(port)
+    ahci_msg_str(" disk ")
+    ahci_msg_bytes(&d.model[0], d.model_len)
+    ahci_msg_str(", ")
+    ahci_msg_dec(d.sectors)
+    ahci_msg_str(" sectors")
+    ahci_msg_end()
+    ahci_disk_count <- ahci_disk_count + 1
+end
+
+-- Takes the HBA from the BIOS: sets OS ownership and waits for BOS and then BB to clear.
+proc ahci_handoff(abar: u64) in fs
+    bohc = ahci_rd(abar + AHCI_BOHC)
+    ahci_wr(abar + AHCI_BOHC, bohc | AHCI_BOHC_OOS)
+    if ahci_wait_clear(abar + AHCI_BOHC, AHCI_BOHC_BOS, AHCI_HANDOFF_MS) then
+        ahci_wait_clear(abar + AHCI_BOHC, AHCI_BOHC_BB, AHCI_HANDOFF_MS)
+    end
+end
+
+-- Maps ABAR (BAR5) uncached, enables memory space and bus mastering and AHCI mode, and probes every implemented port.
+proc ahci_controller(dev: @PciDevice) in fs
+    abar = pci_bar_address(dev, 5)
+    if abar == 0 then return end
+    if not ahci_map(abar, AHCI_ABAR_SIZE) then return end
+    pci_claim(dev)
+    ghc = ahci_rd(abar + AHCI_GHC)
+    if ghc & AHCI_GHC_AE == 0 then
+        ahci_wr(abar + AHCI_GHC, ghc | AHCI_GHC_AE)
+    end
+    if ahci_rd(abar + AHCI_CAP2) & AHCI_CAP2_BOH != 0 then
+        ahci_handoff(abar)
+    end
+    pi = ahci_rd(abar + AHCI_PI)
+    for port in 0 .. AHCI_MAX_PORTS do
+        if ahci_disk_count >= AHCI_MAX_DISKS then return end
+        if (pi >> port) & 1 != 0 then
+            ahci_probe(abar, port)
+        end
+    end
+end
+
+-- The PCI part stays the first core's at boot; each controller is then set up inside the domain.
+proc ahci_init() -> u64 in boot
+    enter fs do
+        ahci_disk_count <- 0
+        ahci_bounce <- (trust u64 &ahci_bounce_raw[0] + 4095) & ~4095
+        ahci_area <- (trust u64 &ahci_area_raw[0] + 4095) & ~4095
+    end
+    for i in 0 .. pci_count() do
+        dev = pci_device(i)
+        if dev.class == 0x01 and dev.subclass == 0x06 and dev.prog_if == 0x01 then
+            command = pci_read32(dev.bus, dev.dev, dev.func, PCI_REG_COMMAND) & 0xFFFF
+            pci_write32(dev.bus, dev.dev, dev.func, PCI_REG_COMMAND, command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)
+            enter fs do
+                if ahci_disk_count < AHCI_MAX_DISKS then ahci_controller(dev) end
+            end
+        end
+    end
+    var n: u64 = 0
+    enter fs do
+        if ahci_disk_count == 0 then
+            ahci_msg_len <- 0
+            ahci_msg_str("ahci: none")
+            ahci_msg_end()
+        end
+        n <- ahci_disk_count
+    end
+    return n
+end
+
+proc ahci_count() -> u64 in fs
+    return ahci_disk_count
+end
+
+proc ahci_sectors(i: u64) -> u64 in fs
+    if i >= ahci_disk_count then return 0 end
+    return ahci_disks[i].sectors
+end
+
+-- Moves count sectors in pieces of up to 256 through the bounce buffer.
+proc ahci_transfer(i: u64, sector: u64, count: u64, buf: @u8, write: bool) -> bool in fs
+    if i >= ahci_disk_count or count == 0 or count > AHCI_MAX_COUNT then return false end
+    d = &ahci_disks[i]
+    if sector >= d.sectors or count > d.sectors - sector then return false end
+    var done: u64 = 0
+    while done < count do
+        var n = count - done
+        if n > AHCI_BOUNCE_SECTORS then n <- AHCI_BOUNCE_SECTORS end
+        bytes = n * AHCI_SECTOR
+        p = &buf[done * AHCI_SECTOR]
+        if write then
+            mem.copy(trust @u8 ahci_bounce, p, bytes)
+            if not ahci_command(d, ATA_WRITE_DMA_EXT, sector + done, n, bytes, true) then return false end
+        else
+            if not ahci_command(d, ATA_READ_DMA_EXT, sector + done, n, bytes, false) then return false end
+            mem.copy(p, trust @u8 ahci_bounce, bytes)
+        end
+        done <- done + n
+    end
+    return true
+end
+
+proc ahci_read(i: u64, sector: u64, count: u64, buf: @u8) -> bool in fs
+    return ahci_transfer(i, sector, count, buf, false)
+end
+
+proc ahci_write(i: u64, sector: u64, count: u64, buf: @u8) -> bool in fs
+    return ahci_transfer(i, sector, count, buf, true)
+end
+
+proc ahci_flush(i: u64) -> bool in fs
+    if i >= ahci_disk_count then return false end
+    return ahci_command(&ahci_disks[i], ATA_FLUSH_EXT, 0, 0, 0, false)
+end
+
+proc ahci_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    if i >= ahci_disk_count then return 0 end
+    d = &ahci_disks[i]
+    var n = d.model_len
+    if n > cap then n <- cap end
+    for k in 0 .. n do
+        out[k] <- d.model[k]
+    end
+    return n
+end

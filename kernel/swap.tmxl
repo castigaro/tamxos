@@ -1,0 +1,484 @@
+-- Swap (ADR 0076): the file /var/swap on the root's TamFS, whose pages are sealed under a key drawn at each start and written straight to its sectors, below the volume.
+
+use "domain.tmxl"
+use "pmm.tmxl"
+use "winmap.tmxl"
+use "fs.tmxl"
+use "blk.tmxl"
+use "blkdev.tmxl"
+use "crypt.tmxl"
+use "live.tmxl"
+use "users.tmxl"
+use "keys.tmxl"
+use "crypto/aead.tmxl"
+use "ssh/random.tmxl"
+
+const SWAP_PATH: str = "/var/swap"
+const SWAP_ETC: str = "/etc/swap"
+const SWAP_MIB: u64 = 1048576
+const SWAP_BLOCK: u64 = 4096
+const SWAP_SECTORS: u64 = 8
+-- Half the RAM within these bounds, never more than a quarter of the free space, and none on a volume below 16 GiB unless /etc/swap names a size.
+const SWAP_MIN_MIB: u64 = 512
+const SWAP_MAX_MIB: u64 = 8192
+const SWAP_VOLUME_MIN: u64 = 17179869184
+-- Less than this is no swap.
+const SWAP_LEAST_BLOCKS: u64 = 256
+const SWAP_EXTENTS: u64 = 349
+-- What /etc/swap says: no file, off, or a size in MiB.
+const SWAP_SET_AUTO: u64 = 0
+const SWAP_SET_OFF: u64 = 0xFFFFFFFFFFFFFFFF
+-- Why there is no swap, for swap and the boot log.
+const SWAP_WHY_NONE: u64 = 0
+const SWAP_WHY_OFF: u64 = 1
+const SWAP_WHY_REMOVABLE: u64 = 2
+const SWAP_WHY_LIVE: u64 = 3
+const SWAP_WHY_SMALL: u64 = 4
+const SWAP_WHY_SPACE: u64 = 5
+const SWAP_WHY_NO_FS: u64 = 6
+const SWAP_WHY_FAILED: u64 = 7
+-- What swap_page_in answers.
+const SWAP_IN_DONE: u64 = 0
+const SWAP_IN_NO_FRAME: u64 = 1
+const SWAP_IN_BAD: u64 = 2
+
+static swap_ext : [TamExtent; 349] in fs
+static swap_next : u64 in fs
+static swap_key : [secret u8; 32] in fs
+static swap_counter : u64 in fs
+static swap_buf : [u8; 4096] in fs
+static swap_tag : [u8; 16] in fs
+static swap_is_on : bool in fs
+static swap_ino : u64 in fs
+static swap_blocks : u64 in fs
+static swap_frames : u64 in fs
+static swap_why : u64 in fs
+-- Pages gone out and come back since the start, pages whose tag failed, and disk errors.
+static swap_outs : u64 in fs
+static swap_ins : u64 in fs
+static swap_bad : u64 in fs
+static swap_errors : u64 in fs
+
+-- The first sector of slot s on the device, FS_NONE when no extent holds it.
+proc swap_sector_of(s: u64) -> u64 in fs
+    var lo: u64 = 0
+    var hi = swap_next
+    while lo < hi do
+        mid = (lo + hi) / 2
+        e = &swap_ext[mid]
+        el = e.logical as u64
+        if s < el then
+            hi <- mid
+        elif s >= el + e.count as u64 then
+            lo <- mid + 1
+        else
+            return fs_block_sector(e.start as u64 + s - el)
+        end
+    end
+    return FS_NONE
+end
+
+proc swap_nonce(nonce: @u8, aad: @u8, s: u64, counter: u64) in fs
+    for i in 0 .. 4 do
+        nonce[i] <- (s >> (8 * i)) as u8
+    end
+    for i in 0 .. 8 do
+        nonce[4 + i] <- (counter >> (8 * i)) as u8
+        aad[i] <- (s >> (8 * i)) as u8
+    end
+end
+
+-- Seals the frame of the chosen page into its slot on the disk; swap_tag then holds the tag and swap_counter the counter.
+proc swap_write(v: @WinVictim) -> bool in fs
+    sector = swap_sector_of(v.slot)
+    if sector == FS_NONE then return false end
+    swap_counter <- swap_counter + 1
+    var nonce: [u8; 12]
+    var aad: [u8; 8]
+    swap_nonce(&nonce[0], &aad[0], v.slot, swap_counter)
+    mem.copy(&swap_buf[0], trust @u8 v.frame, SWAP_BLOCK)
+    aead_seal(&swap_key[0], &nonce[0], &aad[0], 8, &swap_buf[0], SWAP_BLOCK, &swap_tag[0])
+    if not crypt_below_write(sector, SWAP_SECTORS, &swap_buf[0]) then
+        swap_errors <- swap_errors + 1
+        return false
+    end
+    return true
+end
+
+-- Reads slot w into frame and opens it; false on a disk error or a tag that does not match.
+proc swap_read(w: @WinSwapped, frame: u64) -> bool in fs
+    sector = swap_sector_of(w.slot)
+    if sector == FS_NONE then return false end
+    p = trust @u8 frame
+    if not crypt_below_read(sector, SWAP_SECTORS, p) then
+        swap_errors <- swap_errors + 1
+        return false
+    end
+    var nonce: [u8; 12]
+    var aad: [u8; 8]
+    swap_nonce(&nonce[0], &aad[0], w.slot, w.counter)
+    if not aead_open(&swap_key[0], &nonce[0], &aad[0], 8, p, SWAP_BLOCK, &w.tag[0]) then
+        swap_bad <- swap_bad + 1
+        return false
+    end
+    return true
+end
+
+-- Brings the page at addr of the window at base back from its slot when it is in one.
+proc swap_page_in_fs(base: u64, addr: u64) -> u64 in fs
+    if not swap_is_on then return SWAP_IN_DONE end
+    var w: WinSwapped
+    if win_slot_of(addr, &w) != 2 then return SWAP_IN_DONE end
+    f = pmm_pick_as(PMM_OWN_PROGRAM)
+    if f == 0 then return SWAP_IN_NO_FRAME end
+    if not swap_read(&w, f) then
+        pmm_free_as(f, PMM_OWN_PROGRAM)
+        return SWAP_IN_BAD
+    end
+    if win_swap_in(base, addr, w.slot, f) then
+        swap_ins <- swap_ins + 1
+    else
+        pmm_free_as(f, PMM_OWN_PROGRAM)
+    end
+    return SWAP_IN_DONE
+end
+
+-- The same from outside the file system: SWAP_IN_DONE, SWAP_IN_NO_FRAME or SWAP_IN_BAD.
+proc swap_page_in(base: u64, addr: u64) -> u64 in any
+    var r = SWAP_IN_DONE
+    enter fs do
+        r <- swap_page_in_fs(base, addr)
+    end
+    return r
+end
+
+-- Takes up to n pages of the heap of the window at base out to the swap; the pages taken.
+proc swap_evict_fs(base: u64, n: u64) -> u64 in fs
+    var done: u64 = 0
+    if not swap_is_on then return 0 end
+    var go = true
+    while go and done < n do
+        var v: WinVictim
+        if not win_victim(base, &v) then
+            go <- false
+        elif not swap_write(&v) then
+            win_slot_release(v.slot)
+            go <- false
+        elif win_swap_out(base, &v, &swap_tag[0], swap_counter) then
+            done <- done + 1
+            swap_outs <- swap_outs + 1
+        end
+    end
+    return done
+end
+
+proc swap_evict(base: u64, n: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- swap_evict_fs(base, n)
+    end
+    return r
+end
+
+-- Setting up
+
+-- What /etc/swap says: SWAP_SET_AUTO without it, SWAP_SET_OFF for off, else a size in MiB.
+proc swap_setting() -> u64 in fs
+    if not fs_mounted() then return SWAP_SET_AUTO end
+    var buf: [u8; 16]
+    p = &SWAP_ETC.bytes[0]
+    users_sys_begin()
+    size = fs_size(p, SWAP_ETC.len)
+    var got: u64 = 0
+    if size != FS_NONE and size <= 16 then got <- fs_read(p, SWAP_ETC.len, 0, &buf[0], size) end
+    users_sys_end()
+    var n = got
+    while n > 0 and (buf[n - 1] == 10 or buf[n - 1] == 13 or buf[n - 1] == ' ') do n <- n - 1 end
+    if n == 3 and buf[0] == 'o' and buf[1] == 'f' and buf[2] == 'f' then return SWAP_SET_OFF end
+    return swap_parse_mib(&buf[0], n)
+end
+
+const SWAP_ETC_MODE: u64 = 6 * 8 + 4
+
+-- Writes v as decimal digits at p; the digits written.
+proc swap_put_dec(p: @u8, v: u64) -> u64 in any
+    var digits: [u8; 20]
+    var d: u64 = 20
+    var x = v
+    loop
+        d <- d - 1
+        digits[d] <- ('0' as u64 + x % 10) as u8
+        x <- x / 10
+        if x == 0 then break end
+    end
+    for i in d .. 20 do
+        p[i - d] <- digits[i]
+    end
+    return 20 - d
+end
+
+-- A size of 1 to 8192 MiB as decimal digits, 0 for anything else.
+proc swap_parse_mib(p: @u8, n: u64) -> u64 in any
+    if n == 0 or n > 5 then return 0 end
+    var v: u64 = 0
+    for i in 0 .. n do
+        if p[i] < '0' or p[i] > '9' then return 0 end
+        v <- v * 10 + (p[i] - '0') as u64
+    end
+    if v == 0 or v > SWAP_MAX_MIB then return 0 end
+    return v
+end
+
+-- Writes off or a size in MiB to /etc/swap as the system; SWAP_SET_AUTO removes the file.
+proc swap_store(v: u64) -> bool in fs
+    if not fs_mounted() then return false end
+    p = &SWAP_ETC.bytes[0]
+    len = SWAP_ETC.len
+    var text: [u8; 16]
+    var n: u64 = 0
+    if v == SWAP_SET_OFF then
+        text[0] <- 'o'
+        text[1] <- 'f'
+        text[2] <- 'f'
+        n <- 3
+    else
+        n <- swap_put_dec(&text[0], v)
+    end
+    text[n] <- 10
+    n <- n + 1
+    users_sys_begin()
+    ok = (keys_system_dir("/etc") and fs_truncate(p, len, 0) and fs_write(p, len, 0, &text[0], n)
+        and fs_chown(p, len, FS_UID_SYSTEM) and fs_chmod(p, len, SWAP_ETC_MODE))
+    users_sys_end()
+    return ok
+end
+
+-- The blocks the swap should have for the setting, with have blocks in the file now; 0 with swap_why saying why there is none.
+proc swap_target(setting: u64, have: u64) -> u64 in fs
+    if not fs_mounted() then
+        swap_why <- SWAP_WHY_NO_FS
+        return 0
+    end
+    if setting == SWAP_SET_OFF then
+        swap_why <- SWAP_WHY_OFF
+        return 0
+    end
+    if blkdev_kind(blkdev_root()) == BLKDEV_USB then
+        swap_why <- SWAP_WHY_REMOVABLE
+        return 0
+    end
+    if live_on then
+        swap_why <- SWAP_WHY_LIVE
+        return 0
+    end
+    var bytes: u64 = 0
+    if setting == SWAP_SET_AUTO then
+        if fs_blocks() * SWAP_BLOCK < SWAP_VOLUME_MIN then
+            swap_why <- SWAP_WHY_SMALL
+            return 0
+        end
+        bytes <- pmm_total_frames() * SWAP_BLOCK / 2
+        if bytes < SWAP_MIN_MIB * SWAP_MIB then bytes <- SWAP_MIN_MIB * SWAP_MIB end
+    else
+        bytes <- setting * SWAP_MIB
+    end
+    if bytes > SWAP_MAX_MIB * SWAP_MIB then bytes <- SWAP_MAX_MIB * SWAP_MIB end
+    quarter = (fs_free_blocks() + have) / 4
+    var blocks = bytes / SWAP_BLOCK
+    if blocks > quarter then blocks <- quarter end
+    if blocks < SWAP_LEAST_BLOCKS then
+        swap_why <- SWAP_WHY_SPACE
+        return 0
+    end
+    swap_why <- SWAP_WHY_NONE
+    return blocks
+end
+
+-- The blocks /var/swap has now, 0 without it.
+proc swap_file_blocks() -> u64 in fs
+    users_sys_begin()
+    size = fs_size(&SWAP_PATH.bytes[0], SWAP_PATH.len)
+    users_sys_end()
+    if size == FS_NONE then return 0 end
+    return size / SWAP_BLOCK
+end
+
+-- Sets the file to its size for the setting and starts swap on it; false with swap_why set when there is none.
+proc swap_start_fs(setting: u64) -> bool in fs
+    if swap_is_on then return true end
+    -- Without heaps filled on first use no page could leave.
+    if not win_demand() then
+        swap_why <- SWAP_WHY_FAILED
+        return false
+    end
+    have = swap_file_blocks()
+    target = swap_target(setting, have)
+    p = &SWAP_PATH.bytes[0]
+    len = SWAP_PATH.len
+    if target == 0 then
+        -- Without swap the file gives its blocks back.
+        if have > 0 then
+            users_sys_begin()
+            fs_delete(p, len)
+            users_sys_end()
+        end
+        return false
+    end
+    users_sys_begin()
+    var got = FS_NONE
+    if keys_system_dir("/var") then got <- fs_place(p, len, target) end
+    if got != FS_NONE then
+        fs_chown(p, len, FS_UID_SYSTEM)
+        fs_chmod(p, len, 0)
+    end
+    var ino: u64 = 0
+    var n = FS_NONE
+    if got != FS_NONE then n <- fs_extents_of(p, len, &swap_ext[0], SWAP_EXTENTS, &ino) end
+    users_sys_end()
+    if got == FS_NONE or got < SWAP_LEAST_BLOCKS or n == FS_NONE or n == 0 then
+        swap_why <- SWAP_WHY_FAILED
+        return false
+    end
+    -- Every slot must lie in an extent of the file within the data area, in order.
+    var sum: u64 = 0
+    for k in 0 .. n do
+        e = &swap_ext[k]
+        if e.logical as u64 != sum or e.count == 0 or e.start as u64 + e.count as u64 > fs_blocks() then
+            swap_why <- SWAP_WHY_FAILED
+            return false
+        end
+        sum <- sum + e.count as u64
+    end
+    if sum < got then
+        swap_why <- SWAP_WHY_FAILED
+        return false
+    end
+    swap_next <- n
+    frames = (got + WIN_SLOTS_PER_FRAME - 1) / WIN_SLOTS_PER_FRAME
+    var k: u64 = 0
+    var ok = true
+    while ok and k < frames do
+        f = pmm_alloc_as(PMM_OWN_KERNEL)
+        if f == 0 then
+            ok <- false
+        else
+            win_swap_table(k, f)
+            k <- k + 1
+        end
+    end
+    if not ok or not win_swap_start(got) then
+        for j in 0 .. k do
+            pmm_free_as(win_swap_table_at(j), PMM_OWN_KERNEL)
+        end
+        swap_why <- SWAP_WHY_FAILED
+        return false
+    end
+    random_bytes(&swap_key[0], 32)
+    swap_counter <- 0
+    swap_frames <- frames
+    swap_blocks <- got
+    swap_ino <- ino
+    fs_hold(ino)
+    swap_is_on <- true
+    swap_why <- SWAP_WHY_NONE
+    return true
+end
+
+-- Stops swap when no page is in it and the commit holds without it; the file stays.
+proc swap_stop_fs() -> bool in fs
+    if not swap_is_on then return true end
+    if not win_swap_stop() then return false end
+    for j in 0 .. swap_frames do
+        pmm_free_as(win_swap_table_at(j), PMM_OWN_KERNEL)
+        win_swap_table(j, 0)
+    end
+    for i in 0 .. 32 do
+        swap_key[i] <- 0
+    end
+    swap_frames <- 0
+    swap_blocks <- 0
+    fs_hold(0)
+    swap_is_on <- false
+    swap_why <- SWAP_WHY_OFF
+    return true
+end
+
+-- At boot after the file system: the swap of /etc/swap's setting, logged.
+proc swap_boot() in any
+    enter fs do
+        if swap_start_fs(swap_setting()) then
+            fsl_str("swap: on, ")
+            fsl_dec(swap_blocks * SWAP_BLOCK / SWAP_MIB)
+            fsl_str(" MiB in /var/swap, ")
+            fsl_dec(swap_next)
+            fsl_line(" extents")
+        else
+            fsl_str("swap: none, ")
+            fsl_line(swap_why_text(swap_why))
+        end
+    end
+end
+
+proc swap_why_text(w: u64) -> str in any
+    if w == SWAP_WHY_OFF then return "off in /etc/swap" end
+    if w == SWAP_WHY_REMOVABLE then return "the root is removable" end
+    if w == SWAP_WHY_LIVE then return "a live stick" end
+    if w == SWAP_WHY_SMALL then return "the volume is below 16 GiB" end
+    if w == SWAP_WHY_SPACE then return "too little free space" end
+    if w == SWAP_WHY_NO_FS then return "no file system" end
+    if w == SWAP_WHY_FAILED then return "the file could not be set up" end
+    return "on"
+end
+
+-- What swap shows, for the shell.
+record SwapInfo
+    on     : bool
+    why    : u64
+    blocks : u64
+    used   : u64
+    extents : u64
+    outs   : u64
+    ins    : u64
+    bad    : u64
+    errors : u64
+    setting : u64
+end
+
+proc swap_info(out: @SwapInfo) in any
+    enter fs do
+        out.on <- swap_is_on
+        out.why <- swap_why
+        out.blocks <- swap_blocks
+        out.extents <- swap_next
+        out.outs <- swap_outs
+        out.ins <- swap_ins
+        out.bad <- swap_bad
+        out.errors <- swap_errors
+        out.setting <- swap_setting()
+    end
+    out.used <- 0
+    if out.on then
+        free = win_swap_free()
+        if free < out.blocks then out.used <- out.blocks - free end
+    end
+end
+
+-- True while swap is on.
+proc swap_on() -> bool in any
+    return win_swap_slots() > 0
+end
+
+-- swap on [<MiB>] and swap off: stores the setting and switches; SWAP_WHY_* or 0 when it switched, with 0xFF for an off that waits for pages in the swap.
+proc swap_switch(setting: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        if not swap_store(setting) then
+            r <- SWAP_WHY_NO_FS
+        elif setting == SWAP_SET_OFF then
+            if not swap_stop_fs() then r <- 0xFF end
+        elif not swap_is_on then
+            if not swap_start_fs(setting) then r <- swap_why end
+        end
+    end
+    return r
+end

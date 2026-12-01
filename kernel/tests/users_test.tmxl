@@ -1,0 +1,157 @@
+-- Host test of users.tmxl: the built-in tam without a disk, /etc/users on a RAM disk, adding, changing and deleting users, malformed lines, password checks and the credential around table reads.
+
+use "../users.tmxl"
+
+const DISK_SIZE: u64 = 4194304
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+-- PBKDF2 of "secret-pw" with the salt 00..0f and 2 iterations, and of "other-pw-2" with the salt ff..f0 and 3 iterations, computed with .NET.
+const HASH_A: str = "pbkdf2-sha256$2$000102030405060708090a0b0c0d0e0f$6cfb1e940bf787f0e9405b89c4d19925432e465ddf82e2f28211550e302c8d5a"
+const HASH_B: str = "pbkdf2-sha256$3$fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0$3d68d00d67a008002bce0591c493f41cc01ec3481008f0a4631791f8870717b6"
+const MESSY: str = "# users\n\ntam:1:admin:/:*\nbroken line\nBad:5:user:/x:*\nzero:0:user:/z:*\nann:1001:user:/home/ann:nothash\r\nbob:1002:admin:/home/bob:*\n"
+
+static disk : [u8; DISK_SIZE] in fs
+static info : UserInfo in fs
+static text : [u8; 16384] in fs
+static made : [u8; 128] in fs
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+proc find(name: str) -> u32 in fs
+    return users_find(&name.bytes[0], name.len)
+end
+
+proc check(uid: u32, pw: str) -> bool in fs
+    return users_check_password(uid, &pw.bytes[0], pw.len)
+end
+
+proc add(name: str, hash: str) -> u32 in fs
+    return users_add(&name.bytes[0], name.len, &hash.bytes[0], hash.len)
+end
+
+proc same(p: @u8, n: u64, s: str) -> bool in fs
+    if n != s.len then return false end
+    for i in 0 .. n do
+        if p[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- True when /etc/users, read as the system, equals s.
+proc file_is(s: str) -> bool in fs
+    fs_as_system()
+    n = fs_read(&USERS_PATH.bytes[0], USERS_PATH.len, 0, &text[0], 16384)
+    return fs_size(&USERS_PATH.bytes[0], USERS_PATH.len) == s.len and same(&text[0], n, s)
+end
+
+proc t_main(u: u64) -> u64 in fs
+    -- 1-6: without a disk tam is built in, with the hash from TAMXOS_PASSWORD or none.
+    if find("tam") != USERS_TAM or find("bob") != USERS_NONE then return 1 end
+    if find("") != USERS_NONE or find("Tam") != USERS_NONE or find("tam:") != USERS_NONE then return 1 end
+    if not users_info(USERS_TAM, &info) or not info.admin or not same(&info.home[0], info.home_len, "/") then return 2 end
+    if not same(&info.name[0], info.name_len, "tam") or not same(&info.hash[0], info.hash_len, "*") then return 2 end
+    if check(USERS_TAM, "") or check(USERS_TAM, "*") then return 3 end
+    if users_has_password(USERS_TAM) or users_has_password(USERS_NONE) then return 3 end
+    users_set_env_hash(&HASH_A.bytes[0], HASH_A.len)
+    if not check(USERS_TAM, "secret-pw") or check(USERS_TAM, "secret-pW") or check(USERS_NONE, "secret-pw") then return 4 end
+    if not users_has_password(USERS_TAM) then return 4 end
+    var count: u64 = 0
+    var salt: [u8; 16]
+    var digest: [u8; 32]
+    if not users_hash(USERS_TAM, &count, &salt[0], &digest[0]) or count != 2 or salt[15] != 0x0f or digest[0] != 0x6c then return 5 end
+    if users_hash(1000, &count, &salt[0], &digest[0]) or users_info(1000, &info) or users_is_admin(1000) then return 6 end
+    if not users_is_admin(USERS_TAM) or users_count() != 1 then return 6 end
+
+    -- 10-13: users_create writes /etc/users with tam once, owned by the system with the bits 60.
+    blk_sectors <- DISK_SECTORS
+    blk_read <- ram_read
+    blk_write <- ram_write
+    if not fs_format(DISK_SECTORS) then return 10 end
+    if users_create() != USERS_INIT_CREATED then return 10 end
+    if not file_is("tam:1:admin:/:pbkdf2-sha256$2$000102030405060708090a0b0c0d0e0f$6cfb1e940bf787f0e9405b89c4d19925432e465ddf82e2f28211550e302c8d5a\n") then return 11 end
+    var st: FsStat
+    if not fs_stat(&USERS_PATH.bytes[0], USERS_PATH.len, &st) or st.owner != FS_UID_SYSTEM or st.mode != KEYS_MODE_60 then return 12 end
+    if not fs_stat(&"/etc".bytes[0], 4, &st) or st.kind != FS_KIND_DIR or st.owner != FS_UID_SYSTEM or st.mode != KEYS_MODE_75 then return 12 end
+    users_set_env_hash(&"*".bytes[0], 1)
+    if users_create() != USERS_INIT_FOUND or not check(USERS_TAM, "secret-pw") then return 13 end
+
+    -- 20-25: users_add appends a line, numbers from 1000 on and prepares the home.
+    bob = add("bob", HASH_B)
+    if bob != 1000 or users_error() != USERS_E_NONE or users_home_error() != FS_E_NONE then return 20 end
+    if find("bob") != 1000 or not check(1000, "other-pw-2") or check(1000, "secret-pw") then return 21 end
+    if not users_info(1000, &info) or info.admin or not same(&info.home[0], info.home_len, "/home/bob") then return 22 end
+    if not fs_stat(&"/home/bob".bytes[0], 9, &st) or st.kind != FS_KIND_DIR or st.owner != 1000 or st.mode != KEYS_MODE_75 then return 23 end
+    if not fs_stat(&"/home".bytes[0], 5, &st) or st.owner != FS_UID_SYSTEM then return 23 end
+    if add("carol", "*") != 1001 or users_count() != 3 then return 24 end
+    if not users_at(2, &info) or not same(&info.name[0], info.name_len, "carol") or users_at(3, &info) then return 25 end
+
+    -- 30-35: names, hashes and duplicates that users_add refuses.
+    if add("bob", "*") != USERS_NONE or users_error() != USERS_E_EXISTS then return 30 end
+    if add("Bob", "*") != USERS_NONE or users_error() != USERS_E_NAME then return 31 end
+    if add("1bob", "*") != USERS_NONE or add("", "*") != USERS_NONE or add("bob:x", "*") != USERS_NONE then return 31 end
+    if add("abcdefghijklmnopq", "*") != USERS_NONE or users_error() != USERS_E_NAME then return 32 end
+    if add("abcdefghijklmnop", "*") != 1002 then return 32 end
+    if add("dave", "pbkdf2") != USERS_NONE or users_error() != USERS_E_HASH then return 33 end
+    if add("dave", "") != USERS_NONE or users_error() != USERS_E_HASH then return 33 end
+    if not same(&users_error_text(USERS_E_EXISTS).bytes[0], users_error_text(USERS_E_EXISTS).len, "user exists") then return 34 end
+    if find("dave") != USERS_NONE or users_count() != 4 then return 35 end
+
+    -- 40-45: users_set_hash replaces one hash, "*" removes the password, users_make_hash gives a checkable string, users_has_password tells them apart.
+    if not users_set_hash(1000, &HASH_A.bytes[0], HASH_A.len) or not check(1000, "secret-pw") or check(1000, "other-pw-2") then return 40 end
+    if not check(USERS_TAM, "secret-pw") or users_count() != 4 then return 41 end
+    if not users_set_hash(1000, &"*".bytes[0], 1) or check(1000, "secret-pw") then return 42 end
+    if users_set_hash(1000, &"x".bytes[0], 1) or users_error() != USERS_E_HASH then return 43 end
+    if users_set_hash(4242, &"*".bytes[0], 1) or users_error() != USERS_E_UNKNOWN then return 43 end
+    n = users_make_hash(&"a longer password".bytes[0], 17, &made[0])
+    if not users_set_hash(1001, &made[0], n) or not check(1001, "a longer password") or check(1001, "a longer passwore") then return 44 end
+    if not users_hash(1001, &count, &salt[0], &digest[0]) or count != USERS_ITERATIONS then return 44 end
+    if not users_has_password(1001) or not users_has_password(USERS_TAM) or users_has_password(1000) or users_has_password(4242) then return 45 end
+
+    -- 50-53: users_delete removes one line, never tam, and leaves the home.
+    if users_delete(USERS_TAM) or users_error() != USERS_E_PROTECTED then return 50 end
+    if not users_delete(1000) or find("bob") != USERS_NONE or users_count() != 3 then return 51 end
+    if users_delete(1000) or users_error() != USERS_E_UNKNOWN then return 52 end
+    if not fs_stat(&"/home/bob".bytes[0], 9, &st) then return 53 end
+    if add("bob", "*") != 1003 then return 53 end
+
+    -- 60-64: malformed lines are skipped and kept when the table is rewritten; a bad hash counts as no password.
+    fs_as_system()
+    if not keys_system_file(USERS_PATH, &MESSY.bytes[0], MESSY.len) then return 60 end
+    if users_count() != 3 or find("Bad") != USERS_NONE or find("zero") != USERS_NONE then return 60 end
+    if find("ann") != 1001 or find("bob") != 1002 or not users_is_admin(1002) then return 61 end
+    if not users_info(1001, &info) or not same(&info.hash[0], info.hash_len, "*") then return 62 end
+    if not users_set_hash(1002, &HASH_B.bytes[0], HASH_B.len) or not check(1002, "other-pw-2") then return 63 end
+    if not file_is("# users\n\ntam:1:admin:/:*\nbroken line\nBad:5:user:/x:*\nzero:0:user:/z:*\nann:1001:user:/home/ann:nothash\nbob:1002:admin:/home/bob:pbkdf2-sha256$3$fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0$3d68d00d67a008002bce0591c493f41cc01ec3481008f0a4631791f8870717b6\n") then return 64 end
+
+    -- 70-73: a session credential stays in force around table reads, and only the system and admins read the table.
+    users_enter(1001, false)
+    if fs_read(&USERS_PATH.bytes[0], USERS_PATH.len, 0, &text[0], 16) != 0 or fs_error() != FS_E_DENIED then return 70 end
+    if find("bob") != 1002 or not users_info(1002, &info) then return 71 end
+    if fs_read(&USERS_PATH.bytes[0], USERS_PATH.len, 0, &text[0], 16) != 0 or fs_error() != FS_E_DENIED then return 72 end
+    users_enter(1002, true)
+    if fs_read(&USERS_PATH.bytes[0], USERS_PATH.len, 0, &text[0], 16) != 16 then return 73 end
+    users_leave()
+
+    -- 80-82: line parser and name rules on their own.
+    if not users_name_ok(&"a-b_9".bytes[0], 5) or users_name_ok(&"_ab".bytes[0], 3) or users_name_ok(&"ab.c".bytes[0], 4) then return 80 end
+    if not users_parse_line(&"x:7:admin:/home/x:*".bytes[0], 19, &info) or info.uid != 7 or not info.admin then return 81 end
+    if users_parse_line(&"x:7:admin:home/x:*".bytes[0], 18, &info) or users_parse_line(&"x:4294967295:user:/:*".bytes[0], 21, &info) then return 82 end
+    if users_parse_line(&"x:7:user:/:*:extra".bytes[0], 18, &info) or users_parse_line(&"x:07a:user:/:*".bytes[0], 14, &info) then return 82 end
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

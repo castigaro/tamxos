@@ -1,0 +1,830 @@
+-- Physical frame allocator: one bit per 4 KiB frame up to the highest usable address, a set bit means used, with the free frames of every group of 512 and the used frames counted by owner.
+
+use "boot_info.tmxl"
+use "domain.tmxl"
+
+
+const FRAME_SIZE: u64 = 4096
+const PMM_FRAME_SHIFT: u64 = 12
+-- Frames per group, 64 bitmap bytes; a group without a free frame is skipped whole.
+const PMM_GROUP: u64 = 512
+const PMM_GROUP_BYTES: u64 = 64
+const PMM_LOW_FRAMES: u64 = 1048576
+const PMM_4G: u64 = 0x100000000
+const PMM_LOW_RESERVED: u64 = 0x100000
+-- The end of the identity map, PML4 entries 0 to 253; RAM beyond it stays unused.
+const PMM_LIMIT: u64 = 0x7F0000000000
+const PMM_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- Owners of used frames: the low MiB, the kernel image, the memory map and the frame table itself; page tables; other kernel memory; DMA buffers; caches; the compiler; programs; guests of the hypervisor (M58).
+const PMM_OWN_BOOT: u64 = 0
+const PMM_OWN_TABLE: u64 = 1
+const PMM_OWN_KERNEL: u64 = 2
+const PMM_OWN_DMA: u64 = 3
+const PMM_OWN_CACHE: u64 = 4
+const PMM_OWN_COMPILE: u64 = 5
+const PMM_OWN_PROGRAM: u64 = 6
+const PMM_OWN_GUEST: u64 = 7
+const PMM_OWNERS: u64 = 8
+
+-- The bitmap and after it the free count of each group, placed in usable RAM below 4 GiB by pmm_init.
+static pmm_map: @u8 in mem
+static pmm_groups: @u16 in mem
+-- Frames the bitmap covers from pmm_base, a multiple of PMM_GROUP.
+static pmm_frames: u64 in mem
+static pmm_table_lo: u64 in mem
+static pmm_table_hi: u64 in mem
+-- A buffer and its size for the table instead of RAM; host tests set it.
+static pmm_table_given: u64 in mem
+static pmm_table_given_size: u64 in mem
+
+-- Physical address the first bitmap bit stands for; 0 on hardware, host tests move it next to their arena.
+static pmm_base: u64 in mem
+-- Frame index where memory above 4 GiB starts, a multiple of PMM_GROUP; host tests lower it to split their arena.
+static pmm_split: u64 in mem = PMM_LOW_FRAMES
+-- Group where the search for a frame below and above the split resumes.
+static pmm_hint: u64 in mem
+static pmm_high_hint: u64 in mem
+-- Usable frames at or above pmm_split, counted by pmm_init.
+static pmm_high: u64 in mem
+-- Usable bytes of the memory map that lie beyond the bitmap and stay unused.
+static pmm_ignored_bytes: u64 in mem
+-- The memory map's own entries, kept until the kernel no longer reads them.
+static pmm_map_lo: u64 in mem
+static pmm_map_hi: u64 in mem
+
+static pmm_total: u64 in mem
+static pmm_nfree: u64 in mem
+static pmm_kernel_lo: u64 in mem
+static pmm_kernel_hi: u64 in mem
+static pmm_owned: [u64; 8] in mem
+-- The most frames the kernel itself held at once: tables, kernel memory, DMA and the compiler.
+static pmm_peak: u64 in mem
+-- Frames promised to charged areas of programs (ADR 0074): only pmm_alloc_promised_as takes the last of them.
+static pmm_promised: u64 in mem
+-- The free slots of the swap (ADR 0076), room for promises beside the free frames, and whether swap stalls, which leaves promises to the frames alone.
+static pmm_backing: u64 in mem
+static pmm_stalled: bool in mem
+
+-- Clamps a physical address into the range the bitmap covers.
+proc pmm_clamp(addr: u64) -> u64 in any
+    if addr < pmm_base then return pmm_base end
+    hi = pmm_base + (pmm_frames << PMM_FRAME_SHIFT)
+    if addr > hi then return hi end
+    return addr
+end
+
+proc pmm_mask(frame: u64) -> u8 in any
+    return (1 << (frame & 7)) as u8
+end
+
+proc pmm_is_used(frame: u64) -> bool in any
+    return pmm_map[frame >> 3] & pmm_mask(frame) != 0
+end
+
+-- Marks a free frame used.
+proc pmm_set_used(frame: u64) in any
+    pmm_map[frame >> 3] <- pmm_map[frame >> 3] | pmm_mask(frame)
+    g = frame / PMM_GROUP
+    pmm_groups[g] <- pmm_groups[g] - 1
+end
+
+-- Marks a used frame free.
+proc pmm_set_free(frame: u64) in any
+    pmm_map[frame >> 3] <- pmm_map[frame >> 3] & ~pmm_mask(frame)
+    g = frame / PMM_GROUP
+    pmm_groups[g] <- pmm_groups[g] + 1
+end
+
+proc pmm_bits_set(b: u8) -> u64 in any
+    if b == 0xFF then return 8 end
+    var n: u64 = 0
+    for i in 0 .. 8 do
+        if (b as u64 >> i) & 1 != 0 then n <- n + 1 end
+    end
+    return n
+end
+
+-- Counts frames that change hands; the kernel's peak follows its own owners.
+proc pmm_own(owner: u64, n: u64) in any
+    pmm_owned[owner % PMM_OWNERS] <- pmm_owned[owner % PMM_OWNERS] + n
+    k = pmm_kernel_frames_in()
+    if k > pmm_peak then pmm_peak <- k end
+end
+
+proc pmm_disown(owner: u64, n: u64) in any
+    o = owner % PMM_OWNERS
+    if pmm_owned[o] >= n then pmm_owned[o] <- pmm_owned[o] - n else pmm_owned[o] <- 0 end
+end
+
+-- Frames the kernel holds beside its image and the frame table.
+proc pmm_kernel_frames_in() -> u64 in any
+    return pmm_owned[PMM_OWN_TABLE] + pmm_owned[PMM_OWN_KERNEL] + pmm_owned[PMM_OWN_DMA] + pmm_owned[PMM_OWN_COMPILE]
+end
+
+proc pmm_kernel_frames() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_kernel_frames_in()
+    end
+    return r
+end
+
+proc pmm_owned_frames_in(owner: u64) -> u64 in any
+    return pmm_owned[owner % PMM_OWNERS]
+end
+
+proc pmm_owned_frames(owner: u64) -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_owned_frames_in(owner)
+    end
+    return r
+end
+
+proc pmm_peak_frames_in() -> u64 in any
+    return pmm_peak
+end
+
+proc pmm_peak_frames() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_peak_frames_in()
+    end
+    return r
+end
+
+-- Frees every still-used frame that lies completely inside [lo, hi) and counts it as usable memory.
+proc pmm_release_range(lo: u64, hi: u64) in any
+    var f = (pmm_clamp(lo) - pmm_base + FRAME_SIZE - 1) >> PMM_FRAME_SHIFT
+    limit = (pmm_clamp(hi) - pmm_base) >> PMM_FRAME_SHIFT
+    while f < limit do
+        if f & 7 == 0 and f + 8 <= limit then
+            n = pmm_bits_set(pmm_map[f >> 3])
+            pmm_map[f >> 3] <- 0
+            g = f / PMM_GROUP
+            pmm_groups[g] <- pmm_groups[g] + n as u16
+            pmm_total <- pmm_total + n
+            pmm_nfree <- pmm_nfree + n
+            f <- f + 8
+        else
+            if pmm_is_used(f) then
+                pmm_set_free(f)
+                pmm_total <- pmm_total + 1
+                pmm_nfree <- pmm_nfree + 1
+            end
+            f <- f + 1
+        end
+    end
+end
+
+-- Marks every frame touching [lo, hi) as used by owner; with withdraw set, frames that were free leave the usable total instead.
+proc pmm_reserve_range(lo: u64, hi: u64, withdraw: bool, owner: u64) in any
+    if hi <= lo then return end
+    first = (pmm_clamp(lo) - pmm_base) >> PMM_FRAME_SHIFT
+    limit = (pmm_clamp(hi) - pmm_base + FRAME_SIZE - 1) >> PMM_FRAME_SHIFT
+    for f in first .. limit do
+        if not pmm_is_used(f) then
+            pmm_set_used(f)
+            pmm_nfree <- pmm_nfree - 1
+            if withdraw then
+                pmm_total <- pmm_total - 1
+            else
+                pmm_own(owner, 1)
+            end
+        end
+    end
+end
+
+-- End of an E820 entry, saturated when base plus length overflows.
+proc pmm_entry_end(e: @E820Entry) -> u64 in any
+    hi = e.base + e.length
+    if hi < e.base then return ~0 end
+    return hi
+end
+
+-- The highest end of a usable range below cap that starts below it, cut to cap.
+proc pmm_top_below(info: @BootInfo, cap: u64) -> u64 in any
+    var top: u64 = 0
+    for i in 0 .. boot_map_count(info) do
+        e = boot_map_at(info, i)
+        if e.kind == E820_USABLE and e.base < cap then
+            var hi = pmm_entry_end(e)
+            if hi > cap then hi <- cap end
+            if hi > top then top <- hi end
+        end
+    end
+    return top
+end
+
+-- Bytes of the bitmap and the group counts for memory up to top, in whole frames.
+proc pmm_table_size(top: u64) -> u64 in any
+    var frames = (top - pmm_base + FRAME_SIZE - 1) >> PMM_FRAME_SHIFT
+    frames <- (frames + PMM_GROUP - 1) / PMM_GROUP * PMM_GROUP
+    bytes = frames / 8 + frames / PMM_GROUP * 2
+    return (bytes + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+end
+
+-- True when [a, a + n) and [lo, hi) overlap.
+proc pmm_overlaps(a: u64, n: u64, lo: u64, hi: u64) -> bool in any
+    return a < hi and lo < a + n
+end
+
+-- Where a table of size bytes fits in usable RAM below 4 GiB, above the low MiB, the kernel and the memory map; PMM_NONE when nowhere.
+proc pmm_place(info: @BootInfo, size: u64, kernel_hi: u64) -> u64 in any
+    for i in 0 .. boot_map_count(info) do
+        e = boot_map_at(info, i)
+        if e.kind == E820_USABLE then
+            var hi = pmm_entry_end(e)
+            if hi > PMM_4G then hi <- PMM_4G end
+            var a = (e.base + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+            if a < PMM_LOW_RESERVED then a <- PMM_LOW_RESERVED end
+            if pmm_overlaps(a, size, KERNEL_LOAD, kernel_hi) then a <- kernel_hi end
+            if pmm_overlaps(a, size, pmm_map_lo, pmm_map_hi) then a <- (pmm_map_hi + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1) end
+            if pmm_overlaps(a, size, KERNEL_LOAD, kernel_hi) then a <- kernel_hi end
+            if a + size <= hi and a >= e.base then return a end
+        end
+    end
+    return PMM_NONE
+end
+
+-- Sizes the bitmap from the memory map, places it and fills it; false when no table fits even for the memory below 4 GiB.
+proc pmm_init_in(info: @BootInfo, reserved_end: u64) -> bool in any
+    pmm_total <- 0
+    pmm_nfree <- 0
+    pmm_ignored_bytes <- 0
+    pmm_peak <- 0
+    for o in 0 .. PMM_OWNERS do pmm_owned[o] <- 0 end
+    pmm_kernel_lo <- KERNEL_LOAD & ~(FRAME_SIZE - 1)
+    pmm_kernel_hi <- (reserved_end + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    pmm_map_lo <- 0
+    pmm_map_hi <- 0
+    if info.map_addr != 0 then
+        pmm_map_lo <- info.map_addr
+        pmm_map_hi <- info.map_addr + boot_map_count(info) * 24
+    end
+    -- The table covers the highest usable range; when it does not fit, the highest range is left out until it does.
+    var top = pmm_top_below(info, PMM_LIMIT)
+    var at = PMM_NONE
+    var size: u64 = 0
+    while top > pmm_base and at == PMM_NONE do
+        size <- pmm_table_size(top)
+        if pmm_table_given != 0 then
+            if size <= pmm_table_given_size then at <- pmm_table_given end
+        else
+            at <- pmm_place(info, size, pmm_kernel_hi)
+        end
+        if at == PMM_NONE then
+            var below = top - 1
+            for i in 0 .. boot_map_count(info) do
+                e = boot_map_at(info, i)
+                if e.kind == E820_USABLE and e.base < top and pmm_entry_end(e) >= top and e.base < below then below <- e.base end
+            end
+            top <- pmm_top_below(info, below)
+        end
+    end
+    if at == PMM_NONE then
+        pmm_frames <- 0
+        return false
+    end
+    var frames = (top - pmm_base + FRAME_SIZE - 1) >> PMM_FRAME_SHIFT
+    frames <- (frames + PMM_GROUP - 1) / PMM_GROUP * PMM_GROUP
+    pmm_frames <- frames
+    pmm_map <- trust @u8 at
+    pmm_groups <- trust @u16 (at + frames / 8)
+    pmm_table_lo <- at
+    pmm_table_hi <- at + size
+    mem.set(pmm_map, 0xFF, frames / 8)
+    mem.set(trust @u8 pmm_groups, 0, frames / PMM_GROUP * 2)
+    limit = pmm_base + (frames << PMM_FRAME_SHIFT)
+    for i in 0 .. boot_map_count(info) do
+        e = boot_map_at(info, i)
+        if e.kind == E820_USABLE then
+            hi = pmm_entry_end(e)
+            pmm_release_range(e.base, hi)
+            if hi > limit then
+                var from = e.base
+                if from < limit then from <- limit end
+                pmm_ignored_bytes <- pmm_ignored_bytes + (hi - from)
+            end
+        end
+    end
+    for i in 0 .. boot_map_count(info) do
+        e = boot_map_at(info, i)
+        if e.kind != E820_USABLE then
+            pmm_reserve_range(e.base, pmm_entry_end(e), true, PMM_OWN_BOOT)
+        end
+    end
+    pmm_reserve_range(0, PMM_LOW_RESERVED, false, PMM_OWN_BOOT)
+    pmm_reserve_range(pmm_kernel_lo, pmm_kernel_hi, false, PMM_OWN_BOOT)
+    pmm_reserve_range(pmm_map_lo, pmm_map_hi, false, PMM_OWN_BOOT)
+    if pmm_table_given == 0 then pmm_reserve_range(pmm_table_lo, pmm_table_hi, false, PMM_OWN_BOOT) end
+    pmm_hint <- 0
+    pmm_high_hint <- pmm_split / PMM_GROUP
+    pmm_high <- 0
+    for g in pmm_split / PMM_GROUP .. pmm_frames / PMM_GROUP do
+        pmm_high <- pmm_high + pmm_groups[g] as u64
+    end
+    return true
+end
+
+proc pmm_init(info: @BootInfo, reserved_end: u64) -> bool in boot
+    var r: bool = false
+    enter mem do
+        r <- pmm_init_in(info, reserved_end)
+    end
+    return r
+end
+
+-- Bytes of the frame table, which pmm_init placed at pmm_table_lo.
+proc pmm_table_bytes_in() -> u64 in any
+    return pmm_table_hi - pmm_table_lo
+end
+
+proc pmm_table_bytes() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_table_bytes_in()
+    end
+    return r
+end
+
+-- First group in [from, limit) with a free frame, limit when there is none.
+proc pmm_scan(from: u64, limit: u64) -> u64 in any
+    var g = from
+    while g < limit do
+        if pmm_groups[g] != 0 then return g end
+        g <- g + 1
+    end
+    return limit
+end
+
+-- Takes the first free frame of a group that has one for owner, zeroes it and returns its address.
+proc pmm_take(g: u64, owner: u64) -> u64 in any
+    var byte = g * PMM_GROUP_BYTES
+    while pmm_map[byte] == 0xFF do byte <- byte + 1 end
+    var frame = byte << 3
+    while pmm_is_used(frame) do frame <- frame + 1 end
+    pmm_set_used(frame)
+    pmm_nfree <- pmm_nfree - 1
+    pmm_own(owner, 1)
+    addr = pmm_base + (frame << PMM_FRAME_SHIFT)
+    mem.set(trust @u8 addr, 0, FRAME_SIZE)
+    return addr
+end
+
+-- Takes a frame for owner below 4 GiB, one above when those are used up, 0 when none is left.
+proc pmm_alloc_as_in(owner: u64) -> u64 in any
+    if pmm_free_frames_in() == 0 then return 0 end
+    return pmm_pick(owner)
+end
+
+-- Takes a frame for owner whatever is promised, low before high, 0 when none is left.
+proc pmm_pick(owner: u64) -> u64 in any
+    if pmm_nfree == 0 then return 0 end
+    var low = pmm_split / PMM_GROUP
+    if low > pmm_frames / PMM_GROUP then low <- pmm_frames / PMM_GROUP end
+    g = pmm_scan(pmm_hint, low)
+    pmm_hint <- g
+    if g < low then return pmm_take(g, owner) end
+    return pmm_pick_high(owner)
+end
+
+proc pmm_alloc_as(owner: u64) -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_alloc_as_in(owner)
+    end
+    return r
+end
+
+-- Takes a frame for owner above 4 GiB, 0 when there is none; its zeroing needs the identity map of paging_init.
+proc pmm_alloc_high_as(owner: u64) -> u64 in any
+    if pmm_free_frames_in() == 0 then return 0 end
+    return pmm_pick_high(owner)
+end
+
+-- Takes a frame for owner above 4 GiB whatever is promised.
+proc pmm_pick_high(owner: u64) -> u64 in any
+    if pmm_high == 0 then return 0 end
+    var from = pmm_high_hint
+    if from < pmm_split / PMM_GROUP then from <- pmm_split / PMM_GROUP end
+    groups = pmm_frames / PMM_GROUP
+    g = pmm_scan(from, groups)
+    pmm_high_hint <- g
+    if g < groups then return pmm_take(g, owner) end
+    return 0
+end
+
+proc pmm_alloc_in() -> u64 in any
+    return pmm_alloc_as_in(PMM_OWN_KERNEL)
+end
+
+proc pmm_alloc() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_alloc_in()
+    end
+    return r
+end
+
+proc pmm_alloc_high_in() -> u64 in any
+    return pmm_alloc_high_as(PMM_OWN_KERNEL)
+end
+
+proc pmm_alloc_high() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_alloc_high_in()
+    end
+    return r
+end
+
+-- A frame for a page table, and its release.
+proc pmm_alloc_table_in() -> u64 in any
+    return pmm_alloc_as_in(PMM_OWN_TABLE)
+end
+
+proc pmm_alloc_table() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_alloc_table_in()
+    end
+    return r
+end
+
+proc pmm_free_table_in(addr: u64) in any
+    pmm_free_as_in(addr, PMM_OWN_TABLE)
+end
+
+proc pmm_free_table(addr: u64) in any
+    enter mem do
+        pmm_free_table_in(addr)
+    end
+end
+
+-- Usable frames above 4 GiB, free or not.
+proc pmm_high_frames_in() -> u64 in any
+    return pmm_high
+end
+
+proc pmm_high_frames() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_high_frames_in()
+    end
+    return r
+end
+
+-- Withdraws every free frame above 4 GiB, for when the identity map cannot cover them.
+proc pmm_withdraw_high_in() in any
+    if pmm_high == 0 then return end
+    for f in pmm_split .. pmm_frames do
+        if not pmm_is_used(f) then
+            pmm_set_used(f)
+            pmm_nfree <- pmm_nfree - 1
+            pmm_total <- pmm_total - 1
+        end
+    end
+    pmm_high <- 0
+    pmm_high_hint <- pmm_frames / PMM_GROUP
+end
+
+proc pmm_withdraw_high() in boot
+    enter mem do
+        pmm_withdraw_high_in()
+    end
+end
+
+-- Gives a frame of owner back; frames of the low MiB, the kernel, the memory map, the table and free ones stay as they are.
+proc pmm_free_as_in(addr: u64, owner: u64) in any
+    if addr & (FRAME_SIZE - 1) != 0 or addr < pmm_base or addr >= pmm_base + (pmm_frames << PMM_FRAME_SHIFT) then return end
+    if addr < PMM_LOW_RESERVED or (addr >= pmm_kernel_lo and addr < pmm_kernel_hi) then return end
+    if (addr >= pmm_map_lo and addr < pmm_map_hi) or (addr >= pmm_table_lo and addr < pmm_table_hi) then return end
+    frame = (addr - pmm_base) >> PMM_FRAME_SHIFT
+    if not pmm_is_used(frame) then return end
+    pmm_set_free(frame)
+    pmm_nfree <- pmm_nfree + 1
+    pmm_disown(owner, 1)
+    g = frame / PMM_GROUP
+    if frame < pmm_split then
+        if g < pmm_hint then pmm_hint <- g end
+    elif g < pmm_high_hint then
+        pmm_high_hint <- g
+    end
+end
+
+proc pmm_free_as(addr: u64, owner: u64) in any
+    enter mem do
+        pmm_free_as_in(addr, owner)
+    end
+end
+
+proc pmm_free_in(addr: u64) in any
+    pmm_free_as_in(addr, PMM_OWN_KERNEL)
+end
+
+proc pmm_free(addr: u64) in any
+    enter mem do
+        pmm_free_in(addr)
+    end
+end
+
+proc pmm_total_frames_in() -> u64 in any
+    return pmm_total
+end
+
+proc pmm_total_frames() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_total_frames_in()
+    end
+    return r
+end
+
+proc pmm_free_frames_in() -> u64 in any
+    room = pmm_nfree + pmm_backing
+    if room <= pmm_promised then return 0 end
+    return room - pmm_promised
+end
+
+-- Promises n frames, false when fewer than n are free and unpromised, free slots of the swap counted unless it stalls.
+proc pmm_promise_in(n: u64) -> bool in any
+    if n > pmm_free_frames_in() then return false end
+    if pmm_stalled and (pmm_nfree <= pmm_promised or n > pmm_nfree - pmm_promised) then return false end
+    pmm_promised <- pmm_promised + n
+    return true
+end
+
+proc pmm_promise(n: u64) -> bool in any
+    var r = false
+    enter mem do
+        r <- pmm_promise_in(n)
+    end
+    return r
+end
+
+-- Takes back a promise of n frames.
+proc pmm_unpromise_in(n: u64) in any
+    if n > pmm_promised then
+        pmm_promised <- 0
+    else
+        pmm_promised <- pmm_promised - n
+    end
+end
+
+proc pmm_unpromise(n: u64) in any
+    enter mem do
+        pmm_unpromise_in(n)
+    end
+end
+
+-- Takes a frame that was promised, for owner: the promise becomes the frame; 0 when no frame is left.
+proc pmm_alloc_promised_as_in(owner: u64) -> u64 in any
+    f = pmm_pick(owner)
+    if f != 0 then pmm_unpromise_in(1) end
+    return f
+end
+
+proc pmm_alloc_promised_as(owner: u64) -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_alloc_promised_as_in(owner)
+    end
+    return r
+end
+
+-- The frames free now, promised or not.
+proc pmm_frames_left() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_nfree
+    end
+    return r
+end
+
+-- Takes a frame for owner whatever is promised, for a page coming back from the swap, which gives its slot back.
+proc pmm_pick_as(owner: u64) -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_pick(owner)
+    end
+    return r
+end
+
+-- Free slots of the swap given to or taken from the room for promises.
+proc pmm_backing_give(n: u64) in any
+    enter mem do
+        pmm_backing <- pmm_backing + n
+    end
+end
+
+proc pmm_backing_take(n: u64) in any
+    enter mem do
+        if n > pmm_backing then pmm_backing <- 0 else pmm_backing <- pmm_backing - n end
+    end
+end
+
+-- Takes n free slots out of the room when the promises still fit in the rest; false with nothing changed otherwise.
+proc pmm_backing_drop(n: u64) -> bool in any
+    var ok = false
+    enter mem do
+        if n <= pmm_backing and pmm_promised <= pmm_nfree + pmm_backing - n then
+            pmm_backing <- pmm_backing - n
+            ok <- true
+        end
+    end
+    return ok
+end
+
+proc pmm_backing_frames() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_backing
+    end
+    return r
+end
+
+-- Sets whether swap stalls.
+proc pmm_stall(on: bool) in any
+    enter mem do
+        pmm_stalled <- on
+    end
+end
+
+proc pmm_promised_frames() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_promised
+    end
+    return r
+end
+
+proc pmm_free_frames() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_free_frames_in()
+    end
+    return r
+end
+
+proc pmm_selftest_in() -> bool in any
+    before = pmm_free_frames_in()
+    kernel = pmm_owned_frames_in(PMM_OWN_KERNEL)
+    a = pmm_alloc_in()
+    if a == 0 then return false end
+    b = pmm_alloc_in()
+    if b == 0 then
+        pmm_free_in(a)
+        return false
+    end
+    var ok = a != b and a & (FRAME_SIZE - 1) == 0 and b & (FRAME_SIZE - 1) == 0
+    ok <- ok and pmm_free_frames_in() == before - 2 and pmm_owned_frames_in(PMM_OWN_KERNEL) == kernel + 2
+    pa = trust @u64 a
+    pb = trust @u64 b
+    ok <- ok and pa[0] == 0 and pa[511] == 0 and pb[0] == 0 and pb[511] == 0
+    pa[0] <- 0x1122334455667788
+    pa[511] <- 0x0123456789ABCDEF
+    pb[0] <- 0x8877665544332211
+    pb[511] <- 0xFEDCBA9876543210
+    ok <- ok and pa[0] == 0x1122334455667788 and pa[511] == 0x0123456789ABCDEF
+    ok <- ok and pb[0] == 0x8877665544332211 and pb[511] == 0xFEDCBA9876543210
+    pmm_free_in(a)
+    pmm_free_in(b)
+    return ok and pmm_free_frames_in() == before and pmm_owned_frames_in(PMM_OWN_KERNEL) == kernel
+end
+
+proc pmm_selftest() -> bool in any
+    var r: bool = false
+    enter mem do
+        r <- pmm_selftest_in()
+    end
+    return r
+end
+
+-- Takes `count` consecutive free frames for owner, below 4 GiB when possible, and returns the address of the first, 0 when no such run exists.
+proc pmm_alloc_contiguous_as_in(count: u64, owner: u64) -> u64 in any
+    if count == 0 or count > pmm_free_frames_in() then return 0 end
+    var split = pmm_split
+    if split > pmm_frames then split <- pmm_frames end
+    var start = pmm_find_run(0, split, count)
+    if start == PMM_NONE then start <- pmm_find_run(split, pmm_frames, count) end
+    if start == PMM_NONE then return 0 end
+    for g in start .. start + count do
+        pmm_set_used(g)
+    end
+    pmm_nfree <- pmm_nfree - count
+    pmm_own(owner, count)
+    return pmm_base + (start << PMM_FRAME_SHIFT)
+end
+
+proc pmm_alloc_contiguous_as(count: u64, owner: u64) -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_alloc_contiguous_as_in(count, owner)
+    end
+    return r
+end
+
+proc pmm_alloc_contiguous_in(count: u64) -> u64 in any
+    return pmm_alloc_contiguous_as_in(count, PMM_OWN_KERNEL)
+end
+
+proc pmm_alloc_contiguous(count: u64) -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_alloc_contiguous_in(count)
+    end
+    return r
+end
+
+-- Consecutive frames for DMA.
+proc pmm_alloc_dma_in(count: u64) -> u64 in any
+    return pmm_alloc_contiguous_as_in(count, PMM_OWN_DMA)
+end
+
+proc pmm_alloc_dma(count: u64) -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_alloc_dma_in(count)
+    end
+    return r
+end
+
+-- First frame of `count` free frames in a row inside [first, limit), PMM_NONE when there is none; full groups and full bytes are skipped whole.
+proc pmm_find_run(first: u64, limit: u64, count: u64) -> u64 in any
+    var run: u64 = 0
+    var start: u64 = 0
+    var f = first
+    while f < limit do
+        if f % PMM_GROUP == 0 and f + PMM_GROUP <= limit and pmm_groups[f / PMM_GROUP] == 0 then
+            run <- 0
+            f <- f + PMM_GROUP
+        elif f & 7 == 0 and f + 8 <= limit and pmm_map[f >> 3] == 0xFF then
+            run <- 0
+            f <- f + 8
+        else
+            if pmm_is_used(f) then
+                run <- 0
+            else
+                if run == 0 then start <- f end
+                run <- run + 1
+                if run == count then return start end
+            end
+            f <- f + 1
+        end
+    end
+    return PMM_NONE
+end
+
+-- Takes a frame above 4 GiB, writes and reads it back and frees it again; passes when there is no such memory.
+proc pmm_high_selftest_in() -> bool in any
+    if pmm_high_frames_in() == 0 then return true end
+    before = pmm_free_frames_in()
+    a = pmm_alloc_high_in()
+    if a == 0 then return false end
+    var ok = a >= pmm_base + (pmm_split << PMM_FRAME_SHIFT) and a & (FRAME_SIZE - 1) == 0
+    ok <- ok and pmm_free_frames_in() == before - 1
+    p = trust @u64 a
+    ok <- ok and p[0] == 0 and p[511] == 0
+    p[0] <- 0x54616D5848494748
+    p[511] <- ~0x54616D5848494748
+    ok <- ok and p[0] == 0x54616D5848494748 and p[511] == ~0x54616D5848494748
+    pmm_free_in(a)
+    return ok and pmm_free_frames_in() == before
+end
+
+proc pmm_high_selftest() -> bool in any
+    var r: bool = false
+    enter mem do
+        r <- pmm_high_selftest_in()
+    end
+    return r
+end
+
+-- Bytes of the kernel image as pmm_init reserved it.
+proc pmm_image_bytes() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_kernel_hi - pmm_kernel_lo
+    end
+    return r
+end
+
+-- Bytes of usable RAM beyond the frame table.
+proc pmm_unused_bytes() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_ignored_bytes
+    end
+    return r
+end
+
+-- Bytes of RAM the frame table covers.
+proc pmm_covered_bytes() -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_frames * FRAME_SIZE
+    end
+    return r
+end

@@ -1,0 +1,801 @@
+-- Host test of sftp.tmxl: framing, upload and download, attributes, directory listings, the directory operations, the error answers, paths relative to a home and the permission answers on a 2 MiB RAM disk with a capturing output hook.
+
+use "../sftp.tmxl"
+
+const DISK_SIZE: u64 = 2097152
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+const CAP_MAX: u64 = 70000
+const REQ_MAX: u64 = 70000
+const MULTI_MAX: u64 = 4096
+const DATA_SIZE: u64 = 40000
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const MANY: u64 = 200
+const MANY_PREFIX: str = "many/f000"
+
+static disk : [u8; DISK_SIZE] in fs
+static cap_buf : [u8; CAP_MAX]
+static cap_len : u64
+static req : [u8; REQ_MAX]
+static req_w : WireWriter
+static multi : [u8; MULTI_MAX]
+static multi_len : u64
+static data : [u8; DATA_SIZE]
+static back : [u8; DATA_SIZE]
+-- Reader over the reply opened last and the capture offset just past it.
+static rd : WireReader
+static rd_end : u64
+static sess : SftpSession
+static next_id : u32
+static h1 : [u8; 4]
+static h2 : [u8; 4]
+static hd : [u8; 4]
+static bad : [u8; 4]
+static hx : [u8; 32]
+static name_buf : [u8; 64]
+
+
+-- A request as ssh.tmxl drives it: inside the domain fs, the reply written out afterwards.
+proc t_sftp_feed(s: @SftpSession, c: u8) in any
+    enter fs do
+        sftp_feed(s, c)
+    end
+    sftp_flush(s)
+end
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+-- Output hook: appends to the capture buffer and drops what does not fit.
+proc cap_write(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if cap_len < CAP_MAX then
+            cap_buf[cap_len] <- p[i]
+            cap_len <- cap_len + 1
+        end
+    end
+end
+
+proc pattern(i: u64) -> u8 in any
+    return (i * 31 + (i >> 8) * 7 + 3) as u8
+end
+
+-- Starts a request of the given type with a fresh id and returns the id.
+proc req_begin(kind: u8) -> u32 in any
+    wire_writer_init(&req_w, &req[0], REQ_MAX)
+    wire_write_u32(&req_w, 0)
+    wire_write_u8(&req_w, kind)
+    next_id <- next_id + 1
+    wire_write_u32(&req_w, next_id)
+    return next_id
+end
+
+proc req_str(s: str) in any
+    wire_write_str(&req_w, s)
+end
+
+proc req_handle(h: @u8) in any
+    wire_write_string(&req_w, h, 4)
+end
+
+proc req_finish() in any
+    sftp_put_u32(&req[0], req_w.pos - 4)
+end
+
+-- Finishes the request, clears the capture and feeds the request byte by byte.
+proc req_send() in any
+    req_finish()
+    cap_len <- 0
+    for i in 0 .. req_w.pos do
+        t_sftp_feed(&sess, req[i])
+    end
+end
+
+-- Appends the finished request to the buffer that is later fed in one piece.
+proc multi_add() in any
+    req_finish()
+    mem.copy(&multi[multi_len], &req[0], req_w.pos)
+    multi_len <- multi_len + req_w.pos
+end
+
+proc send_init() in any
+    wire_writer_init(&req_w, &req[0], REQ_MAX)
+    wire_write_u32(&req_w, 0)
+    wire_write_u8(&req_w, SFTP_FXP_INIT)
+    wire_write_u32(&req_w, 3)
+    req_send()
+end
+
+-- Feeds the four bytes of a packet length.
+proc feed_len(n: u64) in any
+    var b: [u8; 4]
+    sftp_put_u32(&b[0], n)
+    cap_len <- 0
+    for i in 0 .. 4 do
+        t_sftp_feed(&sess, b[i])
+    end
+end
+
+-- Opens the captured packet at offset at for reading and returns its type, 0 when no whole packet starts there.
+proc reply_at(at: u64) -> u8 in any
+    rd_end <- NONE
+    if at + 4 > cap_len then return 0 end
+    n = cap_buf[at] as u64 << 24 | cap_buf[at + 1] as u64 << 16 | cap_buf[at + 2] as u64 << 8 | cap_buf[at + 3] as u64
+    if n == 0 or at + 4 + n > cap_len then return 0 end
+    wire_reader_init(&rd, &cap_buf[at + 4], n)
+    rd_end <- at + 4 + n
+    return wire_read_u8(&rd)
+end
+
+-- Opens the only captured packet; 0 when the capture is not exactly one packet.
+proc reply() -> u8 in any
+    t = reply_at(0)
+    if rd_end != cap_len then return 0 end
+    return t
+end
+
+proc rd_done() -> bool in any
+    return rd.ok and wire_remaining(&rd) == 0
+end
+
+proc rd_id(id: u32) -> bool in any
+    return wire_read_u32(&rd) == id and rd.ok
+end
+
+-- True when the next string of the reply equals s.
+proc rd_str(s: str) -> bool in any
+    var start: u64 = 0
+    n = wire_read_string(&rd, &start)
+    return rd.ok and str_equal_bytes(s, &rd.data[start], n)
+end
+
+-- True when the next attributes are size, permissions and zero times with the given values.
+proc rd_attrs(size: u64, perm: u32) -> bool in any
+    if wire_read_u32(&rd) != 13 then return false end
+    if sftp_read_u64(&rd) != size then return false end
+    if wire_read_u32(&rd) != perm then return false end
+    atime = wire_read_u32(&rd)
+    mtime = wire_read_u32(&rd)
+    return rd.ok and atime == 0 and mtime == 0
+end
+
+proc status_at(at: u64, id: u32, code: u32) -> bool in any
+    if reply_at(at) != SFTP_FXP_STATUS or not rd_id(id) then return false end
+    if wire_read_u32(&rd) != code then return false end
+    var start: u64 = 0
+    text = wire_read_string(&rd, &start)
+    lang = wire_read_string(&rd, &start)
+    return rd_done() and text > 0 and lang == 0
+end
+
+proc status_is(id: u32, code: u32) -> bool in any
+    return status_at(0, id, code) and rd_end == cap_len
+end
+
+-- True when the reply is HANDLE with a 4-byte handle, which is copied to h.
+proc handle_is(id: u32, h: @u8) -> bool in any
+    if reply() != SFTP_FXP_HANDLE or not rd_id(id) then return false end
+    var start: u64 = 0
+    n = wire_read_string(&rd, &start)
+    if not rd_done() or n != 4 then return false end
+    mem.copy(h, &rd.data[start], 4)
+    return true
+end
+
+-- Sends OPEN with permission attributes like the stock client and keeps the handle in h.
+proc open_ok(path: str, flags: u32, h: @u8) -> bool in any
+    id = req_begin(SFTP_FXP_OPEN)
+    req_str(path)
+    wire_write_u32(&req_w, flags)
+    wire_write_u32(&req_w, SFTP_ATTR_PERMISSIONS)
+    wire_write_u32(&req_w, 0x1A4)
+    req_send()
+    return handle_is(id, h)
+end
+
+proc open_status(path: str, flags: u32, code: u32) -> bool in any
+    id = req_begin(SFTP_FXP_OPEN)
+    req_str(path)
+    wire_write_u32(&req_w, flags)
+    wire_write_u32(&req_w, 0)
+    req_send()
+    return status_is(id, code)
+end
+
+proc opendir_ok(path: str, h: @u8) -> bool in any
+    id = req_begin(SFTP_FXP_OPENDIR)
+    req_str(path)
+    req_send()
+    return handle_is(id, h)
+end
+
+proc handle_req(kind: u8, h: @u8) -> u32 in any
+    id = req_begin(kind)
+    req_handle(h)
+    req_send()
+    return id
+end
+
+proc close_status(h: @u8, code: u32) -> bool in any
+    id = handle_req(SFTP_FXP_CLOSE, h)
+    return status_is(id, code)
+end
+
+proc readdir_status(h: @u8, code: u32) -> bool in any
+    id = handle_req(SFTP_FXP_READDIR, h)
+    return status_is(id, code)
+end
+
+proc write_status(h: @u8, offset: u64, p: @u8, n: u64, code: u32) -> bool in any
+    id = req_begin(SFTP_FXP_WRITE)
+    req_handle(h)
+    wire_write_u64(&req_w, offset)
+    wire_write_string(&req_w, p, n)
+    req_send()
+    return status_is(id, code)
+end
+
+proc read_req(h: @u8, offset: u64, want: u32) -> u32 in any
+    id = req_begin(SFTP_FXP_READ)
+    req_handle(h)
+    wire_write_u64(&req_w, offset)
+    wire_write_u32(&req_w, want)
+    req_send()
+    return id
+end
+
+-- True when READ answers DATA holding exactly the n bytes at p.
+proc read_data(h: @u8, offset: u64, want: u32, p: @u8, n: u64) -> bool in any
+    id = read_req(h, offset, want)
+    if reply() != SFTP_FXP_DATA or not rd_id(id) then return false end
+    var start: u64 = 0
+    got = wire_read_string(&rd, &start)
+    return rd_done() and got == n and bytes_equal(&rd.data[start], p, n)
+end
+
+proc read_status(h: @u8, offset: u64, want: u32, code: u32) -> bool in any
+    id = read_req(h, offset, want)
+    return status_is(id, code)
+end
+
+-- Sends a request that carries one path, with permission attributes for MKDIR.
+proc path_req(kind: u8, path: str) -> u32 in any
+    id = req_begin(kind)
+    req_str(path)
+    if kind == SFTP_FXP_MKDIR then
+        wire_write_u32(&req_w, SFTP_ATTR_PERMISSIONS)
+        wire_write_u32(&req_w, 0x1FF)
+    end
+    req_send()
+    return id
+end
+
+proc path_status(kind: u8, path: str, code: u32) -> bool in any
+    id = path_req(kind, path)
+    return status_is(id, code)
+end
+
+-- True when STAT or LSTAT answers ATTRS with the size and permissions.
+proc stat_is(kind: u8, path: str, size: u64, perm: u32) -> bool in any
+    id = path_req(kind, path)
+    if reply() != SFTP_FXP_ATTRS or not rd_id(id) then return false end
+    return rd_attrs(size, perm) and rd_done()
+end
+
+proc fstat_is(h: @u8, size: u64, perm: u32) -> bool in any
+    id = handle_req(SFTP_FXP_FSTAT, h)
+    if reply() != SFTP_FXP_ATTRS or not rd_id(id) then return false end
+    return rd_attrs(size, perm) and rd_done()
+end
+
+-- True when REALPATH answers the one name expect with empty attributes (kind 0), directory attributes (kind 1) or file attributes with size (kind 2).
+proc realpath_is(path: str, expect: str, kind: u64, size: u64) -> bool in any
+    id = path_req(SFTP_FXP_REALPATH, path)
+    if reply() != SFTP_FXP_NAME or not rd_id(id) then return false end
+    if wire_read_u32(&rd) != 1 or not rd_str(expect) or not rd_str(expect) then return false end
+    if kind == 0 then return wire_read_u32(&rd) == 0 and rd_done() end
+    if kind == 1 then return rd_attrs(0, SFTP_MODE_DIR) and rd_done() end
+    return rd_attrs(size, SFTP_MODE_FILE) and rd_done()
+end
+
+proc rename_status(old: str, new: str, code: u32) -> bool in any
+    id = req_begin(SFTP_FXP_RENAME)
+    req_str(old)
+    req_str(new)
+    req_send()
+    return status_is(id, code)
+end
+
+proc setstat_size(path: str, size: u64, code: u32) -> bool in any
+    id = req_begin(SFTP_FXP_SETSTAT)
+    req_str(path)
+    wire_write_u32(&req_w, SFTP_ATTR_SIZE)
+    wire_write_u64(&req_w, size)
+    req_send()
+    return status_is(id, code)
+end
+
+proc fsetstat_size(h: @u8, size: u64, code: u32) -> bool in any
+    id = req_begin(SFTP_FXP_FSETSTAT)
+    req_handle(h)
+    wire_write_u32(&req_w, SFTP_ATTR_SIZE)
+    wire_write_u64(&req_w, size)
+    req_send()
+    return status_is(id, code)
+end
+
+-- SETSTAT with every attribute flag: size 500, owner, permissions, times and two extended pairs.
+proc setstat_all(path: str, code: u32) -> bool in any
+    id = req_begin(SFTP_FXP_SETSTAT)
+    req_str(path)
+    wire_write_u32(&req_w, SFTP_ATTR_SIZE | SFTP_ATTR_UIDGID | SFTP_ATTR_PERMISSIONS | SFTP_ATTR_ACMODTIME | SFTP_ATTR_EXTENDED)
+    wire_write_u64(&req_w, 500)
+    wire_write_u32(&req_w, 1000)
+    wire_write_u32(&req_w, 1000)
+    wire_write_u32(&req_w, 0x1ED)
+    wire_write_u32(&req_w, 1700000000)
+    wire_write_u32(&req_w, 1700000001)
+    wire_write_u32(&req_w, 2)
+    req_str("one@example.com")
+    req_str("x")
+    req_str("two@example.com")
+    req_str("")
+    req_send()
+    return status_is(id, code)
+end
+
+-- Count of a NAME reply, NONE for another answer.
+proc name_count(id: u32) -> u64 in any
+    if reply() != SFTP_FXP_NAME or not rd_id(id) then return NONE end
+    return wire_read_u32(&rd) as u64
+end
+
+-- True when the next entry of a NAME reply has the name, long name and attributes.
+proc entry_is(name: str, long: str, is_dir: bool, size: u64) -> bool in any
+    if not rd_str(name) or not rd_str(long) then return false end
+    if is_dir then return rd_attrs(0, SFTP_MODE_DIR) end
+    return rd_attrs(size, SFTP_MODE_FILE)
+end
+
+-- True when the next n entries are empty files whose long names end with their names.
+proc entries_ok(n: u64) -> bool in any
+    for k in 0 .. n do
+        var a: u64 = 0
+        an = wire_read_string(&rd, &a)
+        var b: u64 = 0
+        bn = wire_read_string(&rd, &b)
+        if not rd.ok or an == 0 or bn <= an then return false end
+        if not bytes_equal(&rd.data[a], &rd.data[b + bn - an], an) then return false end
+        if not rd_attrs(0, SFTP_MODE_FILE) then return false end
+    end
+    return rd_done()
+end
+
+proc put_file(name: str, n: u64) -> bool in any
+    return t_fs_write(&name.bytes[0], name.len, 0, &data[0], n)
+end
+
+proc nexists(name: str) -> bool in any
+    return t_fs_exists(&name.bytes[0], name.len)
+end
+
+-- True when the file holds exactly the n bytes at p.
+proc file_is(name: str, p: @u8, n: u64) -> bool in any
+    if t_fs_size(&name.bytes[0], name.len) != n then return false end
+    if t_fs_read(&name.bytes[0], name.len, 0, &back[0], DATA_SIZE) != n then return false end
+    return bytes_equal(&back[0], p, n)
+end
+
+-- The kernel procedures the test calls, each through the domain fs.
+proc t_fs_as(uid: u32, admin: bool) in any
+    enter fs do
+        fs_as(uid, admin)
+    end
+end
+
+proc t_fs_as_system() in any
+    enter fs do
+        fs_as_system()
+    end
+end
+
+proc t_fs_chown(path: @u8, len: u64, uid: u32) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_chown(path, len, uid)
+    end
+    return r
+end
+
+proc t_fs_exists(name: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_exists(name, len)
+    end
+    return r
+end
+
+proc t_fs_format(sectors: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_format(sectors)
+    end
+    return r
+end
+
+proc t_fs_mkdir(path: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_mkdir(path, len)
+    end
+    return r
+end
+
+proc t_fs_read(name: @u8, len: u64, offset: u64, buf: @u8, max: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_read(name, len, offset, buf, max)
+    end
+    return r
+end
+
+proc t_fs_size(name: @u8, len: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_size(name, len)
+    end
+    return r
+end
+
+proc t_fs_write(name: @u8, len: u64, offset: u64, data: @u8, n: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_write(name, len, offset, data, n)
+    end
+    return r
+end
+
+proc kmain(u: u64) -> u64 in boot
+    enter fs do
+        blk_sectors <- DISK_SECTORS
+        blk_read <- ram_read
+        blk_write <- ram_write
+    end
+    for i in 0 .. DATA_SIZE do
+        data[i] <- pattern(i)
+    end
+    if not t_fs_format(DISK_SECTORS) then return 100 end
+    s = &sess
+    var id: u32 = 0
+    var id2: u32 = 0
+    var id3: u32 = 0
+    var c1: u64 = 0
+    var c2: u64 = 0
+    var at: u64 = 0
+
+    -- 1: INIT fed byte by byte answers VERSION 3 without extensions, and nothing before its last byte.
+    sftp_begin(s, cap_write, &"".bytes[0], 0)
+    wire_writer_init(&req_w, &req[0], REQ_MAX)
+    wire_write_u32(&req_w, 0)
+    wire_write_u8(&req_w, SFTP_FXP_INIT)
+    wire_write_u32(&req_w, 3)
+    req_finish()
+    cap_len <- 0
+    for i in 0 .. req_w.pos do
+        if cap_len != 0 then return 1 end
+        t_sftp_feed(s, req[i])
+    end
+    if cap_len != 9 or reply() != SFTP_FXP_VERSION or wire_read_u32(&rd) != 3 or not rd_done() then return 1 end
+    if sftp_failed(s) then return 1 end
+
+    -- 2: uploads: OPEN with CREAT|TRUNC|WRITE, WRITE in pieces (out of order, and full 32 KiB pieces), CLOSE.
+    if not open_ok("up.bin", SFTP_FXF_WRITE | SFTP_FXF_CREAT | SFTP_FXF_TRUNC, &h1[0]) then return 2 end
+    if not nexists("up.bin") then return 2 end
+    if not write_status(&h1[0], 8192, &data[8192], 1808, SFTP_FX_OK) then return 2 end
+    if not write_status(&h1[0], 0, &data[0], 4096, SFTP_FX_OK) then return 2 end
+    if not write_status(&h1[0], 4096, &data[4096], 4096, SFTP_FX_OK) then return 2 end
+    if not close_status(&h1[0], SFTP_FX_OK) then return 2 end
+    if not file_is("up.bin", &data[0], 10000) then return 2 end
+    if not open_ok("/big.bin", SFTP_FXF_WRITE | SFTP_FXF_CREAT | SFTP_FXF_TRUNC, &h1[0]) then return 2 end
+    if not write_status(&h1[0], 0, &data[0], 32768, SFTP_FX_OK) then return 2 end
+    if not write_status(&h1[0], 32768, &data[32768], 7232, SFTP_FX_OK) then return 2 end
+    if not close_status(&h1[0], SFTP_FX_OK) then return 2 end
+    if not file_is("big.bin", &data[0], 40000) then return 2 end
+
+    -- 3: a download: OPEN READ, READ to EOF; one READ answers at most 32 KiB.
+    if not open_ok("./big.bin", SFTP_FXF_READ, &h2[0]) then return 3 end
+    if not read_data(&h2[0], 0, 65536, &data[0], 32768) then return 3 end
+    if not read_data(&h2[0], 32768, 32768, &data[32768], 7232) then return 3 end
+    if not read_status(&h2[0], 40000, 32768, SFTP_FX_EOF) then return 3 end
+    if not read_data(&h2[0], 100, 50, &data[100], 50) then return 3 end
+    if not read_status(&h2[0], 99999, 10, SFTP_FX_EOF) then return 3 end
+    if not close_status(&h2[0], SFTP_FX_OK) then return 3 end
+
+    -- 4: STAT, LSTAT and FSTAT of files and directories; ".." above the root stays at the root.
+    if not put_file("d/one.txt", 12345) or not put_file("d/sub/two.txt", 3) or not put_file("d/zero", 0) then return 101 end
+    if not stat_is(SFTP_FXP_STAT, "up.bin", 10000, SFTP_MODE_FILE) then return 4 end
+    if not stat_is(SFTP_FXP_LSTAT, "/d/one.txt", 12345, SFTP_MODE_FILE) then return 4 end
+    if not stat_is(SFTP_FXP_STAT, "d", 0, SFTP_MODE_DIR) then return 4 end
+    if not stat_is(SFTP_FXP_STAT, "/d/sub/", 0, SFTP_MODE_DIR) then return 4 end
+    if not stat_is(SFTP_FXP_STAT, "/", 0, SFTP_MODE_DIR) then return 4 end
+    if not stat_is(SFTP_FXP_LSTAT, ".", 0, SFTP_MODE_DIR) then return 4 end
+    if not stat_is(SFTP_FXP_STAT, "d/sub/../../big.bin", 40000, SFTP_MODE_FILE) then return 4 end
+    if not path_status(SFTP_FXP_STAT, "nothing", SFTP_FX_NO_SUCH_FILE) then return 4 end
+    if not path_status(SFTP_FXP_LSTAT, "d/nothing", SFTP_FX_NO_SUCH_FILE) then return 4 end
+    if not stat_is(SFTP_FXP_STAT, "/..", 0, SFTP_MODE_DIR) then return 4 end
+    if not open_ok("up.bin", SFTP_FXF_READ, &h1[0]) or not fstat_is(&h1[0], 10000, SFTP_MODE_FILE) then return 4 end
+    if not close_status(&h1[0], SFTP_FX_OK) then return 4 end
+
+    -- 5: REALPATH of ".", "/", "", "a/../b", a file, a directory with odd separators, and ".." above the root, which stays at the root.
+    if not realpath_is(".", "/", 1, 0) then return 5 end
+    if not realpath_is("/", "/", 1, 0) then return 5 end
+    if not realpath_is("", "/", 1, 0) then return 5 end
+    if not realpath_is("a/../b", "/b", 0, 0) then return 5 end
+    if not realpath_is("up.bin", "/up.bin", 2, 10000) then return 5 end
+    if not realpath_is("/d/./sub//", "/d/sub", 1, 0) then return 5 end
+    if not realpath_is("..", "/", 1, 0) then return 5 end
+
+    -- 6: OPENDIR and READDIR list directories first, then files, with their long names, then EOF.
+    if not path_status(SFTP_FXP_MKDIR, "d/empty", SFTP_FX_OK) then return 6 end
+    if not opendir_ok("d", &hd[0]) then return 6 end
+    id <- handle_req(SFTP_FXP_READDIR, &hd[0])
+    if name_count(id) != 4 then return 6 end
+    if not entry_is("empty", "drwxr-xr-x    1 tam      tam             0 Jan  1  1970 empty", true, 0) then return 6 end
+    if not entry_is("sub", "drwxr-xr-x    1 tam      tam             0 Jan  1  1970 sub", true, 0) then return 6 end
+    if not entry_is("one.txt", "-rw-r--r--    1 tam      tam         12345 Jan  1  1970 one.txt", false, 12345) then return 6 end
+    if not entry_is("zero", "-rw-r--r--    1 tam      tam             0 Jan  1  1970 zero", false, 0) then return 6 end
+    if not rd_done() then return 6 end
+    if not readdir_status(&hd[0], SFTP_FX_EOF) then return 6 end
+    if not readdir_status(&hd[0], SFTP_FX_EOF) then return 6 end
+    if not close_status(&hd[0], SFTP_FX_OK) then return 6 end
+    if not opendir_ok("/", &hd[0]) then return 6 end
+    id <- handle_req(SFTP_FXP_READDIR, &hd[0])
+    if name_count(id) != 3 then return 6 end
+    if not entry_is("d", "drwxr-xr-x    1 tam      tam             0 Jan  1  1970 d", true, 0) then return 6 end
+    if not entry_is("up.bin", "-rw-r--r--    1 tam      tam         10000 Jan  1  1970 up.bin", false, 10000) then return 6 end
+    if not entry_is("big.bin", "-rw-r--r--    1 tam      tam         40000 Jan  1  1970 big.bin", false, 40000) then return 6 end
+    if not rd_done() then return 6 end
+    if not close_status(&hd[0], SFTP_FX_OK) then return 6 end
+
+    -- 7: MKDIR and RMDIR.
+    if not path_status(SFTP_FXP_MKDIR, "newdir", SFTP_FX_OK) then return 7 end
+    if not stat_is(SFTP_FXP_STAT, "newdir", 0, SFTP_MODE_DIR) then return 7 end
+    if not path_status(SFTP_FXP_MKDIR, "/newdir/", SFTP_FX_FAILURE) then return 7 end
+    if not path_status(SFTP_FXP_MKDIR, "up.bin", SFTP_FX_FAILURE) then return 7 end
+    if not path_status(SFTP_FXP_MKDIR, "no/such/parent", SFTP_FX_NO_SUCH_FILE) then return 7 end
+    if not path_status(SFTP_FXP_RMDIR, "newdir", SFTP_FX_OK) then return 7 end
+    if not path_status(SFTP_FXP_STAT, "newdir", SFTP_FX_NO_SUCH_FILE) then return 7 end
+    if not path_status(SFTP_FXP_RMDIR, "newdir", SFTP_FX_NO_SUCH_FILE) then return 7 end
+    if not path_status(SFTP_FXP_RMDIR, "d", SFTP_FX_FAILURE) then return 7 end
+    if not path_status(SFTP_FXP_RMDIR, "up.bin", SFTP_FX_FAILURE) then return 7 end
+    if not path_status(SFTP_FXP_RMDIR, "/", SFTP_FX_FAILURE) then return 7 end
+
+    -- 8: RENAME of a file and of a directory, onto an existing name and from a missing one.
+    if not rename_status("up.bin", "moved.bin", SFTP_FX_OK) then return 8 end
+    if not path_status(SFTP_FXP_STAT, "up.bin", SFTP_FX_NO_SUCH_FILE) then return 8 end
+    if not file_is("moved.bin", &data[0], 10000) then return 8 end
+    if not rename_status("/d", "/e", SFTP_FX_OK) then return 8 end
+    if not stat_is(SFTP_FXP_STAT, "e/one.txt", 12345, SFTP_MODE_FILE) then return 8 end
+    if not stat_is(SFTP_FXP_STAT, "e/sub/two.txt", 3, SFTP_MODE_FILE) then return 8 end
+    if not stat_is(SFTP_FXP_STAT, "e/empty", 0, SFTP_MODE_DIR) then return 8 end
+    if not path_status(SFTP_FXP_STAT, "d", SFTP_FX_NO_SUCH_FILE) then return 8 end
+    if not rename_status("moved.bin", "big.bin", SFTP_FX_FAILURE) then return 8 end
+    if not rename_status("moved.bin", "e", SFTP_FX_FAILURE) then return 8 end
+    if not rename_status("missing", "other", SFTP_FX_NO_SUCH_FILE) then return 8 end
+    if not rename_status("/", "other", SFTP_FX_FAILURE) then return 8 end
+
+    -- 9: REMOVE deletes files only.
+    if not path_status(SFTP_FXP_REMOVE, "moved.bin", SFTP_FX_OK) then return 9 end
+    if nexists("moved.bin") then return 9 end
+    if not path_status(SFTP_FXP_REMOVE, "moved.bin", SFTP_FX_NO_SUCH_FILE) then return 9 end
+    if not path_status(SFTP_FXP_REMOVE, "e", SFTP_FX_FAILURE) then return 9 end
+
+    -- 10: OPEN flags EXCL, CREAT, TRUNC and APPEND, and the access checks of READ and WRITE.
+    if not open_status("big.bin", SFTP_FXF_WRITE | SFTP_FXF_CREAT | SFTP_FXF_EXCL, SFTP_FX_FAILURE) then return 10 end
+    if not open_status("absent.bin", SFTP_FXF_WRITE, SFTP_FX_NO_SUCH_FILE) then return 10 end
+    if not open_status("absent.bin", SFTP_FXF_READ, SFTP_FX_NO_SUCH_FILE) then return 10 end
+    if not open_status("e", SFTP_FXF_READ, SFTP_FX_FAILURE) then return 10 end
+    if not open_status("big.bin/x", SFTP_FXF_WRITE | SFTP_FXF_CREAT, SFTP_FX_FAILURE) then return 10 end
+    if not open_status("aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffg", SFTP_FXF_WRITE | SFTP_FXF_CREAT, SFTP_FX_FAILURE) then return 10 end
+    if nexists("absent.bin") then return 10 end
+    if not open_ok("fresh.bin", SFTP_FXF_WRITE | SFTP_FXF_CREAT | SFTP_FXF_EXCL, &h1[0]) then return 10 end
+    if not close_status(&h1[0], SFTP_FX_OK) or not stat_is(SFTP_FXP_STAT, "fresh.bin", 0, SFTP_MODE_FILE) then return 10 end
+    if not open_ok("fresh.bin", SFTP_FXF_WRITE | SFTP_FXF_APPEND, &h1[0]) then return 10 end
+    if not write_status(&h1[0], 0, &data[0], 10, SFTP_FX_OK) then return 10 end
+    if not write_status(&h1[0], 0, &data[10], 5, SFTP_FX_OK) then return 10 end
+    if not close_status(&h1[0], SFTP_FX_OK) or not file_is("fresh.bin", &data[0], 15) then return 10 end
+    if not open_ok("fresh.bin", SFTP_FXF_WRITE | SFTP_FXF_CREAT | SFTP_FXF_TRUNC, &h1[0]) then return 10 end
+    if not close_status(&h1[0], SFTP_FX_OK) or not stat_is(SFTP_FXP_STAT, "fresh.bin", 0, SFTP_MODE_FILE) then return 10 end
+    if not open_ok("big.bin", SFTP_FXF_READ, &h1[0]) then return 10 end
+    if not write_status(&h1[0], 0, &data[0], 4, SFTP_FX_PERMISSION_DENIED) then return 10 end
+    if not open_ok("big.bin", SFTP_FXF_WRITE, &h2[0]) then return 10 end
+    if not read_status(&h2[0], 0, 4, SFTP_FX_PERMISSION_DENIED) then return 10 end
+    if not write_status(&h2[0], FS_MAX_SIZE - 10, &data[0], 100, SFTP_FX_FAILURE) then return 10 end
+    if not close_status(&h1[0], SFTP_FX_OK) or not close_status(&h2[0], SFTP_FX_OK) then return 10 end
+    if not file_is("big.bin", &data[0], 40000) then return 10 end
+
+    -- 11: SETSTAT and FSETSTAT apply a size to files, accept every attribute on directories and need an existing target.
+    if not setstat_size("big.bin", 1000, SFTP_FX_OK) or not file_is("big.bin", &data[0], 1000) then return 11 end
+    if not setstat_all("e", SFTP_FX_OK) then return 11 end
+    if not setstat_all("big.bin", SFTP_FX_OK) or not stat_is(SFTP_FXP_STAT, "big.bin", 500, SFTP_MODE_FILE) then return 11 end
+    if not setstat_size("nothing", 1, SFTP_FX_NO_SUCH_FILE) then return 11 end
+    if not open_ok("big.bin", SFTP_FXF_WRITE, &h1[0]) or not fsetstat_size(&h1[0], 100, SFTP_FX_OK) then return 11 end
+    if not fstat_is(&h1[0], 100, SFTP_MODE_FILE) or not close_status(&h1[0], SFTP_FX_OK) then return 11 end
+    if not file_is("big.bin", &data[0], 100) then return 11 end
+
+    -- 12: bad and stale handles, a READDIR on a file handle, OPENDIR on a file, and unsupported operations.
+    for k in 0 .. 4 do
+        bad[k] <- 'z'
+    end
+    if not read_status(&bad[0], 0, 10, SFTP_FX_FAILURE) or not close_status(&bad[0], SFTP_FX_FAILURE) then return 12 end
+    id <- req_begin(SFTP_FXP_CLOSE)
+    wire_write_string(&req_w, &data[0], 3)
+    req_send()
+    if not status_is(id, SFTP_FX_FAILURE) then return 12 end
+    if not open_ok("big.bin", SFTP_FXF_READ, &h1[0]) or not close_status(&h1[0], SFTP_FX_OK) then return 12 end
+    if not close_status(&h1[0], SFTP_FX_FAILURE) or not read_status(&h1[0], 0, 10, SFTP_FX_FAILURE) then return 12 end
+    if not open_ok("e/one.txt", SFTP_FXF_READ, &h2[0]) or h2[0] != h1[0] then return 12 end
+    if not read_status(&h1[0], 0, 10, SFTP_FX_FAILURE) or not read_data(&h2[0], 0, 10, &data[0], 10) then return 12 end
+    if not readdir_status(&h2[0], SFTP_FX_FAILURE) or not close_status(&h2[0], SFTP_FX_OK) then return 12 end
+    if not path_status(SFTP_FXP_OPENDIR, "big.bin", SFTP_FX_FAILURE) then return 12 end
+    if not path_status(SFTP_FXP_OPENDIR, "nothing", SFTP_FX_NO_SUCH_FILE) then return 12 end
+    if not path_status(SFTP_FXP_READLINK, "big.bin", SFTP_FX_OP_UNSUPPORTED) then return 12 end
+    if not rename_status("x", "y", SFTP_FX_NO_SUCH_FILE) then return 12 end
+    id <- req_begin(SFTP_FXP_SYMLINK)
+    req_str("link")
+    req_str("big.bin")
+    req_send()
+    if not status_is(id, SFTP_FX_OP_UNSUPPORTED) then return 12 end
+    id <- req_begin(SFTP_FXP_EXTENDED)
+    req_str("statvfs@openssh.com")
+    req_str("/")
+    req_send()
+    if not status_is(id, SFTP_FX_OP_UNSUPPORTED) then return 12 end
+    id <- req_begin(99)
+    req_send()
+    if not status_is(id, SFTP_FX_OP_UNSUPPORTED) then return 12 end
+
+    -- 13: eight handles at most, two directory handles at most, each with its own snapshot.
+    for k in 0 .. 8 do
+        if not open_ok("big.bin", SFTP_FXF_READ, &hx[k * 4]) then return 13 end
+    end
+    if not open_status("big.bin", SFTP_FXF_READ, SFTP_FX_FAILURE) then return 13 end
+    for k in 0 .. 8 do
+        if not close_status(&hx[k * 4], SFTP_FX_OK) then return 13 end
+    end
+    if not opendir_ok("/", &h1[0]) or not opendir_ok("e", &h2[0]) then return 13 end
+    if not path_status(SFTP_FXP_OPENDIR, "e/sub", SFTP_FX_FAILURE) then return 13 end
+    if not close_status(&h1[0], SFTP_FX_OK) or not opendir_ok("e/sub", &h1[0]) then return 13 end
+    id <- handle_req(SFTP_FXP_READDIR, &h1[0])
+    if name_count(id) != 1 or not entry_is("two.txt", "-rw-r--r--    1 tam      tam             3 Jan  1  1970 two.txt", false, 3) or not rd_done() then return 13 end
+    id <- handle_req(SFTP_FXP_READDIR, &h2[0])
+    if name_count(id) != 4 or not entry_is("empty", "drwxr-xr-x    1 tam      tam             0 Jan  1  1970 empty", true, 0) then return 13 end
+    if not close_status(&h1[0], SFTP_FX_OK) or not close_status(&h2[0], SFTP_FX_OK) then return 13 end
+
+    -- 14: READDIR splits a long listing over NAME replies of at most 32 KiB.
+    mem.copy(&name_buf[0], &MANY_PREFIX.bytes[0], MANY_PREFIX.len)
+    for k in 9 .. 45 do
+        name_buf[k] <- 'x'
+    end
+    for k in 0 .. MANY do
+        name_buf[6] <- (k / 100) as u8 + '0'
+        name_buf[7] <- (k / 10 % 10) as u8 + '0'
+        name_buf[8] <- (k % 10) as u8 + '0'
+        if not t_fs_write(&name_buf[0], 45, 0, &data[0], 0) then return 102 end
+    end
+    if not opendir_ok("many", &hd[0]) then return 14 end
+    id <- handle_req(SFTP_FXP_READDIR, &hd[0])
+    c1 <- name_count(id)
+    if c1 == NONE or c1 == 0 or c1 >= MANY or cap_len > 32768 or not entries_ok(c1) then return 14 end
+    id <- handle_req(SFTP_FXP_READDIR, &hd[0])
+    c2 <- name_count(id)
+    if c2 == NONE or c1 + c2 != MANY or not entries_ok(c2) then return 14 end
+    if not readdir_status(&hd[0], SFTP_FX_EOF) or not close_status(&hd[0], SFTP_FX_OK) then return 14 end
+
+    -- 15: three requests fed in one piece get three answers in order.
+    multi_len <- 0
+    id <- req_begin(SFTP_FXP_STAT)
+    req_str("big.bin")
+    multi_add()
+    id2 <- req_begin(SFTP_FXP_REALPATH)
+    req_str(".")
+    multi_add()
+    id3 <- req_begin(SFTP_FXP_STAT)
+    req_str("nothing")
+    multi_add()
+    cap_len <- 0
+    for i in 0 .. multi_len do
+        t_sftp_feed(s, multi[i])
+    end
+    if reply_at(0) != SFTP_FXP_ATTRS or not rd_id(id) or not rd_attrs(100, SFTP_MODE_FILE) or not rd_done() then return 15 end
+    at <- rd_end
+    if reply_at(at) != SFTP_FXP_NAME or not rd_id(id2) or wire_read_u32(&rd) != 1 or not rd_str("/") then return 15 end
+    at <- rd_end
+    if not status_at(at, id3, SFTP_FX_NO_SUCH_FILE) or rd_end != cap_len then return 15 end
+
+    -- 16: a packet cut short waits for its remaining bytes; one whose fields overrun it answers BAD_MESSAGE and ends the session.
+    id <- req_begin(SFTP_FXP_STAT)
+    req_str("big.bin")
+    req_finish()
+    cap_len <- 0
+    for i in 0 .. req_w.pos - 1 do
+        t_sftp_feed(s, req[i])
+    end
+    if cap_len != 0 or sftp_failed(s) then return 16 end
+    t_sftp_feed(s, req[req_w.pos - 1])
+    if reply() != SFTP_FXP_ATTRS or not rd_id(id) or not rd_attrs(100, SFTP_MODE_FILE) then return 16 end
+    if not open_ok("big.bin", SFTP_FXF_READ, &h1[0]) then return 16 end
+    id <- handle_req(SFTP_FXP_READ, &h1[0])
+    if not status_is(id, SFTP_FX_BAD_MESSAGE) or not sftp_failed(s) then return 16 end
+    path_req(SFTP_FXP_STAT, "big.bin")
+    if cap_len != 0 then return 16 end
+
+    -- 17: a fresh session ends on a request before INIT, a second INIT, a packet longer than the buffer, a zero length and a string that overruns its packet.
+    sftp_begin(s, cap_write, &"".bytes[0], 0)
+    path_req(SFTP_FXP_STAT, "big.bin")
+    if cap_len != 0 or not sftp_failed(s) then return 17 end
+    sftp_begin(s, cap_write, &"".bytes[0], 0)
+    send_init()
+    if reply() != SFTP_FXP_VERSION or sftp_failed(s) then return 17 end
+    send_init()
+    if cap_len != 0 or not sftp_failed(s) then return 17 end
+    sftp_begin(s, cap_write, &"".bytes[0], 0)
+    send_init()
+    feed_len(65533)
+    if not sftp_failed(s) then return 17 end
+    sftp_begin(s, cap_write, &"".bytes[0], 0)
+    send_init()
+    feed_len(0)
+    if not sftp_failed(s) then return 17 end
+    sftp_begin(s, cap_write, &"".bytes[0], 0)
+    send_init()
+    id <- req_begin(SFTP_FXP_STAT)
+    wire_write_u32(&req_w, 1000)
+    wire_write_u8(&req_w, 'a')
+    req_send()
+    if not status_is(id, SFTP_FX_BAD_MESSAGE) or not sftp_failed(s) then return 17 end
+
+    -- 18: a new session starts with an empty handle table and accepts a packet that fills the whole buffer.
+    sftp_begin(s, cap_write, &"".bytes[0], 0)
+    send_init()
+    if reply() != SFTP_FXP_VERSION then return 18 end
+    if not read_status(&h1[0], 0, 10, SFTP_FX_FAILURE) then return 18 end
+    if not open_ok("huge.bin", SFTP_FXF_WRITE | SFTP_FXF_CREAT, &h1[0]) then return 18 end
+    id <- req_begin(SFTP_FXP_WRITE)
+    req_handle(&h1[0])
+    wire_write_u64(&req_w, 0)
+    wire_write_u32(&req_w, 65507)
+    req_w.pos <- req_w.pos + 65507
+    req_send()
+    if req_w.pos != SFTP_BUF_CAP or not status_is(id, SFTP_FX_OK) then return 18 end
+    if not close_status(&h1[0], SFTP_FX_OK) or not stat_is(SFTP_FXP_STAT, "huge.bin", 65507, SFTP_MODE_FILE) then return 18 end
+    if sftp_failed(s) then return 18 end
+    -- 19: a session with a home: relative paths and "." start there, absolute ones at the root.
+    if not t_fs_mkdir(&"/home".bytes[0], 5) or not t_fs_mkdir(&"/home/bob".bytes[0], 9) then return 19 end
+    sftp_begin(s, cap_write, &"home/bob".bytes[0], 8)
+    send_init()
+    if reply() != SFTP_FXP_VERSION then return 19 end
+    if not realpath_is(".", "/home/bob", 1, 0) or not realpath_is("..", "/home", 1, 0) then return 19 end
+    if not realpath_is("/huge.bin", "/huge.bin", 2, 65507) or not realpath_is("~x", "/home/bob/~x", 0, 0) then return 19 end
+    if not open_ok("mine.txt", SFTP_FXF_WRITE | SFTP_FXF_CREAT | SFTP_FXF_TRUNC, &h1[0]) then return 19 end
+    if not write_status(&h1[0], 0, &data[0], 5, SFTP_FX_OK) or not close_status(&h1[0], SFTP_FX_OK) then return 19 end
+    if t_fs_size(&"/home/bob/mine.txt".bytes[0], 18) != 5 or not stat_is(SFTP_FXP_STAT, "/home/bob/mine.txt", 5, SFTP_MODE_FILE) then return 19 end
+
+    -- 20: what the file system refuses for the session's user answers PERMISSION_DENIED.
+    if not t_fs_chown(&"/home/bob".bytes[0], 9, 1000) or not t_fs_chown(&"/home/bob/mine.txt".bytes[0], 18, 1000) then return 20 end
+    t_fs_as(1000, false)
+    if not open_status("/new.bin", SFTP_FXF_WRITE | SFTP_FXF_CREAT, SFTP_FX_PERMISSION_DENIED) then return 20 end
+    if not path_status(SFTP_FXP_REMOVE, "/huge.bin", SFTP_FX_PERMISSION_DENIED) then return 20 end
+    if not path_status(SFTP_FXP_MKDIR, "/newdir", SFTP_FX_PERMISSION_DENIED) then return 20 end
+    if not open_ok("mine.txt", SFTP_FXF_READ, &h1[0]) or not read_data(&h1[0], 0, 100, &data[0], 5) then return 20 end
+    if not close_status(&h1[0], SFTP_FX_OK) then return 20 end
+    t_fs_as_system()
+    if sftp_failed(s) then return 20 end
+    return 0
+end

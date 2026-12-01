@@ -1,0 +1,161 @@
+-- The MSRs of a guest (M59a): vmmsr_read and vmmsr_write emulate the MSRs the guest reaches through RDMSR and WRMSR exits, EFER, the APIC base, the TSC, PAT and the x2APIC registers in g.apic among them; an unknown MSR reads 0 and takes no write, counted and named in the guest's log; since M59b the x2APIC registers and the TSC deadline go to the model of vmapic.tmxl.
+
+use "guest.tmxl"
+use "vmapic.tmxl"
+
+const VMMSR_TSC: u64 = 0x10
+const VMMSR_APIC_BASE: u64 = 0x1B
+const VMMSR_FEATURE_CONTROL: u64 = 0x3A
+const VMMSR_TSC_DEADLINE: u64 = 0x6E0
+const VMMSR_MISC_ENABLE: u64 = 0x1A0
+const VMMSR_DEBUGCTL: u64 = 0x1D9
+const VMMSR_PAT: u64 = 0x277
+const VMMSR_EFER: u64 = 0xC0000080
+-- The x2APIC registers, MSR 0x800 + the xAPIC offset / 16.
+const VMMSR_X2APIC_FIRST: u64 = 0x800
+const VMMSR_X2APIC_LAST: u64 = 0x8FF
+
+-- EFER bits: SCE, LME, LMA and NXE; the guest may set SCE, LME and NXE.
+const VMMSR_EFER_SCE: u64 = 0x1
+const VMMSR_EFER_LME: u64 = 0x100
+const VMMSR_EFER_LMA: u64 = 0x400
+const VMMSR_EFER_NXE: u64 = 0x800
+const VMMSR_EFER_WRITABLE: u64 = 0x901
+-- CR0.PG.
+const VMMSR_CR0_PG: u64 = 0x80000000
+
+-- The APIC base: its address with the bootstrap processor bit, and the x2APIC and enable bits a guest may change, both on at reset.
+const VMMSR_APIC_BASE_FIXED: u64 = 0xFEE00100
+const VMMSR_APIC_BASE_ENABLES: u64 = 0xC00
+-- PAT at reset.
+const VMMSR_PAT_RESET: u64 = 0x0007040600070406
+-- MISC_ENABLE as read: fast strings.
+const VMMSR_MISC_ENABLE_VALUE: u64 = 0x1
+-- FEATURE_CONTROL as read: locked, VMX off.
+const VMMSR_FEATURE_CONTROL_VALUE: u64 = 0x1
+-- The local APIC's version register: version 0x14, LVT entries up to 5, and bit 24 as given in the M59a interface.
+const VMMSR_APIC_VERSION: u64 = 0x1050014
+-- An LVT entry at reset: masked.
+const VMMSR_LVT_MASKED: u64 = 0x10000
+-- The spurious vector register at reset.
+const VMMSR_SPIV_RESET: u64 = 0xFF
+-- Unknown MSRs named in the log before the rest are only counted.
+const VMMSR_UNKNOWN_SHOWN: u64 = 16
+
+-- True when every byte of a PAT value names a memory type the processor knows (0, 1, 4, 5, 6 or 7), since a VM entry with any other fails.
+proc vmmsr_pat_ok(v: u64) -> bool in any
+    for i in 0 .. 8 do
+        t = (v >> (i * 8)) & 0xFF
+        if t == 2 or t == 3 or t > 7 then return false end
+    end
+    return true
+end
+
+-- Sets the reset values of the emulated MSRs and the x2APIC registers once, since vm_reset leaves every field 0.
+proc vmmsr_reset(g: @Guest) in any
+    if g.msrs.ready then return end
+    g.msrs.ready <- true
+    g.msrs.apic_base <- VMMSR_APIC_BASE_ENABLES
+    g.msrs.pat <- VMMSR_PAT_RESET
+    a = &g.apic
+    a.version <- VMMSR_APIC_VERSION
+    a.ldr <- ((a.id >> 4) << 16) | (1 << (a.id & 0xF))
+    a.spiv <- VMMSR_SPIV_RESET
+    a.lvt_timer <- VMMSR_LVT_MASKED
+    a.lvt_therm <- VMMSR_LVT_MASKED
+    a.lvt_pmc <- VMMSR_LVT_MASKED
+    a.lvt_lint0 <- VMMSR_LVT_MASKED
+    a.lvt_lint1 <- VMMSR_LVT_MASKED
+    a.lvt_error <- VMMSR_LVT_MASKED
+end
+
+-- MSRs that read 0 and take no write without counting as unknown: platform information, microcode, the platform id, SMI count, power and thermal registers.
+proc vmmsr_quiet(msr: u64) -> bool in any
+    return msr == 0xCE or msr == 0x8B or msr == 0x17 or msr == 0x34 or msr == 0xE2 or msr == 0x1A2 or msr == 0x1AD or msr == 0x198 or msr == 0x199 or msr == 0x19A or msr == 0x1FC or msr == 0x606 or msr == 0x64E or msr == 0x64F or msr == 0x1B0
+end
+
+-- Counts an unknown MSR and names the first ones in the guest's log as a line vm: unknown msr 0x<msr> read|write.
+proc vmmsr_unknown(g: @Guest, msr: u64, write: bool) in any
+    if g.msrs.unknown < VMMSR_UNKNOWN_SHOWN then
+        vm_out_str(g, "vm: unknown msr ")
+        vm_out_hex(g, msr)
+        if write then vm_out_str(g, " write") else vm_out_str(g, " read") end
+        vm_out_byte(g, 10)
+    end
+    g.msrs.unknown <- g.msrs.unknown + 1
+end
+
+-- The EFER a guest gets from value: SCE, LME and NXE as written, LMA when LME is set and paging is on in cr0 or LMA was set in old, since the guest may turn paging on without an exit.
+proc vmmsr_efer(value: u64, cr0: u64, old: u64) -> u64 in any
+    var e = value & VMMSR_EFER_WRITABLE
+    if e & VMMSR_EFER_LME != 0 and (cr0 & VMMSR_CR0_PG != 0 or old & VMMSR_EFER_LMA != 0) then e <- e | VMMSR_EFER_LMA end
+    return e
+end
+
+-- A read of x2APIC register msr (0x800 to 0x8FF) through vmapic.tmxl; unknown and write-only registers read 0.
+proc vmmsr_apic_read(g: @Guest, msr: u64) -> u64 in any
+    return vmapic_read(g, msr)
+end
+
+-- A write of value to x2APIC register msr through vmapic.tmxl; read-only and unknown registers take nothing.
+proc vmmsr_apic_write(g: @Guest, msr: u64, value: u64) in any
+    vmapic_write(g, msr, value)
+end
+
+-- A guest's RDMSR of msr, the value into out; false would give the guest a #GP, which M59a never does.
+proc vmmsr_read(g: @Guest, msr: u64, out: @u64) -> bool in any
+    vmmsr_reset(g)
+    m = &g.msrs
+    var v: u64 = 0
+    if msr == VMMSR_EFER then
+        v <- g.efer
+    elif msr == VMMSR_APIC_BASE then
+        v <- VMMSR_APIC_BASE_FIXED | (m.apic_base & VMMSR_APIC_BASE_ENABLES)
+    elif msr == VMMSR_TSC then
+        v <- cpu.rdtsc()
+    elif msr == VMMSR_TSC_DEADLINE then
+        v <- m.tsc_deadline
+    elif msr == VMMSR_PAT then
+        v <- m.pat
+    elif msr == VMMSR_MISC_ENABLE then
+        v <- VMMSR_MISC_ENABLE_VALUE
+    elif msr == VMMSR_FEATURE_CONTROL then
+        v <- VMMSR_FEATURE_CONTROL_VALUE
+    elif msr == VMMSR_DEBUGCTL then
+        v <- m.debugctl
+    elif msr >= VMMSR_X2APIC_FIRST and msr <= VMMSR_X2APIC_LAST then
+        v <- vmmsr_apic_read(g, msr)
+    elif not vmmsr_quiet(msr) then
+        vmmsr_unknown(g, msr, false)
+    end
+    out^ <- v
+    return true
+end
+
+-- A guest's WRMSR of value to msr; false would give the guest a #GP, which M59a never does.
+proc vmmsr_write(g: @Guest, msr: u64, value: u64) -> bool in any
+    vmmsr_reset(g)
+    m = &g.msrs
+    if msr == VMMSR_EFER then
+        g.efer <- vmmsr_efer(value, g.cr0, g.efer)
+        g.efer_dirty <- true
+    elif msr == VMMSR_APIC_BASE then
+        m.apic_base <- value & VMMSR_APIC_BASE_ENABLES
+    elif msr == VMMSR_TSC_DEADLINE then
+        vmapic_deadline_write(g, value)
+    elif msr == VMMSR_PAT then
+        if vmmsr_pat_ok(value) then
+            m.pat <- value
+            g.pat_dirty <- true
+        end
+    elif msr == VMMSR_DEBUGCTL then
+        m.debugctl <- value
+    elif msr == VMMSR_TSC or msr == VMMSR_MISC_ENABLE or msr == VMMSR_FEATURE_CONTROL then
+        return true
+    elif msr >= VMMSR_X2APIC_FIRST and msr <= VMMSR_X2APIC_LAST then
+        vmmsr_apic_write(g, msr, value)
+    elif not vmmsr_quiet(msr) then
+        vmmsr_unknown(g, msr, true)
+    end
+    return true
+end

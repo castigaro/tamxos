@@ -1,0 +1,111 @@
+-- Host test of vmapic.tmxl: the divider, the one-shot, periodic and TSC-deadline timer with its current count, requests through the self-IPI register and the ICR, priority against TPR and the vectors in service, PPR, EOI and the ISR and IRR registers.
+
+use "../vmapic.tmxl"
+
+static g : Guest
+
+proc wr(msr: u64, v: u64, now: u64) in any
+    vmapic_write_at(&g, msr, v, now)
+end
+
+proc rd(msr: u64, now: u64) -> u64 in any
+    return vmapic_read_at(&g, msr, now)
+end
+
+proc kmain(info: u64) -> u64 in boot
+    mem.set(trust @u8 &g, 0, sizeof(Guest))
+    -- 1: the divider from DCR bits 0, 1 and 3.
+    if vmapic_divider(0) != 2 or vmapic_divider(1) != 4 or vmapic_divider(2) != 8 or vmapic_divider(3) != 16 then return 1 end
+    if vmapic_divider(8) != 32 or vmapic_divider(9) != 64 or vmapic_divider(0xA) != 128 or vmapic_divider(0xB) != 1 then return 1 end
+    -- 2: a software-disabled APIC delivers nothing, though the request stays.
+    wr(0x83F, 0x20, 0)
+    if vmapic_pending_vector(&g) != VMAPIC_NONE or vmapic_take(&g) != VMAPIC_NONE or rd(0x821, 0) != 1 then return 2 end
+    wr(0x80F, 0x1FF, 0)
+    if vmapic_pending_vector(&g) != 0x20 or vmapic_take(&g) != 0x20 or rd(0x821, 0) != 0 or rd(0x811, 0) != 1 then return 2 end
+    -- 3: PPR follows the vector in service above the TPR; EOI ends it, and with nothing in service EOI changes nothing.
+    if rd(0x80A, 0) != 0x20 then return 3 end
+    wr(0x808, 0x35, 0)
+    if rd(0x80A, 0) != 0x35 then return 3 end
+    wr(0x808, 0, 0)
+    wr(0x80B, 0, 0)
+    if rd(0x811, 0) != 0 or rd(0x80A, 0) != 0 then return 3 end
+    wr(0x80B, 0, 0)
+    if rd(0x811, 0) != 0 then return 3 end
+    -- 4: priority: the higher class first, a lower class waits while a higher one is in service, the TPR holds back its class and below, vectors below 16 are dropped.
+    wr(0x83F, 0x41, 0)
+    wr(0x83F, 0x52, 0)
+    wr(0x83F, 0x05, 0)
+    if g.apic.irr[0] != 0 or vmapic_take(&g) != 0x52 or vmapic_pending_vector(&g) != VMAPIC_NONE then return 4 end
+    wr(0x80B, 0, 0)
+    wr(0x808, 0x40, 0)
+    if vmapic_pending_vector(&g) != VMAPIC_NONE then return 4 end
+    wr(0x808, 0x3F, 0)
+    if vmapic_take(&g) != 0x41 or rd(0x812, 0) != 2 then return 4 end
+    wr(0x83F, 0x4F, 0)
+    if vmapic_pending_vector(&g) != VMAPIC_NONE then return 4 end
+    wr(0x80B, 0, 0)
+    if vmapic_take(&g) != 0x4F then return 4 end
+    wr(0x80B, 0, 0)
+    wr(0x808, 0, 0)
+    -- 5: the ICR: fixed with shorthand self or all, or no shorthand to this APIC's id, requests its vector; another id, other delivery modes and all-but-self do not; the value reads back.
+    wr(0x830, 0x40065, 0)
+    wr(0x830, 0x80066, 0)
+    wr(0x830, 0x67, 0)
+    wr(0x830, (1 << 32) | 0x68, 0)
+    wr(0x830, 0x4569, 0)
+    wr(0x830, 0xC006A, 0)
+    if rd(0x823, 0) != 0xE0 or rd(0x830, 0) != 0xC006A then return 5 end
+    g.apic.irr[1] <- 0
+    -- 6: one-shot: vector 0x20, divide by 1, 1000 counts from 5000 fire at 6000; the current count falls to 0 and the timer stops.
+    wr(0x83E, 0xB, 5000)
+    wr(0x832, 0x20, 5000)
+    wr(0x838, 1000, 5000)
+    if g.apic.deadline != 6000 or g.apic.timer_start != 5000 or rd(0x839, 5500) != 500 then return 6 end
+    if vmapic_fire(&g, 5999) or g.apic.irr[0] != 0 then return 6 end
+    if not vmapic_fire(&g, 6000) or g.apic.deadline != 0 or rd(0x839, 6100) != 0 or rd(0x821, 6100) != 1 then return 6 end
+    if vmapic_fire(&g, 9000) or vmapic_take(&g) != 0x20 then return 6 end
+    wr(0x80B, 0, 0)
+    -- 7: a count of 0 stops an armed timer.
+    wr(0x838, 1000, 7000)
+    wr(0x838, 0, 7100)
+    if g.apic.deadline != 0 or vmapic_fire(&g, 9000) then return 7 end
+    -- 8: periodic: vector 0x22, divide by 2, 500 counts from 10000 fire every 1000 ticks; a missed period moves to the next one after now.
+    wr(0x83E, 0, 10000)
+    wr(0x832, 0x20022, 10000)
+    wr(0x838, 500, 10000)
+    if g.apic.period != 1000 or g.apic.deadline != 11000 then return 8 end
+    if not vmapic_fire(&g, 11000) or g.apic.deadline != 12000 or rd(0x839, 11500) != 250 then return 8 end
+    if vmapic_take(&g) != 0x22 then return 8 end
+    wr(0x80B, 0, 0)
+    if not vmapic_fire(&g, 14500) or g.apic.deadline != 15000 or rd(0x839, 15200) != 400 then return 8 end
+    if vmapic_take(&g) != 0x22 then return 8 end
+    wr(0x80B, 0, 0)
+    -- 9: a change to TSC-deadline mode stops the periodic timer; the deadline arms it, fires once, and the MSR then reads 0; the initial count does nothing there.
+    wr(0x832, 0x40030, 16000)
+    if g.apic.deadline != 0 then return 9 end
+    wr(0x838, 777, 16000)
+    if g.apic.deadline != 0 or rd(0x838, 16000) != 777 or rd(0x839, 16000) != 0 then return 9 end
+    vmapic_deadline_write(&g, 20000)
+    if g.apic.deadline != 20000 or g.msrs.tsc_deadline != 20000 or rd(0x839, 16000) != 0 then return 9 end
+    if vmapic_fire(&g, 19999) or not vmapic_fire(&g, 20001) then return 9 end
+    if g.apic.deadline != 0 or g.msrs.tsc_deadline != 0 or vmapic_take(&g) != 0x30 then return 9 end
+    wr(0x80B, 0, 0)
+    vmapic_deadline_write(&g, 25000)
+    vmapic_deadline_write(&g, 0)
+    if g.apic.deadline != 0 or vmapic_fire(&g, 30000) then return 9 end
+    -- 10: a masked LVT entry lets the timer expire without a request.
+    wr(0x832, 0x50030, 30000)
+    vmapic_deadline_write(&g, 31000)
+    if vmapic_fire(&g, 31000) or g.apic.deadline != 0 or g.apic.irr[0] != 0 then return 10 end
+    -- 11: a deadline outside TSC-deadline mode is only kept.
+    wr(0x832, 0x30, 30000)
+    vmapic_deadline_write(&g, 32000)
+    if g.apic.deadline != 0 or g.msrs.tsc_deadline != 32000 then return 11 end
+    -- 12: the read-only registers keep their values, the TMR reads 0, the real TSC drives vmapic_read and vmapic_write.
+    if rd(0x818, 0) != 0 or rd(0x8FF, 0) != 0 then return 12 end
+    vmapic_write(&g, 0x83E, 0xB)
+    vmapic_write(&g, 0x838, 1000000000)
+    c = vmapic_read(&g, 0x839)
+    if c == 0 or c > 1000000000 then return 12 end
+    return 0
+end

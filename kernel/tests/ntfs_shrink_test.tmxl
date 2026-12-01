@@ -1,0 +1,558 @@
+-- Host test of ntfs_shrink.tmxl on the NTFS fixture with its hiberfil.sys cleared and 60 files written through ntfsw, the 30 smaller ones removed again: the check of ntfs info, a shrink to 16 MiB that moves the mirror and files in pieces into the holes, with the digest of every stream unchanged, the owners and $Bitmap agreeing afterwards and nothing past the new end written; refusals; and the undo after crashes after every batch and in the middle of them.
+
+use "../vfs.tmxl"
+use "../parts.tmxl"
+use "../ntfs_shrink.tmxl"
+
+const P1_FIRST: u64 = 2048
+const P1_SECTORS: u64 = 65536
+const SD_SECTORS: u64 = 69632
+const SIGNATURE: u64 = 0x1A2B3C4D
+const NEW_SECTORS: u64 = 32768
+const NEW_CLUSTERS: u64 = 4095
+const FILES: u64 = 60
+const FILE_BYTES: u64 = 300000
+const HOLE_BYTES: u64 = 200000
+const WORK_FRAMES: u64 = 1024
+const LOG_CAP: u64 = 2097152
+-- Set to a byte offset to return that byte of the last reason instead of a code, for debugging.
+const WHY_AT: u64 = 0xFFFF
+
+static fx_idx : str in fs = embed "data/ntfs.idx"
+static fx_dat : str in fs = embed "data/ntfs.dat"
+
+static disk : [u8; 35651584] in fs
+static orig : [u8; 35651584] in fs
+static work : [u8; 4194304] in fs
+static work_used : u64 in fs
+static work_out : u64 in fs
+static ulog : [u8; 2097152] in fs
+static ulog_len : u64 in fs
+static writes_left : u64 in fs
+static writes_limited : bool in fs
+static writes : u64 in fs
+static total_writes : u64 in fs
+static batches : u64 in fs
+-- The clusters the last shrink moved.
+static moved : u64 in fs
+static before : u64 in fs
+static big : [u8; 65536] in fs
+static buf : [u8; 4096] in fs
+static rec : [u8; 4096] in fs
+static path : [u8; 256] in fs
+static path_len : u64 in fs
+static druns : NtfsRuns in fs
+
+-- The disk
+
+proc fa_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(b, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+-- Writes stop for good once writes_left runs out, as at a power loss.
+proc fa_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    if writes_limited then
+        if writes_left == 0 then return false end
+        writes_left <- writes_left - 1
+    end
+    mem.copy(&disk[sector * BLK_SECTOR], b, count * BLK_SECTOR)
+    writes <- writes + 1
+    return true
+end
+
+proc fa_flush(i: u64) -> bool in fs
+    return not writes_limited or writes_left != 0
+end
+
+proc fa_sectors(i: u64) -> u64 in fs
+    return SD_SECTORS
+end
+
+proc no_virtio() -> bool in fs
+    return false
+end
+
+proc no_count() -> u64 in fs
+    return 0
+end
+
+proc one() -> u64 in fs
+    return 1
+end
+
+proc no_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return 0
+end
+
+proc no_log(p: @u8, n: u64) in fs
+end
+
+proc fixed_clock() -> u64 in fs
+    return 1790000000
+end
+
+-- A bump allocator that starts over once every frame it gave out is back.
+proc take_frames(n: u64) -> u64 in fs
+    if work_used + n > WORK_FRAMES then return 0 end
+    a = trust u64 &work[work_used * FRAME_SIZE]
+    work_used <- work_used + n
+    work_out <- work_out + n
+    return a
+end
+
+proc give_frame(a: u64) in fs
+    if work_out > 0 then work_out <- work_out - 1 end
+    if work_out == 0 then work_used <- 0 end
+end
+
+-- The undo log in memory, which stops with the disk at the power loss.
+proc log_put(at: u64, p: @u8, n: u64) -> bool in fs
+    if at + n > LOG_CAP then return false end
+    if writes_limited and writes_left == 0 then return false end
+    mem.copy(&ulog[at], p, n)
+    if at + n > ulog_len then ulog_len <- at + n end
+    return true
+end
+
+proc log_reset() -> bool in fs
+    ulog_len <- 0
+    return true
+end
+
+proc log_get(at: u64, p: @u8, n: u64) -> u64 in fs
+    if at >= ulog_len then return 0 end
+    var m = n
+    if at + m > ulog_len then m <- ulog_len - at end
+    mem.copy(p, &ulog[at], m)
+    return m
+end
+
+proc power_off() in fs
+    writes_limited <- true
+    writes_left <- 0
+end
+
+proc number(s: str, at: u64) -> u64 in fs
+    var v: u64 = 0
+    var i = at
+    while i < s.len and s.bytes[i] >= '0' and s.bytes[i] <= '9' do
+        v <- v * 10 + (s.bytes[i] - '0') as u64
+        i <- i + 1
+    end
+    return v
+end
+
+-- Lays out sd0: sector 0 with the table, then the fixture's nonzero sectors as the idx file lists them.
+proc load() in fs
+    mem.set(&disk[0], 0, SD_SECTORS * BLK_SECTOR)
+    p = &disk[0]
+    for i in 0 .. 0x1B8 do p[i] <- (i * 7 + 3) as u8 end
+    mbr_put32(p, MBR_SIGNATURE, SIGNATURE)
+    p[MBR_TABLE + 4] <- 0x07
+    mbr_put32(p, MBR_TABLE + 8, P1_FIRST)
+    mbr_put32(p, MBR_TABLE + 12, P1_SECTORS)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    var at: u64 = 0
+    var data: u64 = 0
+    while at < fx_idx.len do
+        start = number(fx_idx, at)
+        while fx_idx.bytes[at] != ' ' do at <- at + 1 end
+        at <- at + 1
+        count = number(fx_idx, at)
+        while at < fx_idx.len and fx_idx.bytes[at] != 10 do at <- at + 1 end
+        at <- at + 1
+        mem.copy(&disk[(P1_FIRST + start) * BLK_SECTOR], &fx_dat.bytes[data], count * BLK_SECTOR)
+        data <- data + count * BLK_SECTOR
+    end
+    ulog_len <- 0
+    writes_limited <- false
+    shrink_stop_after <- 0
+end
+
+-- Clears the first cluster of hiberfil.sys, so the volume counts as shut down.
+proc clear_hiber() -> bool in fs
+    ntfs_hold <- false
+    ntfs_umount()
+    if ntfs_mount(0, P1_FIRST, P1_SECTORS) != NTFS_OK then return false end
+    h = "hiberfil.sys"
+    if not ntfs_lookup(&h.bytes[0], h.len) or not ntfs_stream(ntfs_found_ref, &ntfs_rec[0], NTFS_A_DATA, "", &ntfs_data) or ntfs_data.resident then return false end
+    lcn = ntfs_data.lcn[0]
+    mem.set(&disk[(P1_FIRST + lcn * 8) * BLK_SECTOR], 0, 4096)
+    ntfs_umount()
+    return true
+end
+
+-- The reason of the last failure as a result, printed first: WHY_AT picks a byte of it.
+proc why(code: u64) -> u64 in fs
+    sys.write(e4_why_text(), e4_why_size())
+    sys.write(&"\n".bytes[0], 1)
+    if WHY_AT == 0xFFFF then return code end
+    if WHY_AT >= e4_why_len then return 0 end
+    return e4_why_text()[WHY_AT] as u64
+end
+
+-- Files through ntfsw
+
+proc set_path(s: str) in fs
+    mem.copy(&path[0], &s.bytes[0], s.len)
+    path_len <- s.len
+end
+
+proc add_path(s: str) in fs
+    mem.copy(&path[path_len], &s.bytes[0], s.len)
+    path_len <- path_len + s.len
+end
+
+proc add_num(v: u64) in fs
+    var d: u64 = 1000
+    while d > 0 do
+        path[path_len] <- ('0' as u64 + v / d % 10) as u8
+        path_len <- path_len + 1
+        d <- d / 10
+    end
+end
+
+proc file_path(i: u64) in fs
+    set_path("/mnt/win/fill/f")
+    add_num(i)
+    add_path(".bin")
+end
+
+proc attach() -> u64 in fs
+    blkdev_scan()
+    if mounts_scan() != 1 then return 9999 end
+    c = mounts_cand_find(&"sd0p1".bytes[0], 5)
+    if c == MOUNTS_NONE then return 9998 end
+    if mounts_attach(mounts_cand_at(c), &"win".bytes[0], 3) != MOUNTS_OK then return 9997 end
+    mnt_allowed <- true
+    return mounts_slot(mounts_find(&"win".bytes[0], 3)).ro_code
+end
+
+proc detach() -> bool in fs
+    return mounts_detach(mounts_find(&"win".bytes[0], 3))
+end
+
+-- Writes FILES files, 74 clusters and 49 clusters by turns, which reach past the new end, and removes the smaller ones, so the rest must go into the holes in pieces.
+proc fill() -> u64 in fs
+    if attach() != NTW_OK then return 10 end
+    if not boot_mkdir(&"/mnt/win/fill".bytes[0], 13) then return 11 end
+    for i in 0 .. FILES do
+        file_path(i)
+        var bytes = FILE_BYTES
+        if i % 2 == 1 then bytes <- HOLE_BYTES end
+        if not boot_stream_begin(&path[0], path_len, bytes) then return 12 end
+        var at: u64 = 0
+        while at < bytes do
+            var n: u64 = 65536
+            if at + n > bytes then n <- bytes - at end
+            for k in 0 .. n do big[k] <- (((at + k) * 7 + (at + k) / 4096 + i * 13) & 0xFF) as u8 end
+            if not boot_stream_put(&big[0], n) then return 13 end
+            at <- at + n
+        end
+        if not boot_stream_end(true) then return 14 end
+    end
+    var i: u64 = 1
+    while i < FILES do
+        file_path(i)
+        if not boot_remove(&path[0], path_len) then return 15 end
+        i <- i + 2
+    end
+    if not detach() then return 16 end
+    return 0
+end
+
+-- The digest of every stream of every record from 16 on, read through the runs as they lie; 0 on an error.
+proc mix(h: u64, v: u64) -> u64 in fs
+    return (h xor v) * 0x100000001B3 + 0x9E3779B97F4A7C15
+end
+
+proc digest(sectors: u64) -> u64 in fs
+    ntfs_hold <- false
+    ntfs_umount()
+    if ntfs_mount(0, P1_FIRST, sectors) != NTFS_OK then return 0 end
+    rs = ntfs_rec_size
+    total = ntfs_mft.init / rs
+    var h: u64 = 0x12345
+    druns.cap <- 4096
+    for no in 16 .. total do
+        p = &rec[0]
+        if not ntfs_stream_read(&ntfs_mft, no * rs, p, rs) then return 0 end
+        if p[0] == 'F' and p[1] == 'I' and p[2] == 'L' and p[3] == 'E' then
+            if not ntfs_fixup(p, rs) then return 0 end
+            if ntfs_r16(p, 0x16) & 1 != 0 then
+                h <- mix(h, no)
+                used = ntfs_r32(p, 0x18)
+                var at = ntfs_r16(p, 0x14)
+                while at + 16 <= used do
+                    ty = ntfs_r32(p, at)
+                    if ty == NTFS_A_END then break end
+                    len = ntfs_r32(p, at + 4)
+                    if len < 16 or at + len > used then return 0 end
+                    h <- mix(h, ty)
+                    if p[at + 8] != 0 then
+                        ro = ntfs_r16(p, at + 0x20)
+                        lowest = ntfs_r64(p, at + 0x10)
+                        ntfs_runs_clear(&druns)
+                        if not ntfs_runs_decode(&druns, &p[at + ro], len - ro, lowest) then return 0 end
+                        var start: u64 = 0
+                        var span: u64 = 0
+                        if lowest == 0 then
+                            span <- ntfs_r64(p, at + 0x30)
+                            druns.init <- ntfs_r64(p, at + 0x38)
+                        elif druns.n > 0 then
+                            start <- lowest * ntfs_cluster
+                            span <- (druns.vcn[druns.n - 1] + druns.len[druns.n - 1] - lowest) * ntfs_cluster
+                            druns.init <- start + span
+                        end
+                        var off: u64 = 0
+                        while off < span do
+                            var n = span - off
+                            if n > 4096 then n <- 4096 end
+                            if not ntfs_stream_read(&druns, start + off, &buf[0], n) then return 0 end
+                            h <- mix(h, crc32(&buf[0], n) as u64)
+                            off <- off + n
+                        end
+                    else
+                        vl = ntfs_r32(p, at + 0x10)
+                        vo = ntfs_r16(p, at + 0x14)
+                        if vo + vl > len then return 0 end
+                        h <- mix(h, crc32(&p[at + vo], vl) as u64)
+                    end
+                    at <- at + len
+                end
+            end
+        end
+    end
+    ntfs_umount()
+    return h
+end
+
+-- The check of ntfs info on the volume at that size: every cluster with one owner, $Bitmap agreeing and nothing that refuses a shrink.
+proc info_ok(sectors: u64) -> bool in fs
+    if not ntshrink_info_begin(0, P1_FIRST, sectors) then return false end
+    while ntshrink_step() do end
+    e4_release()
+    return shrink_stage() == SH_DONE and ns_refusal_len == 0
+end
+
+proc run_shrink(new: u64) -> bool in fs
+    sh_gpt <- false
+    if not ntshrink_begin(0, 1, P1_FIRST, P1_SECTORS, SIGNATURE, new) then
+        e4_release()
+        return false
+    end
+    if not shrink_log_planned() then
+        e4_release()
+        return false
+    end
+    while ntshrink_step() do end
+    moved <- ns_total_move
+    e4_release()
+    return shrink_stage() == SH_DONE
+end
+
+proc r64(p: @u8, at: u64) -> u64 in fs
+    return ntfs_r64(p, at)
+end
+
+-- The shrink itself
+
+proc check_shrink() -> u64 in fs
+    mem.copy(&disk[0], &orig[0], SD_SECTORS * BLK_SECTOR)
+    writes <- 0
+    if not run_shrink(NEW_SECTORS) then return why(21) end
+    batches <- sh_batches
+    total_writes <- writes
+    if mbr_u32(&disk[0], MBR_TABLE + 12) != NEW_SECTORS or mbr_u32(&disk[0], MBR_TABLE + 8) != P1_FIRST then return 22 end
+    for k in 0 .. BLK_SECTOR do
+        if k < MBR_TABLE + 12 or k >= MBR_TABLE + 16 then
+            if disk[k] != orig[k] then return 23 end
+        end
+    end
+    if not shrink_log_read_header() or shrink_log_phase() != SH_LOG_COMPLETE then return 24 end
+    if digest(NEW_SECTORS) != before then return 25 end
+    if not info_ok(NEW_SECTORS) then return why(26) end
+    if ns_clusters != NEW_CLUSTERS then return 27 end
+    -- The boot sector and its backup at the new end agree; the mirror moved below the new end.
+    b = &disk[P1_FIRST * BLK_SECTOR]
+    bb = &disk[(P1_FIRST + NEW_SECTORS - 1) * BLK_SECTOR]
+    for k in 0 .. BLK_SECTOR do
+        if b[k] != bb[k] then return 28 end
+    end
+    if r64(b, 0x28) != NEW_SECTORS - 1 then return 29 end
+    if r64(b, 0x38) >= NEW_CLUSTERS or r64(b, 0x38) == r64(&orig[P1_FIRST * BLK_SECTOR], 0x38) then return 30 end
+    if r64(b, 0x30) != r64(&orig[P1_FIRST * BLK_SECTOR], 0x30) then return 31 end
+    if moved < 400 then return 1000000000 + moved * 100000 + ns_used end
+    -- Nothing past the new end was written.
+    for k in (P1_FIRST + NEW_SECTORS) * BLK_SECTOR .. SD_SECTORS * BLK_SECTOR do
+        if disk[k] != orig[k] then return 33 end
+    end
+    return 0
+end
+
+-- A crash after stop batches, or in the middle of one when stop is 0 and writes run out after count writes; then the undo.
+proc crash_and_undo(stop: u64, count: u64) -> u64 in fs
+    mem.copy(&disk[0], &orig[0], SD_SECTORS * BLK_SECTOR)
+    ulog_len <- 0
+    writes_limited <- false
+    shrink_stop_after <- stop
+    if count != 0 then
+        writes_limited <- true
+        writes_left <- count
+    end
+    if run_shrink(NEW_SECTORS) then return 40 end
+    writes_limited <- false
+    shrink_stop_after <- 0
+    if not shrink_log_read_header() then return 41 end
+    -- A crash before the rewrite left the file system as it was.
+    if shrink_log_phase() == SH_LOG_PLANNED then
+        if digest(P1_SECTORS) != before then return 42 end
+        if not info_ok(P1_SECTORS) then return why(43) end
+        return 0
+    end
+    if shrink_log_phase() != SH_LOG_WRITING then return 41 end
+    if not shrink_undo(0) then return why(44) end
+    if not shrink_log_read_header() or shrink_log_phase() != SH_LOG_UNDONE then return 45 end
+    if digest(P1_SECTORS) != before then return 46 end
+    if not info_ok(P1_SECTORS) then return why(47) end
+    -- The undone volume shrinks as if nothing had happened.
+    ulog_len <- 0
+    if not run_shrink(NEW_SECTORS) then return why(48) end
+    if digest(NEW_SECTORS) != before then return 49 end
+    return 0
+end
+
+proc check_crashes() -> u64 in fs
+    if batches < 2 then return 50 end
+    for stop in 1 .. batches do
+        r = crash_and_undo(stop, 0)
+        if r != 0 then return r end
+    end
+    for k in 1 .. 9 do
+        r = crash_and_undo(0, total_writes * k / 9)
+        if r != 0 then return r end
+    end
+    return 0
+end
+
+-- Refusals
+
+proc report_has(s: str) -> bool in fs
+    n = ntshrink_report(&"sd0p1".bytes[0], 5)
+    t = ntshrink_report_text()
+    if n < s.len then return false end
+    for at in 0 .. n - s.len + 1 do
+        var same = true
+        for k in 0 .. s.len do
+            if t[at + k] != s.bytes[k] then
+                same <- false
+                break
+            end
+        end
+        if same then return true end
+    end
+    return false
+end
+
+proc check_refusals() -> u64 in fs
+    mem.copy(&disk[0], &orig[0], SD_SECTORS * BLK_SECTOR)
+    if ntshrink_begin(0, 1, P1_FIRST, P1_SECTORS, SIGNATURE, P1_SECTORS) then return 60 end
+    e4_release()
+    if ntshrink_begin(0, 1, P1_FIRST, P1_SECTORS, SIGNATURE, 8192) then return 61 end
+    e4_release()
+    -- Too full for 9 MiB: the plan refuses and nothing is written.
+    ulog_len <- 0
+    if run_shrink(18432) then return 62 end
+    if not shrink_log_read_header() or shrink_log_phase() != SH_LOG_PLANNED then return 63 end
+    for k in 0 .. SD_SECTORS * BLK_SECTOR do
+        if disk[k] != orig[k] then return 64 end
+    end
+    -- A hibernated volume is refused, and ntfs info says so.
+    load()
+    if ntshrink_begin(0, 1, P1_FIRST, P1_SECTORS, SIGNATURE, NEW_SECTORS) then return 65 end
+    e4_release()
+    if not ntshrink_info_begin(0, P1_FIRST, P1_SECTORS) then return 66 end
+    while ntshrink_step() do end
+    if shrink_stage() != SH_DONE or ns_refusal_len == 0 then return 67 end
+    if not report_has("state: hibernated") or not report_has("shrink: refused, Windows is hibernated") then return 68 end
+    e4_release()
+    -- Something that is not NTFS.
+    mem.set(&disk[P1_FIRST * BLK_SECTOR], 0, BLK_SECTOR)
+    if ntshrink_begin(0, 1, P1_FIRST, P1_SECTORS, SIGNATURE, NEW_SECTORS) then return 69 end
+    e4_release()
+    return 0
+end
+
+proc run() -> u64 in fs
+    blkdev_virtio_ready <- no_virtio
+    blkdev_nvme_count <- no_count
+    blkdev_usb_count <- no_count
+    blkdev_ahci_count <- one
+    blkdev_ahci_sectors <- fa_sectors
+    blkdev_ahci_read <- fa_read
+    blkdev_ahci_write <- fa_write
+    blkdev_ahci_flush <- fa_flush
+    blkdev_ahci_model <- no_model
+    blkdev_log <- no_log
+    mounts_log <- no_log
+    ntw_clock <- fixed_clock
+    e4_alloc <- take_frames
+    e4_free <- give_frame
+    shrink_log_put <- log_put
+    shrink_log_get <- log_get
+    shrink_log_reset <- log_reset
+    shrink_stop <- power_off
+    load()
+    blkdev_scan()
+    if not clear_hiber() then return 1 end
+    r0 = fill()
+    if r0 != 0 then return r0 end
+    if not info_ok(P1_SECTORS) then return why(2) end
+    if ns_used < 1500 or ns_in_use < 330 then return 3 end
+    if not report_has("shrink: possible") then return 4 end
+    before <- digest(P1_SECTORS)
+    if before == 0 then return 5 end
+    mem.copy(&orig[0], &disk[0], SD_SECTORS * BLK_SECTOR)
+    r1 = check_shrink()
+    if r1 != 0 then return r1 end
+    r2 = check_crashes()
+    if r2 != 0 then return r2 end
+    r3 = check_refusals()
+    if r3 != 0 then return r3 end
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in fs
+    r = run()
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_virtio_sectors <- virtio_blk_sectors
+    blkdev_virtio_read <- virtio_blk_read
+    blkdev_virtio_write <- virtio_blk_write
+    blkdev_virtio_flush <- virtio_blk_flush
+    blkdev_nvme_count <- nvme_count
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_usb_count <- msc_count
+    blkdev_log <- fs_klog
+    mounts_log <- fs_klog
+    e4_alloc <- fs_frames
+    e4_free <- fs_frame_free
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

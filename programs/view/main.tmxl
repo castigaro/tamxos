@@ -1,0 +1,635 @@
+-- The viewer of TamXOs (ADR 0059): a text file as text or hex, a BMP, PPM or PGM picture fitted to the window, zoomed and moved with the keys and the mouse.
+
+use "/lib/sys.tmxl"
+use "/lib/ui/widgets.tmxl"
+use "image.tmxl"
+
+const VIEW_START_W: u64 = 800
+const VIEW_START_H: u64 = 480
+const VIEW_MIN_W: u64 = 200
+const VIEW_MIN_H: u64 = 150
+-- The two lines below the picture or the text.
+const VIEW_BAR_H: u64 = 24
+-- The piece the viewer reads at a time.
+const VIEW_PIECE: u64 = 262144
+-- The purpose of the dialog for too little memory.
+const VIEW_DLG_MEMORY: u64 = 1
+-- What the window shows: the question for a path, a text, a picture.
+const VS_PROMPT: u64 = 0
+const VS_TEXT: u64 = 1
+const VS_IMAGE: u64 = 2
+-- The zoom steps from 1/16 to 8 as numerator and denominator.
+const VIEW_ZOOMS: u64 = 8
+-- How far an arrow moves a picture.
+const VIEW_STEP: u64 = 48
+
+static view_pixels : @u32
+static view_px_grant : UiPixels
+static view_max_w : u64
+static view_max_h : u64
+-- The window's width, the height of the area above the two lines, and the window's height.
+static view_w : u64
+static view_ah : u64
+static view_h : u64
+static view_ui : Ui
+static view_req : WinReq
+static view_ev : Event
+static view_keys : UiKeys
+static view_cur_key : UiKey
+static view_quit : bool
+-- Set by every event that changes what the window shows; a plain move of the pointer does not.
+static view_redraw : bool
+static view_state : u64
+-- The file's bytes in an area of the heap the size of the file, or the empty buffer.
+static view_buf : @u8
+static view_cap : u64
+static view_empty : [u8; 16]
+static view_grant : Grant
+static view_info : MemInfo
+static view_dialog : UiDialog
+static view_len : u64
+static view_size : u64
+static view_path : [u8; 256]
+static view_path_len : u64
+static view_text : UiText
+static view_img : VwImage
+static view_field : UiField
+static view_message : [u8; 160]
+static view_message_len : u64
+static view_line : [u8; 160]
+static view_file : FileReq
+static view_stat_req : StatReq
+static view_stat : Stat
+-- The zoom as a fraction, the picture's size on screen, and the screen pixel at the window's top left.
+static view_num : u64 = 1
+static view_den : u64 = 1
+static view_fit : bool
+static view_dw : u64
+static view_dh : u64
+static view_pan_x : u64
+static view_pan_y : u64
+static view_col_src : [u64; 4096]
+static view_dragging : bool
+static view_drag_x : u64
+static view_drag_y : u64
+
+proc view_zoom_num(i: u64) -> u64 in any
+    if i <= 4 then return 1 end
+    return 1 << (i - 4)
+end
+
+proc view_zoom_den(i: u64) -> u64 in any
+    if i >= 4 then return 1 end
+    return 1 << (4 - i)
+end
+
+proc view_say(s: str) in any
+    view_message_len <- ui_copy_str(&view_message[0], 160, s)
+end
+
+-- The name after the last slash of the path.
+proc view_name_start() -> u64 in any
+    var s: u64 = 0
+    for i in 0 .. view_path_len do
+        if view_path[i] == '/' then s <- i + 1 end
+    end
+    return s
+end
+
+proc view_print_name() in any
+    s = view_name_start()
+    sys.write(&view_path[s], view_path_len - s)
+end
+
+-- Works out the size on screen and keeps the picture's position inside it.
+proc view_layout() in any
+    view_dw <- view_img.width * view_num / view_den
+    view_dh <- view_img.height * view_num / view_den
+    if view_dw == 0 then view_dw <- 1 end
+    if view_dh == 0 then view_dh <- 1 end
+    var max_x: u64 = 0
+    var max_y: u64 = 0
+    if view_dw > view_w then max_x <- view_dw - view_w end
+    if view_dh > view_ah then max_y <- view_dh - view_ah end
+    if view_pan_x > max_x then view_pan_x <- max_x end
+    if view_pan_y > max_y then view_pan_y <- max_y end
+end
+
+-- The largest zoom up to 1 that shows the whole picture.
+proc view_zoom_fit() in any
+    view_fit <- true
+    view_pan_x <- 0
+    view_pan_y <- 0
+    f = vi_fit(view_img.width, view_img.height, view_w, view_ah)
+    view_num <- f >> 32
+    view_den <- f & 0xFFFFFFFF
+    view_layout()
+end
+
+-- The next zoom step above or below the current zoom, keeping the middle of the window in place.
+proc view_zoom_step(up: bool) in any
+    var pick = VIEW_ZOOMS
+    for i in 0 .. VIEW_ZOOMS do
+        n = view_zoom_num(i)
+        d = view_zoom_den(i)
+        if up and n * view_den > view_num * d and pick == VIEW_ZOOMS then pick <- i end
+        if not up and n * view_den < view_num * d then pick <- i end
+    end
+    if pick == VIEW_ZOOMS then return end
+    view_zoom_to(view_zoom_num(pick), view_zoom_den(pick))
+end
+
+proc view_zoom_to(num: u64, den: u64) in any
+    -- The picture's point in the middle of the window, in picture pixels times the old denominator.
+    var cx = view_pan_x + view_w / 2
+    var cy = view_pan_y + view_ah / 2
+    if view_dw < view_w then cx <- view_dw / 2 end
+    if view_dh < view_ah then cy <- view_dh / 2 end
+    ix = cx * view_den / view_num
+    iy = cy * view_den / view_num
+    view_num <- num
+    view_den <- den
+    view_fit <- false
+    nx = ix * num / den
+    ny = iy * num / den
+    if nx > view_w / 2 then view_pan_x <- nx - view_w / 2 else view_pan_x <- 0 end
+    if ny > view_ah / 2 then view_pan_y <- ny - view_ah / 2 else view_pan_y <- 0 end
+    view_layout()
+    sys_print("view: zoom ")
+    sys_print_dec(view_num * 100 / view_den)
+    sys_print("%\n")
+end
+
+proc view_draw_image(u: @Ui) in any
+    var ox: u64 = 0
+    var oy: u64 = 0
+    if view_dw < view_w then ox <- (view_w - view_dw) / 2 end
+    if view_dh < view_ah then oy <- (view_ah - view_dh) / 2 end
+    for col in 0 .. view_w do
+        if col < ox or col - ox >= view_dw then
+            view_col_src[col] <- 0xFFFFFFFFFFFFFFFF
+        else
+            sx = (col - ox + view_pan_x) * view_den / view_num
+            if sx < view_img.width then view_col_src[col] <- sx else view_col_src[col] <- 0xFFFFFFFFFFFFFFFF end
+        end
+    end
+    px = u.pixels
+    for row in 0 .. view_ah do
+        base = row * view_w
+        var sy: u64 = 0xFFFFFFFFFFFFFFFF
+        if row >= oy and row - oy < view_dh then sy <- (row - oy + view_pan_y) * view_den / view_num end
+        for col in 0 .. view_w do
+            sx = view_col_src[col]
+            if sy >= view_img.height or sx == 0xFFFFFFFFFFFFFFFF then
+                px[base + col] <- UI_PANEL_DIM
+            else
+                px[base + col] <- vi_pixel(&view_buf[0], &view_img, sx, sy)
+            end
+        end
+    end
+    ui_mark(u, 0, 0, view_w, view_ah)
+end
+
+proc view_kind_name() -> str in any
+    if view_img.kind == VI_BMP then return "BMP" end
+    if view_img.channels == 1 then return "PGM" end
+    return "PPM"
+end
+
+-- The line below the picture or the text: the name and what it holds, or the message.
+proc view_draw_info(u: @Ui) in any
+    ui_fill(u, 0, view_ah, view_w, view_h - view_ah, UI_PANEL)
+    info_y = view_ah + 2
+    hint_y = view_ah + 13
+    cols = (view_w - 8) / UI_GLYPH_W
+    var n: u64 = 0
+    if view_state != VS_PROMPT then
+        s = view_name_start()
+        var m = view_path_len - s
+        if m > 60 then m <- 60 end
+        mem.copy(&view_line[0], &view_path[s], m)
+        n <- m
+        n <- n + ui_copy_str(&view_line[n], 160 - n, "  ")
+        if view_state == VS_IMAGE then
+            n <- ui_put_dec(&view_line[0], n, view_img.width)
+            n <- n + ui_copy_str(&view_line[n], 160 - n, " x ")
+            n <- ui_put_dec(&view_line[0], n, view_img.height)
+            n <- n + ui_copy_str(&view_line[n], 160 - n, "  ")
+            n <- n + ui_copy_str(&view_line[n], 160 - n, view_kind_name())
+            n <- n + ui_copy_str(&view_line[n], 160 - n, " ")
+            n <- ui_put_dec(&view_line[0], n, view_img.bpp)
+            n <- n + ui_copy_str(&view_line[n], 160 - n, "-bit  ")
+            n <- ui_put_dec(&view_line[0], n, view_num * 100 / view_den)
+            n <- n + ui_copy_str(&view_line[n], 160 - n, " %")
+            if view_fit then n <- n + ui_copy_str(&view_line[n], 160 - n, " (fit)") end
+        else
+            n <- ui_put_dec(&view_line[0], n, view_text.lines)
+            n <- n + ui_copy_str(&view_line[n], 160 - n, " lines  ")
+            n <- ui_put_dec(&view_line[0], n, view_size)
+            n <- n + ui_copy_str(&view_line[n], 160 - n, " bytes")
+            if view_text.hex then n <- n + ui_copy_str(&view_line[n], 160 - n, "  hex") end
+        end
+        var c = cols
+        if c > 60 then c <- 60 end
+        ui_text_cols(u, 4, info_y, &view_line[0], n, c, UI_TEXT, UI_PANEL)
+    end
+    if view_message_len > 0 then
+        var c = cols
+        if c > 98 then c <- 98 end
+        ui_text_cols(u, 4, info_y, &view_message[0], view_message_len, c, UI_ACCENT, UI_PANEL)
+    end
+    var hint = "Enter open  Esc quit"
+    if view_state == VS_TEXT then
+        hint <- "arrows PgUp PgDn scroll  H hex  O open  F10 quit"
+        if hint.len > cols then hint <- "H hex  O open  F10 quit" end
+    end
+    if view_state == VS_IMAGE then
+        hint <- "+ - zoom  F fit  1 actual size  arrows or drag move  O open  F10 quit"
+        if hint.len > cols then hint <- "+ - zoom  F fit  O open  F10 quit" end
+        if hint.len > cols then hint <- "+ - F fit  O open  F10" end
+    end
+    ui_text_cols(u, 4, hint_y, &hint.bytes[0], hint.len, cols, UI_TEXT_DIM, UI_PANEL)
+end
+
+-- Where the question for a path lies: its line and below it the field.
+proc view_prompt_y() -> u64 in any
+    if view_ah >= 240 then return 180 end
+    if view_ah > 40 then return (view_ah - 40) / 2 end
+    return 0
+end
+
+-- Puts the field for a path below the question, as wide as the window allows.
+proc view_field_place() in any
+    view_field.x <- 16
+    view_field.y <- view_prompt_y() + 20
+    view_field.w <- view_w - 32
+end
+
+proc view_draw_all() in any
+    u = &view_ui
+    if view_state == VS_IMAGE then
+        view_draw_image(u)
+    elif view_state == VS_TEXT then
+        ui_text_draw(u, &view_text)
+    else
+        ui_fill(u, 0, 0, view_w, view_ah, UI_BG)
+        var ask = "Open a file: a text, or a picture in BMP, PPM or PGM"
+        if ask.len * UI_GLYPH_W + 32 > view_w then ask <- "Open a file:" end
+        ui_str(u, 16, view_prompt_y(), ask, UI_TEXT, UI_BG)
+        ui_field_draw(u, &view_field, true)
+    end
+    view_draw_info(u)
+    ui_dialog_draw(u, &view_dialog)
+end
+
+-- Asks for a path, starting from the directory of the file shown or the working directory.
+proc view_prompt() in any
+    view_state <- VS_PROMPT
+    ui_field_init(&view_field, 16, 200, view_w - 32)
+    view_field_place()
+    var n: u64 = 0
+    if view_path_len > 0 then
+        n <- view_name_start()
+        mem.copy(&view_line[0], &view_path[0], n)
+    else
+        view_line[0] <- '/'
+        n <- 1 + sys_cwd(&view_line[1], 150)
+        if n > 1 then
+            view_line[n] <- '/'
+            n <- n + 1
+        end
+    end
+    ui_field_set(&view_field, &view_line[0], n)
+end
+
+-- Gives the last file's area back and asks for one of size bytes before anything is read; a refusal opens the dialog for too little memory and is false.
+proc view_take(size: u64) -> bool in any
+    if view_cap > 0 then
+        sys_shrink(view_buf)
+        view_cap <- 0
+    end
+    view_buf <- &view_empty[0]
+    if size == 0 then return true end
+    sys_reserve(&view_grant, size)
+    match view_grant
+    case granted(p) then
+        view_buf <- p
+        view_cap <- size
+        return true
+    case refused(free) then
+        sys_meminfo(&view_info)
+        ui_dialog_memory(&view_dialog, "The file", size, &view_info, VIEW_DLG_MEMORY)
+        view_say("too little memory for this file")
+        sys_print("view: refused ")
+        view_print_name()
+        sys_print(" needs ")
+        sys_print_dec(size)
+        sys_print(" free ")
+        sys_print_dec(free)
+        sys_print("\n")
+        return false
+    end
+    return false
+end
+
+-- Reads the file at the path into an area of its size, piece by piece; false with the message set.
+proc view_read() -> bool in any
+    view_stat_req.path <- &view_path[0]
+    view_stat_req.path_len <- view_path_len
+    view_stat_req.out <- &view_stat
+    if not sys_stat(&view_stat_req) then
+        view_message_len <- ui_copy_str(&view_message[0], 160, sys_error_text(sys_errno()))
+        return false
+    end
+    if view_stat.kind == FILE_KIND_DIR then
+        view_say("a directory; type the name of a file in it")
+        return false
+    end
+    view_size <- view_stat.size
+    view_len <- 0
+    if not view_take(view_size) then return false end
+    loop
+        var want = view_size - view_len
+        if want > VIEW_PIECE then want <- VIEW_PIECE end
+        if want == 0 then break end
+        view_file.path <- &view_path[0]
+        view_file.path_len <- view_path_len
+        view_file.offset <- view_len
+        view_file.buf <- &view_buf[view_len]
+        view_file.len <- want
+        got = sys_read(&view_file)
+        if got == SYS_FAIL then
+            view_message_len <- ui_copy_str(&view_message[0], 160, sys_error_text(sys_errno()))
+            return false
+        end
+        view_len <- view_len + got
+        if got < want then break end
+    end
+    return true
+end
+
+-- Opens the path: a picture when its first bytes say so and it parses, else the text; the log names what was shown.
+proc view_open() -> bool in any
+    view_message_len <- 0
+    if not view_read() then return false end
+    kind = vi_sniff(&view_buf[0], view_len)
+    if kind != VI_NONE then
+        var code = vi_parse(&view_buf[0], view_len, &view_img)
+        if code == VI_OK and view_size > view_len then code <- VI_E_SHORT end
+        if code == VI_OK then
+            view_state <- VS_IMAGE
+            view_zoom_fit()
+            sys_print("view: image ")
+            view_print_name()
+            sys_print(" ")
+            sys_print_dec(view_img.width)
+            sys_print("x")
+            sys_print_dec(view_img.height)
+            sys_print(" ")
+            sys_print(view_kind_name())
+            sys_print(" fit ")
+            sys_print_dec(view_num * 100 / view_den)
+            sys_print("%\n")
+            return true
+        end
+        -- A picture that does not parse is shown as hex with the reason.
+        view_message_len <- ui_copy_str(&view_message[0], 160, "not shown as a picture: ")
+        view_message_len <- view_message_len + ui_copy_str(&view_message[view_message_len], 160 - view_message_len, vi_error_text(code))
+        sys_print("view: not a picture ")
+        view_print_name()
+        sys_print("\n")
+        if not view_read() then return false end
+    end
+    view_state <- VS_TEXT
+    ui_text_init(&view_text, 0, 0, view_w, view_ah)
+    ui_text_set(&view_text, &view_buf[0], view_len)
+    if kind != VI_NONE then ui_text_set_hex(&view_text, true) end
+    sys_print("view: text ")
+    view_print_name()
+    sys_print(" ")
+    sys_print_dec(view_text.lines)
+    sys_print(" lines\n")
+    return true
+end
+
+-- Takes the path of the field, made absolute from the working directory.
+proc view_open_field() in any
+    var n = view_field.len
+    if n == 0 then return end
+    if view_field.text[0] == '/' then
+        mem.copy(&view_path[0], &view_field.text[0], n)
+        view_path_len <- n
+    else
+        view_path[0] <- '/'
+        var m = 1 + sys_cwd(&view_path[1], 200)
+        if m > 1 then
+            view_path[m] <- '/'
+            m <- m + 1
+        end
+        if m + n > 255 then n <- 255 - m end
+        mem.copy(&view_path[m], &view_field.text[0], n)
+        view_path_len <- m + n
+    end
+    if not view_open() then view_state <- VS_PROMPT end
+end
+
+proc view_pan(dx: i64, dy: i64) in any
+    var x = view_pan_x as i64 + dx
+    var y = view_pan_y as i64 + dy
+    if x < 0 then x <- 0 end
+    if y < 0 then y <- 0 end
+    view_pan_x <- x as u64
+    view_pan_y <- y as u64
+    view_layout()
+end
+
+proc view_key_image(k: @UiKey) in any
+    step = VIEW_STEP as i64
+    if k.code == UI_KEY_LEFT then
+        view_pan(0 - step, 0)
+    elif k.code == UI_KEY_RIGHT then
+        view_pan(step, 0)
+    elif k.code == UI_KEY_UP then
+        view_pan(0, 0 - step)
+    elif k.code == UI_KEY_DOWN then
+        view_pan(0, step)
+    elif k.code == UI_KEY_PGUP then
+        view_pan(0, 0 - view_ah as i64)
+    elif k.code == UI_KEY_PGDN then
+        view_pan(0, view_ah as i64)
+    elif k.code == UI_KEY_HOME then
+        view_pan_x <- 0
+        view_pan_y <- 0
+    elif k.code == UI_KEY_CHAR and (k.ch == '+' or k.ch == '=') then
+        view_zoom_step(true)
+    elif k.code == UI_KEY_CHAR and k.ch == '-' then
+        view_zoom_step(false)
+    elif ui_key_is(k, 'f') then
+        view_zoom_fit()
+        sys_print("view: zoom fit\n")
+    elif ui_key_is(k, '1') then
+        view_zoom_to(1, 1)
+    end
+end
+
+proc view_on_key(k: @UiKey) in any
+    if view_dialog.open then
+        act = ui_dialog_key(&view_dialog, k)
+        if act == UI_ACT_OK or act == UI_ACT_CANCEL then ui_dialog_close(&view_dialog) end
+        return
+    end
+    if view_state == VS_PROMPT then
+        act = ui_field_key(&view_field, k)
+        if act == UI_ACT_OK then view_open_field() end
+        if act == UI_ACT_CANCEL or k.code == UI_KEY_F1 + 9 then view_quit <- true end
+        return
+    end
+    if k.code == UI_KEY_F1 + 9 or k.code == UI_KEY_ESC or ui_key_ctrl(k, 'q') or ui_key_is(k, 'q') then
+        view_quit <- true
+        return
+    end
+    if ui_key_is(k, 'o') or ui_key_ctrl(k, 'o') then
+        view_message_len <- 0
+        view_prompt()
+        return
+    end
+    if view_state == VS_TEXT then
+        if ui_key_is(k, 'h') then
+            ui_text_set_hex(&view_text, not view_text.hex)
+            return
+        end
+        ui_text_key(&view_text, k)
+        return
+    end
+    view_key_image(k)
+end
+
+-- Sets the window's size and the area above the two lines.
+proc view_set_size(w: u64, h: u64) in any
+    view_w <- w
+    view_h <- h
+    view_ah <- h - VIEW_BAR_H
+end
+
+-- Takes the size the desktop asks for: the picture is fitted again when it was fitted, the text and the field take the new width, and everything is drawn before the window takes the size.
+proc view_resize(w: u64, h: u64) in any
+    if w < VIEW_MIN_W or h < VIEW_MIN_H or w > 4096 or h > 4096 or w * h > view_max_w * view_max_h then return end
+    view_set_size(w, h)
+    view_ui.width <- w
+    view_ui.height <- h
+    view_text.w <- w
+    view_text.h <- view_ah
+    view_field_place()
+    if view_state == VS_IMAGE then
+        if view_fit then view_zoom_fit() else view_layout() end
+    end
+    ui_fill(&view_ui, 0, 0, w, h, UI_BG)
+    view_draw_all()
+    sys_resize(w, h)
+    ui_flush(&view_ui)
+    view_redraw <- false
+    sys_print("view: size ")
+    sys_print_dec(w)
+    sys_print("x")
+    sys_print_dec(h)
+    sys_print("\n")
+end
+
+proc view_event(e: @Event) in any
+    if e.kind != EV_MOVE or view_dragging then view_redraw <- true end
+    if e.kind == EV_KEY then
+        if ui_keys_feed(&view_keys, e.a as u8, &view_cur_key) then view_on_key(&view_cur_key) end
+    elif e.kind == EV_DOWN and view_dialog.open then
+        if ui_dialog_click(&view_dialog, e.a, e.b) == UI_ACT_OK then ui_dialog_close(&view_dialog) end
+    elif e.kind == EV_DOWN then
+        view_dragging <- view_state == VS_IMAGE and e.c & 1 != 0
+        view_drag_x <- e.a
+        view_drag_y <- e.b
+    elif e.kind == EV_MOVE then
+        if view_dragging then
+            view_pan(view_drag_x as i64 - e.a as i64, view_drag_y as i64 - e.b as i64)
+            view_drag_x <- e.a
+            view_drag_y <- e.b
+        end
+    elif e.kind == EV_UP then
+        view_dragging <- false
+    elif e.kind == EV_WHEEL then
+        delta = e.a as i64
+        if view_state == VS_TEXT then
+            ui_text_wheel(&view_text, delta)
+        elif view_state == VS_IMAGE then
+            view_pan(0, delta * VIEW_STEP as i64)
+        end
+    elif e.kind == EV_RESIZE then
+        view_resize(e.a, e.b)
+    elif e.kind == EV_CLOSE then
+        view_quit <- true
+    end
+end
+
+-- The arguments name the file, absolute or from the working directory; without them the viewer asks.
+proc view_start() in any
+    n = sys_args(&view_line[0], 150)
+    if n == 0 then
+        view_prompt()
+        return
+    end
+    ui_field_init(&view_field, 16, 200, view_w - 32)
+    view_field_place()
+    ui_field_set(&view_field, &view_line[0], n)
+    view_open_field()
+    if view_state == VS_PROMPT then
+        ui_field_init(&view_field, 16, 200, view_w - 32)
+        view_field_place()
+        ui_field_set(&view_field, &view_path[0], view_path_len)
+    end
+end
+
+proc kmain(u: u64) -> u64 in boot
+    title = "View"
+    area = ui_win_area(VIEW_START_W, VIEW_START_H)
+    view_max_w <- area >> 32
+    view_max_h <- area & 0xFFFFFFFF
+    view_pixels <- ui_take_pixels(&view_px_grant, view_max_w, view_max_h)
+    if view_pixels == 0 then
+        sys_print("view: no memory for the window\n")
+        return 3
+    end
+    fit = ui_win_fit(VIEW_START_W, VIEW_START_H, VIEW_MIN_W, VIEW_MIN_H)
+    view_set_size(fit >> 32, fit & 0xFFFFFFFF)
+    view_req.pixels <- view_pixels
+    view_req.width <- view_w
+    view_req.height <- view_h
+    view_req.title <- &title.bytes[0]
+    view_req.title_len <- title.len
+    if not sys_window(&view_req) then
+        sys_print("view: no window; start it from a desktop session\n")
+        return 1
+    end
+    if not ui_init(&view_ui, view_pixels, view_w, view_h) then
+        sys_print("view: no font\n")
+        return 2
+    end
+    ui_keys_reset(&view_keys)
+    sys_resizable(view_max_w, view_max_h)
+    view_start()
+    view_draw_all()
+    ui_flush(&view_ui)
+    loop
+        if not sys_event(&view_ev, true) then
+            sys_yield()
+        else
+            view_event(&view_ev)
+            while sys_event(&view_ev, false) do view_event(&view_ev) end
+            if ui_keys_flush(&view_keys, &view_cur_key) then view_on_key(&view_cur_key) end
+            if view_quit then return 0 end
+            if view_redraw then
+                view_redraw <- false
+                view_draw_all()
+                ui_flush(&view_ui)
+            end
+        end
+        if view_quit then return 0 end
+    end
+    return 0
+end

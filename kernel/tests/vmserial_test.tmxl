@@ -1,0 +1,149 @@
+-- Host test of vmserial.tmxl: the probe of Linux's 8250 driver (autoconfig and the transmitter test of its startup), the divisor, the console bytes in the ring, the receive FIFO, loopback and the interrupt identification; since M59b the interrupt line with the transmitter's empty interrupt and the FIFO's counters wrapping.
+
+use "../vmserial.tmxl"
+
+static g : Guest
+
+proc rd(reg: u64) -> u64 in any
+    return vmserial_in(&g, reg)
+end
+
+proc wr(reg: u64, v: u64) in any
+    vmserial_out(&g, reg, v)
+end
+
+proc kmain(info: u64) -> u64 in boot
+    mem.set(trust @u8 &g, 0, sizeof(Guest))
+    g.kind <- VM_KIND_LINUX
+    vmserial_init(&g)
+    -- 1: the IER scratch test: 0 reads back as 0, 0x0F as 0x0F, only the low four bits stay.
+    wr(1, 0)
+    if rd(1) & 0x0F != 0 then return 1 end
+    wr(1, 0x0F)
+    if rd(1) & 0x0F != 0x0F then return 1 end
+    wr(1, 0xFF)
+    if rd(1) != 0x0F then return 1 end
+    wr(1, 0)
+    -- 2: the loopback test: MCR loop with RTS and OUT2 reads CTS and DCD as 0x90 in MSR, outside loopback CTS, DSR and DCD.
+    wr(4, 0x1A)
+    if rd(6) & 0xF0 != 0x90 then return 2 end
+    wr(4, 0x1F)
+    if rd(6) != 0xF0 then return 2 end
+    wr(4, 0x0B)
+    if rd(6) != 0xB0 or rd(4) != 0x0B then return 2 end
+    -- 3: the FIFO test: without the FIFO IIR reads 1, with FCR bit 0 bits 7:6 are set (a 16550A), and so with DLAB set.
+    wr(3, 0xBF)
+    wr(2, 0)
+    wr(3, 0)
+    if rd(2) != 0x01 then return 3 end
+    wr(2, 0x01)
+    if rd(2) >> 6 != 3 or rd(2) != 0xC1 then return 3 end
+    wr(3, 0xBF)
+    if rd(2) != 0xC1 then return 3 end
+    wr(3, 0)
+    -- 4: the 16750 test sees bit 5 of IIR clear, and the XScale test sees no UUE bit in IER.
+    wr(2, 0x21)
+    if (rd(2) >> 5) != 6 then return 4 end
+    wr(1, 0x40)
+    if rd(1) & 0x40 != 0 then return 4 end
+    wr(1, 0)
+    -- 5: the scratch register and LCR keep what was written; the divisor sits behind DLAB.
+    wr(7, 0xA5)
+    if rd(7) != 0xA5 then return 5 end
+    wr(3, 0x83)
+    wr(0, 0x01)
+    wr(1, 0x00)
+    if rd(0) != 0x01 or rd(1) != 0 or rd(3) != 0x83 then return 5 end
+    wr(3, 0x03)
+    if rd(3) != 0x03 or rd(1) != 0 or g.serial.dll != 1 or vm_con_len(&g) != 0 then return 5 end
+    -- 6: the transmitter test of startup: with IER's THRI LSR says empty and IIR names THR empty (0xC2), without it no interrupt.
+    wr(1, 0x02)
+    if rd(5) & 0x60 != 0x60 or rd(2) != 0xC2 then return 6 end
+    wr(1, 0)
+    if rd(2) != 0xC1 then return 6 end
+    -- 7: the console bytes go to the ring and not to out, LSR always says empty.
+    msg = "Linux version"
+    for i in 0 .. msg.len do
+        if rd(5) != 0x60 then return 7 end
+        wr(0, msg.bytes[i] as u64)
+    end
+    if vm_con_len(&g) != msg.len or g.con_total != msg.len or g.out_n != 0 then return 7 end
+    for i in 0 .. msg.len do
+        if vm_con_at(&g, i) != msg.bytes[i] then return 7 end
+    end
+    -- 8: the receive FIFO: data ready in LSR, bytes in order, received data before THR empty in IIR, 0 when empty.
+    if not vmserial_push(&g, 'o') or not vmserial_push(&g, 'k') then return 8 end
+    if rd(5) != 0x61 then return 8 end
+    wr(1, 0x03)
+    if rd(2) != 0xC4 then return 8 end
+    if rd(0) != 'o' as u64 or rd(0) != 'k' as u64 then return 8 end
+    if rd(5) != 0x60 or rd(2) != 0xC2 or rd(0) != 0 then return 8 end
+    wr(1, 0)
+    for i in 0 .. VM_RX_CAP do
+        if not vmserial_push(&g, i as u8) then return 8 end
+    end
+    if vmserial_push(&g, 1) then return 8 end
+    -- 9: FCR bit 1 clears the FIFO, and so does turning the FIFO off.
+    wr(2, 0x03)
+    if vmserial_rx_len(&g.serial) != 0 or rd(5) != 0x60 then return 9 end
+    if not vmserial_push(&g, 'x') then return 9 end
+    wr(2, 0)
+    if vmserial_rx_len(&g.serial) != 0 or rd(2) != 0x01 then return 9 end
+    -- 10: in loopback a transmitted byte comes back through the FIFO and not to the console.
+    total = g.con_total
+    wr(4, 0x10)
+    wr(0, 0x55)
+    if g.con_total != total or rd(5) != 0x61 or rd(0) != 0x55 then return 10 end
+    wr(4, 0x0B)
+    -- 11: the hello guest's bytes also go to out, as in M58.
+    g.kind <- VM_KIND_HELLO
+    wr(0, 'h' as u64)
+    if g.out_n != 1 or g.out[0] != 'h' or g.con_total != total + 1 then return 11 end
+    -- 12: init puts the port back to reset.
+    vmserial_init(&g)
+    if rd(1) != 0 or rd(3) != 0 or rd(4) != 0 or rd(7) != 0 or rd(2) != 0x01 or rd(5) != 0x60 then return 12 end
+    -- 13: serial8250_start_tx: IER's transmit bit rising raises the line, IIR names THR empty and that read lowers it; each byte written raises it again; IER's bit cleared lowers it for good.
+    g.kind <- VM_KIND_LINUX
+    wr(2, 0x01)
+    if vmserial_irq(&g) then return 13 end
+    wr(1, 0x01)
+    if vmserial_irq(&g) then return 13 end
+    wr(1, 0x03)
+    if not vmserial_irq(&g) or rd(2) != 0xC2 or vmserial_irq(&g) or rd(2) != 0xC1 then return 13 end
+    wr(1, 0x03)
+    if vmserial_irq(&g) then return 13 end
+    wr(0, 'a' as u64)
+    wr(0, 'b' as u64)
+    if not vmserial_irq(&g) or rd(2) != 0xC2 or vmserial_irq(&g) then return 13 end
+    wr(0, 'c' as u64)
+    wr(1, 0x01)
+    if vmserial_irq(&g) or rd(2) != 0xC1 then return 13 end
+    -- 14: the UART_BUG_THRE test: IER's transmit bit set twice with a 0 between raises the interrupt both times.
+    wr(1, 0x02)
+    if rd(2) != 0xC2 then return 14 end
+    wr(1, 0)
+    wr(1, 0x02)
+    if rd(2) != 0xC2 then return 14 end
+    wr(1, 0x01)
+    -- 15: received bytes keep the line high until the FIFO is read empty; a byte written meanwhile with the transmit interrupt off changes nothing.
+    if not vmserial_push(&g, 'x') or not vmserial_push(&g, 'y') then return 15 end
+    if not vmserial_irq(&g) or rd(2) != 0xC4 then return 15 end
+    wr(0, 'z' as u64)
+    if rd(0) != 'x' as u64 or not vmserial_irq(&g) then return 15 end
+    if rd(0) != 'y' as u64 or vmserial_irq(&g) or rd(5) != 0x60 then return 15 end
+    -- 16: 1000 bytes through the 256-byte ring in bursts: the counters only grow, the bytes come in order, a full FIFO refuses.
+    var sent: u64 = 0
+    var got: u64 = 0
+    while got < 1000 do
+        while sent < 1000 and vmserial_push(&g, (sent % 251) as u8) do sent <- sent + 1 end
+        if sent < 1000 and vmserial_rx_len(&g.serial) != VM_RX_CAP then return 16 end
+        for k in 0 .. 100 do
+            if got < sent then
+                if rd(5) & 1 == 0 or rd(0) != got % 251 then return 16 end
+                got <- got + 1
+            end
+        end
+    end
+    if g.serial.rx_tail < 1000 or vmserial_rx_len(&g.serial) != 0 or vmserial_irq(&g) or rd(5) != 0x60 then return 16 end
+    return 0
+end

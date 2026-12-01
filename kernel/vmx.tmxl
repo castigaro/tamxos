@@ -1,0 +1,1084 @@
+-- VMX on a core (M58, ADR 0083): the controls and fixed bits worked out once on the first core, a VMXON region per core, the VMCS of a guest with its controls, host state and guest state, and the entry and exit of one slice; every VMX instruction is an asm proc in core, so nothing here runs on the first core or on the host.
+
+use "guest.tmxl"
+use "virt.tmxl"
+use "smp.tmxl"
+use "proc.tmxl"
+use "ept.tmxl"
+use "vmexit.tmxl"
+use "pmm.tmxl"
+use "vmint.tmxl"
+use "sched.tmxl"
+
+-- The capability MSRs beside those virt.tmxl reads.
+const VMX_MSR_PINBASED: u32 = 0x481
+const VMX_MSR_EXIT: u32 = 0x483
+const VMX_MSR_ENTRY: u32 = 0x484
+const VMX_MSR_CR0_FIXED0: u32 = 0x486
+const VMX_MSR_CR0_FIXED1: u32 = 0x487
+const VMX_MSR_CR4_FIXED0: u32 = 0x488
+const VMX_MSR_CR4_FIXED1: u32 = 0x489
+const VMX_MSR_TRUE_PINBASED: u32 = 0x48D
+const VMX_MSR_TRUE_PROCBASED: u32 = 0x48E
+const VMX_MSR_TRUE_EXIT: u32 = 0x48F
+const VMX_MSR_TRUE_ENTRY: u32 = 0x490
+-- IA32_VMX_MISC (M59a) and its bit 5: an exit stores EFER.LMA into the IA-32e mode guest entry control.
+const VMX_MSR_MISC: u32 = 0x485
+const VMX_MISC_LMA_STORE: u64 = 0x20
+
+-- The controls wanted: external-interrupt and NMI exiting; HLT exiting, CR8-load and CR8-store exiting, unconditional I/O exiting, MSR bitmaps and the secondary controls; EPT, unrestricted guest and WBINVD exiting, VPID when the processor has it; a 64-bit host that saves and loads EFER on an exit, without acknowledging the interrupt, which stays pending for the core's handler; a guest that loads EFER on entry, whose IA-32e mode control vmx_slice sets before every entry.
+const VMX_PIN_WANTED: u64 = 0x9
+const VMX_PROC_WANTED: u64 = 0x91180080
+const VMX_PROC2_WANTED: u64 = 0xC2
+const VMX_PROC2_VPID: u64 = 0x20
+const VMX_EXIT_WANTED: u64 = 0x3C0200
+const VMX_ENTRY_WANTED: u64 = 0xC000
+-- Since 0.50.0 the exit saves the guest's PAT and loads the host's (bits 18 and 19), the entry loads the guest's (bit 14), and the PAT at reset for a guest that never wrote one.
+const VMX_EXIT_SAVE_PAT: u64 = 0x40000
+const VMX_EXIT_LOAD_PAT: u64 = 0x80000
+const VMX_ENTRY_LOAD_PAT: u64 = 0x4000
+const VMX_PAT_RESET: u64 = 0x0007040600070406
+const VMX_MSR_PAT: u32 = 0x277
+-- The IA-32e mode guest entry control and EFER.LMA, from which it follows.
+const VMX_ENTRY_IA32E: u64 = 0x200
+const VMX_EFER_LMA: u64 = 0x400
+-- Interrupt injection (M59b): interrupt-window exiting in the primary controls, RFLAGS.IF, the blocking by STI and by MOV SS in the interruptibility state, a valid external interrupt in the entry interruption-information field with its type bits, and the field that names an event an exit cut off.
+const VMX_PROC_INTR_WINDOW: u64 = 0x4
+const VMX_RFLAGS_IF: u64 = 0x200
+const VMX_BLOCK_STI_MOVSS: u64 = 0x3
+const VMX_INTR_VALID: u64 = 0x80000000
+const VMX_INTR_TYPE: u64 = 0x700
+const VMCS_IDT_VECTORING: u64 = 0x4408
+-- The local APIC's current count of a core's slice timer.
+const VMX_APIC_CURRENT: u64 = 0x390
+
+-- The feature control's lock and its VMX outside SMX, CR4.VMXE, the CR0 bits an unrestricted guest in real mode leaves clear and the ET bit it keeps.
+const VMX_FEATURE_LOCK: u64 = 0x1
+const VMX_FEATURE_OUTSIDE_SMX: u64 = 0x4
+const VMX_CR4_VMXE: u64 = 0x2000
+const VMX_CR0_PE_PG: u64 = 0x80000001
+const VMX_CR0_ET: u64 = 0x10
+-- CR0's PE, PG, NE, EM and TS, and CR4.OSFXSR, which fxsave needs to cover the XMM registers (M59a).
+const VMX_CR0_PE: u64 = 0x1
+const VMX_CR0_PG: u64 = 0x80000000
+const VMX_CR0_NE: u64 = 0x20
+const VMX_CR0_EM_TS: u64 = 0xC
+const VMX_CR4_OSFXSR: u64 = 0x200
+-- The MSRs the guest owns that no VMCS field switches, loaded before a slice and read back after it (M59a).
+const VMX_MSR_KGS_BASE: u32 = 0xC0000102
+const VMX_MSR_STAR: u32 = 0xC0000081
+const VMX_MSR_LSTAR: u32 = 0xC0000082
+const VMX_MSR_CSTAR: u32 = 0xC0000083
+const VMX_MSR_SFMASK: u32 = 0xC0000084
+-- The MSR bitmap (SDM 24.6.9): the read bitmaps of the low and the high MSRs, then the write bitmaps, 1024 bytes each; an offset outside it means the access always exits.
+const VMX_BITMAP_HIGH: u64 = 1024
+const VMX_BITMAP_WRITE: u64 = 2048
+const VMX_BITMAP_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+-- The fxsave image of a fresh guest: FCW at offset 0 and MXCSR at offset 24 with their reset values.
+const VMX_FX_FCW: u64 = 0x37F
+const VMX_FX_MXCSR: u64 = 0x1F80
+-- Flat 32-bit segments of a guest in protected mode: accessed code and read-write data, present, 32-bit, 4 KiB granularity, limit 4 GiB.
+const VMX_AR_CODE32: u64 = 0xC09B
+const VMX_AR_DATA32: u64 = 0xC093
+const VMX_FLAT_LIMIT: u64 = 0xFFFFFFFF
+-- EPT_VPID_CAP: INVEPT exists, single-context and all-context; the INVEPT types.
+const VMX_CAP_INVEPT: u64 = 0x100000
+const VMX_CAP_INVEPT_SINGLE: u64 = 0x2000000
+const VMX_CAP_INVEPT_ALL: u64 = 0x4000000
+const VMX_INVEPT_SINGLE: u64 = 1
+const VMX_INVEPT_ALL: u64 = 2
+-- Cores with a VMXON region; one with a higher index never runs a guest.
+const VMX_CORES: u64 = 64
+-- The host's code and data selectors; its TSS selector is TSS_FIRST plus 16 per core.
+const VMX_HOST_CS: u64 = 0x08
+const VMX_HOST_DS: u64 = 0x10
+-- Guest segments by their number in the VMCS, and their access rights in real mode: an accessed code segment, accessed read-write data, a busy 32-bit TSS, unusable.
+const VMX_SEG_ES: u64 = 0
+const VMX_SEG_CS: u64 = 1
+const VMX_SEG_SS: u64 = 2
+const VMX_SEG_DS: u64 = 3
+const VMX_SEG_FS: u64 = 4
+const VMX_SEG_GS: u64 = 5
+const VMX_SEG_LDTR: u64 = 6
+const VMX_SEG_TR: u64 = 7
+const VMX_AR_CODE: u64 = 0x9B
+const VMX_AR_DATA: u64 = 0x93
+const VMX_AR_TSS: u64 = 0x8B
+const VMX_AR_UNUSABLE: u64 = 0x10000
+const VMX_REAL_LIMIT: u64 = 0xFFFF
+const VMX_DR7_RESET: u64 = 0x400
+
+-- VMCS field encodings (Intel SDM vol. 3, appendix B); a guest segment's selector, limit, access rights and base are the ES fields plus twice its number.
+const VMCS_VPID: u64 = 0x0000
+const VMCS_GUEST_ES_SEL: u64 = 0x0800
+const VMCS_HOST_ES_SEL: u64 = 0x0C00
+const VMCS_HOST_CS_SEL: u64 = 0x0C02
+const VMCS_HOST_SS_SEL: u64 = 0x0C04
+const VMCS_HOST_DS_SEL: u64 = 0x0C06
+const VMCS_HOST_FS_SEL: u64 = 0x0C08
+const VMCS_HOST_GS_SEL: u64 = 0x0C0A
+const VMCS_HOST_TR_SEL: u64 = 0x0C0C
+const VMCS_MSR_BITMAP: u64 = 0x2004
+const VMCS_EPT_POINTER: u64 = 0x201A
+const VMCS_GUEST_PHYS: u64 = 0x2400
+const VMCS_LINK_POINTER: u64 = 0x2800
+const VMCS_GUEST_DEBUGCTL: u64 = 0x2802
+const VMCS_GUEST_PAT: u64 = 0x2804
+const VMCS_GUEST_EFER: u64 = 0x2806
+const VMCS_HOST_PAT: u64 = 0x2C00
+const VMCS_HOST_EFER: u64 = 0x2C02
+const VMCS_PIN_CTLS: u64 = 0x4000
+const VMCS_PROC_CTLS: u64 = 0x4002
+const VMCS_EXCEPTION_BITMAP: u64 = 0x4004
+const VMCS_PF_MASK: u64 = 0x4006
+const VMCS_PF_MATCH: u64 = 0x4008
+const VMCS_CR3_TARGETS: u64 = 0x400A
+const VMCS_EXIT_CTLS: u64 = 0x400C
+const VMCS_EXIT_MSR_STORE: u64 = 0x400E
+const VMCS_EXIT_MSR_LOAD: u64 = 0x4010
+const VMCS_ENTRY_CTLS: u64 = 0x4012
+const VMCS_ENTRY_MSR_LOAD: u64 = 0x4014
+const VMCS_ENTRY_INTR: u64 = 0x4016
+const VMCS_PROC_CTLS2: u64 = 0x401E
+const VMCS_INSTR_ERROR: u64 = 0x4400
+const VMCS_EXIT_REASON: u64 = 0x4402
+const VMCS_EXIT_INTR: u64 = 0x4404
+const VMCS_EXIT_LEN: u64 = 0x440C
+const VMCS_GUEST_ES_LIMIT: u64 = 0x4800
+const VMCS_GUEST_GDTR_LIMIT: u64 = 0x4810
+const VMCS_GUEST_IDTR_LIMIT: u64 = 0x4812
+const VMCS_GUEST_ES_AR: u64 = 0x4814
+const VMCS_GUEST_INTERRUPTIBILITY: u64 = 0x4824
+const VMCS_GUEST_ACTIVITY: u64 = 0x4826
+const VMCS_GUEST_SYSENTER_CS: u64 = 0x482A
+const VMCS_HOST_SYSENTER_CS: u64 = 0x4C00
+const VMCS_CR0_MASK: u64 = 0x6000
+const VMCS_CR4_MASK: u64 = 0x6002
+const VMCS_CR0_SHADOW: u64 = 0x6004
+const VMCS_CR4_SHADOW: u64 = 0x6006
+const VMCS_EXIT_QUAL: u64 = 0x6400
+const VMCS_GUEST_CR0: u64 = 0x6800
+const VMCS_GUEST_CR3: u64 = 0x6802
+const VMCS_GUEST_CR4: u64 = 0x6804
+const VMCS_GUEST_ES_BASE: u64 = 0x6806
+const VMCS_GUEST_GDTR_BASE: u64 = 0x6816
+const VMCS_GUEST_IDTR_BASE: u64 = 0x6818
+const VMCS_GUEST_DR7: u64 = 0x681A
+const VMCS_GUEST_RSP: u64 = 0x681C
+const VMCS_GUEST_RIP: u64 = 0x681E
+const VMCS_GUEST_RFLAGS: u64 = 0x6820
+const VMCS_GUEST_PENDING_DBG: u64 = 0x6822
+const VMCS_GUEST_SYSENTER_ESP: u64 = 0x6824
+const VMCS_GUEST_SYSENTER_EIP: u64 = 0x6826
+const VMCS_HOST_CR0: u64 = 0x6C00
+const VMCS_HOST_CR3: u64 = 0x6C02
+const VMCS_HOST_CR4: u64 = 0x6C04
+const VMCS_HOST_FS_BASE: u64 = 0x6C06
+const VMCS_HOST_GS_BASE: u64 = 0x6C08
+const VMCS_HOST_TR_BASE: u64 = 0x6C0A
+const VMCS_HOST_GDTR_BASE: u64 = 0x6C0C
+const VMCS_HOST_IDTR_BASE: u64 = 0x6C0E
+const VMCS_HOST_SYSENTER_ESP: u64 = 0x6C10
+const VMCS_HOST_SYSENTER_EIP: u64 = 0x6C12
+const VMCS_HOST_RSP: u64 = 0x6C14
+const VMCS_HOST_RIP: u64 = 0x6C16
+
+-- What the first core works out once for every core: whether it did, the VMCS revision, the five controls adjusted by the capability MSRs, the fixed bits of CR0 and CR4 and the guest's CR0 and CR4 from them, whether VPID is on and which INVEPT types exist, the first TSS and its size, the host EFER, IA32_VMX_MISC and the MSR bitmap's frame (M59a), and the host GDTR last, since its 10 bytes leave what follows unaligned.
+record VmxSetup
+    done          : bool
+    revision      : u64
+    pin           : u64
+    proc1         : u64
+    proc2         : u64
+    exit          : u64
+    entry         : u64
+    cr0_fixed0    : u64
+    cr0_fixed1    : u64
+    cr4_fixed0    : u64
+    cr4_fixed1    : u64
+    guest_cr0     : u64
+    guest_cr4     : u64
+    vpid          : bool
+    invept_single : bool
+    invept_all    : bool
+    tss_base      : u64
+    tss_size      : u64
+    efer          : u64
+    misc          : u64
+    msr_bitmap    : u64
+    window        : bool
+    gdtr          : GdtPointer
+    -- Appended (0.50.0): TamXOs' own PAT, which the exit loads.
+    pat           : u64
+end
+
+-- One core's VMX state: the physical address of its VMXON region or 0, whether vmxon succeeded on it, and whether it failed for good.
+record VmxCore
+    region : u64
+    on     : bool
+    failed : bool
+end
+
+static vmx_setup : VmxSetup in core
+static vmx_cores : [VmxCore; 64] in core
+
+-- The arithmetic, pure for the host test.
+
+-- A control from the bits wanted and its capability MSR: the low half's bits are forced on, the high half's allow the rest.
+proc vmx_adjust(wanted: u64, msr: u64) -> u64 in any
+    return (wanted | (msr & 0xFFFFFFFF)) & (msr >> 32)
+end
+
+-- The PAT a guest runs with: the one it wrote, or the reset value before its first MSR access set the emulated MSRs up.
+proc vmx_guest_pat(g: @Guest) -> u64 in any
+    if g.msrs.ready then return g.msrs.pat end
+    return VMX_PAT_RESET
+end
+
+-- A control register with the fixed bits: fixed0's set, only fixed1's kept.
+proc vmx_fixed(value: u64, fixed0: u64, fixed1: u64) -> u64 in any
+    return (value | fixed0) & fixed1
+end
+
+-- The host's CR0 and CR4 for VMX operation: the fixed bits, and VMXE in CR4.
+proc vmx_host_cr0(cr0: u64, fixed0: u64, fixed1: u64) -> u64 in any
+    return vmx_fixed(cr0, fixed0, fixed1)
+end
+
+proc vmx_host_cr4(cr4: u64, fixed0: u64, fixed1: u64) -> u64 in any
+    return vmx_fixed(cr4 | VMX_CR4_VMXE, fixed0, fixed1)
+end
+
+-- The CR0 of a guest in real mode: the fixed bits without PE and PG, which an unrestricted guest may leave clear, and ET set.
+proc vmx_guest_cr0(fixed0: u64, fixed1: u64) -> u64 in any
+    return ((fixed0 & ~VMX_CR0_PE_PG) & fixed1) | VMX_CR0_ET
+end
+
+-- The CR4 of a guest in real mode: the fixed bits alone, which hold VMXE.
+proc vmx_guest_cr4(fixed0: u64, fixed1: u64) -> u64 in any
+    return fixed0 & fixed1
+end
+
+-- The CR0 of a guest entering in protected mode without paging: the fixed bits without PG, which keep NE, with PE and ET set.
+proc vmx_prot_cr0(fixed0: u64, fixed1: u64) -> u64 in any
+    return ((fixed0 & ~VMX_CR0_PG) & fixed1) | VMX_CR0_PE | VMX_CR0_ET
+end
+
+-- The CR4 of a guest entering in protected mode: the fixed bits alone, which hold VMXE.
+proc vmx_prot_cr4(fixed0: u64, fixed1: u64) -> u64 in any
+    return fixed0 & fixed1
+end
+
+-- Whether IA32_VMX_MISC says that an exit stores EFER.LMA into the IA-32e mode guest entry control.
+proc vmx_misc_ok(misc: u64) -> bool in any
+    return misc & VMX_MISC_LMA_STORE != 0
+end
+
+-- The entry controls with the IA-32e mode guest bit set from EFER.LMA of the guest and cleared without it.
+proc vmx_entry_ia32e(entry: u64, efer: u64) -> u64 in any
+    if efer & VMX_EFER_LMA != 0 then return entry | VMX_ENTRY_IA32E end
+    return entry & ~VMX_ENTRY_IA32E
+end
+
+-- The byte of the MSR bitmap that holds the read or write bit of msr, VMX_BITMAP_NONE for an MSR outside both ranges.
+proc vmx_msr_bitmap_offset(msr: u64, write: bool) -> u64 in any
+    var base: u64 = 0
+    if msr <= 0x1FFF then
+        base <- 0
+    elif msr >= 0xC0000000 and msr <= 0xC0001FFF then
+        base <- VMX_BITMAP_HIGH
+    else
+        return VMX_BITMAP_NONE
+    end
+    if write then base <- base + VMX_BITMAP_WRITE end
+    return base + (msr & 0x1FFF) / 8
+end
+
+-- The bit of msr within its byte of the MSR bitmap.
+proc vmx_msr_bitmap_bit(msr: u64) -> u64 in any
+    return msr & 7
+end
+
+-- Clears the read and the write bit of msr in the 4096-byte bitmap at map, so that the guest reaches the MSR without an exit.
+proc vmx_msr_bitmap_pass(map: @u8, msr: u64) in any
+    bit = (1 << vmx_msr_bitmap_bit(msr)) as u8
+    r = vmx_msr_bitmap_offset(msr, false)
+    w = vmx_msr_bitmap_offset(msr, true)
+    if r == VMX_BITMAP_NONE or w == VMX_BITMAP_NONE then return end
+    map[r] <- map[r] & ~bit
+    map[w] <- map[w] & ~bit
+end
+
+-- Fills the 4096-byte bitmap at map: every access exits except those to FS_BASE, GS_BASE, KERNEL_GS_BASE, the four syscall MSRs and the three SYSENTER MSRs, which the VMCS or vmx_slice switch.
+proc vmx_msr_bitmap_fill(map: @u8) in any
+    mem.set(map, 0xFF, VM_PAGE)
+    vmx_msr_bitmap_pass(map, 0xC0000100)
+    vmx_msr_bitmap_pass(map, 0xC0000101)
+    vmx_msr_bitmap_pass(map, 0xC0000102)
+    vmx_msr_bitmap_pass(map, 0xC0000081)
+    vmx_msr_bitmap_pass(map, 0xC0000082)
+    vmx_msr_bitmap_pass(map, 0xC0000083)
+    vmx_msr_bitmap_pass(map, 0xC0000084)
+    vmx_msr_bitmap_pass(map, 0x174)
+    vmx_msr_bitmap_pass(map, 0x175)
+    vmx_msr_bitmap_pass(map, 0x176)
+end
+
+-- Writes the fxsave image of a fresh guest into the 4096-byte state frame at area: all zero but FCW 0x37F and MXCSR 0x1F80.
+proc vmx_fx_init(area: @u8) in any
+    mem.set(area, 0, VM_PAGE)
+    fcw = trust @u16 area
+    fcw^ <- VMX_FX_FCW as u16
+    mxcsr = trust @u32 (trust u64 area + 24)
+    mxcsr^ <- VMX_FX_MXCSR as u32
+end
+
+-- Whether an external interrupt can be injected: RFLAGS.IF set and no blocking by STI or MOV SS.
+proc vmx_can_inject(rflags: u64, interruptibility: u64) -> bool in any
+    return rflags & VMX_RFLAGS_IF != 0 and interruptibility & VMX_BLOCK_STI_MOVSS == 0
+end
+
+-- The entry interruption-information field for an external interrupt with the vector, without an error code.
+proc vmx_entry_intr(vector: u64) -> u64 in any
+    return VMX_INTR_VALID | (vector & 0xFF)
+end
+
+-- The steps of a guest's slice: at most the steps given, and when a timer event is due at the TSC value due, the milliseconds up to it rounded up, at least one.
+-- True when a guest on a core made no exit since the tick it was last seen to (0.68.1): a slice ends at the latest after SCHED_CORE_ALONE steps, so limit ticks without one mean its core lost the slice's end.
+proc vmx_stalled(on_core: bool, exits: u64, seen: u64, now: u64, since: u64, limit: u64) -> bool in any
+    if not on_core or exits != seen or now < since then return false end
+    return now - since >= limit
+end
+
+proc vmx_slice_steps(due: u64, now: u64, tsc_per_ms: u64, steps: u64) -> u64 in any
+    if due == 0 or tsc_per_ms == 0 then return steps end
+    var n: u64 = 1
+    if due > now then n <- (due - now + tsc_per_ms - 1) / tsc_per_ms end
+    if n > steps then return steps end
+    return n
+end
+
+-- The first core's side.
+
+-- Whether the processor can run the guests of M58: VMX usable, EPT with four levels and write-back, unrestricted guests.
+proc vmx_ready() -> bool in any
+    c = &virt_cpu
+    return c.usable and c.ept and c.unrestricted and c.ept_walk4 and c.ept_wb
+end
+
+-- Works out the setup once from the capability MSRs, the GDT and the TSS table, takes the MSR bitmap once and a VMXON region for every core beyond the first that has none; false when the processor cannot, IA32_VMX_MISC does not store EFER.LMA on an exit, or a frame is missing.
+proc vmx_prepare() -> bool in thread
+    if not vmx_ready() then return false end
+    s = &vmx_setup
+    if not s.done then
+        s.misc <- cpu.rdmsr(VMX_MSR_MISC)
+        if not vmx_misc_ok(s.misc) then return false end
+        s.revision <- virt_cpu.revision
+        if virt_cpu.true_ctls then
+            s.pin <- vmx_adjust(VMX_PIN_WANTED, cpu.rdmsr(VMX_MSR_TRUE_PINBASED))
+            s.proc1 <- vmx_adjust(VMX_PROC_WANTED, cpu.rdmsr(VMX_MSR_TRUE_PROCBASED))
+            s.window <- vmx_adjust(VMX_PROC_INTR_WINDOW, cpu.rdmsr(VMX_MSR_TRUE_PROCBASED)) != 0
+            s.exit <- vmx_adjust(VMX_EXIT_WANTED, cpu.rdmsr(VMX_MSR_TRUE_EXIT))
+            s.entry <- vmx_adjust(VMX_ENTRY_WANTED, cpu.rdmsr(VMX_MSR_TRUE_ENTRY))
+        else
+            s.pin <- vmx_adjust(VMX_PIN_WANTED, cpu.rdmsr(VMX_MSR_PINBASED))
+            s.proc1 <- vmx_adjust(VMX_PROC_WANTED, cpu.rdmsr(VIRT_MSR_PROCBASED))
+            s.window <- vmx_adjust(VMX_PROC_INTR_WINDOW, cpu.rdmsr(VIRT_MSR_PROCBASED)) != 0
+            s.exit <- vmx_adjust(VMX_EXIT_WANTED, cpu.rdmsr(VMX_MSR_EXIT))
+            s.entry <- vmx_adjust(VMX_ENTRY_WANTED, cpu.rdmsr(VMX_MSR_ENTRY))
+        end
+        s.vpid <- virt_cpu.vpid
+        var wanted2 = VMX_PROC2_WANTED
+        if s.vpid then wanted2 <- wanted2 | VMX_PROC2_VPID end
+        s.proc2 <- vmx_adjust(wanted2, cpu.rdmsr(VIRT_MSR_PROCBASED2))
+        s.cr0_fixed0 <- cpu.rdmsr(VMX_MSR_CR0_FIXED0)
+        s.cr0_fixed1 <- cpu.rdmsr(VMX_MSR_CR0_FIXED1)
+        s.cr4_fixed0 <- cpu.rdmsr(VMX_MSR_CR4_FIXED0)
+        s.cr4_fixed1 <- cpu.rdmsr(VMX_MSR_CR4_FIXED1)
+        s.guest_cr0 <- vmx_guest_cr0(s.cr0_fixed0, s.cr0_fixed1)
+        s.guest_cr4 <- vmx_guest_cr4(s.cr4_fixed0, s.cr4_fixed1)
+        cap = cpu.rdmsr(VIRT_MSR_EPT_VPID)
+        s.invept_single <- cap & VMX_CAP_INVEPT != 0 and cap & VMX_CAP_INVEPT_SINGLE != 0
+        s.invept_all <- cap & VMX_CAP_INVEPT != 0 and cap & VMX_CAP_INVEPT_ALL != 0
+        s.tss_base <- trust u64 tss_table
+        s.tss_size <- sizeof(Tss)
+        s.efer <- cpu.rdmsr(IA32_EFER)
+        s.pat <- cpu.rdmsr(VMX_MSR_PAT)
+        s.gdtr.limit <- gdtr.limit
+        s.gdtr.base <- gdtr.base
+        s.done <- true
+    end
+    if s.msr_bitmap == 0 then
+        m = pmm_alloc_as(PMM_OWN_KERNEL)
+        if m == 0 then return false end
+        vmx_msr_bitmap_fill(trust @u8 m)
+        s.msr_bitmap <- m
+    end
+    for k in 0 .. smp_count do
+        if k < VMX_CORES and vmx_cores[k % VMX_CORES].region == 0 then
+            f = pmm_alloc_as(PMM_OWN_KERNEL)
+            if f == 0 then return false end
+            rev = trust @u32 f
+            rev^ <- (s.revision & 0x7FFFFFFF) as u32
+            vmx_cores[k % VMX_CORES].region <- f
+        end
+    end
+    return true
+end
+
+-- Takes the guest's VMCS frame with the revision in its first dword and its state frame with a fresh fxsave image, and sets rip, rsp, rflags and the control registers from g.boot: real mode (VM_HELLO_LOAD and VM_HELLO_STACK when g.boot.rip is 0) or protected mode without paging; the general registers stay as the loader left them; false without a frame.
+proc vmx_vcpu_make(g: @Guest) -> bool in any
+    f = pmm_alloc_as(PMM_OWN_GUEST)
+    if f == 0 then return false end
+    st = pmm_alloc_as(PMM_OWN_GUEST)
+    if st == 0 then
+        pmm_free_as(f, PMM_OWN_GUEST)
+        return false
+    end
+    rev = trust @u32 f
+    rev^ <- (virt_cpu.revision & 0x7FFFFFFF) as u32
+    vmx_fx_init(trust @u8 st)
+    g.vmcs <- f
+    g.state <- st
+    g.fresh <- true
+    s = &vmx_setup
+    b = &g.boot
+    if b.mode == VM_MODE_PROT then
+        g.cr0 <- vmx_prot_cr0(s.cr0_fixed0, s.cr0_fixed1)
+        g.cr0_shadow <- VMX_CR0_PE | VMX_CR0_ET
+        g.cr4 <- vmx_prot_cr4(s.cr4_fixed0, s.cr4_fixed1)
+        g.rip <- b.rip
+        g.rsp <- b.rsp
+    else
+        g.cr0 <- vmx_guest_cr0(s.cr0_fixed0, s.cr0_fixed1)
+        g.cr0_shadow <- VMX_CR0_ET
+        g.cr4 <- vmx_guest_cr4(s.cr4_fixed0, s.cr4_fixed1)
+        if b.rip == 0 then
+            g.rip <- VM_HELLO_LOAD
+            g.rsp <- VM_HELLO_STACK
+        else
+            g.rip <- b.rip
+            g.rsp <- b.rsp
+        end
+    end
+    g.cr4_shadow <- 0
+    g.efer <- 0
+    g.cr_dirty <- false
+    g.efer_dirty <- false
+    g.rflags <- 2
+    return true
+end
+
+-- Frees the VMCS frame and the state frame of a guest no core holds, since every slice ends with vmclear.
+proc vmx_vcpu_free(g: @Guest) in any
+    if g.vmcs != 0 then
+        pmm_free_as(g.vmcs, PMM_OWN_GUEST)
+        g.vmcs <- 0
+    end
+    if g.state != 0 then
+        pmm_free_as(g.state, PMM_OWN_GUEST)
+        g.state <- 0
+    end
+end
+
+-- The core's side.
+
+-- Marks the core as one that cannot run guests and logs it to the process.
+proc vmx_core_fail(c: @Core, p: @Process) in core
+    if c.index < VMX_CORES then vmx_cores[c.index % VMX_CORES].failed <- true end
+    proc_log_str(p, "vm: vmxon failed on cpu")
+    proc_log_dec(p, c.index + 1)
+    proc_log_byte(p, 10)
+end
+
+-- Enters VMX operation on this core once, and again after a reset cleared CR4.VMXE: an unlocked feature control gets VMX outside SMX and the lock, CR0 takes its fixed bits without EM and TS and CR4 its fixed bits with OSFXSR, so that fxsave and fxrstor cover the XMM registers, vmxon takes the core's region; false and logged when the core has no TSS or no region, the firmware locked VMX off, or vmxon is refused.
+proc vmx_core_on(c: @Core, p: @Process) -> bool in core
+    if c.index >= VMX_CORES then
+        vmx_core_fail(c, p)
+        return false
+    end
+    v = &vmx_cores[c.index % VMX_CORES]
+    if v.on and vmx_cr4() & VMX_CR4_VMXE != 0 then return true end
+    if v.failed or v.region == 0 or not core_tss then
+        vmx_core_fail(c, p)
+        return false
+    end
+    fc = cpu.rdmsr(VIRT_MSR_FEATURE)
+    if fc & VMX_FEATURE_LOCK == 0 then
+        cpu.wrmsr(VIRT_MSR_FEATURE, fc | VMX_FEATURE_LOCK | VMX_FEATURE_OUTSIDE_SMX)
+    elif fc & VMX_FEATURE_OUTSIDE_SMX == 0 then
+        vmx_core_fail(c, p)
+        return false
+    end
+    s = &vmx_setup
+    vmx_set_cr0(vmx_host_cr0(vmx_cr0() & ~VMX_CR0_EM_TS, s.cr0_fixed0, s.cr0_fixed1))
+    vmx_set_cr4(vmx_host_cr4(vmx_cr4() | VMX_CR4_OSFXSR, s.cr4_fixed0, s.cr4_fixed1))
+    if vmx_on_at(trust u64 &v.region) != 0 then
+        vmx_core_fail(c, p)
+        return false
+    end
+    v.on <- true
+    return true
+end
+
+-- The slot of a guest in vm_guests, from its address.
+proc vmx_slot_of(g: @Guest) -> u64 in core
+    return (trust u64 g - trust u64 &vm_guests[0]) / sizeof(Guest)
+end
+
+-- Writes the four fields of guest segment k: selector, limit, access rights and base.
+proc vmx_write_seg(k: u64, sel: u64, base: u64, limit: u64, ar: u64) in core
+    vmx_write(VMCS_GUEST_ES_SEL + 2 * k, sel)
+    vmx_write(VMCS_GUEST_ES_LIMIT + 2 * k, limit)
+    vmx_write(VMCS_GUEST_ES_AR + 2 * k, ar)
+    vmx_write(VMCS_GUEST_ES_BASE + 2 * k, base)
+end
+
+-- Writes the controls of a fresh VMCS: the five adjusted controls, no exception, page-fault, CR3-target or MSR lists, the MSR bitmap, no event to inject, the EPTP of the guest's tables, its VPID when VPID is on, NE as the CR0 mask and VMXE as the CR4 mask with the guest's shadows, and a link pointer of all ones.
+proc vmx_write_controls(g: @Guest) in core
+    s = &vmx_setup
+    vmx_write(VMCS_PIN_CTLS, s.pin)
+    vmx_write(VMCS_PROC_CTLS, s.proc1)
+    vmx_write(VMCS_PROC_CTLS2, s.proc2)
+    vmx_write(VMCS_EXCEPTION_BITMAP, 0)
+    vmx_write(VMCS_PF_MASK, 0)
+    vmx_write(VMCS_PF_MATCH, 0)
+    vmx_write(VMCS_CR3_TARGETS, 0)
+    vmx_write(VMCS_EXIT_CTLS, s.exit)
+    vmx_write(VMCS_EXIT_MSR_STORE, 0)
+    vmx_write(VMCS_EXIT_MSR_LOAD, 0)
+    vmx_write(VMCS_ENTRY_CTLS, s.entry)
+    vmx_write(VMCS_ENTRY_MSR_LOAD, 0)
+    vmx_write(VMCS_ENTRY_INTR, 0)
+    vmx_write(VMCS_MSR_BITMAP, s.msr_bitmap)
+    vmx_write(VMCS_EPT_POINTER, ept_pointer(g.ept))
+    if s.vpid then vmx_write(VMCS_VPID, vmx_slot_of(g) + 1) end
+    vmx_write(VMCS_CR0_MASK, VMX_CR0_NE)
+    vmx_write(VMCS_CR4_MASK, VMX_CR4_VMXE)
+    vmx_write(VMCS_CR0_SHADOW, g.cr0_shadow)
+    vmx_write(VMCS_CR4_SHADOW, g.cr4_shadow)
+    vmx_write(VMCS_LINK_POINTER, 0xFFFFFFFFFFFFFFFF)
+end
+
+-- Writes the guest state of a fresh VMCS: CR0, CR4 and EFER from the record, CR3 0; in real mode segments with base 0 and limit 0xFFFF and empty descriptor tables, in protected mode flat 32-bit segments with the selectors and the GDT of g.boot and an empty IDT; an unusable LDTR, a busy TSS, DR7 at its reset value, no debug control, active with nothing blocked; rip, rsp and rflags come with every slice.
+proc vmx_write_guest(g: @Guest) in core
+    b = &g.boot
+    vmx_write(VMCS_GUEST_CR0, g.cr0)
+    vmx_write(VMCS_GUEST_CR3, 0)
+    vmx_write(VMCS_GUEST_CR4, g.cr4)
+    if b.mode == VM_MODE_PROT then
+        vmx_write_seg(VMX_SEG_ES, b.ds, 0, VMX_FLAT_LIMIT, VMX_AR_DATA32)
+        vmx_write_seg(VMX_SEG_CS, b.cs, 0, VMX_FLAT_LIMIT, VMX_AR_CODE32)
+        vmx_write_seg(VMX_SEG_SS, b.ds, 0, VMX_FLAT_LIMIT, VMX_AR_DATA32)
+        vmx_write_seg(VMX_SEG_DS, b.ds, 0, VMX_FLAT_LIMIT, VMX_AR_DATA32)
+        vmx_write_seg(VMX_SEG_FS, b.ds, 0, VMX_FLAT_LIMIT, VMX_AR_DATA32)
+        vmx_write_seg(VMX_SEG_GS, b.ds, 0, VMX_FLAT_LIMIT, VMX_AR_DATA32)
+        vmx_write(VMCS_GUEST_GDTR_BASE, b.gdt_base)
+        vmx_write(VMCS_GUEST_GDTR_LIMIT, b.gdt_limit)
+    else
+        vmx_write_seg(VMX_SEG_ES, 0, 0, VMX_REAL_LIMIT, VMX_AR_DATA)
+        vmx_write_seg(VMX_SEG_CS, 0, 0, VMX_REAL_LIMIT, VMX_AR_CODE)
+        vmx_write_seg(VMX_SEG_SS, 0, 0, VMX_REAL_LIMIT, VMX_AR_DATA)
+        vmx_write_seg(VMX_SEG_DS, 0, 0, VMX_REAL_LIMIT, VMX_AR_DATA)
+        vmx_write_seg(VMX_SEG_FS, 0, 0, VMX_REAL_LIMIT, VMX_AR_DATA)
+        vmx_write_seg(VMX_SEG_GS, 0, 0, VMX_REAL_LIMIT, VMX_AR_DATA)
+        vmx_write(VMCS_GUEST_GDTR_BASE, 0)
+        vmx_write(VMCS_GUEST_GDTR_LIMIT, VMX_REAL_LIMIT)
+    end
+    vmx_write_seg(VMX_SEG_LDTR, 0, 0, 0, VMX_AR_UNUSABLE)
+    vmx_write_seg(VMX_SEG_TR, 0, 0, VMX_REAL_LIMIT, VMX_AR_TSS)
+    vmx_write(VMCS_GUEST_IDTR_BASE, 0)
+    vmx_write(VMCS_GUEST_IDTR_LIMIT, VMX_REAL_LIMIT)
+    vmx_write(VMCS_GUEST_DR7, VMX_DR7_RESET)
+    vmx_write(VMCS_GUEST_DEBUGCTL, 0)
+    vmx_write(VMCS_GUEST_EFER, g.efer)
+    if vmx_setup.entry & VMX_ENTRY_LOAD_PAT != 0 then vmx_write(VMCS_GUEST_PAT, vmx_guest_pat(g)) end
+    g.pat_dirty <- false
+    vmx_write(VMCS_GUEST_ACTIVITY, 0)
+    vmx_write(VMCS_GUEST_INTERRUPTIBILITY, 0)
+    vmx_write(VMCS_GUEST_PENDING_DBG, 0)
+    vmx_write(VMCS_GUEST_SYSENTER_CS, 0)
+    vmx_write(VMCS_GUEST_SYSENTER_ESP, 0)
+    vmx_write(VMCS_GUEST_SYSENTER_EIP, 0)
+end
+
+-- Writes the host state for this core: the control registers as they are, the kernel's code and data selectors, the core's TSS, FS base 0 and the mailbox as GS base, the GDT and the cores' IDT, no SYSENTER, and the host EFER; rsp and rip are written by vmx_enter.
+proc vmx_write_host(c: @Core) in core
+    s = &vmx_setup
+    n = c.index + 1
+    vmx_write(VMCS_HOST_CR0, vmx_cr0())
+    vmx_write(VMCS_HOST_CR3, vmx_cr3())
+    vmx_write(VMCS_HOST_CR4, vmx_cr4())
+    vmx_write(VMCS_HOST_ES_SEL, VMX_HOST_DS)
+    vmx_write(VMCS_HOST_CS_SEL, VMX_HOST_CS)
+    vmx_write(VMCS_HOST_SS_SEL, VMX_HOST_DS)
+    vmx_write(VMCS_HOST_DS_SEL, VMX_HOST_DS)
+    vmx_write(VMCS_HOST_FS_SEL, VMX_HOST_DS)
+    vmx_write(VMCS_HOST_GS_SEL, VMX_HOST_DS)
+    vmx_write(VMCS_HOST_TR_SEL, TSS_FIRST + 16 * n)
+    vmx_write(VMCS_HOST_FS_BASE, 0)
+    vmx_write(VMCS_HOST_GS_BASE, trust u64 c)
+    vmx_write(VMCS_HOST_TR_BASE, s.tss_base + n * s.tss_size)
+    vmx_write(VMCS_HOST_GDTR_BASE, s.gdtr.base)
+    vmx_write(VMCS_HOST_IDTR_BASE, trust u64 &core_idt[0])
+    vmx_write(VMCS_HOST_SYSENTER_CS, 0)
+    vmx_write(VMCS_HOST_SYSENTER_ESP, 0)
+    vmx_write(VMCS_HOST_SYSENTER_EIP, 0)
+    vmx_write(VMCS_HOST_EFER, s.efer)
+    if s.exit & VMX_EXIT_LOAD_PAT != 0 then vmx_write(VMCS_HOST_PAT, s.pat) end
+end
+
+-- Invalidates the EPT mappings the core may keep: those of this EPTP when single-context INVEPT exists, else all of them when that does.
+proc vmx_flush_ept(g: @Guest) in core
+    s = &vmx_setup
+    var desc: [u64; 2]
+    desc[0] <- ept_pointer(g.ept)
+    desc[1] <- 0
+    if s.invept_single then
+        vmx_invept(VMX_INVEPT_SINGLE, trust u64 &desc[0])
+    elif s.invept_all then
+        vmx_invept(VMX_INVEPT_ALL, trust u64 &desc[0])
+    end
+end
+
+-- Reads what the exit said into the guest: reason, qualification, instruction length, guest physical address and interruption information, then rip, rsp, rflags, CR0, CR4 and EFER, which the guest may have changed without an exit, and for a CPUID exit what the processor itself answers for the guest's leaf and subleaf.
+proc vmx_read_exit(g: @Guest) in core
+    e = &g.exit
+    e.reason <- vmx_read(VMCS_EXIT_REASON)
+    e.qual <- vmx_read(VMCS_EXIT_QUAL)
+    e.len <- vmx_read(VMCS_EXIT_LEN)
+    e.gpa <- vmx_read(VMCS_GUEST_PHYS)
+    e.intr <- vmx_read(VMCS_EXIT_INTR)
+    e.error <- 0
+    g.rip <- vmx_read(VMCS_GUEST_RIP)
+    g.rsp <- vmx_read(VMCS_GUEST_RSP)
+    g.rflags <- vmx_read(VMCS_GUEST_RFLAGS)
+    g.cr0 <- vmx_read(VMCS_GUEST_CR0)
+    g.cr4 <- vmx_read(VMCS_GUEST_CR4)
+    g.efer <- vmx_read(VMCS_GUEST_EFER)
+    g.exits <- g.exits + 1
+    if e.reason & VM_EXIT_FAILED == 0 and e.reason & 0xFFFF == VM_EXIT_CPUID then
+        vmx_cpuid(g.regs.rax & 0xFFFFFFFF, g.regs.rcx & 0xFFFFFFFF, trust u64 &e.raw[0])
+    end
+end
+
+-- Notes the slice timer's state when the first core woke a guest that made no exit (0.68.1), and ends a timer interrupt left in service, which would hold back every later one of its priority.
+proc vmx_kick_note(g: @Guest) in core
+    g.kick_count <- core_apic_read(VMX_APIC_CURRENT) as u64
+    g.kick_lvt <- core_apic_read(0x320) as u64
+    g.kick_isr <- core_apic_read(0x110) as u64
+    g.kick_irr <- core_apic_read(0x210) as u64
+    g.kick_ppr <- core_apic_read(0xA0) as u64
+    if g.kick_isr & 1 != 0 then core_eoi() end
+    atomic.store(&g.kick_ask, 0)
+    atomic.store(&g.kick_seen, 1)
+end
+
+-- Moves what the guest printed or its fault message into the process's log.
+proc vmx_log_out(g: @Guest, p: @Process) in core
+    var n = g.out_n
+    if n > VM_OUT_CAP then n <- VM_OUT_CAP end
+    for i in 0 .. n do proc_log_byte(p, g.out[i & 0xFF]) end
+    g.out_n <- 0
+end
+
+-- Ends the slice with why: clears the VMCS, so that the guest can go to another core, loads the GDT and the IDT again, since an exit leaves both limits at 0xFFFF, and enables interrupts, which the caller turned off before arming the slice's timer.
+proc vmx_slice_end(g: @Guest, why: u64) -> u64 in core
+    vmx_clear_at(trust u64 &g.vmcs)
+    cpu.lgdt(trust u64 &vmx_setup.gdtr)
+    cpu.lidt(trust u64 &core_idtr)
+    cpu.sti()
+    return why
+end
+
+-- Loads what the guest owns that no VMCS field switches before its first entry of a slice: the FPU and SSE state from its state frame and KERNEL_GS_BASE, STAR, LSTAR, CSTAR and SFMASK.
+proc vmx_guest_load(g: @Guest) in core
+    vmx_fxrstor(g.state)
+    m = &g.msrs
+    cpu.wrmsr(VMX_MSR_KGS_BASE, m.kgs_base)
+    cpu.wrmsr(VMX_MSR_STAR, m.star)
+    cpu.wrmsr(VMX_MSR_LSTAR, m.lstar)
+    cpu.wrmsr(VMX_MSR_CSTAR, m.cstar)
+    cpu.wrmsr(VMX_MSR_SFMASK, m.sfmask)
+end
+
+-- Saves what vmx_guest_load loaded after the last exit of a slice and leaves 0 in the five host MSRs, so that no guest sees another's values.
+proc vmx_guest_save(g: @Guest) in core
+    vmx_fxsave(g.state)
+    m = &g.msrs
+    m.kgs_base <- cpu.rdmsr(VMX_MSR_KGS_BASE)
+    m.star <- cpu.rdmsr(VMX_MSR_STAR)
+    m.lstar <- cpu.rdmsr(VMX_MSR_LSTAR)
+    m.cstar <- cpu.rdmsr(VMX_MSR_CSTAR)
+    m.sfmask <- cpu.rdmsr(VMX_MSR_SFMASK)
+    cpu.wrmsr(VMX_MSR_KGS_BASE, 0)
+    cpu.wrmsr(VMX_MSR_STAR, 0)
+    cpu.wrmsr(VMX_MSR_LSTAR, 0)
+    cpu.wrmsr(VMX_MSR_CSTAR, 0)
+    cpu.wrmsr(VMX_MSR_SFMASK, 0)
+end
+
+-- Ends a slice whose guest state vmx_guest_load loaded: saves it first, then vmx_slice_end.
+proc vmx_slice_out(g: @Guest, why: u64) -> u64 in core
+    vmx_guest_save(g)
+    return vmx_slice_end(g, why)
+end
+
+-- Before an entry: writes CR0, CR4 and their shadows when the exit handling changed them, EFER when it changed, the guest's PAT when it wrote one (0.50.0), and the IA-32e mode guest entry control from EFER.LMA as the VMCS holds it.
+proc vmx_sync(g: @Guest) in core
+    if g.cr_dirty then
+        vmx_write(VMCS_GUEST_CR0, g.cr0)
+        vmx_write(VMCS_CR0_SHADOW, g.cr0_shadow)
+        vmx_write(VMCS_GUEST_CR4, g.cr4)
+        vmx_write(VMCS_CR4_SHADOW, g.cr4_shadow)
+        g.cr_dirty <- false
+    end
+    if g.efer_dirty then
+        vmx_write(VMCS_GUEST_EFER, g.efer)
+        g.efer_dirty <- false
+    end
+    if g.pat_dirty then
+        if vmx_setup.entry & VMX_ENTRY_LOAD_PAT != 0 then vmx_write(VMCS_GUEST_PAT, vmx_guest_pat(g)) end
+        g.pat_dirty <- false
+    end
+    vmx_write(VMCS_ENTRY_CTLS, vmx_entry_ia32e(vmx_read(VMCS_ENTRY_CTLS), vmx_read(VMCS_GUEST_EFER)))
+end
+
+-- Leaves VMX operation on this core, which a core that stops does before it halts, since an INIT cannot start a core again while it is in VMX operation.
+proc vmx_core_off(c: @Core) in core
+    if c.index >= VMX_CORES then return end
+    v = &vmx_cores[c.index % VMX_CORES]
+    if v.on and vmx_cr4() & VMX_CR4_VMXE != 0 then vmx_off() end
+    v.on <- false
+end
+
+-- A VMX instruction refused the guest: logs the VM-instruction error and ends the slice as a fault.
+proc vmx_refused(g: @Guest, p: @Process) -> u64 in core
+    g.exit.error <- vmx_read(VMCS_INSTR_ERROR)
+    proc_log_str(p, "fault: entry refused, error ")
+    proc_log_dec(p, g.exit.error)
+    proc_log_byte(p, 10)
+    return vmx_slice_end(g, PROC_WHY_FAULT)
+end
+
+-- Before an entry: samples the guest's devices, injects the external interrupt the last exit cut off in its delivery or else the interrupt the devices hold when the guest can take it, and turns interrupt-window exiting on while something waits that could not be injected; the controls are written only when that changes.
+proc vmx_inject(g: @Guest, cut: u64) in core
+    vmint_poll(g, cpu.rdtsc())
+    var waits = false
+    if cut & VMX_INTR_VALID != 0 and cut & VMX_INTR_TYPE == 0 then
+        vmx_write(VMCS_ENTRY_INTR, vmx_entry_intr(cut))
+        waits <- vmint_pending(g)
+    elif vmint_pending(g) then
+        if vmx_can_inject(g.rflags, vmx_read(VMCS_GUEST_INTERRUPTIBILITY)) then
+            v = vmint_take(g)
+            if v != VMINT_NONE then
+                vmx_write(VMCS_ENTRY_INTR, vmx_entry_intr(v))
+            else
+                vmx_write(VMCS_ENTRY_INTR, 0)
+            end
+            waits <- vmint_pending(g)
+        else
+            vmx_write(VMCS_ENTRY_INTR, 0)
+            waits <- true
+        end
+    else
+        vmx_write(VMCS_ENTRY_INTR, 0)
+    end
+    if not vmx_setup.window then waits <- false end
+    if waits != g.intr_window then
+        if waits then
+            vmx_write(VMCS_PROC_CTLS, vmx_read(VMCS_PROC_CTLS) | VMX_PROC_INTR_WINDOW)
+        else
+            vmx_write(VMCS_PROC_CTLS, vmx_read(VMCS_PROC_CTLS) & ~VMX_PROC_INTR_WINDOW)
+        end
+        g.intr_window <- waits
+    end
+end
+
+-- Clears the blocking by STI and by MOV SS, which ends with the instruction an exit skipped.
+proc vmx_unblock() in core
+    b = vmx_read(VMCS_GUEST_INTERRUPTIBILITY)
+    if b & VMX_BLOCK_STI_MOVSS != 0 then vmx_write(VMCS_GUEST_INTERRUPTIBILITY, b & ~VMX_BLOCK_STI_MOVSS) end
+end
+
+-- Shortens the core's running slice timer to the guest's next timer event when that comes earlier, so that a guest which armed its timer during the slice gets its tick at the right millisecond.
+proc vmx_slice_shorten(g: @Guest) in core
+    if timer_tsc_ms == 0 or vmint_pending(g) then return end
+    now = cpu.rdtsc()
+    due = vmint_due_tsc(g, now)
+    if due == 0 then return end
+    count = core_timer_count * vmx_slice_steps(due, now, timer_tsc_ms, SCHED_CORE_ALONE)
+    if count < core_apic_read(VMX_APIC_CURRENT) as u64 then core_apic_write(0x380, count as u32) end
+end
+
+-- Runs the guest on this core for the slice the caller armed with core_arm with interrupts off, whose timer interrupt exits the guest, and returns, with interrupts on again, how it ended: PROC_WHY_PREEMPTED with the guest still ready, PROC_WHY_EXIT when it halted with interrupts disabled, PROC_WHY_BLOCKED when it halted with interrupts enabled and nothing pending (M59b), PROC_WHY_FAULT with the message in the process's log, PROC_WHY_KILLED when the first core asked for it; the VMCS is written whole on the first slice, the host state on every one, the changed control registers and EFER and the IA-32e mode control before every entry, the guest's FPU state and MSRs are loaded around the slice, and the VMCS is cleared at the end.
+proc vmx_slice(c: @Core, g: @Guest, p: @Process) -> u64 in core
+    if not vmx_core_on(c, p) then
+        cpu.sti()
+        return PROC_WHY_FAULT
+    end
+    if g.fresh then
+        if vmx_clear_at(trust u64 &g.vmcs) != 0 or vmx_ptrld_at(trust u64 &g.vmcs) != 0 then
+            return vmx_refused(g, p)
+        end
+        vmx_write_controls(g)
+        vmx_write_guest(g)
+        g.fresh <- false
+        g.intr_window <- false
+    elif vmx_ptrld_at(trust u64 &g.vmcs) != 0 then
+        return vmx_refused(g, p)
+    end
+    vmx_flush_ept(g)
+    vmx_write_host(c)
+    vmx_write(VMCS_GUEST_RIP, g.rip)
+    vmx_write(VMCS_GUEST_RSP, g.rsp)
+    vmx_write(VMCS_GUEST_RFLAGS, g.rflags)
+    vmx_sync(g)
+    -- An exit clears the entry field's valid bit, so a valid one holds what the last slice's end kept of an interrupted delivery.
+    vmx_inject(g, vmx_read(VMCS_ENTRY_INTR))
+    vmx_guest_load(g)
+    var launch: u64 = 1
+    loop
+        if vmx_enter(trust u64 &g.regs, launch) != 0 then
+            vmx_guest_save(g)
+            return vmx_refused(g, p)
+        end
+        vmx_read_exit(g)
+        if atomic.load(&g.kick_ask) != 0 then vmx_kick_note(g) end
+        cut = vmx_read(VMCS_IDT_VECTORING)
+        at = g.rip
+        act = vmexit_handle(g)
+        vmx_log_out(g, p)
+        if act == VM_ACT_HALT then
+            -- A hlt with interrupts enabled waits: the slice goes on when an interrupt is there already, else the entry goes back halted; with interrupts disabled nothing could wake the guest, which ends.
+            g.rip <- g.rip + g.exit.len
+            vmx_unblock()
+            vmx_write(VMCS_GUEST_RIP, g.rip)
+            if g.rflags & VMX_RFLAGS_IF == 0 then return vmx_slice_out(g, PROC_WHY_EXIT) end
+            vmint_poll(g, cpu.rdtsc())
+            if not vmint_pending(g) then
+                g.halted <- true
+                return vmx_slice_out(g, PROC_WHY_BLOCKED)
+            end
+        end
+        if act == VM_ACT_RUN or act == VM_ACT_HALT then
+            if g.rip != at then vmx_unblock() end
+            vmx_write(VMCS_GUEST_RIP, g.rip)
+            vmx_write(VMCS_GUEST_RFLAGS, g.rflags)
+            if c.stop != 0 or p.kill_pending then return vmx_slice_out(g, PROC_WHY_KILLED) end
+            -- A slice timer that fired while the exit was handled with interrupts on was only acknowledged, so its count at 0 ends the slice here.
+            if core_apic_read(VMX_APIC_CURRENT) == 0 then return vmx_slice_out(g, PROC_WHY_PREEMPTED) end
+            vmx_sync(g)
+            vmx_inject(g, cut)
+            vmx_slice_shorten(g)
+            launch <- 0
+        elif act == VM_ACT_SLICE then
+            if cut & VMX_INTR_VALID != 0 and cut & VMX_INTR_TYPE == 0 then vmx_write(VMCS_ENTRY_INTR, cut & 0x800000FF) end
+            return vmx_slice_out(g, PROC_WHY_PREEMPTED)
+        else
+            return vmx_slice_out(g, PROC_WHY_FAULT)
+        end
+    end
+    return PROC_WHY_FAULT
+end
+
+-- The VMX instructions, each an asm proc in core; a refused one answers 1 from CF or ZF.
+
+-- Reads a VMCS field; 0 when the read is refused.
+asm proc vmx_read(field: u64) -> u64 in core
+    mov rcx, [rsp + 8]
+    xor eax, eax
+    vmread rax, rcx
+    ret
+end
+
+-- Writes a VMCS field.
+asm proc vmx_write(field: u64, value: u64) -> u64 in core
+    mov rcx, [rsp + 16]
+    mov rax, [rsp + 8]
+    vmwrite rcx, rax
+    setbe al
+    movzx eax, al
+    ret
+end
+
+-- Enters VMX operation with the region whose physical address the qword at p holds.
+asm proc vmx_on_at(p: u64) -> u64 in core
+    mov rax, [rsp + 8]
+    vmxon [rax]
+    setbe al
+    movzx eax, al
+    ret
+end
+
+-- Clears the VMCS whose physical address the qword at p holds, which writes its data to memory and makes it current nowhere.
+asm proc vmx_clear_at(p: u64) -> u64 in core
+    mov rax, [rsp + 8]
+    vmclear [rax]
+    setbe al
+    movzx eax, al
+    ret
+end
+
+-- Makes the VMCS whose physical address the qword at p holds the current one.
+asm proc vmx_ptrld_at(p: u64) -> u64 in core
+    mov rax, [rsp + 8]
+    vmptrld qword [rax]
+    setbe al
+    movzx eax, al
+    ret
+end
+
+-- Invalidates EPT mappings of the kind with the 16-byte descriptor at desc.
+asm proc vmx_invept(kind: u64, desc: u64) -> u64 in core
+    mov rax, [rsp + 16]
+    mov rcx, [rsp + 8]
+    invept rax, [rcx]
+    setbe al
+    movzx eax, al
+    ret
+end
+
+-- Saves the FPU, MMX and SSE state into the 512 bytes at the 16-byte aligned address area.
+asm proc vmx_fxsave(area: u64) in core
+    mov rax, [rsp + 8]
+    fxsave [rax]
+    ret
+end
+
+-- Loads the FPU, MMX and SSE state from the 512 bytes at the 16-byte aligned address area.
+asm proc vmx_fxrstor(area: u64) in core
+    mov rcx, [rsp + 8]
+    fxrstor [rcx]
+    ret
+end
+
+-- Leaves VMX operation.
+asm proc vmx_off() in core
+    vmxoff
+    ret
+end
+
+asm proc vmx_cr0() -> u64 in core
+    mov rax, cr0
+    ret
+end
+
+asm proc vmx_cr3() -> u64 in core
+    mov rax, cr3
+    ret
+end
+
+asm proc vmx_cr4() -> u64 in core
+    mov rax, cr4
+    ret
+end
+
+asm proc vmx_set_cr0(v: u64) in core
+    mov rax, [rsp + 8]
+    mov cr0, rax
+    ret
+end
+
+asm proc vmx_set_cr4(v: u64) in core
+    mov rax, [rsp + 8]
+    mov cr4, rax
+    ret
+end
+
+-- The processor's own answer to CPUID for leaf and subleaf: eax, ebx, ecx and edx as four words at out.
+asm proc vmx_cpuid(leaf: u64, sub: u64, out: u64) in core
+    push rbx
+    mov eax, [rsp + 32]
+    mov ecx, [rsp + 24]
+    cpuid
+    mov rsi, [rsp + 16]
+    mov [rsi], rax
+    mov [rsi + 8], rbx
+    mov [rsi + 16], rcx
+    mov [rsi + 24], rdx
+    pop rbx
+    ret
+end
+
+-- Enters the guest whose registers are at regs, with vmlaunch when launch is not 0 and vmresume otherwise, interrupts off from here so that one pending exits the guest at once; the host rsp and rip go into the VMCS first, the exit lands at .exit with the guest's registers, stores them back, enables interrupts and answers 0; a refused entry falls through and answers 1.
+asm proc vmx_enter(regs: u64, launch: u64) -> u64 in core
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rax, [rsp + 64]
+    push rax
+    cli
+    mov ecx, 0x6C14
+    mov rax, rsp
+    vmwrite rcx, rax
+    mov ecx, 0x6C16
+    lea rax, [rip + .exit]
+    vmwrite rcx, rax
+    mov rax, [rsp + 64]
+    mov rcx, [rsp]
+    mov rbx, [rcx + 8]
+    mov rdx, [rcx + 24]
+    mov rsi, [rcx + 32]
+    mov rdi, [rcx + 40]
+    mov rbp, [rcx + 48]
+    mov r8, [rcx + 56]
+    mov r9, [rcx + 64]
+    mov r10, [rcx + 72]
+    mov r11, [rcx + 80]
+    mov r12, [rcx + 88]
+    mov r13, [rcx + 96]
+    mov r14, [rcx + 104]
+    mov r15, [rcx + 112]
+    test rax, rax
+    mov rax, [rcx]
+    mov rcx, [rcx + 16]
+    jz .resume
+    vmlaunch
+    jmp .refused
+.resume:
+    vmresume
+.refused:
+    sti
+    add rsp, 8
+    mov eax, 1
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.exit:
+    push rdi
+    mov rdi, [rsp + 8]
+    mov [rdi], rax
+    mov [rdi + 8], rbx
+    mov [rdi + 16], rcx
+    mov [rdi + 24], rdx
+    mov [rdi + 32], rsi
+    mov [rdi + 48], rbp
+    mov [rdi + 56], r8
+    mov [rdi + 64], r9
+    mov [rdi + 72], r10
+    mov [rdi + 80], r11
+    mov [rdi + 88], r12
+    mov [rdi + 96], r13
+    mov [rdi + 104], r14
+    mov [rdi + 112], r15
+    pop rax
+    mov [rdi + 40], rax
+    sti
+    add rsp, 8
+    xor eax, eax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+end

@@ -1,0 +1,136 @@
+-- Host test of eth.tmxl and arp.tmxl: captures sent frames and feeds crafted ARP and Ethernet frames into eth_input.
+
+use "../eth.tmxl"
+
+const PEER_IP: u32 = 0x0A000202
+const DNS_IP: u32 = 0x0A000203
+const OTHER_IP: u32 = 0x0A000263
+const STRANGER_IP: u32 = 0x0A00024D
+
+static our_mac : [u8; 6] in net = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+static peer_mac : [u8; 6] in net = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]
+static dns_mac : [u8; 6] in net = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x03]
+static stranger_mac : [u8; 6] in net = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x4D]
+
+static rx : [u8; ETH_FRAME_MAX] in net
+static cap : [u8; ETH_FRAME_MAX] in net
+static cap_len : u64 in net
+static cap_count : u64 in net
+
+-- Link hook that keeps the last frame and counts frames.
+proc capture(frame: @u8, len: u64) in net
+    mem.copy(&cap[0], frame, len)
+    cap_len <- len
+    cap_count <- cap_count + 1
+end
+
+-- Builds an ARP frame in rx from sha/spa to tha/tpa, sent to eth_dst; returns its length.
+proc build_arp(eth_dst: @u8, oper: u16, sha: @u8, spa: u32, tha: @u8, tpa: u32) -> u64 in net
+    e = trust @EthHeader &rx[0]
+    mac_copy(&e.dst[0], eth_dst)
+    mac_copy(&e.src[0], sha)
+    e.ethertype <- ETHERTYPE_ARP
+    a = trust @ArpPacket &rx[ETH_HEADER_LEN]
+    a.htype <- 1
+    a.ptype <- ETHERTYPE_IPV4
+    a.hlen <- 6
+    a.plen <- 4
+    a.oper <- oper
+    mac_copy(&a.sha[0], sha)
+    a.spa <- spa
+    mac_copy(&a.tha[0], tha)
+    a.tpa <- tpa
+    return ETH_HEADER_LEN + ARP_PACKET_LEN
+end
+
+-- True when the captured frame is an ARP packet from us with the given operation, Ethernet destination and target.
+proc captured_arp(oper: u16, eth_dst: @u8, tha: @u8, tpa: u32) -> bool in net
+    if cap_len != ETH_FRAME_MIN then return false end
+    e = trust @EthHeader &cap[0]
+    if not mac_equal(&e.dst[0], eth_dst) or not mac_equal(&e.src[0], &our_mac[0]) then return false end
+    if e.ethertype != ETHERTYPE_ARP then return false end
+    a = trust @ArpPacket &cap[ETH_HEADER_LEN]
+    if a.htype != 1 or a.ptype != 0x0800 or a.hlen != 6 or a.plen != 4 or a.oper != oper then return false end
+    if not mac_equal(&a.sha[0], &our_mac[0]) or a.spa != net_ip then return false end
+    if not mac_equal(&a.tha[0], tha) or a.tpa != tpa then return false end
+    for i in ETH_HEADER_LEN + ARP_PACKET_LEN .. ETH_FRAME_MIN do
+        if cap[i] != 0 then return false end
+    end
+    return true
+end
+
+proc t_main(u: u64) -> u64 in net
+    mac_copy(&net_mac[0], &our_mac[0])
+    link_send <- capture
+    var mac: [u8; 6]
+
+    n = build_arp(&mac_broadcast[0], ARP_OP_REQUEST, &peer_mac[0], PEER_IP, &mac_zero[0], net_ip)
+    eth_input(&rx[0], n)
+    if cap_count != 1 then return 1 end
+    if not captured_arp(ARP_OP_REPLY, &peer_mac[0], &peer_mac[0], PEER_IP) then return 2 end
+    if not arp_lookup(PEER_IP, &mac[0]) or not mac_equal(&mac[0], &peer_mac[0]) then return 3 end
+    if arp_entry_count() != 1 or arp_rx_count() != 1 or arp_tx_count() != 1 then return 4 end
+
+    n2 = build_arp(&mac_broadcast[0], ARP_OP_REQUEST, &stranger_mac[0], STRANGER_IP, &mac_zero[0], OTHER_IP)
+    eth_input(&rx[0], n2)
+    if cap_count != 1 or arp_lookup(STRANGER_IP, &mac[0]) or arp_dropped() != 1 then return 5 end
+
+    n3 = build_arp(&stranger_mac[0], ARP_OP_REQUEST, &peer_mac[0], PEER_IP, &mac_zero[0], net_ip)
+    eth_input(&rx[0], n3)
+    if cap_count != 1 or eth_dropped() != 1 then return 6 end
+
+    n4 = build_arp(&mac_broadcast[0], ARP_OP_REQUEST, &stranger_mac[0], STRANGER_IP, &mac_zero[0], net_ip)
+    rx[ETH_HEADER_LEN + 1] <- 6
+    eth_input(&rx[0], n4)
+    if cap_count != 1 or arp_lookup(STRANGER_IP, &mac[0]) or arp_dropped() != 2 then return 7 end
+    eth_input(&rx[0], ETH_HEADER_LEN + 20)
+    if cap_count != 1 or arp_dropped() != 3 then return 8 end
+
+    if not arp_request(DNS_IP) or cap_count != 2 then return 9 end
+    if not captured_arp(ARP_OP_REQUEST, &mac_broadcast[0], &mac_zero[0], DNS_IP) then return 10 end
+
+    if arp_resolve(DNS_IP, &mac[0]) or cap_count != 3 then return 11 end
+    if not captured_arp(ARP_OP_REQUEST, &mac_broadcast[0], &mac_zero[0], DNS_IP) then return 12 end
+    n5 = build_arp(&our_mac[0], ARP_OP_REPLY, &dns_mac[0], DNS_IP, &our_mac[0], net_ip)
+    eth_input(&rx[0], n5)
+    if cap_count != 3 then return 13 end
+    if not arp_resolve(DNS_IP, &mac[0]) or not mac_equal(&mac[0], &dns_mac[0]) or cap_count != 3 then return 14 end
+    if not arp_lookup(PEER_IP, &mac[0]) or not mac_equal(&mac[0], &peer_mac[0]) then return 15 end
+
+    e = trust @EthHeader &rx[0]
+    e.ethertype <- 0x86DD
+    eth_input(&rx[0], n5)
+    if cap_count != 3 or eth_unknown_count() != 1 or eth_dropped() != 2 then return 16 end
+    eth_input(&rx[0], 10)
+    if cap_count != 3 or eth_dropped() != 3 or eth_rx_count() != 8 then return 17 end
+    -- Drops by reason: a unicast to another MAC, an unknown ethertype, a short frame, then a multicast.
+    if eth_stat_not_us != 1 or eth_stat_unknown != 1 or eth_stat_short != 1 or eth_stat_mcast != 0 then return 26 end
+    e.dst[0] <- 0x33
+    eth_input(&rx[0], n5)
+    if eth_stat_mcast != 1 or eth_stat_not_us != 1 or eth_dropped() != 4 then return 27 end
+
+    arp_learn(PEER_IP, &stranger_mac[0])
+    if arp_entry_count() != 2 then return 18 end
+    if not arp_lookup(PEER_IP, &mac[0]) or not mac_equal(&mac[0], &stranger_mac[0]) then return 19 end
+    for i in 0 .. ARP_TABLE_SIZE - 1 do
+        arp_learn(0x0A000210 + i as u32, &dns_mac[0])
+    end
+    if arp_entry_count() != ARP_TABLE_SIZE then return 20 end
+    if arp_lookup(PEER_IP, &mac[0]) then return 21 end
+    if not arp_lookup(DNS_IP, &mac[0]) or not arp_lookup(0x0A000216, &mac[0]) then return 22 end
+    arp_learn(0, &dns_mac[0])
+    if arp_lookup(0, &mac[0]) or not arp_lookup(DNS_IP, &mac[0]) then return 23 end
+
+    if not eth_send(&peer_mac[0], ETHERTYPE_IPV4, &rx[0], ETH_MTU) or cap_len != ETH_FRAME_MAX then return 24 end
+    if eth_send(&peer_mac[0], ETHERTYPE_IPV4, &rx[0], ETH_MTU + 1) or cap_count != 4 then return 25 end
+    return 0
+end
+
+-- The test runs inside the domain net.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter net do
+        r <- t_main(u)
+    end
+    return r
+end

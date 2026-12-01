@@ -1,0 +1,169 @@
+-- Host test of vfs.tmxl on a RAM disk: which paths lie under /boot, esp_init's format, mount and refusal with their log lines, and the boot_ procedures.
+
+use "../vfs.tmxl"
+
+const START: u64 = 2048
+const VOL: u64 = 73728
+const DISK_SECTORS: u64 = START + VOL
+const DISK_SIZE: u64 = DISK_SECTORS * 512
+
+static disk : [u8; DISK_SIZE] in fs
+static data : [u8; 70000] in fs
+static back : [u8; 70000] in fs
+static out : [u8; 1024] in fs
+static log_buf : [u8; 512] in fs
+static log_len : u64 in fs
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > DISK_SECTORS then return false end
+    mem.copy(buf, &disk[sector * 512], count * 512)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > DISK_SECTORS then return false end
+    mem.copy(&disk[sector * 512], buf, count * 512)
+    return true
+end
+
+-- Collects the log lines, each ended by a newline.
+proc log_capture(p: @u8, n: u64) in fs
+    for i in 0 .. n do
+        if log_len < 511 then
+            log_buf[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    log_buf[log_len] <- 10
+    log_len <- log_len + 1
+end
+
+proc log_is(s: str) -> bool in fs
+    if log_len != s.len then return false end
+    for i in 0 .. s.len do
+        if log_buf[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc boot_s(s: str) -> bool in fs
+    return vfs_boot(&s.bytes[0], s.len)
+end
+
+proc out_is(n: u64, s: str) -> bool in fs
+    if n != s.len then return false end
+    for i in 0 .. n do
+        if out[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- A sum over the whole disk that notices changed bytes.
+proc disk_sum() -> u64 in fs
+    var h: u64 = 0
+    for i in 0 .. DISK_SIZE do h <- h * 31 + disk[i] as u64 end
+    return h
+end
+
+proc t_main(u: u64) -> u64 in fs
+    saved_read = blk_read
+    saved_write = blk_write
+    saved_device = blk_device_sectors
+    saved_log = fs_log
+    saved_start = gpt_esp_start
+    saved_sectors = gpt_esp_sectors
+    saved_pending = gpt_pending
+    r = run()
+    fat_unmount()
+    blk_read <- saved_read
+    blk_write <- saved_write
+    blk_device_sectors <- saved_device
+    fs_log <- saved_log
+    gpt_esp_start <- saved_start
+    gpt_esp_sectors <- saved_sectors
+    gpt_pending <- saved_pending
+    return r
+end
+
+proc run() -> u64 in fs
+    blk_read <- ram_read
+    blk_write <- ram_write
+    blk_device_sectors <- DISK_SECTORS
+    fs_log <- log_capture
+    for i in 0 .. 70000 do data[i] <- ((i * 5 + i / 300) & 0xFF) as u8 end
+
+    -- 1: which paths lie under /boot.
+    if not boot_s("/boot") or not boot_s("boot") or not boot_s("/boot/EFI/BOOT") or not boot_s("boot/") then return 1 end
+    if boot_s("/bootx") or boot_s("/boo") or boot_s("/x/boot") or boot_s("") or boot_s("/") or boot_s("Boot") then return 1 end
+
+    -- 2: no ESP or a pending GPT leaves the disk alone.
+    fat_unmount()
+    gpt_esp_start <- START
+    gpt_esp_sectors <- 0
+    gpt_pending <- false
+    esp_init()
+    gpt_esp_sectors <- VOL
+    gpt_pending <- true
+    esp_init()
+    if log_len != 0 or esp_mounted() or disk_sum() != 0 then return 2 end
+    path = "/boot/EFI/BOOT/BOOTX64.EFI"
+    if boot_write_file(&path.bytes[0], path.len, &data[0], 10) or fat_error() != FAT_E_NOT_MOUNTED then return 2 end
+
+    -- 3: a blank ESP is formatted and mounted.
+    gpt_pending <- false
+    esp_init()
+    if not log_is("esp: formatted\nesp: mounted, 36275 KiB free\n") or not esp_mounted() then return 3 end
+
+    -- 4: boot_write_file creates the directories on its way.
+    if not boot_write_file(&path.bytes[0], path.len, &data[0], 70000) then return 4 end
+    if boot_size(&path.bytes[0], path.len) != 70000 then return 4 end
+    if boot_read(&path.bytes[0], path.len, 0, &back[0], 70000) != 70000 then return 4 end
+    for i in 0 .. 70000 do
+        if back[i] != data[i] then return 4 end
+    end
+    root = "/boot"
+    if not out_is(boot_list(&root.bytes[0], root.len, &out[0], 1024), "EFI/\n") then return 4 end
+    dir = "boot/efi/boot"
+    if not out_is(boot_list(&dir.bytes[0], dir.len, &out[0], 1024), "BOOTX64.EFI 70000\n") then return 4 end
+    if boot_kind(&dir.bytes[0], dir.len) != FAT_KIND_DIR or boot_kind(&path.bytes[0], path.len) != FAT_KIND_FILE then return 4 end
+    -- A second write replaces the file and keeps the directories.
+    if not boot_write_file(&path.bytes[0], path.len, &data[5], 100) or boot_size(&path.bytes[0], path.len) != 100 then return 4 end
+
+    -- 5: paths outside /boot and file components on the way are refused.
+    other = "/etc/x"
+    if boot_write_file(&other.bytes[0], other.len, &data[0], 1) then return 5 end
+    bad = "/boot/EFI/BOOT/BOOTX64.EFI/x"
+    if boot_write_file(&bad.bytes[0], bad.len, &data[0], 1) or fat_error() != FAT_E_NOT_DIR then return 5 end
+    if boot_mkdir(&root.bytes[0], root.len) or fat_error() != FAT_E_EXISTS then return 5 end
+    if boot_remove(&root.bytes[0], root.len) or fat_error() != FAT_E_DENIED then return 5 end
+    if boot_remove(&dir.bytes[0], dir.len) or fat_error() != FAT_E_NOT_EMPTY then return 5 end
+    if not boot_remove(&path.bytes[0], path.len) or not boot_remove(&dir.bytes[0], dir.len) then return 5 end
+    efi = "/boot/EFI"
+    newdir = "/boot/EFI/NEW"
+    if not boot_mkdir(&newdir.bytes[0], newdir.len) or not out_is(boot_list(&efi.bytes[0], efi.len, &out[0], 1024), "NEW/\n") then return 5 end
+
+    -- 6: an existing volume is mounted without a format.
+    fat_unmount()
+    log_len <- 0
+    esp_init()
+    if not log_is("esp: mounted, 36274 KiB free\n") then return 6 end
+
+    -- 7: an ESP that is neither blank nor FAT32 is left alone.
+    fat_unmount()
+    disk[START * 512 + 510] <- 0
+    log_len <- 0
+    before = disk_sum()
+    esp_init()
+    if not log_is("esp: unknown file system, left alone\n") or esp_mounted() or disk_sum() != before then return 7 end
+    if boot_size(&path.bytes[0], path.len) != FAT_NONE or fat_error() != FAT_E_NOT_MOUNTED then return 7 end
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

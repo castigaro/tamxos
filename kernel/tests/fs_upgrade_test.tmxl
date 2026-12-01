@@ -1,0 +1,318 @@
+-- Host test of the upgrade from TamFS 1: a TamFS 1 disk written by the test is converted at mount with its data blocks in place, and disks that cannot be converted stay untouched and are not formatted.
+
+use "fs_check.tmxl"
+
+const DISK_SIZE: u64 = 4194304
+const BASE: u64 = 8
+const BASE_BYTES: u64 = BASE * BLK_SECTOR
+const OLD_BLOCKS: u64 = (DISK_SIZE - BASE_BYTES) / FS_BLOCK
+const OLD_INODE_BLOCK: u64 = 2
+const OLD_DATA_BLOCK: u64 = 10
+const MANY: u64 = 130
+const SMALL_BLOCKS: u64 = 256
+
+static disk : [u8; DISK_SIZE] in fs
+static copy : [u8; DISK_SIZE] in fs
+static back : [u8; 131072] in fs
+static name_buf : [u8; 64] in fs
+static log_buf : [u8; 1024] in fs
+static log_len : u64 in fs
+static log_lines : u64 in fs
+static old_next : u64 in fs
+static old_step : u64 in fs
+-- Old block of file block 0 of every slot, for the check that data blocks stay.
+static first_block : [u64; 256] in fs
+static old_ind : [u64; 256] in fs
+
+proc ram_read(sector: u64, count: u64, b: @u8) -> bool in fs
+    mem.copy(b, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, b: @u8) -> bool in fs
+    mem.copy(&disk[sector * BLK_SECTOR], b, count * BLK_SECTOR)
+    return true
+end
+
+-- Collects the file system's serial lines, one per line.
+proc cap_log(p: @u8, n: u64) in fs
+    for i in 0 .. n do
+        if log_len < 1024 then
+            log_buf[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < 1024 then
+        log_buf[log_len] <- 10
+        log_len <- log_len + 1
+    end
+    log_lines <- log_lines + 1
+end
+
+proc log_is(text: str) -> bool in fs
+    if log_len != text.len + 1 or log_buf[text.len] != 10 then return false end
+    for i in 0 .. text.len do
+        if log_buf[i] != text.bytes[i] then return false end
+    end
+    return true
+end
+
+proc log_clear() in fs
+    log_len <- 0
+    log_lines <- 0
+end
+
+-- Byte i of the file in old slot s.
+proc pat(s: u64, i: u64) -> u8 in fs
+    return (i * 13 + s * 7 + i / 4096) as u8
+end
+
+-- Block b of the old file system, behind the base.
+proc old_at(b: u64) -> @u8 in fs
+    return &disk[BASE_BYTES + b * FS_BLOCK]
+end
+
+proc old_mark(b: u64) in fs
+    p = old_at(1)
+    p[b / 8] <- (p[b / 8] as u64 | (1 << (b % 8))) as u8
+end
+
+-- Writes an empty TamFS 1 file system of the given number of blocks the way the old fs_format did.
+proc old_format(blocks: u64) in fs
+    mem.set(&disk[0], 0, DISK_SIZE)
+    s = trust @TamSuper1 old_at(0)
+    m = "TAMFS001"
+    for i in 0 .. 8 do
+        s.magic[i] <- m.bytes[i]
+    end
+    s.block_count <- blocks
+    s.inode_count <- 256
+    s.bitmap_block <- 1
+    s.bitmap_blocks <- 1
+    s.inode_block <- OLD_INODE_BLOCK
+    s.inode_blocks <- 8
+    s.data_block <- OLD_DATA_BLOCK
+    s.generation <- 41
+    for b in 0 .. OLD_DATA_BLOCK do
+        old_mark(b)
+    end
+    old_next <- OLD_DATA_BLOCK
+    old_step <- 1
+end
+
+proc old_alloc() -> u64 in fs
+    b = old_next
+    old_next <- old_next + old_step
+    old_mark(b)
+    return b
+end
+
+proc old_inode(slot: u64) -> @TamInode1 in fs
+    return trust @TamInode1 &old_at(OLD_INODE_BLOCK)[slot * FS_INODE_SIZE]
+end
+
+-- Adds a file to the old table at slot: blocks from old_alloc, every third one a hole when holes is set, the old indirect block after the twelfth.
+proc old_file(slot: u64, name: @u8, nlen: u64, size: u64, holes: bool) in fs
+    ino = old_inode(slot)
+    for i in 0 .. nlen do
+        ino.name[i] <- name[i]
+    end
+    ino.size <- size
+    ino.mtime <- 1000 + slot
+    blocks = (size + FS_BLOCK - 1) / FS_BLOCK
+    for j in 0 .. blocks do
+        if not holes or j % 3 != 1 then
+            b = old_alloc()
+            if j == 0 then first_block[slot] <- b end
+            p = old_at(b)
+            for i in 0 .. FS_BLOCK do
+                p[i] <- pat(slot, j * FS_BLOCK + i)
+            end
+            if j < 12 then
+                ino.blocks[j] <- b as u32
+            else
+                if ino.indirect == 0 then
+                    ind = old_alloc()
+                    mem.set(old_at(ind), 0, FS_BLOCK)
+                    ino.indirect <- ind as u32
+                    old_ind[slot] <- ind
+                end
+                q = old_at(ino.indirect as u64)
+                k = (j - 12) * 4
+                q[k] <- (b & 0xFF) as u8
+                q[k + 1] <- (b >> 8 & 0xFF) as u8
+                q[k + 2] <- (b >> 16 & 0xFF) as u8
+            end
+        end
+    end
+end
+
+proc old_named(slot: u64, name: str, size: u64) in fs
+    old_file(slot, &name.bytes[0], name.len, size, false)
+end
+
+-- True when the new file at path holds the n bytes of old slot s, holes as zeros when holes is set.
+proc same_file(path: @u8, plen: u64, s: u64, n: u64, holes: bool) -> bool in fs
+    if fs_size(path, plen) != n then return false end
+    if fs_read(path, plen, 0, &back[0], 131072) != n then return false end
+    for i in 0 .. n do
+        var want = pat(s, i)
+        if holes and (i / FS_BLOCK) % 3 == 1 then want <- 0 end
+        if back[i] != want then return false end
+    end
+    var st: FsStat
+    if not fs_stat(path, plen, &st) or st.owner != 1 or st.mode != FS_MODE_FILE or st.stamp != 1000 + s then return false end
+    return true
+end
+
+proc same(path: str, s: u64, n: u64) -> bool in fs
+    return same_file(&path.bytes[0], path.len, s, n, false)
+end
+
+proc is_dir(path: str) -> bool in fs
+    var st: FsStat
+    return fs_stat(&path.bytes[0], path.len, &st) and st.kind == FS_KIND_DIR and st.owner == 1 and st.mode == FS_MODE_DIR
+end
+
+-- The new inode whose stamp marks it as old slot s.
+proc inode_of_slot(s: u64) -> @TamInode in fs
+    sb = trust @TamSuper &disk[BASE_BYTES]
+    for n in 2 .. sb.table.size / FS_INODE_SIZE do
+        p = fsck_inode(n)
+        if p.kind as u64 == FS_KIND_FILE and p.stamp == 1000 + s then return p end
+    end
+    return 0
+end
+
+proc old_bit(b: u64) -> bool in fs
+    return (disk[BASE_BYTES + FS_BLOCK + b / 8] as u64 >> (b % 8)) & 1 != 0
+end
+
+proc disk_unchanged() -> bool in fs
+    for i in 0 .. DISK_SIZE do
+        if disk[i] != copy[i] then return false end
+    end
+    return true
+end
+
+proc gen(i: u64) -> u64 in fs
+    t = "many/f"
+    mem.copy(&name_buf[0], &t.bytes[0], t.len)
+    name_buf[6] <- (i / 100 % 10) as u8 + '0'
+    name_buf[7] <- (i / 10 % 10) as u8 + '0'
+    name_buf[8] <- (i % 10) as u8 + '0'
+    return 9
+end
+
+proc t_main(u: u64) -> u64 in fs
+    blk_sectors <- DISK_SIZE / BLK_SECTOR
+    blk_read <- ram_read
+    blk_write <- ram_write
+    fs_log <- cap_log
+    fs_set_base(BASE)
+
+    -- 1: a TamFS 1 disk with nested names, a file and a directory of the same name, a ".." component, the old indirect block, holes, a fragmented file, an empty file and 130 files in one directory.
+    old_format(OLD_BLOCKS)
+    old_named(0, "readme.txt", 100)
+    old_named(1, "kernel/main.tmxl", 5000)
+    old_named(2, "kernel/net/tcp.tmxl", 20000)
+    old_named(3, "a", 10)
+    old_named(4, "a/b", 20)
+    old_named(5, "big.bin", 60000)
+    old_file(6, &"sparse.bin".bytes[0], 10, 40000, true)
+    old_named(7, "x/../y", 5)
+    old_named(8, "empty", 0)
+    old_step <- 2
+    old_named(9, "frag.bin", 30 * FS_BLOCK)
+    old_step <- 1
+    old_next <- old_next + 1
+    old_named(10, "docs/a", 1)
+    old_named(11, "kernel/net", 7)
+    for i in 0 .. MANY do
+        n = gen(i)
+        old_file(12 + i, &name_buf[0], n, 1 + i, false)
+    end
+    files = 12 + MANY
+    old_free_ind = old_ind[5]
+    old_free_frag = old_ind[9]
+    if old_free_ind == 0 or old_free_frag == 0 or not old_bit(old_free_ind) then return 1 end
+
+    -- 2: mounting upgrades it and reports the files and the directories created.
+    log_clear()
+    if not fs_mount() or not fs_mounted() then return 2 end
+    if not log_is("fs: upgraded TamFS 1 to 2 (142 files, 7 directories)\x0Afs: upgraded TamFS 2 to 3 (journal of 127 blocks)") then return 2 end
+    sb = trust @TamSuper &disk[BASE_BYTES]
+    if not fs_same(&disk[BASE_BYTES], &"TAMFS003".bytes[0], 8) or sb.generation != 42 or sb.data_block != 2 or sb.block_count != OLD_BLOCKS then return 2 end
+    if sb.journal_blocks != 127 or fs_journal_blocks() != 127 or fs_version() != 3 then return 2 end
+    if fs_count() != files or fsck(&disk[BASE_BYTES]) != FSCK_OK then return 2 end
+
+    -- 3: every file holds its old bytes, size and stamp, belongs to user 1 and has the default bits.
+    if not same("readme.txt", 0, 100) or not same("kernel/main.tmxl", 1, 5000) or not same("kernel/net/tcp.tmxl", 2, 20000) then return 3 end
+    if not same("big.bin", 5, 60000) or not same_file(&"sparse.bin".bytes[0], 10, 6, 40000, true) or not same("frag.bin", 9, 30 * FS_BLOCK) then return 3 end
+    if not same("empty", 8, 0) or not same("docs/a", 10, 1) then return 3 end
+    for i in 0 .. MANY do
+        n = gen(i)
+        if not same_file(&name_buf[0], n, 12 + i, 1 + i, false) then return 3 end
+    end
+
+    -- 4: names: the file that shared its name with a directory moved aside with "~", the ".." component became "_..".
+    if not same("a~", 3, 10) or not same("a/b", 4, 20) or not same("kernel/net~", 11, 7) or not same("x/_../y", 7, 5) then return 4 end
+    if not is_dir("") or not is_dir("a") or not is_dir("kernel") or not is_dir("kernel/net") or not is_dir("x/_..") or not is_dir("many") then return 4 end
+
+    -- 5: the data blocks stayed where they were; the old inode table and indirect blocks are free now.
+    if inode_of_slot(0).ext[0].start as u64 != first_block[0] or inode_of_slot(5).ext[0].start as u64 != first_block[5] then return 5 end
+    if inode_of_slot(9).extents != 30 or inode_of_slot(9).indirect == 0 or inode_of_slot(9).ext[0].start as u64 != first_block[9] then return 5 end
+    if inode_of_slot(6).extents != 4 or inode_of_slot(8).extents != 0 then return 5 end
+    for b in OLD_INODE_BLOCK .. OLD_DATA_BLOCK do
+        if old_bit(b) then return 5 end
+    end
+    if old_bit(old_free_ind) or old_bit(old_free_frag) then return 5 end
+
+    -- 6: a second mount finds TamFS 3 and reports nothing; the self-test and new files work.
+    log_clear()
+    if not fs_mount() or log_lines != 0 or sb.generation != 43 or fs_count() != files then return 6 end
+    if not fs_selftest() or not fs_write(&"kernel/net/udp.tmxl".bytes[0], 19, 0, &back[0], 3000) or fsck(&disk[BASE_BYTES]) != FSCK_OK then return 6 end
+
+    -- 7: without enough free blocks the disk stays TamFS 1 untouched and fs_format refuses to overwrite it.
+    old_format(SMALL_BLOCKS)
+    old_named(0, "full", (SMALL_BLOCKS - OLD_DATA_BLOCK - 1) * FS_BLOCK)
+    mem.copy(&copy[0], &disk[0], DISK_SIZE)
+    log_clear()
+    if fs_mount() or fs_mounted() or not disk_unchanged() then return 7 end
+    if not log_is("fs: cannot upgrade TamFS 1 to 2: 4 free blocks needed, 0 free") then return 7 end
+    log_clear()
+    if fs_format(SMALL_BLOCKS * FS_BLOCK_SECTORS) or not disk_unchanged() then return 7 end
+    if not log_is("fs: not formatting a TamFS 1 disk that could not be upgraded") then return 7 end
+    fs_set_base(BASE)
+    if not fs_format(SMALL_BLOCKS * FS_BLOCK_SECTORS) or not fs_mounted() then return 7 end
+
+    -- 8: a file in more than 349 pieces stops the upgrade the same way.
+    old_format(OLD_BLOCKS)
+    old_named(0, "ok", 10)
+    old_step <- 2
+    old_named(1, "scattered", 360 * FS_BLOCK)
+    mem.copy(&copy[0], &disk[0], DISK_SIZE)
+    log_clear()
+    if fs_mount() or fs_mounted() or not disk_unchanged() then return 8 end
+    if not log_is("fs: cannot upgrade TamFS 1 to 2: scattered lies in 360 pieces, at most 349 fit") then return 8 end
+    if fs_format(OLD_BLOCKS * FS_BLOCK_SECTORS) or not disk_unchanged() then return 8 end
+
+    -- 9: a damaged TamFS 1 superblock does not mount and does not block a format.
+    old_format(OLD_BLOCKS)
+    old_named(0, "x", 10)
+    s1 = trust @TamSuper1 old_at(0)
+    s1.inode_count <- 255
+    log_clear()
+    if fs_mount() or log_lines != 0 then return 9 end
+    if not fs_format(OLD_BLOCKS * FS_BLOCK_SECTORS) or not fs_mounted() or fsck(&disk[BASE_BYTES]) != FSCK_OK then return 9 end
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

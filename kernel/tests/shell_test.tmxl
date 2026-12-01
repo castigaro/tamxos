@@ -1,0 +1,2363 @@
+-- Host test of shell.tmxl: a shell instance with a capturing hook records the output while scripted input is fed byte by byte, as tam and as other users with working directories, permissions, password entry and the disk commands against a stand-in volume.
+
+use "../shell.tmxl"
+
+const CAP_MAX: u64 = 16384
+const DISK_SIZE: u64 = 2097152
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+
+static cap_buf : [u8; 16384]
+static cap_len : u64
+static test_shell : Shell
+static disk : [u8; DISK_SIZE] in fs
+static run_area : [u8; 2097152]
+const ESP_START: u64 = DISK_SECTORS
+const ESP_SECTORS: u64 = 73728
+static esp_disk : [u8; ESP_SECTORS * 512] in fs
+
+const PROG_SRC: str = "proc kmain(u: u64) -> u64 in boot\n    s = \"a\\nb\"\n    sys.write(&s.bytes[0], s.len)\n    return 5\nend\n"
+const TRUST_SRC: str = "proc kmain(u: u64) -> u64 in boot\n    var x: u64 = 9\n    a = trust u64 &x\n    p = trust @u64 a\n    return p^\nend\n"
+const LONG_SRC: str = "static line : [u8; 1000]\n\nproc kmain(u: u64) -> u64 in boot\n    mem.set(&line[0], 'x', 1000)\n    for i in 0 .. 70 do\n        sys.write(&line[0], 1000)\n    end\n    return 3\nend\n"
+
+-- What the shortcuts' hook was told (M65b).
+static t_short_calls : u64
+static t_short_uid : u32
+
+proc t_shortcuts_hook(uid: u32) in thread
+    t_short_calls <- t_short_calls + 1
+    t_short_uid <- uid
+end
+
+-- Puts the bytes of s into the boot log.
+proc t_bootlog_feed(s: str) in any
+    for i in 0 .. s.len do bootlog_put(s.bytes[i]) end
+end
+
+-- Output hook: appends to the capture buffer and drops what does not fit.
+proc cap_write(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if cap_len < CAP_MAX then
+            cap_buf[cap_len] <- p[i]
+            cap_len <- cap_len + 1
+        end
+    end
+end
+
+static tail_buf : [u8; 64]
+static tail_len : u64
+static tail_total : u64
+
+-- Output hook that keeps only the last 64 bytes and counts all.
+proc tail_write(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if tail_len == 64 then
+            mem.copy(&tail_buf[0], &tail_buf[1], 63)
+            tail_len <- 63
+        end
+        tail_buf[tail_len] <- p[i]
+        tail_len <- tail_len + 1
+    end
+    tail_total <- tail_total + n
+end
+
+proc tail_ends(s: str) -> bool in any
+    if s.len > tail_len then return false end
+    for i in 0 .. s.len do
+        if tail_buf[tail_len - s.len + i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- Sectors from ESP_START on belong to the ESP's own RAM disk.
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector >= ESP_START then
+        if sector + count > ESP_START + ESP_SECTORS then return false end
+        mem.copy(buf, &esp_disk[(sector - ESP_START) * BLK_SECTOR], count * BLK_SECTOR)
+        return true
+    end
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector >= ESP_START then
+        if sector + count > ESP_START + ESP_SECTORS then return false end
+        mem.copy(&esp_disk[(sector - ESP_START) * BLK_SECTOR], buf, count * BLK_SECTOR)
+        return true
+    end
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+-- The shell keeps its output until shell_flush, so the captures write out what it held first.
+proc cap_clear() in any
+    shell_flush(&test_shell)
+    cap_len <- 0
+end
+
+proc cap_at(pos: u64, s: str) -> bool in any
+    shell_flush(&test_shell)
+    if pos + s.len > cap_len then return false end
+    for i in 0 .. s.len do
+        if cap_buf[pos + i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc cap_is(s: str) -> bool in any
+    shell_flush(&test_shell)
+    return cap_len == s.len and cap_at(0, s)
+end
+
+proc cap_ends(s: str) -> bool in any
+    return cap_len >= s.len and cap_at(cap_len - s.len, s)
+end
+
+-- True when s occurs anywhere in the capture buffer.
+proc cap_has(s: str) -> bool in any
+    shell_flush(&test_shell)
+    if s.len > cap_len then return false end
+    for pos in 0 .. cap_len - s.len + 1 do
+        if cap_at(pos, s) then return true end
+    end
+    return false
+end
+
+proc cap_count(s: str) -> u64 in any
+    var n: u64 = 0
+    if s.len > cap_len then return 0 end
+    for pos in 0 .. cap_len - s.len + 1 do
+        if cap_at(pos, s) then n <- n + 1 end
+    end
+    return n
+end
+
+proc feed(s: str) in thread
+    for i in 0 .. s.len do
+        shell_feed(&test_shell, s.bytes[i])
+    end
+end
+
+-- Stand-in for crypt_unlock: only "right passphrase" opens the volume.
+proc unlock_stub(p: @u8, n: u64) -> bool in any
+    t = "right passphrase"
+    if n != t.len then return false end
+    for i in 0 .. n do
+        if p[i] != t.bytes[i] then return false end
+    end
+    return true
+end
+
+proc run_line(s: str) in thread
+    cap_clear()
+    feed(s)
+end
+
+static report_buf : [u8; 256]
+static report_len : u64
+static resets : u64
+
+-- Line output of the power module: collects the reports, each ended by a newline, instead of writing to the serial console.
+proc report_write(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if report_len < 255 then
+            report_buf[report_len] <- p[i]
+            report_len <- report_len + 1
+        end
+    end
+    report_buf[report_len] <- 10
+    report_len <- report_len + 1
+end
+
+-- Stands in for the machine reset, which a test must never reach.
+proc reset_stub() in any
+    resets <- resets + 1
+end
+
+static power_offs : u64
+
+-- Stands in for the power off, which a test must never reach either.
+proc off_stub() in any
+    power_offs <- power_offs + 1
+end
+
+proc report_is(s: str) -> bool in any
+    if report_len != s.len then return false end
+    for i in 0 .. s.len do
+        if report_buf[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- A stand-in volume of 1000 blocks: its state, conversion progress, the calls and the passphrases it was given.
+static vol_state : u64 = CRYPT_NONE
+static vol_progress : u64
+static vol_steps : u64
+static vol_begins : u64
+static begin_result : u64 = CRYPT_E_NONE
+static begun : [u8; 256]
+static begun_len : u64
+static rekeys : u64
+static rekeyed : [u8; 256]
+static rekeyed_len : u64
+static check_faults : u64
+static step_fails : bool
+
+proc stub_crypt_error() -> u64 in any
+    return CRYPT_E_PASS
+end
+
+proc same_text(p: @u8, n: u64, s: str) -> bool in any
+    if n != s.len then return false end
+    for i in 0 .. n do
+        if p[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc stub_crypt_info(out: @CryptInfo) in any
+    out.state <- vol_state
+    out.cipher <- CRYPT_CIPHER_CHACHA20_POLY1305 as u64
+    out.kdf <- CRYPT_KDF_PBKDF2_SHA256 as u64
+    out.iterations <- 100000
+    out.volume_blocks <- 1000
+    out.tag_blocks <- 16
+    out.progress <- vol_progress
+    if vol_state == CRYPT_NONE then out.progress <- 0 end
+end
+
+proc stub_crypt_begin(pass: @u8, len: u64) -> u64 in any
+    vol_begins <- vol_begins + 1
+    mem.copy(&begun[0], pass, len)
+    begun_len <- len
+    if begin_result != CRYPT_E_NONE then return begin_result end
+    vol_state <- CRYPT_OPEN
+    vol_progress <- 0
+    return CRYPT_E_NONE
+end
+
+proc stub_crypt_step(max: u64) -> u64 in any
+    vol_steps <- vol_steps + 1
+    if step_fails then return CRYPT_STEP_FAILED end
+    var n = 1000 - vol_progress
+    if n > max then n <- max end
+    vol_progress <- vol_progress + n
+    return 1000 - vol_progress
+end
+
+-- Accepts old-passphrase as the current one.
+proc stub_crypt_rekey(old: @u8, old_len: u64, new: @u8, new_len: u64) -> bool in any
+    rekeys <- rekeys + 1
+    if not same_text(old, old_len, "old-passphrase") then return false end
+    mem.copy(&rekeyed[0], new, new_len)
+    rekeyed_len <- new_len
+    return true
+end
+
+proc stub_fs_check(out: @FsCheck) -> bool in any
+    if check_faults == 9 then return false end
+    out.blocks <- 500
+    out.used <- 40
+    out.files <- 3
+    out.dirs <- 2
+    out.unreferenced <- check_faults
+    out.unmarked <- 0
+    out.twice <- check_faults
+    out.bad_entries <- check_faults / 2
+    out.bad_inodes <- 0
+    out.faults <- check_faults * 2 + check_faults / 2
+    return true
+end
+
+static fake_now : u64
+
+proc fake_clock() -> u64 in any
+    return fake_now
+end
+
+-- The kernel procedures the test calls, each through the domain fs.
+proc t_esp_init() in any
+    enter fs do
+        esp_init()
+    end
+end
+
+proc t_esp_mounted() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- esp_mounted()
+    end
+    return r
+end
+
+proc t_fat_unmount() in any
+    enter fs do
+        fat_unmount()
+    end
+end
+
+proc t_fs_exists(name: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_exists(name, len)
+    end
+    return r
+end
+
+proc t_fs_format(sectors: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_format(sectors)
+    end
+    return r
+end
+
+proc t_fs_mount() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_mount()
+    end
+    return r
+end
+
+proc t_fs_read(name: @u8, len: u64, offset: u64, buf: @u8, max: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_read(name, len, offset, buf, max)
+    end
+    return r
+end
+
+proc t_fs_size(name: @u8, len: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_size(name, len)
+    end
+    return r
+end
+
+proc t_fs_stat(path: @u8, len: u64, out: @FsStat) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_stat(path, len, out)
+    end
+    return r
+end
+
+proc t_fs_write(name: @u8, len: u64, offset: u64, data: @u8, n: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_write(name, len, offset, data, n)
+    end
+    return r
+end
+
+proc t_users_check_password(uid: u32, pw: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- users_check_password(uid, pw, len)
+    end
+    return r
+end
+
+proc t_users_find(name: @u8, len: u64) -> u32 in any
+    var r: u32 = 0
+    enter fs do
+        r <- users_find(name, len)
+    end
+    return r
+end
+
+-- The flags of a locked disk and of its unlock, which the domain keeps.
+proc lock_flags_are(locked_disk: bool, done: bool) -> bool in any
+    var ok = false
+    enter fs do
+        ok <- shell_disk_locked == locked_disk and shell_unlock_done == done
+    end
+    return ok
+end
+
+-- The loss switch, read inside the domain net.
+proc t_loss() -> u64 in any
+    var v: u64 = 0
+    enter net do
+        v <- net_loss_get()
+    end
+    return v
+end
+
+proc t_loss_drop() -> bool in any
+    var d = false
+    enter net do
+        d <- net_loss_drop()
+    end
+    return d
+end
+
+-- With the switch at 1000 one segment out and two in are dropped and counted, and TCP sees none of them.
+proc t_loss_drops() -> bool in any
+    var ok = false
+    enter net do
+        ok <- t_loss_drops_in()
+    end
+    return ok
+end
+
+proc t_loss_drops_in() -> bool in net
+    var seg: [u8; 20]
+    if not net_tcp_output(0x0A000202, &seg[0], 20) then return false end
+    net_tcp_input(0x0A000202, net_ip, &seg[0], 20)
+    net_tcp_input(0x0A000202, net_ip, &seg[0], 20)
+    return net_loss_in == 2 and net_loss_out == 1 and tcp_rx_count() == 0 and tcp_tx_count() == 0
+end
+
+-- The layout as the domain desk holds it.
+proc t_keymap_now() -> str in any
+    var s = "us"
+    enter desk do
+        s <- keymap_current()
+    end
+    return s
+end
+
+proc kmain(u: u64) -> u64 in boot
+    fake_now <- rtc_days(2026, 10, 24) * 86400 + 8 * 3600 + 12 * 60 + 50
+    -- The listings of the sections below count files, so the history file waits for section 262.
+    shell_hist_persist <- false
+    clock_source <- fake_clock
+    power_log <- report_write
+    power_reset_hook <- reset_stub
+    power_off_hook <- off_stub
+    -- 1: the discard hook swallows output without crashing and counts it.
+    sh = &test_shell
+    shell_new(sh, shell_discard)
+    shell_puts(sh, "abc")
+    shell_flush(sh)
+    if shell_dropped != 3 then return 1 end
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+
+    -- 2: banner and prompt.
+    shell_start(sh)
+    if not cap_is("TamXOs shell. Type help.\r\ntamxos:/# ") then return 2 end
+
+    -- 3: typed bytes are echoed, the line ends with CRLF, the answer and a new prompt follow.
+    run_line("echo hi\r")
+    if not cap_is("echo hi\r\nhi\r\ntamxos:/# ") then return 3 end
+
+    -- 4: backspace (127 and 8) removes the last character; on an empty line it prints nothing.
+    run_line("echx\x7fo ok\r")
+    if not cap_is("echx\x08 \x08o ok\r\nok\r\ntamxos:/# ") then return 4 end
+    run_line("\x08\x7f")
+    if cap_len != 0 then return 4 end
+    run_line("ab\x08\x08\x08echo z\r")
+    if not cap_is("ab\x08 \x08\x08 \x08echo z\r\nz\r\ntamxos:/# ") then return 4 end
+
+    -- 5: version.
+    run_line("version\r")
+    if not cap_is("version\r\nTamXOs 1.2.1\r\ntamxos:/# ") then return 5 end
+    -- 5: bootlog prints the boot log kept in memory.
+    t_bootlog_feed("kernel: booted\nusb: no xhci controller\n")
+    run_line("bootlog\r")
+    if not cap_has("usb: no xhci controller\r\n") or not cap_has("kernel: booted\r\n") then return 5 end
+
+    -- 6: help lists every command on its own line.
+    run_line("help\r")
+    if not cap_has("  help ") or not cap_has("  version ") or not cap_has("  uptime [-h] ") or not cap_has("  date ") or not cap_has("  timezone [<zone>|<offset>|-l] ") then return 6 end
+    if not cap_has("  mem ") or not cap_has("  net ") or not cap_has("  pci ") or not cap_has("  virt ") or not cap_has("  vm [hello | start | default | stop | output | send | console | disk | ask | stream | vsock] ") then return 6 end
+    if not cap_has("  echo ") or not cap_has("  ticks ") or not cap_has("  clear ") or not cap_has("  bootmenu [<seconds>] ") then return 6 end
+    if not cap_has("  exit ") or cap_count("\r\n") != 88 or not cap_has("  machine ") or not cap_has("  snd ") or not cap_has("  viewers ") or not cap_has("  iommu [on|off] ") or not cap_ends("\r\ntamxos:/# ") or not cap_has("  install-disk <dev> [erase] ") or not cap_has("  swap [on [<MiB>]|off] ") then return 6 end
+    if not cap_has("  start [-t] <path> [<args>] ") or not cap_has("  ps ") or not cap_has("  kill <id> ") or not cap_has("  log <id> ") or not cap_has("  top ") then return 6 end
+    if not cap_has("  reboot ") or not cap_has("  poweroff ") or not cap_has("  keymap [us|de] ") or not cap_has("  logout ") then return 6 end
+    if not cap_has("  disk ") or not cap_has("  disk check ") or not cap_has("  encrypt ") or not cap_has("  diskpass ") or not cap_has("  disks ") or not cap_has("  usb ") then return 6 end
+    if not cap_has("  parts ") or not cap_has("  install-part <disk> <size>|rest [<part>] ") or not cap_has("  ntfs info <part> ") then return 6 end
+    if not cap_has("  cp [-r] <src> <target> ") or not cap_has("  mount <part> [<name>] [keep] ") or not cap_has("  umount <name> ") then return 6 end
+    if not cap_has("  install-user [<name> [<hash>] [encrypt] [ssh|web|viewer|none]] ") or not cap_has("  stick [persist|user|live erase] ") then return 6 end
+
+    -- 6: vm on a host without VT-x: not available, no guests, a start refused, and the usage line.
+    run_line("vm\r")
+    if not cap_is("vm\r\nvmx: not available\r\nno guests\r\ntamxos:/# ") then return 6 end
+    run_line("vm hello\r")
+    if not cap_is("vm hello\r\nvm: no vt-x with ept and unrestricted guests\r\ntamxos:/# ") then return 6 end
+    run_line("vm x\r")
+    if not cap_is("vm x\r\nusage: vm [hello | start <name> [<MiB>] [pci <bdf>|none] [shm <MiB>] [forward <port>|none] | default <name> [<words>|none] | stop <id> | output <id> [<bytes>] | send <id> [<text>] | console <id> | disk <name> <MiB> | ask <id> <text> | stream <id> <request> | vsock <id>]\r\ntamxos:/# ") then return 6 end
+    -- 6: vm start, stop and output (M59a): refused without VT-x, a size outside 64 to 1024 MiB and a missing name or id give the usage, no guest has an id yet.
+    run_line("vm start linux\r")
+    if not cap_is("vm start linux\r\nvm: no vt-x with ept and unrestricted guests\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux 512\r")
+    if not cap_is("vm start linux 512\r\nvm: no vt-x with ept and unrestricted guests\r\ntamxos:/# ") then return 6 end
+    run_line("vm start\r")
+    if not cap_is("vm start\r\nusage: vm [hello | start <name> [<MiB>] [pci <bdf>|none] [shm <MiB>] [forward <port>|none] | default <name> [<words>|none] | stop <id> | output <id> [<bytes>] | send <id> [<text>] | console <id> | disk <name> <MiB> | ask <id> <text> | stream <id> <request> | vsock <id>]\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux 32\r")
+    if not cap_has("\r\nusage: vm [hello") then return 6 end
+    run_line("vm start linux 32768\r")
+    if not cap_has("\r\nusage: vm [hello") then return 6 end
+    run_line("vm start linux 256 x\r")
+    if not cap_has("\r\nusage: vm [hello") then return 6 end
+    -- 6: vm start with devices (M62): pci words after the size or the name, at most two, each with a bus:dev.fn; a function the scan did not find is refused before the start.
+    run_line("vm start linux 256 pci 00:09.0\r")
+    if not cap_is("vm start linux 256 pci 00:09.0\r\nvm: no such device\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux pci 00:1f.3\r")
+    if not cap_is("vm start linux pci 00:1f.3\r\nvm: no such device\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux 256 pci\r")
+    if not cap_has("\r\nusage: vm [hello | start <name> [<MiB>] [pci <bdf>|none] [shm <MiB>] [forward <port>|none] | default <name> [<words>|none] | stop") then return 6 end
+    run_line("vm start linux 256 pci 0:3\r")
+    if not cap_has("\r\nusage: vm [hello") then return 6 end
+    run_line("vm start linux 256 pci 00:20.0\r")
+    if not cap_has("\r\nusage: vm [hello") then return 6 end
+    run_line("vm start linux 256 pci 00:03.8\r")
+    if not cap_has("\r\nusage: vm [hello") then return 6 end
+    run_line("vm start linux 256 pci 00:01.0 pci 00:02.0 pci 00:03.0 pci 00:04.0\r")
+    if not cap_has("\r\nusage: vm [hello") then return 6 end
+    run_line("vm start linux 256 pcx 00:01.0\r")
+    if not cap_has("\r\nusage: vm [hello") then return 6 end
+    -- 6: vm start with a shared memory (M64b): shm and a power of two from 1 to 64 MiB once, anywhere among the pci words; anything else gets the sizes before the start.
+    run_line("vm start linux shm 3\r")
+    if not cap_is("vm start linux shm 3\r\nvm: shm 1, 2, 4, 8, 16, 32 or 64 MiB\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux shm 0\r")
+    if not cap_is("vm start linux shm 0\r\nvm: shm 1, 2, 4, 8, 16, 32 or 64 MiB\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux 256 shm 65\r")
+    if not cap_is("vm start linux 256 shm 65\r\nvm: shm 1, 2, 4, 8, 16, 32 or 64 MiB\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux shm 128\r")
+    if not cap_is("vm start linux shm 128\r\nvm: shm 1, 2, 4, 8, 16, 32 or 64 MiB\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux shm\r")
+    if not cap_is("vm start linux shm\r\nvm: shm 1, 2, 4, 8, 16, 32 or 64 MiB\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux shm x\r")
+    if not cap_is("vm start linux shm x\r\nvm: shm 1, 2, 4, 8, 16, 32 or 64 MiB\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux shm 4 shm 4\r")
+    if not cap_is("vm start linux shm 4 shm 4\r\nvm: shm 1, 2, 4, 8, 16, 32 or 64 MiB\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux shm 32\r")
+    if not cap_is("vm start linux shm 32\r\nvm: no vt-x with ept and unrestricted guests\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux 512 shm 64\r")
+    if not cap_is("vm start linux 512 shm 64\r\nvm: no vt-x with ept and unrestricted guests\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux shm 1 pci 00:09.0\r")
+    if not cap_is("vm start linux shm 1 pci 00:09.0\r\nvm: no such device\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux shm 16 x\r")
+    if not cap_has("\r\nusage: vm [hello | start <name> [<MiB>] [pci <bdf>|none] [shm <MiB>] [forward <port>|none] | default <name> [<words>|none] | stop") then return 6 end
+    vd = &pci_devices[0]
+    vd.bus <- 0
+    vd.dev <- 5
+    vd.func <- 0
+    pci_device_count <- 1
+    run_line("vm start linux 256 pci 00:05.0\r")
+    if not cap_is("vm start linux 256 pci 00:05.0\r\nvm: no vt-x with ept and unrestricted guests\r\ntamxos:/# ") then return 6 end
+    run_line("vm start linux pci 00:05.0 shm 8\r")
+    if not cap_is("vm start linux pci 00:05.0 shm 8\r\nvm: no vt-x with ept and unrestricted guests\r\ntamxos:/# ") then return 6 end
+    pci_device_count <- 0
+    run_line("vm stop 99\r")
+    if not cap_is("vm stop 99\r\nvm: no such guest\r\ntamxos:/# ") then return 6 end
+    run_line("vm stop\r")
+    if not cap_has("\r\nusage: vm [hello") then return 6 end
+    run_line("vm output 99\r")
+    if not cap_is("vm output 99\r\nvm: no such guest\r\ntamxos:/# ") then return 6 end
+    run_line("vm output 99 100\r")
+    if not cap_is("vm output 99 100\r\nvm: no such guest\r\ntamxos:/# ") then return 6 end
+    run_line("vm ask 99 uname\r")
+    if not cap_is("vm ask 99 uname\r\nvm: no guest\r\ntamxos:/# ") then return 6 end
+    run_line("vm ask 99\r")
+    if not cap_has("\r\nusage: vm [hello") or not cap_has("| ask <id> <text> | stream <id> <request> | vsock <id>]") then return 6 end
+    run_line("vm output x\r")
+    if not cap_has("\r\nusage: vm [hello") then return 6 end
+    r230 = test_vm_console()
+    if r230 != 0 then return r230 end
+
+    -- 6: disks without any block device.
+    run_line("disks\r")
+    if not cap_is("disks\r\ndisks: none\r\ntamxos:/# ") then return 6 end
+
+    -- 6: parts without any block device.
+    run_line("parts\r")
+    if not cap_is("parts\r\nparts: no disks\r\ntamxos:/# ") then return 6 end
+
+    -- 6: usb without a controller.
+    run_line("usb\r")
+    if not cap_is("usb\r\nusb: no controller\r\ntamxos:/# ") then return 6 end
+
+    -- 7: an unknown command names the first word only.
+    run_line("foo bar\r")
+    if not cap_is("foo bar\r\nunknown command: foo\r\ntamxos:/# ") then return 7 end
+
+    -- 8: exit says bye without a prompt, sets the flag and ignores input until shell_reset.
+    run_line("exit\r")
+    if not cap_is("exit\r\nbye\r\n") or not shell_exited(sh) then return 8 end
+    run_line("echo x\r")
+    if cap_len != 0 or not shell_exited(sh) then return 8 end
+    shell_reset(sh)
+    if shell_exited(sh) then return 8 end
+    run_line("echo x\r")
+    if not cap_is("echo x\r\nx\r\ntamxos:/# ") then return 8 end
+
+    -- 9: shell_reset drops a half-typed line.
+    feed("abc")
+    shell_reset(sh)
+    run_line("\r")
+    if not cap_is("\r\ntamxos:/# ") then return 9 end
+
+    -- 10: a line longer than 256 bytes is cut at 256 and the shell keeps working.
+    cap_clear()
+    for i in 0 .. 300 do
+        shell_feed(sh, 'a')
+    end
+    if cap_len != 256 or sh.len != 256 then return 10 end
+    shell_feed(sh, 13)
+    if cap_len != 256 + 2 + 17 + 256 + 12 then return 10 end
+    if not cap_at(256, "\r\nunknown command: aaaa") or not cap_ends("a\r\ntamxos:/# ") then return 10 end
+    if sh.len != 0 then return 10 end
+    run_line("echo ok\r")
+    if not cap_is("echo ok\r\nok\r\ntamxos:/# ") then return 10 end
+
+    -- 11: ticks prints a decimal number and nothing else.
+    run_line("ticks\r")
+    if not cap_at(0, "ticks\r\n") or not cap_ends("\r\ntamxos:/# ") or cap_len <= 17 then return 11 end
+    for i in 7 .. cap_len - 12 do
+        c = cap_buf[i]
+        if c < '0' or c > '9' then return 11 end
+    end
+    atomic.store(&pit_tick_count, 12345)
+    run_line("ticks\r")
+    if not cap_is("ticks\r\n12345\r\ntamxos:/# ") then return 11 end
+
+    -- 12: uptime derives seconds at 100 ticks per second.
+    run_line("uptime\r")
+    if not cap_is("uptime\r\nup 123 s (12345 ticks)\r\ntamxos:/# ") then return 12 end
+
+    -- 13: outer spaces are trimmed, inner spaces of the argument kept, a blank line only prompts.
+    run_line("   echo   a  b   \r")
+    if not cap_is("   echo   a  b   \r\na  b\r\ntamxos:/# ") then return 13 end
+    run_line("   \r")
+    if not cap_is("   \r\ntamxos:/# ") then return 13 end
+    run_line("echo\r")
+    if not cap_is("echo\r\n\r\ntamxos:/# ") then return 13 end
+
+    -- 14: CR LF ends one line, a lone LF ends a line too.
+    run_line("version\r\n")
+    if not cap_is("version\r\nTamXOs 1.2.1\r\ntamxos:/# ") then return 14 end
+    run_line("version\n")
+    if not cap_is("version\r\nTamXOs 1.2.1\r\ntamxos:/# ") then return 14 end
+    run_line("\r\n\n")
+    if not cap_is("\r\ntamxos:/# \r\ntamxos:/# ") then return 14 end
+
+    -- 15: clear sends the ANSI erase and home sequence.
+    run_line("clear\r")
+    if not cap_is("clear\r\n\x1b[2J\x1b[Htamxos:/# ") then return 15 end
+
+    -- 16: mem and net report the counters, all zero on the host but the reserve's floor and admin share, net with lines for the TCP timers, the taps, the dropped frames and DHCP.
+    run_line("mem\r")
+    if not cap_is("mem\r\nmemory: 0 MiB usable, 0 MiB free, level black\r\nkernel: image 0 MiB, frame table 0 KiB, page tables 0 KiB, other 0 KiB, dma 0 KiB\r\ncaches: file 0 MiB, screen 0 MiB, given back at yellow\r\nprograms: 0 MiB, may take 0 MiB, 0 MiB for admins\r\nreserve: 53 MiB (floor 21 MiB, kernel peak 0 KiB, admins 32 MiB)\r\ntamxos:/# ") then return 16 end
+    run_line("net\r")
+    if not cap_is("net\r\nnic none link down ip 10.0.2.15/24 gateway 10.0.2.2 fixed\r\neth rx 0 ip rx 0 icmp replies 0 udp echoes 0 tcp rx 0 tx 0 retransmits 0 tx drops 0 irq 0\r\ntcp timeouts 0 fast retransmits 0 probes 0 largest rto 0 ms\r\ntls sessions 0 failed 0\r\ntaps 0 promisc off\r\ndrops not-us 0 mcast 0 other-type 0 short 0 ip-sum 0 frag 0 ip-not-us 0 udp-sum 0 udp-port 0\r\ndhcp off sent 0 rx 0 offers 0 acks 0 naks 0 ignored 0\r\ntamxos:/# ") then return 16 end
+
+    -- 17: pci lists the device table in hex with each function's owner.
+    run_line("pci\r")
+    if not cap_is("pci\r\nno pci devices\r\ntamxos:/# ") then return 17 end
+    d0 = &pci_devices[0]
+    d0.bus <- 0
+    d0.dev <- 3
+    d0.func <- 0
+    d0.vendor <- 0x1AF4
+    d0.device <- 0x1000
+    d0.class <- 2
+    d0.subclass <- 0
+    d1 = &pci_devices[1]
+    d1.bus <- 0x0A
+    d1.dev <- 0x1F
+    d1.func <- 7
+    d1.vendor <- 0x8086
+    d1.device <- 0x7000
+    d1.class <- 6
+    d1.subclass <- 1
+    pci_device_count <- 2
+    run_line("pci\r")
+    if not cap_is("pci\r\n00:03.0 1af4:1000 class 02/00 free\r\n0a:1f.7 8086:7000 class 06/01 free\r\ntamxos:/# ") then return 17 end
+    pci_device_count <- 0
+
+    -- 18: number helpers.
+    cap_clear()
+    shell_put_hex(sh, 0x1234ABCD)
+    shell_put_dec(sh, 0)
+    shell_put_dec(sh, 0xFFFFFFFFFFFFFFFF)
+    shell_put_hex_bytes(sh, 0xABC, 2)
+    shell_newline(sh)
+    if not cap_is("000000001234abcd018446744073709551615bc\r\n") then return 18 end
+
+    -- 19: escape sequences with parameters, unknown keys and other control bytes are swallowed.
+    run_line("\x1b[1;5Dver\x1b[2~si\x02\x0fon\x1b[1;5C\r")
+    if not cap_is("version\r\nTamXOs 1.2.1\r\ntamxos:/# ") then return 19 end
+    run_line("\x1b\r")
+    if not cap_is("\r\ntamxos:/# ") then return 19 end
+    run_line("\x1b[\x1b[1;2Cx\x7f\r")
+    if not cap_is("x\x08 \x08\r\ntamxos:/# ") then return 19 end
+
+    -- 19: the arrow keys left and right, Home, End, Delete, Backspace and Ctrl-A, E, K and U edit at the cursor.
+    run_line("eco hi\x1b[D\x1b[D\x1b[D\x1b[Dh\r")
+    if not cap_ends("\r\nhi\r\ntamxos:/# ") then return 19 end
+    run_line("xecho z\x1b[H\x1b[3~\x1b[F\r")
+    if not cap_ends("\r\nz\r\ntamxos:/# ") then return 19 end
+    run_line("garbage\x15echo u\r")
+    if not cap_ends("\r\nu\r\ntamxos:/# ") then return 19 end
+    run_line("echo k junk\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x0b\r")
+    if not cap_ends("\r\nk\r\ntamxos:/# ") then return 19 end
+    run_line("echoo m\x1b[D\x1b[D\x7f\r")
+    if not cap_ends("\r\nm\r\ntamxos:/# ") then return 19 end
+    run_line("cho a\x01e\x05b\r")
+    if not cap_ends("\r\nab\r\ntamxos:/# ") then return 19 end
+    run_line("\x1b[D\x1b[C")
+    if not cap_is("\x07\x07") then return 19 end
+
+    -- 21: UTF-8 characters go in whole, and Backspace, Delete and the arrows take a whole character; a stray continuation byte is dropped.
+    run_line("echo \xC3\xA4b\r")
+    if not cap_is("echo \xC3\xA4b\r\n\xC3\xA4b\r\ntamxos:/# ") then return 21 end
+    run_line("echo x\xC3\xA4\x7f\r")
+    if not cap_is("echo x\xC3\xA4\x08 \x08\r\nx\r\ntamxos:/# ") then return 21 end
+    run_line("echo \xC3\xA4\x1b[Dz\r")
+    if not cap_is("echo \xC3\xA4\x1b[1Dz\xC3\xA4\x1b[1D\r\nz\xC3\xA4\r\ntamxos:/# ") then return 21 end
+    run_line("echo \xC3\xB6k\x1b[D\x1b[D\x1b[3~\r")
+    if not cap_ends("\r\nk\r\ntamxos:/# ") then return 21 end
+    run_line("echo \x80q\r")
+    if not cap_is("echo q\r\nq\r\ntamxos:/# ") then return 21 end
+    run_line("cho \xC3\xBC\x01e\x05!\r")
+    if not cap_ends("\r\n\xC3\xBC!\r\ntamxos:/# ") then return 21 end
+    run_line("echo \xC3\x9F\x7f\x7f\x7fo q\r")
+    if not cap_ends("\r\nq\r\ntamxos:/# ") then return 21 end
+
+    -- 20: the file commands answer without a mounted file system.
+    run_line("ls\r")
+    if not cap_is("ls\r\nno file system\r\ntamxos:/# ") then return 20 end
+    run_line("cat a\r")
+    if not cap_has("no file system") then return 20 end
+
+    -- 90: keymap shows the layout, and switching it fails while no file system can keep it.
+    run_line("keymap\r")
+    if not cap_is("keymap\r\nkeymap de\r\ntamxos:/# ") then return 90 end
+    run_line("keymap us\r")
+    if not cap_is("keymap us\r\nkeymap: cannot write /etc/keymap\r\ntamxos:/# ") then return 90 end
+    layout = t_keymap_now()
+    if layout.len != 2 or layout.bytes[0] != 'd' then return 90 end
+
+    enter fs do
+        blk_sectors <- DISK_SECTORS
+        blk_read <- ram_read
+        blk_write <- ram_write
+    end
+    if not t_fs_format(DISK_SECTORS) then return 21 end
+
+    -- 22: ls on the empty file system.
+    run_line("ls\r")
+    if not cap_has("0 files, ") or not cap_has(" blocks\r\n") then return 22 end
+
+    -- 23: write replaces the content, cat prints it.
+    run_line("write hello.txt hello world\r")
+    if not cap_has("wrote 11 bytes to hello.txt\r\n") then return 23 end
+    run_line("cat hello.txt\r")
+    if not cap_is("cat hello.txt\r\nhello world\r\ntamxos:/# ") then return 23 end
+
+    -- 24: ls shows name and size.
+    run_line("ls\r")
+    if not cap_has("hello.txt  11\r\n") or not cap_has("1 files, ") then return 24 end
+
+    -- 25: hexdump prints offset and hex bytes.
+    run_line("hexdump hello.txt\r")
+    if not cap_has("0000: 68 65 6c 6c 6f 20 77 6f 72 6c 64\r\n") then return 25 end
+
+    -- 26: df reports blocks.
+    run_line("df\r")
+    if not cap_has("blocks free") or not cap_has(" used, ") or not cap_has(" kept for admins\r\n") then return 26 end
+
+    -- 27: rm removes the file, cat then reports it missing.
+    run_line("rm hello.txt\r")
+    if not cap_has("removed hello.txt\r\n") then return 27 end
+    run_line("cat hello.txt\r")
+    if not cap_has("cat: hello.txt: no such file or directory\r\n") then return 27 end
+    run_line("rm hello.txt\r")
+    if not cap_has("rm: hello.txt: no such file or directory\r\n") then return 27 end
+
+    -- 28: missing arguments print the usage line.
+    run_line("cat\r")
+    if not cap_has("usage: cat <name>\r\n") then return 28 end
+    run_line("write\r")
+    if not cap_has("usage: write <name> <text>\r\n") then return 28 end
+
+    -- 29: help mentions the file commands.
+    run_line("help\r")
+    if not cap_has("  hexdump ") or not cap_has("  write ") then return 29 end
+
+    -- 240: vm disk (M60a) gives the usage for a missing name or size, a size outside 1 to 65536 MiB, a bad name and a word too many.
+    run_line("vm disk\r")
+    if not cap_is("vm disk\r\nusage: vm [hello | start <name> [<MiB>] [pci <bdf>|none] [shm <MiB>] [forward <port>|none] | default <name> [<words>|none] | stop <id> | output <id> [<bytes>] | send <id> [<text>] | console <id> | disk <name> <MiB> | ask <id> <text> | stream <id> <request> | vsock <id>]\r\ntamxos:/# ") then return 240 end
+    run_line("vm disk linux\r")
+    if not cap_has("\r\nusage: vm [hello") then return 240 end
+    run_line("vm disk linux 0\r")
+    if not cap_has("\r\nusage: vm [hello") then return 240 end
+    run_line("vm disk linux 65537\r")
+    if not cap_has("\r\nusage: vm [hello") then return 240 end
+    run_line("vm disk linux 6x\r")
+    if not cap_has("\r\nusage: vm [hello") then return 240 end
+    run_line("vm disk .. 64\r")
+    if not cap_has("\r\nusage: vm [hello") then return 240 end
+    run_line("vm disk a/b 64\r")
+    if not cap_has("\r\nusage: vm [hello") then return 240 end
+    run_line("vm disk linux 64 x\r")
+    if not cap_has("\r\nusage: vm [hello") or t_fs_exists(&"vm/linux/disk".bytes[0], 13) then return 240 end
+    -- 241: vm disk makes a sparse image of 64 MiB that reads as zeros at its end, and refuses to make it again.
+    run_line("vm disk linux 64\r")
+    if not cap_is("vm disk linux 64\r\ndisk /vm/linux/disk: 64 MiB\r\ntamxos:/# ") then return 241 end
+    if t_fs_size(&"vm/linux/disk".bytes[0], 13) != 67108864 then return 241 end
+    var last: [u8; 2]
+    last[0] <- 9
+    if t_fs_read(&"vm/linux/disk".bytes[0], 13, 67108863, &last[0], 2) != 1 or last[0] != 0 then return 241 end
+    run_line("vm disk linux 32\r")
+    if not cap_is("vm disk linux 32\r\nvm: disk exists\r\ntamxos:/# ") then return 241 end
+    if t_fs_size(&"vm/linux/disk".bytes[0], 13) != 67108864 then return 241 end
+    -- 260: vm start takes the words of /vm/<name>/start as its defaults (M65): a device named there is checked like one on the line, a word on the line replaces the file's of its kind (pci none takes the devices away), a file with a bad word or one too long stops the start with its name, and a name vm start cannot take gives the usage.
+    run_line("write vm/linux/start 512 pci 00:09.0 shm 8\r")
+    if not cap_has("wrote 21 bytes to vm/linux/start\r\n") then return 260 end
+    run_line("vm start linux\r")
+    if not cap_is("vm start linux\r\nvm: no such device\r\ntamxos:/# ") then return 260 end
+    run_line("vm start linux 256\r")
+    if not cap_is("vm start linux 256\r\nvm: no such device\r\ntamxos:/# ") then return 260 end
+    run_line("vm start linux pci none\r")
+    if not cap_is("vm start linux pci none\r\nvm: no vt-x with ept and unrestricted guests\r\ntamxos:/# ") then return 260 end
+    run_line("vm start linux pci 00:1f.3\r")
+    if not cap_is("vm start linux pci 00:1f.3\r\nvm: no such device\r\ntamxos:/# ") then return 260 end
+    run_line("write vm/linux/start 512 pcx 00:09.0\r")
+    run_line("vm start linux\r")
+    if not cap_is("vm start linux\r\nvm: /vm/linux/start: unknown word\r\ntamxos:/# ") then return 260 end
+    run_line("write vm/linux/start shm 3\r")
+    run_line("vm start linux\r")
+    if not cap_is("vm start linux\r\nvm: /vm/linux/start: shm 1, 2, 4, 8, 16, 32 or 64 MiB\r\ntamxos:/# ") then return 260 end
+    run_line("write vm/linux/start 32\r")
+    run_line("vm start linux\r")
+    if not cap_is("vm start linux\r\nvm: /vm/linux/start: bad memory size, 64 to 16384 MiB\r\ntamxos:/# ") then return 260 end
+    run_line("vm start a/b\r")
+    if not cap_has("\r\nusage: vm [hello") then return 260 end
+    -- 261: vm default shows, writes and removes the file: the words come back in one form, a bad word gets the usage or the shm sizes and leaves the file, none removes it, and a set without one says so.
+    run_line("vm default linux\r")
+    if not cap_is("vm default linux\r\n/vm/linux/start: 32\r\ntamxos:/# ") then return 261 end
+    run_line("vm default linux shm 32 pci 00:1F.3 4096\r")
+    if not cap_has("\r\nusage: vm [hello") then return 261 end
+    run_line("vm default linux 4096 shm 3\r")
+    if not cap_is("vm default linux 4096 shm 3\r\nvm: shm 1, 2, 4, 8, 16, 32 or 64 MiB\r\ntamxos:/# ") then return 261 end
+    run_line("vm default linux pci none\r")
+    if not cap_has("\r\nusage: vm [hello") then return 261 end
+    run_line("vm default linux\r")
+    if not cap_is("vm default linux\r\n/vm/linux/start: 32\r\ntamxos:/# ") then return 261 end
+    run_line("vm default linux 4096 shm 32 pci 00:1F.3\r")
+    if not cap_is("vm default linux 4096 shm 32 pci 00:1F.3\r\n/vm/linux/start: 4096 pci 00:1f.3 shm 32\r\ntamxos:/# ") then return 261 end
+    run_line("cat vm/linux/start\r")
+    if not cap_has("\r\n4096 pci 00:1f.3 shm 32\r\n") then return 261 end
+    run_line("vm default linux 4096 forward 11434 forward 8080\r")
+    if not cap_is("vm default linux 4096 forward 11434 forward 8080\r\n/vm/linux/start: 4096 forward 11434 forward 8080\r\ntamxos:/# ") then return 261 end
+    run_line("vm default linux forward 0\r")
+    if not cap_is("vm default linux forward 0\r\nvm: forward 1 to 65535, at most four\r\ntamxos:/# ") then return 261 end
+    run_line("vm default linux 4096 shm 32 pci 00:1F.3\r")
+    if not cap_has("/vm/linux/start: 4096 pci 00:1f.3 shm 32\r\n") then return 261 end
+    run_line("vm start linux 256 pci none\r")
+    if not cap_is("vm start linux 256 pci none\r\nvm: no vt-x with ept and unrestricted guests\r\ntamxos:/# ") then return 261 end
+    run_line("vm default linux none\r")
+    if not cap_is("vm default linux none\r\nremoved /vm/linux/start\r\ntamxos:/# ") or t_fs_exists(&"vm/linux/start".bytes[0], 14) then return 261 end
+    run_line("vm default linux\r")
+    if not cap_is("vm default linux\r\nvm: no defaults for linux\r\ntamxos:/# ") then return 261 end
+    run_line("vm default linux none\r")
+    if not cap_is("vm default linux none\r\nvm: no defaults for linux\r\ntamxos:/# ") then return 261 end
+    run_line("vm default nosuch 256\r")
+    if not cap_is("vm default nosuch 256\r\n/vm/nosuch/start: 256\r\ntamxos:/# ") then return 261 end
+    run_line("vm default\r")
+    if not cap_has("\r\nusage: vm [hello") then return 261 end
+    run_line("rm -r vm\r")
+    if t_fs_exists(&"vm/linux/disk".bytes[0], 13) then return 241 end
+
+    e_name = "e.txt"
+    b_name = "b.bin"
+    b_data = "a\x01\x09b\r\nc"
+    -- 30: an empty text creates an empty file, control bytes print as dots.
+    run_line("write e.txt\r")
+    if not cap_has("wrote 0 bytes to e.txt\r\n") then return 30 end
+    if t_fs_size(&e_name.bytes[0], 5) != 0 then return 30 end
+    if not t_fs_write(&b_name.bytes[0], 5, 0, &b_data.bytes[0], 7) then return 30 end
+    run_line("cat b.bin\r")
+    if not cap_is("cat b.bin\r\na.\tb\r\nc\r\ntamxos:/# ") then return 30 end
+    -- Whole UTF-8 characters pass, a broken lead, a stray continuation and a cut-off end print as dots.
+    u_data = "\xC3\xA4x\xC3y\x80\xE2\x82\xACz\xC3"
+    if not t_fs_write(&b_name.bytes[0], 5, 0, &u_data.bytes[0], u_data.len) then return 30 end
+    run_line("cat b.bin\r")
+    if not cap_is("cat b.bin\r\n\xC3\xA4x.y.\xE2\x82\xACz.\r\ntamxos:/# ") then return 30 end
+
+    -- 31: run prints the checker line, the program's output with CR LF and a line break before the result.
+    p_name = "p.tmxl"
+    t_name = "t.tmxl"
+    run_set_buffer(&run_area[0], 2097152)
+    if not t_fs_write(&p_name.bytes[0], p_name.len, 0, &PROG_SRC.bytes[0], PROG_SRC.len) then return 31 end
+    run_line("run p.tmxl\r")
+    if not cap_at(0, "run p.tmxl\r\nchecked: ") or not cap_ends(" trust casts\r\na\r\nb\r\nresult: 5\r\ntamxos:/# ") then return 31 end
+    run_line("test p.tmxl\r")
+    if not cap_ends(" trust casts\r\na\r\nb\r\nresult: 5\r\ntamxos:/# ") then return 31 end
+
+    -- 32: run rejects trust with the restricted checker's text, test runs the same file.
+    if not t_fs_write(&t_name.bytes[0], t_name.len, 0, &TRUST_SRC.bytes[0], TRUST_SRC.len) then return 32 end
+    run_line("run t.tmxl\r")
+    if not cap_is("run t.tmxl\r\nt.tmxl:3: trust is not allowed in a run program\r\ntamxos:/# ") then return 32 end
+    run_line("test t.tmxl\r")
+    if not cap_ends(" trust casts\r\nresult: 9\r\ntamxos:/# ") then return 32 end
+    run_line("run\r")
+    if not cap_has("usage: run <file>\r\n") then return 32 end
+    run_line("test\r")
+    if not cap_has("usage: test <file>\r\n") then return 32 end
+
+    -- 34: output beyond 65536 bytes per run is cut, and the report follows on its own line.
+    l_name = "l.tmxl"
+    if not t_fs_write(&l_name.bytes[0], l_name.len, 0, &LONG_SRC.bytes[0], LONG_SRC.len) then return 34 end
+    shell_new(sh, tail_write)
+    shell_set_user(sh, USERS_TAM)
+    run_line("run l.tmxl\r")
+    if tail_total < 65536 or tail_total > 65536 + 200 then return 34 end
+    if not tail_ends("xxxx\r\n[output truncated]\r\nresult: 3\r\ntamxos:/# ") then return 34 end
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    shell_run_target <- sh
+    shell_run_last <- 10
+    shell_run_sent <- 65530
+    shell_run_cut <- false
+    cap_clear()
+    shell_run_write(&"ab\ncd\n".bytes[0], 6)
+    if not cap_is("ab\r\ncd") or not shell_run_cut or shell_run_sent != 65536 or shell_run_last != 'd' then return 34 end
+
+    -- 33: the reports of a fault, a failed range check and a timeout, with the runner's statics set directly.
+    run_outcome_ <- RUN_FAULT
+    run_fault_vector_ <- 14
+    run_fault_rip_ <- 0x8001234
+    run_fault_addr_ <- 0
+    cap_clear()
+    shell_run_report(sh)
+    if not cap_is("fault: #PF at 0x8001234 (address 0x0)\r\n") then return 33 end
+    run_fault_vector_ <- 13
+    run_fault_rip_ <- 0xFFFFFFFFFFFFFFFF
+    cap_clear()
+    shell_run_report(sh)
+    if not cap_is("fault: #GP at 0xffffffffffffffff\r\n") then return 33 end
+    run_fault_vector_ <- 3
+    cap_clear()
+    shell_run_report(sh)
+    if not cap_at(0, "fault: #3 at 0x") then return 33 end
+    run_outcome_ <- RUN_BOUNDS
+    run_fault_addr_ <- 0x100002345678
+    cap_clear()
+    shell_run_report(sh)
+    if not cap_is("fault: bounds at 0x100002345678\r\n") then return 33 end
+    run_outcome_ <- RUN_TIMEOUT
+    cap_clear()
+    shell_run_report(sh)
+    if not cap_is("timeout after 10 s\r\n") then return 33 end
+    run_outcome_ <- RUN_OK
+
+    -- 35: ls with a prefix lists only the matching files and counts them.
+    run_line("write dir/a one\r")
+    run_line("write dir/b second\r")
+    run_line("ls dir/\r")
+    if not cap_has("dir/a  3\r\n") or not cap_has("dir/b  6\r\n") or not cap_has("2 files, ") or cap_has("e.txt") then return 35 end
+    run_line("ls zzz\r")
+    if not cap_has("0 files, ") or cap_has("dir/") then return 35 end
+
+    -- 36: mv renames a file or a directory and reports a failure.
+    run_line("mv dir/a dir/c\r")
+    if not cap_has("moved dir/a to dir/c\r\n") then return 36 end
+    run_line("ls dir/c\r")
+    if not cap_has("dir/c  3\r\n") or not cap_has("1 files, ") then return 36 end
+    run_line("mv dir/c dir/b\r")
+    if cap_has("moved") or not cap_ends("\r\ntamxos:/# ") then return 36 end
+    run_line("mv nope other\r")
+    if cap_has("moved") or not cap_has("nope") then return 36 end
+    run_line("mv dir  nd\r")
+    if not cap_has("moved dir to nd\r\n") then return 36 end
+    run_line("ls nd/\r")
+    if not cap_has("nd/b  6\r\n") or not cap_has("nd/c  3\r\n") or not cap_has("2 files, ") then return 36 end
+    run_line("mv\r")
+    if not cap_has("usage: mv <old> <new>\r\n") then return 36 end
+    run_line("mv nd\r")
+    if not cap_has("usage: mv <old> <new>\r\n") then return 36 end
+
+    -- 37: rm -r removes every file under a directory.
+    run_line("rm -r nd\r")
+    if not cap_has("removed 2 files\r\n") then return 37 end
+    run_line("ls nd/\r")
+    if not cap_has("0 files, ") then return 37 end
+    run_line("rm -r nd\r")
+    if not cap_has("no such directory: nd\r\n") then return 37 end
+    run_line("rm -r\r")
+    if not cap_has("usage: rm -r <dir>\r\n") then return 37 end
+    run_line("rm -rx\r")
+    if not cap_has("rm: -rx: no such file or directory\r\n") then return 37 end
+
+    -- 38: df adds the cache counters and help lists the new forms.
+    run_line("df\r")
+    if not cap_has("\r\ncache: ") or not cap_has(" hits, ") or not cap_has(" misses\r\n") then return 38 end
+    run_line("help\r")
+    if not cap_has("  ls <prefix> ") or not cap_has("  rm -r <dir> ") or not cap_has("  mv <old> <new> ") then return 38 end
+
+    -- 39: netloss shows the loss switch, sets it, rejects bad values and counts what the TCP hooks drop in each direction.
+    run_line("netloss\r")
+    if not cap_is("netloss\r\nnetloss 0 per mille, dropped in 0 out 0\r\ntamxos:/# ") then return 39 end
+    run_line("netloss 1000\r")
+    if not cap_is("netloss 1000\r\nnetloss 1000 per mille, dropped in 0 out 0\r\ntamxos:/# ") or t_loss() != 1000 then return 39 end
+    if not t_loss_drops() then return 39 end
+    run_line("netloss 1001\r")
+    if not cap_has("usage: netloss <0..1000>\r\n") or t_loss() != 1000 then return 39 end
+    run_line("netloss 2x\r")
+    if not cap_has("usage: netloss <0..1000>\r\n") then return 39 end
+    run_line("netloss 00020\r")
+    if not cap_has("usage: netloss <0..1000>\r\n") then return 39 end
+    run_line("netloss 20\r")
+    if not cap_is("netloss 20\r\nnetloss 20 per mille, dropped in 2 out 1\r\ntamxos:/# ") then return 39 end
+    run_line("netloss 0\r")
+    if not cap_is("netloss 0\r\nnetloss 0 per mille, dropped in 2 out 1\r\ntamxos:/# ") or t_loss_drop() then return 39 end
+    run_line("help\r")
+    if not cap_has("  netloss [n] ") then return 39 end
+    -- help with a command prints its guide sections without the Markdown escapes, every form that starts with it.
+    run_line("help ls\r")
+    if not cap_has("\r\nls [<prefix>]\r\n") or not cap_has("\r\nls -l [<path>]\r\n") or cap_has("```") or cap_has("### ") then return 39 end
+    run_line("help netloss\r")
+    if not cap_has("\r\nnetloss [n] – admins\r\n") or not cap_has("tamxos:/# netloss 50\r\n") or cap_has("\r\nls -l") then return 39 end
+    run_line("help frobnicate\r")
+    if not cap_is("help frobnicate\r\nno help for frobnicate\r\ntamxos:/# ") then return 39 end
+
+    -- 40-43: whoami, pwd, mkdir and cd as tam, whose home is the root; relative paths start at the working directory.
+    run_line("whoami\r")
+    if not cap_is("whoami\r\ntam\r\ntamxos:/# ") then return 40 end
+    run_line("pwd\r")
+    if not cap_is("pwd\r\n/\r\ntamxos:/# ") then return 40 end
+    run_line("mkdir docs\r")
+    if not cap_has("created directory docs\r\n") then return 41 end
+    run_line("cd docs\r")
+    if not cap_is("cd docs\r\ntamxos:/docs# ") then return 41 end
+    run_line("pwd\r")
+    if not cap_has("\r\n/docs\r\n") then return 41 end
+    run_line("write note.txt hi there\r")
+    if not cap_has("wrote 8 bytes to note.txt\r\n") or t_fs_size(&"/docs/note.txt".bytes[0], 14) != 8 then return 41 end
+    run_line("cat ../docs/./note.txt\r")
+    if not cap_has("\r\nhi there\r\n") then return 41 end
+    run_line("ls\r")
+    if not cap_has("\r\nnote.txt  8\r\n") or not cap_has("\r\n1 files, ") then return 41 end
+    run_line("cd\r")
+    run_line("pwd\r")
+    if not cap_is("pwd\r\n/\r\ntamxos:/# ") then return 42 end
+    run_line("cd nowhere\r")
+    if not cap_has("cd: nowhere: no such file or directory\r\n") then return 42 end
+    run_line("cd docs/note.txt\r")
+    if not cap_has("cd: docs/note.txt: not a directory\r\n") then return 42 end
+    run_line("cd ~/docs\r")
+    run_line("pwd\r")
+    if not cap_has("\r\n/docs\r\n") then return 43 end
+    run_line("cd /\r")
+    run_line("pwd\r")
+    if not cap_is("pwd\r\n/\r\ntamxos:/# ") then return 43 end
+
+    -- 44-45: ls -l lists a directory or one file, chmod takes two octal digits.
+    run_line("ls -l docs\r")
+    if not cap_has("\r\n-rw-r-- tam                      8 note.txt\r\n") or not cap_has("\r\n1 entries\r\n") then return 44 end
+    run_line("ls -l\r")
+    if not cap_has("\r\ndrwxr-x tam    ") or not cap_has(" docs\r\n") then return 44 end
+    run_line("ls -l docs/note.txt\r")
+    if not cap_is("ls -l docs/note.txt\r\n-rw-r-- tam                      8 docs/note.txt\r\ntamxos:/# ") then return 44 end
+    run_line("ls -l nothing\r")
+    if not cap_has("ls: nothing: no such file or directory\r\n") then return 44 end
+    run_line("chmod 60 docs/note.txt\r")
+    if not cap_has("\r\ndocs/note.txt: rw----\r\n") then return 45 end
+    var st: FsStat
+    if not t_fs_stat(&"/docs/note.txt".bytes[0], 14, &st) or st.mode != 6 * 8 then return 45 end
+    run_line("chmod 9 docs/note.txt\r")
+    if not cap_has("chmod: 9: invalid bits, use two octal digits such as 64\r\n") then return 45 end
+    run_line("chmod 64\r")
+    if not cap_has("usage: chmod <bits> <path>\r\n") then return 45 end
+    run_line("chmod 64 nothing\r")
+    if not cap_has("chmod: nothing: no such file or directory\r\n") then return 45 end
+
+    -- 46-49: users, useradd, chown and their refusals.
+    run_line("useradd bob\r")
+    if not cap_has("\r\nadded user bob (uid 1000, home /home/bob)\r\n") then return 46 end
+    run_line("users\r")
+    if not cap_has("\r\ntam                       1  admin  /\r\n") or not cap_has("\r\nbob                    1000  user   /home/bob\r\n") then return 46 end
+    run_line("useradd bob\r")
+    if not cap_has("useradd: user exists\r\n") then return 47 end
+    run_line("useradd Bob\r")
+    if not cap_has("useradd: invalid user name\r\n") then return 47 end
+    run_line("useradd eve nothash\r")
+    if not cap_has("useradd: invalid hash\r\n") then return 47 end
+    run_line("useradd\r")
+    if not cap_has("usage: useradd <name> [<hash>]\r\n") then return 47 end
+    run_line("chown bob docs/note.txt\r")
+    if not cap_has("\r\ndocs/note.txt: owner bob\r\n") then return 48 end
+    if not t_fs_stat(&"/docs/note.txt".bytes[0], 14, &st) or st.owner != 1000 then return 48 end
+    run_line("chown nobody docs\r")
+    if not cap_has("chown: nobody: no such user\r\n") then return 49 end
+    run_line("chown bob\r")
+    if not cap_has("usage: chown <user> <path>\r\n") then return 49 end
+
+    -- 91: an admin switches the layout and /etc/keymap keeps it; another name prints the usage and changes nothing.
+    run_line("keymap de\r")
+    if not cap_is("keymap de\r\nkeymap de\r\ntamxos:/# ") then return 91 end
+    var km: [u8; 8]
+    if t_fs_size(&"/etc/keymap".bytes[0], 11) != 3 or t_fs_read(&"/etc/keymap".bytes[0], 11, 0, &km[0], 3) != 3 then return 91 end
+    if km[0] != 'd' or km[1] != 'e' or km[2] != 10 then return 91 end
+    run_line("keymap fr\r")
+    if not cap_is("keymap fr\r\nusage: keymap [us|de]\r\ntamxos:/# ") then return 91 end
+    run_line("keymap de x\r")
+    if not cap_has("usage: keymap [us|de]\r\n") then return 91 end
+    run_line("keymap   \r")
+    if not cap_is("keymap   \r\nkeymap de\r\ntamxos:/# ") then return 91 end
+
+    -- 50-56: as bob: the home is the working directory, and the permissions and the admin-only commands apply.
+    shell_set_user(sh, 1000)
+    run_line("whoami\r")
+    if not cap_is("whoami\r\nbob\r\ntamxos:~$ ") then return 50 end
+    run_line("pwd\r")
+    if not cap_is("pwd\r\n/home/bob\r\ntamxos:~$ ") then return 50 end
+    run_line("write mine.txt x\r")
+    if not cap_has("wrote 1 bytes to mine.txt\r\n") then return 51 end
+    if not t_fs_stat(&"/home/bob/mine.txt".bytes[0], 18, &st) or st.owner != 1000 then return 51 end
+    run_line("cat /etc/users\r")
+    if not cap_has("cat: /etc/users: permission denied\r\n") then return 52 end
+    run_line("write /x.txt y\r")
+    if not cap_has("write: /x.txt: permission denied\r\n") or t_fs_exists(&"/x.txt".bytes[0], 6) then return 52 end
+    run_line("useradd carol\r")
+    if not cap_has("useradd: permission denied: for admins only\r\n") then return 53 end
+    run_line("userdel tam\r")
+    if not cap_has("userdel: permission denied: for admins only\r\n") then return 53 end
+    run_line("chown bob mine.txt\r")
+    if not cap_has("chown: permission denied: for admins only\r\n") then return 53 end
+    run_line("install x.img\r")
+    if not cap_has("install: permission denied: for admins only\r\n") then return 53 end
+    run_line("netloss 5\r")
+    if not cap_has("netloss: permission denied: for admins only\r\n") or t_loss() != 0 then return 53 end
+    run_line("reboot\r")
+    if not cap_is("reboot\r\nreboot: permission denied: for admins only\r\ntamxos:~$ ") or power_pending() or report_len != 0 then return 53 end
+    run_line("poweroff\r")
+    if not cap_is("poweroff\r\npoweroff: permission denied: for admins only\r\ntamxos:~$ ") or power_pending() or report_len != 0 then return 53 end
+
+    -- 92: every user sees the layout, only admins switch it.
+    run_line("keymap\r")
+    if not cap_is("keymap\r\nkeymap de\r\ntamxos:~$ ") then return 92 end
+    run_line("keymap us\r")
+    if not cap_is("keymap us\r\nkeymap: permission denied: for admins only\r\ntamxos:~$ ") then return 92 end
+    run_line("keymap fr\r")
+    if not cap_has("keymap: permission denied: for admins only\r\n") then return 92 end
+    layout2 = t_keymap_now()
+    if layout2.len != 2 or layout2.bytes[0] != 'd' then return 92 end
+    run_line("test /p.tmxl\r")
+    if not cap_has("test: permission denied: for admins only\r\n") then return 53 end
+    run_line("passwd tam\r")
+    if not cap_has("passwd: permission denied: for admins only\r\n") then return 54 end
+    run_line("cat /docs/note.txt\r")
+    if not cap_has("\r\nhi there\r\n") then return 55 end
+    run_line("run /p.tmxl\r")
+    if not cap_ends("result: 5\r\ntamxos:~$ ") then return 55 end
+    run_line("ls -l\r")
+    if not cap_has("\r\n-rw-r-- bob                      1 mine.txt\r\n") then return 56 end
+    run_line("ls\r")
+    if not cap_has("\r\nmine.txt  1\r\n") or not cap_has("\r\n1 files, ") then return 56 end
+
+    -- 60-64: passwd reads the new password twice without echo, needs 8 bytes and both entries alike, and Ctrl-C cancels.
+    run_line("passwd\r")
+    if not cap_is("passwd\r\nnew password for bob: ") then return 60 end
+    run_line("passwordX\x7f1\r")
+    if not cap_is("\r\nretype new password: ") then return 60 end
+    run_line("password1\r")
+    if not cap_is("\r\npassword changed for bob\r\ntamxos:~$ ") then return 61 end
+    if not t_users_check_password(1000, &"password1".bytes[0], 9) then return 61 end
+    run_line("passwd\r")
+    run_line("short\r")
+    if not cap_is("\r\npasswd: too short, at least 8 bytes\r\ntamxos:~$ ") then return 62 end
+    run_line("passwd\r")
+    run_line("password2\r")
+    run_line("password3\r")
+    if not cap_is("\r\npasswd: the passwords do not match\r\ntamxos:~$ ") then return 63 end
+    if not t_users_check_password(1000, &"password1".bytes[0], 9) then return 63 end
+    run_line("passwd\r")
+    run_line("abc\x03")
+    if not cap_is("\r\npasswd: cancelled\r\ntamxos:~$ ") then return 64 end
+    run_line("echo back\r")
+    if not cap_is("echo back\r\nback\r\ntamxos:~$ ") then return 64 end
+
+    -- 70-73: as tam: a password for another user, and userdel.
+    shell_set_user(sh, USERS_TAM)
+    run_line("passwd bob\r")
+    if not cap_is("passwd bob\r\nnew password for bob: ") then return 70 end
+    run_line("another-pw\r")
+    run_line("another-pw\r")
+    if not cap_is("\r\npassword changed for bob\r\ntamxos:/# ") then return 70 end
+    if not t_users_check_password(1000, &"another-pw".bytes[0], 10) then return 70 end
+    run_line("passwd nobody\r")
+    if not cap_has("passwd: no such user\r\n") then return 71 end
+    run_line("userdel bob\r")
+    if not cap_has("\r\nremoved user bob\r\n") or t_users_find(&"bob".bytes[0], 3) != USERS_NONE then return 72 end
+    run_line("userdel bob\r")
+    if not cap_has("userdel: no such user\r\n") then return 72 end
+    run_line("userdel tam\r")
+    if not cap_has("userdel: tam cannot be deleted\r\n") then return 73 end
+
+    -- 75-77: a logged-out shell answers only exit, and an unknown user logs out.
+    shell_logout(sh)
+    run_line("whoami\r")
+    if not cap_is("whoami\r\nnot logged in\r\ntamxos:/$ ") then return 75 end
+    run_line("exit\r")
+    if not cap_is("exit\r\nbye\r\n") or not shell_exited(sh) then return 75 end
+    shell_reset(sh)
+    shell_set_user(sh, 4242)
+    run_line("pwd\r")
+    if not cap_has("not logged in\r\n") or shell_user(sh) != USERS_NONE then return 76 end
+    shell_set_user(sh, USERS_TAM)
+    if shell_user(sh) != USERS_TAM then return 77 end
+
+    -- 78-79: after shell_exit_after_line the shell exits once the command line is done, a password entry first.
+    shell_exit_after_line(sh)
+    run_line("echo hi\r")
+    if not cap_is("echo hi\r\nhi\r\n") or not shell_exited(sh) then return 78 end
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    shell_exit_after_line(sh)
+    run_line("passwd\r")
+    if shell_exited(sh) then return 79 end
+    run_line("tam-password\r")
+    run_line("tam-password\r")
+    if not cap_is("\r\npassword changed for tam\r\n") or not shell_exited(sh) then return 79 end
+
+    -- 80-81: reboot answers, reports the user and arms the reboot 50 ticks ahead; only the poll at the deadline resets, through the stub.
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    atomic.store(&pit_tick_count, 20000)
+    report_len <- 0
+    run_line("reboot\r")
+    if not cap_is("reboot\r\nrebooting\r\ntamxos:/# ") then return 80 end
+    if not report_is("kernel: reboot requested by tam\n") or not power_pending() or power_due != 20050 then return 80 end
+    atomic.store(&pit_tick_count, 20049)
+    power_poll()
+    if resets != 0 or not power_pending() then return 81 end
+    atomic.store(&pit_tick_count, 20050)
+    power_poll()
+    if resets != 1 or power_pending() or not report_is("kernel: reboot requested by tam\nkernel: rebooting\n") then return 81 end
+
+    -- 82: in an exec request the session ends after the answer, and arguments are ignored.
+    shell_exit_after_line(sh)
+    report_len <- 0
+    run_line("reboot now\r")
+    if not cap_is("reboot now\r\nrebooting\r\n") or not shell_exited(sh) or not power_pending() then return 82 end
+    atomic.store(&pit_tick_count, 20100)
+    power_poll()
+    if resets != 2 then return 82 end
+
+    -- 83: an admin whose entry was removed meanwhile is reported by number.
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    sh.uid <- 4242
+    report_len <- 0
+    run_line("reboot\r")
+    if not report_is("kernel: reboot requested by 4242\n") then return 83 end
+    power_poll()
+    atomic.store(&pit_tick_count, 20150)
+    power_poll()
+    if resets != 3 or power_pending() then return 83 end
+
+    -- 84: poweroff answers, reports the user and arms the power off 50 ticks ahead; the poll at the deadline calls the power off stub, not the reset.
+    report_len <- 0
+    run_line("poweroff\r")
+    if not cap_is("poweroff\r\npowering off\r\ntamxos:/# ") then return 84 end
+    if not report_is("kernel: power off requested by 4242\n") or not power_pending() or power_due != 20200 then return 84 end
+    atomic.store(&pit_tick_count, 20200)
+    power_poll()
+    if power_offs != 1 or resets != 3 or power_pending() or not report_is("kernel: power off requested by 4242\nkernel: powering off\n") then return 84 end
+
+    -- 85-87: logout says bye and exits like exit, and sets the flag that exit leaves clear and shell_reset clears.
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    if shell_logout_requested(sh) then return 85 end
+    run_line("exit\r")
+    if not shell_exited(sh) or shell_logout_requested(sh) then return 85 end
+    shell_reset(sh)
+    run_line("logout\r")
+    if not cap_is("logout\r\nbye\r\n") or not shell_exited(sh) or not shell_logout_requested(sh) then return 86 end
+    run_line("echo x\r")
+    if cap_len != 0 or not shell_logout_requested(sh) then return 86 end
+    shell_reset(sh)
+    if shell_exited(sh) or shell_logout_requested(sh) then return 87 end
+    run_line("echo x\r")
+    if not cap_is("echo x\r\nx\r\ntamxos:/# ") then return 87 end
+    run_line("  logout  \r")
+    if not shell_logout_requested(sh) then return 87 end
+    shell_new(sh, cap_write)
+    if shell_logout_requested(sh) or shell_exited(sh) then return 87 end
+
+    -- 88-89: a logged-out shell takes logout like exit, an SSH exec request ends on it, and a longer word is another command.
+    run_line("logout\r")
+    if not cap_is("logout\r\nbye\r\n") or not shell_logout_requested(sh) then return 88 end
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    shell_exit_after_line(sh)
+    run_line("logout\r")
+    if not cap_is("logout\r\nbye\r\n") or not shell_exited(sh) or not shell_logout_requested(sh) then return 88 end
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    run_line("logouts\r")
+    if not cap_is("logouts\r\nunknown command: logouts\r\ntamxos:/# ") or shell_exited(sh) or shell_logout_requested(sh) then return 89 end
+
+    enter fs do
+        -- The stubs keep their counts in the test's own statics; the test runs on one core, which trust vouches for.
+        shell_crypt_info <- trust proc(@CryptInfo) in fs stub_crypt_info
+        shell_crypt_begin <- trust proc(@u8, u64) -> u64 in fs stub_crypt_begin
+        shell_crypt_step <- trust proc(u64) -> u64 in fs stub_crypt_step
+        shell_crypt_rekey <- trust proc(@u8, u64, @u8, u64) -> bool in fs stub_crypt_rekey
+        shell_crypt_error <- trust proc() -> u64 in fs stub_crypt_error
+        shell_fs_check <- trust proc(@FsCheck) -> bool in fs stub_fs_check
+    end
+
+    -- 93: the disk commands are for admins only.
+    sh.admin <- false
+    run_line("disk\r")
+    if not cap_is("disk\r\ndisk: permission denied: for admins only\r\ntamxos:/$ ") then return 93 end
+    run_line("encrypt\r")
+    if not cap_is("encrypt\r\nencrypt: permission denied: for admins only\r\ntamxos:/$ ") or vol_steps != 0 then return 93 end
+    run_line("diskpass\r")
+    if not cap_is("diskpass\r\ndiskpass: permission denied: for admins only\r\ntamxos:/$ ") then return 93 end
+    sh.admin <- true
+
+    -- 94-96: disk shows a plain volume and the file system, disk check prints the counts, any other argument the usage.
+    run_line("disk\r")
+    if not cap_at(0, "disk\r\nvolume: plain\r\nfile system: TamFS ") or not cap_has(" blocks free, ") or not cap_has(" kept for admins\r\njournal: ") or not cap_has(" transactions replayed at mount\r\npartitions: none (legacy layout)\r\ntamxos:/# ") then return 94 end
+    run_line("disk check\r")
+    if not cap_is("disk check\r\ndisk check: 3 files, 2 directories, 40 of 500 blocks used\r\ndisk check: 0 blocks used but unreferenced, 0 referenced but free, 0 referenced twice, 0 broken directory entries, 0 broken inodes\r\ndisk check: clean\r\ntamxos:/# ") then return 95 end
+    check_faults <- 2
+    run_line("disk check\r")
+    if not cap_has("\r\ndisk check: 2 blocks used but unreferenced, 0 referenced but free, 2 referenced twice, 1 broken directory entries, 0 broken inodes\r\ndisk check: 5 faults\r\ntamxos:/# ") then return 95 end
+    check_faults <- 9
+    run_line("disk check\r")
+    if not cap_is("disk check\r\ndisk check: cannot read the file system\r\ntamxos:/# ") then return 95 end
+    check_faults <- 0
+    run_line("disk checks\r")
+    if not cap_is("disk checks\r\nusage: disk [check]\r\ntamxos:/# ") then return 96 end
+
+    -- 97-99: diskpass needs an encrypted disk; encrypt refuses a short passphrase, a mismatch and Ctrl-C without starting.
+    run_line("diskpass\r")
+    if not cap_is("diskpass\r\ndiskpass: the disk is not encrypted\r\ntamxos:/# ") then return 97 end
+    run_line("encrypt\r")
+    if not cap_is("encrypt\r\nnew disk passphrase: ") then return 98 end
+    run_line("short\r")
+    if not cap_is("\r\nencrypt: too short, at least 8 bytes\r\ntamxos:/# ") then return 98 end
+    run_line("encrypt\r")
+    run_line("passphrase-1\r")
+    if not cap_is("\r\nretype new disk passphrase: ") then return 98 end
+    run_line("passphrase-2\r")
+    if not cap_is("\r\nencrypt: the passphrases do not match\r\ntamxos:/# ") or vol_begins != 0 then return 98 end
+    run_line("encrypt\r")
+    run_line("passphrase-1\x03")
+    if not cap_is("\r\nencrypt: cancelled\r\ntamxos:/# ") or vol_begins != 0 or sh.len != 0 then return 99 end
+    run_line("echo back\r")
+    if not cap_is("echo back\r\nback\r\ntamxos:/# ") then return 99 end
+
+    -- 100: a refused start prints the reason of the volume.
+    begin_result <- 7
+    run_line("encrypt\r")
+    run_line("passphrase-1\r")
+    run_line("passphrase-1\r")
+    if vol_begins != 1 or vol_state != CRYPT_NONE or not cap_has(crypt_error_text(7)) or not cap_ends("\r\ntamxos:/# ") then return 100 end
+    begin_result <- CRYPT_E_NONE
+
+    -- 101-102: encrypt converts in steps of 256 blocks with a line per tenth reached, and wipes the passphrase.
+    run_line("encrypt\r")
+    run_line("passphrase-1\r")
+    run_line("passphrase-1\r")
+    if not cap_is("\r\nencrypt: converting 1000 blocks in place\r\nencrypt: 20 %\r\nencrypt: 50 %\r\nencrypt: 70 %\r\nencrypt: 100 %\r\nencrypt: done; the next boot needs the passphrase, typed at the boot prompt or TAMXOS_DISK_PASSPHRASE in the .env\r\ntamxos:/# ") then return 101 end
+    if vol_steps != 4 or vol_progress != 1000 or not same_text(&begun[0], begun_len, "passphrase-1") then return 102 end
+    if sh.pending_len != 0 or sh.pending[0] != 0 or sh.line[0] != 0 or shell_busy(sh) then return 102 end
+
+    -- 103-104: an encrypted disk shows cipher, iterations and blocks; encrypt then refuses.
+    run_line("disk\r")
+    if not cap_has("\r\nvolume: encrypted, ChaCha20-Poly1305, PBKDF2-HMAC-SHA256 with 100000 iterations\r\nvolume: 1000 blocks, tag table 16 blocks\r\nfile system: TamFS ") then return 103 end
+    run_line("encrypt\r")
+    if not cap_is("encrypt\r\nencrypt: the disk is already encrypted\r\ntamxos:/# ") then return 104 end
+
+    -- 105-106: an unfinished conversion shows its progress, and encrypt resumes it without a passphrase.
+    vol_progress <- 512
+    run_line("disk\r")
+    if not cap_has("\r\nvolume: converting, 51 % encrypted; encrypt resumes it\r\n") then return 105 end
+    vol_steps <- 0
+    run_line("encrypt\r")
+    if not cap_is("encrypt\r\nencrypt: resuming the conversion\r\nencrypt: 70 %\r\nencrypt: 100 %\r\nencrypt: done; the next boot needs the passphrase, typed at the boot prompt or TAMXOS_DISK_PASSPHRASE in the .env\r\ntamxos:/# ") then return 106 end
+    if vol_steps != 2 then return 106 end
+
+    -- 107-109: with an owner that pumps, encrypt returns at once, drops input while busy and ends with the prompt after the last step.
+    vol_state <- CRYPT_NONE
+    vol_progress <- 0
+    vol_steps <- 0
+    shell_set_pumped(sh, true)
+    run_line("encrypt\r")
+    run_line("passphrase-3\r")
+    run_line("passphrase-3\r")
+    if not cap_is("\r\nencrypt: converting 1000 blocks in place\r\n") or not shell_busy(sh) or vol_steps != 0 then return 107 end
+    run_line("echo x\r")
+    if cap_len != 0 or not shell_busy(sh) then return 108 end
+    if not shell_pump(sh) or not cap_is("encrypt: 20 %\r\n") then return 108 end
+    cap_clear()
+    var pumps: u64 = 1
+    while shell_pump(sh) do pumps <- pumps + 1 end
+    if pumps != 3 or vol_steps != 4 or shell_busy(sh) or shell_pump(sh) then return 109 end
+    if not cap_ends("TAMXOS_DISK_PASSPHRASE in the .env\r\ntamxos:/# ") then return 109 end
+    run_line("echo x\r")
+    if not cap_is("echo x\r\nx\r\ntamxos:/# ") then return 109 end
+    shell_set_pumped(sh, false)
+
+    -- 110-112: diskpass reads the old passphrase and the new one twice; a wrong old one changes nothing.
+    run_line("diskpass\r")
+    if not cap_is("diskpass\r\nold disk passphrase: ") then return 110 end
+    run_line("not-the-old-one\r")
+    if not cap_is("\r\nnew disk passphrase: ") then return 110 end
+    run_line("new-passphrase\r")
+    if not cap_is("\r\nretype new disk passphrase: ") then return 110 end
+    run_line("new-passphrase\r")
+    if not cap_is("\r\ndiskpass: wrong passphrase, nothing changed\r\ntamxos:/# ") or rekeys != 1 then return 110 end
+    run_line("diskpass\r")
+    run_line("old-passphrase\r")
+    run_line("new-passphrase\r")
+    run_line("new-passphras\r")
+    if not cap_is("\r\ndiskpass: the passphrases do not match\r\ntamxos:/# ") or rekeys != 1 then return 111 end
+    run_line("diskpass\r")
+    run_line("old-passphrase\r")
+    run_line("new-passphrase\r")
+    run_line("new-passphrase\r")
+    if not cap_is("\r\ndiskpass: passphrase changed; a TAMXOS_DISK_PASSPHRASE in the .env needs the new one too\r\ntamxos:/# ") then return 112 end
+    if rekeys != 2 or not same_text(&rekeyed[0], rekeyed_len, "new-passphrase") or sh.old_len != 0 or sh.old[0] != 0 then return 112 end
+
+    -- 113: a new disk passphrase longer than 128 bytes is refused.
+    run_line("diskpass\r")
+    run_line("old-passphrase\r")
+    cap_clear()
+    for i in 0 .. 129 do shell_feed(sh, 'q') end
+    shell_feed(sh, 13)
+    if not cap_is("\r\ndiskpass: too long, at most 128 bytes\r\ntamxos:/# ") or rekeys != 2 then return 113 end
+
+    -- 114: a locked volume and no file system.
+    vol_state <- CRYPT_LOCKED
+    enter fs do
+        fs_is_mounted <- false
+    end
+    run_line("disk\r")
+    if not cap_is("disk\r\nvolume: encrypted, locked\r\nfile system: none\r\npartitions: none (legacy layout)\r\ntamxos:/# ") then return 114 end
+    run_line("encrypt\r")
+    if not cap_is("encrypt\r\nno file system\r\ntamxos:/# ") then return 114 end
+
+    -- 115: in an exec request the session ends once the conversion is done.
+    if not t_fs_mount() then return 115 end
+    vol_state <- CRYPT_NONE
+    vol_progress <- 0
+    shell_exit_after_line(sh)
+    run_line("encrypt\r")
+    run_line("passphrase-4\r")
+    if shell_exited(sh) then return 115 end
+    run_line("passphrase-4\r")
+    if not shell_exited(sh) or not cap_ends("TAMXOS_DISK_PASSPHRASE in the .env\r\n") or vol_progress != 1000 then return 115 end
+
+    -- 116: a device error stops the conversion with a line and gives the prompt back.
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    vol_progress <- 300
+    step_fails <- true
+    run_line("encrypt\r")
+    if not cap_is("encrypt\r\nencrypt: resuming the conversion\r\nencrypt: device error, stopped; encrypt resumes the conversion\r\ntamxos:/# ") or shell_busy(sh) then return 116 end
+    step_fails <- false
+
+    -- 201-208: /boot through the path layer on an ESP of its own RAM disk.
+    r = boot_checks(sh)
+    t_fat_unmount()
+    enter fs do
+        gpt_esp_start <- 0
+        gpt_esp_sectors <- 0
+    end
+    enter fs do
+        blk_device_sectors <- 0
+    end
+    if r != 0 then return r end
+    return 0
+end
+
+proc boot_checks(sh: @Shell) -> u64 in boot
+    enter fs do
+        blk_device_sectors <- ESP_START + ESP_SECTORS
+    end
+    -- 201: without a mounted ESP, /boot paths say so and ls / shows no boot/.
+    run_line("ls /boot\r")
+    if not cap_is("ls /boot\r\nls: /boot: no EFI system partition mounted\r\ntamxos:/# ") then return 201 end
+    run_line("ls /\r")
+    if cap_has("boot/") then return 201 end
+
+    -- 202: esp_init formats the blank ESP, and the root listings show boot.
+    enter fs do
+        gpt_esp_start <- ESP_START
+        gpt_esp_sectors <- ESP_SECTORS
+        gpt_pending <- false
+    end
+    t_esp_init()
+    if not t_esp_mounted() then return 202 end
+    run_line("ls /\r")
+    if not cap_has("\r\n/boot/\r\n") then return 202 end
+    run_line("ls -l /\r")
+    if not cap_has("\r\ndrwxr-x system                   0 boot\r\n") then return 202 end
+    run_line("ls /boot\r")
+    if not cap_is("ls /boot\r\n0 entries, 36275 KiB free\r\ntamxos:/# ") then return 202 end
+
+    -- 203: write, cat, hexdump and ls on /boot.
+    run_line("write /boot/hello.txt hi there\r")
+    if not cap_is("write /boot/hello.txt hi there\r\nwrote 8 bytes to /boot/hello.txt\r\ntamxos:/# ") then return 203 end
+    run_line("cat /boot/HELLO.TXT\r")
+    if not cap_is("cat /boot/HELLO.TXT\r\nhi there\r\ntamxos:/# ") then return 203 end
+    run_line("hexdump /boot/hello.txt\r")
+    if not cap_is("hexdump /boot/hello.txt\r\n0000: 68 69 20 74 68 65 72 65\r\ntamxos:/# ") then return 203 end
+    run_line("ls -l /boot\r")
+    if not cap_is("ls -l /boot\r\nhello.txt 8\r\n1 entries, 36275 KiB free\r\ntamxos:/# ") then return 203 end
+    run_line("cat /boot/nothing\r")
+    if not cap_is("cat /boot/nothing\r\ncat: /boot/nothing: no such file or directory\r\ntamxos:/# ") then return 203 end
+    run_line("write /boot/a:b x\r")
+    if not cap_has("write: /boot/a:b: invalid name for FAT\r\n") then return 203 end
+
+    -- 204: directories: mkdir, rmdir and rm.
+    run_line("mkdir /boot/efi\r")
+    if not cap_is("mkdir /boot/efi\r\ncreated directory /boot/efi\r\ntamxos:/# ") then return 204 end
+    run_line("mkdir /boot/efi/boot\r")
+    run_line("write /boot/efi/boot/x.efi abc\r")
+    run_line("ls /boot/EFI\r")
+    if not cap_is("ls /boot/EFI\r\nboot/\r\n1 entries, 36273 KiB free\r\ntamxos:/# ") then return 204 end
+    run_line("rm /boot/efi\r")
+    if not cap_is("rm /boot/efi\r\nrm: /boot/efi: is a directory\r\ntamxos:/# ") then return 204 end
+    run_line("rmdir /boot/efi\r")
+    if not cap_is("rmdir /boot/efi\r\nrmdir: /boot/efi: directory not empty\r\ntamxos:/# ") then return 204 end
+    run_line("rmdir /boot/efi/boot/x.efi\r")
+    if not cap_is("rmdir /boot/efi/boot/x.efi\r\nrmdir: /boot/efi/boot/x.efi: not a directory\r\ntamxos:/# ") then return 204 end
+    run_line("rm /boot/efi/boot/x.efi\r")
+    if not cap_is("rm /boot/efi/boot/x.efi\r\nremoved /boot/efi/boot/x.efi\r\ntamxos:/# ") then return 204 end
+    run_line("rmdir /boot/efi/boot\r")
+    if not cap_is("rmdir /boot/efi/boot\r\nremoved directory /boot/efi/boot\r\ntamxos:/# ") then return 204 end
+    run_line("ls /boot/efi\r")
+    if not cap_is("ls /boot/efi\r\n0 entries, 36274 KiB free\r\ntamxos:/# ") then return 204 end
+
+    -- 205: commands that work on TamFS only refuse /boot.
+    run_line("run /boot/hello.txt\r")
+    if not cap_is("run /boot/hello.txt\r\nrun: /boot is not supported here\r\ntamxos:/# ") then return 205 end
+    run_line("mv /boot/hello.txt x\r")
+    if not cap_is("mv /boot/hello.txt x\r\nmv: cannot move across file systems; use cp and rm\r\ntamxos:/# ") then return 205 end
+    -- mv renames and moves on the ESP, into a directory with the old name, and a directory with its contents.
+    run_line("mv /boot/hello.txt /boot/hi.txt\r")
+    if not cap_is("mv /boot/hello.txt /boot/hi.txt\r\nmoved /boot/hello.txt to /boot/hi.txt\r\ntamxos:/# ") then return 205 end
+    run_line("mkdir /boot/mvd\r")
+    run_line("mv /boot/hi.txt /boot/mvd\r")
+    if not cap_ends("moved /boot/hi.txt to /boot/mvd/hi.txt\r\ntamxos:/# ") then return 205 end
+    run_line("mkdir /boot/mve\r")
+    run_line("mv /boot/mvd /boot/mve\r")
+    run_line("cat /boot/mve/mvd/hi.txt\r")
+    if not cap_has("hi there") then return 205 end
+    run_line("mv /boot/mve /boot/mve/mvd\r")
+    if not cap_has("permission denied") then return 205 end
+    -- cp -r copies the tree, onto the ESP and back to TamFS.
+    run_line("cp -r /boot/mve /boot/mvf\r")
+    if not cap_ends("copied 1 files in 2 directories, 8 bytes, to /boot/mvf\r\ntamxos:/# ") then return 205 end
+    run_line("cat /boot/mvf/mvd/hi.txt\r")
+    if not cap_has("hi there") then return 205 end
+    run_line("cp -r /boot/mvf /cpr\r")
+    run_line("cat /cpr/mvd/hi.txt\r")
+    if not cap_has("hi there") then return 205 end
+    run_line("cp -r /boot/mvf /boot/mvf/x\r")
+    if not cap_has("the target lies inside the source") then return 205 end
+    run_line("mv /boot/mve/mvd/hi.txt /boot/hello.txt\r")
+    run_line("rmdir /boot/mve/mvd\r")
+    run_line("rmdir /boot/mve\r")
+    run_line("cat /boot/hello.txt\r")
+    if not cap_has("hi there") then return 205 end
+    run_line("chmod 64 /boot/hello.txt\r")
+    if not cap_is("chmod 64 /boot/hello.txt\r\nchmod: /boot is not supported here\r\ntamxos:/# ") then return 205 end
+    run_line("rm -r /boot/efi\r")
+    if not cap_is("rm -r /boot/efi\r\nrm: /boot is not supported here\r\ntamxos:/# ") then return 205 end
+
+    -- 206: relative paths reach /boot from the root.
+    run_line("cat boot/hello.txt\r")
+    if not cap_is("cat boot/hello.txt\r\nhi there\r\ntamxos:/# ") then return 206 end
+
+    -- 207: a user who is not an admin reads /boot but cannot change it.
+    run_line("useradd dan\r")
+    dan = t_users_find(&"dan".bytes[0], 3)
+    shell_set_user(sh, dan)
+    if dan == USERS_NONE or shell_user(sh) != dan then return 212 end
+    run_line("cat /boot/hello.txt\r")
+    if not cap_is("cat /boot/hello.txt\r\nhi there\r\ntamxos:~$ ") then return 207 end
+    run_line("write /boot/hello.txt x\r")
+    if not cap_is("write /boot/hello.txt x\r\nwrite: permission denied: for admins only\r\ntamxos:~$ ") then return 209 end
+    run_line("rm /boot/hello.txt\r")
+    if not cap_is("rm /boot/hello.txt\r\nrm: permission denied: for admins only\r\ntamxos:~$ ") then return 210 end
+    run_line("mkdir /boot/x\r")
+    if not cap_is("mkdir /boot/x\r\nmkdir: permission denied: for admins only\r\ntamxos:~$ ") then return 211 end
+    shell_set_user(sh, USERS_TAM)
+
+    -- 208: help names /boot.
+    run_line("help\r")
+    if not cap_has("  /boot ") then return 208 end
+
+    -- 213: cd enters /boot, where relative paths and ls without an argument work.
+    run_line("cd /boot\r")
+    if not cap_is("cd /boot\r\ntamxos:/boot# ") then return 213 end
+    run_line("cat hello.txt\r")
+    if not cap_is("cat hello.txt\r\nhi there\r\ntamxos:/boot# ") then return 213 end
+    run_line("ls\r")
+    if not cap_has("hello.txt") then return 213 end
+    run_line("cd hello.txt\r")
+    if not cap_is("cd hello.txt\r\ncd: hello.txt: not a directory\r\ntamxos:/boot# ") then return 213 end
+    run_line("cd ..\r")
+    run_line("pwd\r")
+    if not cap_is("pwd\r\n/\r\ntamxos:/# ") then return 213 end
+
+    -- 214: the arrow keys bring back the last command lines and the line that was being typed.
+    run_line("echo one\r")
+    run_line("echo two\r")
+    run_line("ec")
+    run_line("\x1b[A")
+    if not cap_is("\x08 \x08\x08 \x08echo two") then return 214 end
+    run_line("\x1b[A")
+    if cap_count("\x08 \x08") != 8 or not cap_ends("echo one") then return 214 end
+    run_line("\x1b[B\x1b[B")
+    if not cap_ends("ec") then return 214 end
+    run_line("\x1b[B")
+    if not cap_is("\x07") then return 214 end
+    run_line("\x7f\x7f\x1b[A\x1b[A\r")
+    if not cap_ends("\r\none\r\ntamxos:/# ") then return 214 end
+    -- A sequence with parameters, such as Ctrl and up, is left alone.
+    run_line("\x1b[1;5A")
+    if cap_len != 0 then return 214 end
+    run_line("\r")
+
+    -- 262: the history is kept in ~/.history (M65): a new shell of the user loads it, lines are appended as typed with blanks and repeats left out, the file is the owner's alone, history lists the lines numbered, history clear empties the ring and the file, a file grown to twice 200 lines is written anew with the last 200, and a one-shot shell adds nothing.
+    shell_hist_persist <- true
+    shell_set_user(sh, USERS_TAM)
+    if not sh.hist_file or sh.hist_lines != 0 or sh.hist_n != 0 then return 262 end
+    run_line("echo h1\r")
+    run_line("echo h2\r")
+    run_line("echo h2\r")
+    run_line("   \r")
+    if sh.hist_lines != 2 or sh.hist_n != 2 or t_fs_size(&".history".bytes[0], 8) != 16 then return 262 end
+    var hstat: FsStat
+    if not t_fs_stat(&".history".bytes[0], 8, &hstat) or hstat.mode != SHELL_HIST_MODE then return 262 end
+    shell_set_user(sh, USERS_TAM)
+    if sh.hist_n != 2 or sh.hist_lines != 2 then return 262 end
+    run_line("\x1b[A")
+    if not cap_ends("echo h2") then return 262 end
+    run_line("\x1b[A")
+    if not cap_ends("echo h1") then return 262 end
+    run_line("\x15")
+    run_line("history\r")
+    if not cap_is("history\r\n  1  echo h1\r\n  2  echo h2\r\n  3  history\r\ntamxos:/# ") then return 262 end
+    if sh.hist_lines != 3 then return 262 end
+    run_line("history x\r")
+    if not cap_is("history x\r\nusage: history [clear]\r\ntamxos:/# ") then return 262 end
+    run_line("history clear\r")
+    if sh.hist_n != 0 or sh.hist_lines != 0 or t_fs_size(&".history".bytes[0], 8) != 0 then return 262 end
+    for i in 0 .. 401 do
+        if i % 2 == 0 then run_line("echo a\r") else run_line("echo b\r") end
+    end
+    if sh.hist_n != 200 or sh.hist_lines != 200 or t_fs_size(&".history".bytes[0], 8) != 1400 then return 262 end
+    var hfirst: [u8; 8]
+    if t_fs_read(&".history".bytes[0], 8, 0, &hfirst[0], 7) != 7 or hfirst[5] != 'b' or hfirst[6] != 10 then return 262 end
+    shell_exit_after_line(sh)
+    run_line("echo once\r")
+    if not sh.exited or sh.hist_lines != 200 or t_fs_size(&".history".bytes[0], 8) != 1400 then return 262 end
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    if sh.hist_n != 200 or sh.hist_lines != 200 then return 262 end
+    run_line("\x1b[A")
+    if not cap_ends("echo a") then return 262 end
+    run_line("\x15")
+    run_line("history clear\r")
+    run_line("rm .history\r")
+    if t_fs_exists(&".history".bytes[0], 8) then return 262 end
+    shell_hist_persist <- false
+    shell_set_user(sh, USERS_TAM)
+    if sh.hist_file then return 262 end
+    -- 265: machine names the firmware, the cores, the memory and what guests find (M76); the host has no VMX and no IOMMU.
+    run_line("machine\r")
+    if not cap_has("machine\r\nfirmware: bios\r\ncores: ") or not cap_has(" MiB\r\nvmx: no\r\niommu: none\r\ntamxos:/# ") then return 265 end
+    machine_uefi <- true
+    run_line("machine\r")
+    machine_uefi <- false
+    if not cap_has("machine\r\nfirmware: uefi\r\n") then return 265 end
+    -- 263: shortcut keeps the user's desktop shortcuts in ~/.shortcuts (M65b): add writes <name>, a tab and <command> with the line's quotes kept and tells the hook, a second add of the name replaces the line, the list prints <name>: <command>, rm removes a line, also one of the old form; a missing name, a bad name, a ninth shortcut and a bad word are refused.
+    shell_shortcuts_changed <- t_shortcuts_hook
+    run_line("shortcut\r")
+    if not cap_is("shortcut\r\nno shortcuts\r\ntamxos:/# ") then return 263 end
+    run_line("shortcut add GPU vm start gpu\r")
+    if not cap_is("shortcut add GPU vm start gpu\r\nadded GPU: vm start gpu\r\ntamxos:/# ") or t_short_calls != 1 or t_short_uid != USERS_TAM then return 263 end
+    run_line("shortcut add View start /programs/view/main.tmxl \"/pictures/a b.ppm\"\r")
+    if not cap_has("\r\nadded View: start /programs/view/main.tmxl \"/pictures/a b.ppm\"\r\n") then return 263 end
+    run_line("cat .shortcuts\r")
+    if not cap_has("\r\nGPU\tvm start gpu\r\nView\tstart /programs/view/main.tmxl \"/pictures/a b.ppm\"\r\n") then return 263 end
+    run_line("shortcut add GPU vm start gpu 2048\r")
+    run_line("shortcut\r")
+    if not cap_is("shortcut\r\nView: start /programs/view/main.tmxl \"/pictures/a b.ppm\"\r\nGPU: vm start gpu 2048\r\ntamxos:/# ") then return 263 end
+    run_line("shortcut rm View\r")
+    if not cap_is("shortcut rm View\r\nremoved View\r\ntamxos:/# ") or t_short_calls != 4 then return 263 end
+    run_line("shortcut rm View\r")
+    if not cap_is("shortcut rm View\r\nshortcut: View: no such shortcut\r\ntamxos:/# ") or t_short_calls != 4 then return 263 end
+    -- A name of up to 32 characters keeps its spaces in double quotes, without the ones at its ends, and may hold Latin-1 letters and signs.
+    run_line("shortcut add \"TamX Invaders\" start /programs/invaders/main.tmxl\r")
+    if not cap_is("shortcut add \"TamX Invaders\" start /programs/invaders/main.tmxl\r\nadded TamX Invaders: start /programs/invaders/main.tmxl\r\ntamxos:/# ") or t_short_calls != 5 then return 263 end
+    run_line("shortcut add \" Gr\xC3\xBC\xC3\x9Fe a.b \" echo 1\r")
+    if not cap_has("\r\nadded Gr\xC3\xBC\xC3\x9Fe a.b: echo 1\r\n") then return 263 end
+    run_line("shortcut add abcdefghijklmnopqrstuvwxyz012345 echo 2\r")
+    if not cap_has("\r\nadded abcdefghijklmnopqrstuvwxyz012345: echo 2\r\n") then return 263 end
+    run_line("cat .shortcuts\r")
+    if not cap_has("\r\nTamX Invaders\tstart /programs/invaders/main.tmxl\r\nGr\xC3\xBC\xC3\x9Fe a.b\techo 1\r\nabcdefghijklmnopqrstuvwxyz012345\techo 2\r\n") then return 263 end
+    run_line("shortcut rm \"TamX Invaders\"\r")
+    if not cap_is("shortcut rm \"TamX Invaders\"\r\nremoved TamX Invaders\r\ntamxos:/# ") then return 263 end
+    run_line("shortcut rm \"Gr\xC3\xBC\xC3\x9Fe a.b\"\r")
+    if not cap_has("\r\nremoved Gr\xC3\xBC\xC3\x9Fe a.b\r\n") then return 263 end
+    run_line("shortcut rm abcdefghijklmnopqrstuvwxyz012345\r")
+    if not cap_has("\r\nremoved abcdefghijklmnopqrstuvwxyz012345\r\n") then return 263 end
+    -- A line of the old form without a tab names its shortcut by its first word.
+    old263 = "GPU vm start gpu 2048\nOld echo old\n"
+    if not t_fs_write(&".shortcuts".bytes[0], 10, 0, &old263.bytes[0], old263.len) then return 263 end
+    run_line("shortcut\r")
+    if not cap_is("shortcut\r\nGPU: vm start gpu 2048\r\nOld: echo old\r\ntamxos:/# ") then return 263 end
+    run_line("shortcut rm Old\r")
+    if not cap_is("shortcut rm Old\r\nremoved Old\r\ntamxos:/# ") then return 263 end
+    run_line("shortcut add a\xE2\x82\xACb echo x\r")
+    if not cap_is("shortcut add a\xE2\x82\xACb echo x\r\nshortcut: a\xE2\x82\xACb: a name is up to 32 printable characters\r\ntamxos:/# ") then return 263 end
+    run_line("shortcut add abcdefghijklmnopqrstuvwxyz0123456 echo x\r")
+    if not cap_has("\r\nshortcut: abcdefghijklmnopqrstuvwxyz0123456: a name is up to 32 printable characters\r\n") then return 263 end
+    run_line("shortcut add X\r")
+    if not cap_is("shortcut add X\r\nusage: shortcut [add <name> <command> | icon <name> [<file>] | rm <name>]\r\ntamxos:/# ") then return 263 end
+    run_line("shortcut rm\r")
+    if not cap_has("\r\nusage: shortcut [add") then return 263 end
+    run_line("shortcut rm GPU x\r")
+    if not cap_has("\r\nusage: shortcut [add") then return 263 end
+    run_line("shortcut foo X\r")
+    if not cap_has("\r\nusage: shortcut [add") then return 263 end
+    -- A shortcut takes a picture of PPM up to 30 x 30 with icon in its place, or loses it.
+    pic = "P6\n2 2\n255\n\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xFF\xFF\xFF"
+    big = "P3\n31 1\n255\n"
+    if not t_fs_write(&"pic.ppm".bytes[0], 7, 0, &pic.bytes[0], pic.len) or not t_fs_write(&"big.ppm".bytes[0], 7, 0, &big.bytes[0], big.len) then return 263 end
+    run_line("shortcut icon GPU pic.ppm\r")
+    if not cap_is("shortcut icon GPU pic.ppm\r\nGPU: icon /pic.ppm\r\ntamxos:/# ") or t_short_calls != 12 then return 263 end
+    run_line("shortcut\r")
+    if not cap_is("shortcut\r\nGPU: vm start gpu 2048 (icon /pic.ppm)\r\ntamxos:/# ") then return 263 end
+    run_line("cat .shortcuts\r")
+    if not cap_has("\r\nGPU\tvm start gpu 2048\t/pic.ppm\r\n") then return 263 end
+    run_line("shortcut icon GPU big.ppm\r")
+    if not cap_has("\r\nshortcut: big.ppm: not a PPM picture of up to 30 x 30 pixels\r\n") then return 263 end
+    run_line("shortcut icon GPU none.ppm\r")
+    if not cap_has("\r\nshortcut: none.ppm: no such file\r\n") then return 263 end
+    run_line("shortcut icon Nope pic.ppm\r")
+    if not cap_has("\r\nshortcut: Nope: no such shortcut\r\n") then return 263 end
+    run_line("shortcut icon GPU pic.ppm x\r")
+    if not cap_has("\r\nusage: shortcut [add") then return 263 end
+    run_line("shortcut icon GPU\r")
+    if not cap_is("shortcut icon GPU\r\nGPU: no icon\r\ntamxos:/# ") then return 263 end
+    run_line("shortcut\r")
+    if not cap_is("shortcut\r\nGPU: vm start gpu 2048\r\ntamxos:/# ") then return 263 end
+    run_line("rm pic.ppm\r")
+    run_line("rm big.ppm\r")
+    -- Up to 32: a file of 32 lines takes no more, and a name already there replaces its line.
+    var many: [u8; 1024]
+    var mn: u64 = 0
+    for i in 0 .. 32 do
+        many[mn] <- 's'
+        many[mn + 1] <- '0' + (i / 10) as u8
+        many[mn + 2] <- '0' + (i % 10) as u8
+        many[mn + 3] <- 9
+        mem.copy(&many[mn + 4], &"echo x".bytes[0], 6)
+        many[mn + 10] <- 10
+        mn <- mn + 11
+    end
+    run_line("rm .shortcuts\r")
+    if not t_fs_write(&".shortcuts".bytes[0], 10, 0, &many[0], mn) then return 263 end
+    run_line("shortcut add s99 echo 99\r")
+    if not cap_is("shortcut add s99 echo 99\r\nshortcut: at most 32 shortcuts\r\ntamxos:/# ") then return 263 end
+    run_line("shortcut add s07 echo seven\r")
+    if not cap_is("shortcut add s07 echo seven\r\nadded s07: echo seven\r\ntamxos:/# ") then return 263 end
+    run_line("shortcut\r")
+    if cap_count("\r\n") != 33 or not cap_has("\r\ns07: echo seven\r\n") or not cap_has("\r\ns31: echo x\r\n") then return 263 end
+    run_line("rm .shortcuts\r")
+    -- The desktop's saves (1.1.0) through sc_store and sc_delete: a new shortcut with a picture and a cell, a name already taken, a picture missing or bad, a change of name that keeps the line and its place, a delete that takes both.
+    if not t_fs_write(&"pic.ppm".bytes[0], 7, 0, &pic.bytes[0], pic.len) or not t_fs_write(&"big.ppm".bytes[0], 7, 0, &big.bytes[0], big.len) then return 263 end
+    if t_sc_store("Doc", "edit notes.txt", "pic.ppm", "", false, 2 << 16 | 3) != SC_STORE_OK then return 263 end
+    run_line("cat .shortcuts\r")
+    if not cap_has("\r\nDoc\tedit notes.txt\t/pic.ppm\r\n") then return 263 end
+    run_line("cat .desktop\r")
+    if not cap_has("\r\n3 2 s Doc\r\n") then return 263 end
+    if t_sc_store("Doc", "x", "", "", false, SC_NO_CELL) != SC_STORE_TAKEN or t_sc_store("Pic", "x", "nope.ppm", "", false, SC_NO_CELL) != SC_STORE_NO_PICTURE or t_sc_store("Pic", "x", "big.ppm", "", false, SC_NO_CELL) != SC_STORE_BAD_PICTURE then return 263 end
+    if t_sc_store("Notes", "edit n.txt", "", "Doc", true, SC_NO_CELL) != SC_STORE_OK then return 263 end
+    run_line("cat .shortcuts\r")
+    if not cap_is("cat .shortcuts\r\nNotes\tedit n.txt\r\ntamxos:/# ") then return 263 end
+    run_line("cat .desktop\r")
+    if not cap_is("cat .desktop\r\n3 2 s Notes\r\ntamxos:/# ") then return 263 end
+    if t_sc_store("Other", "y", "", "", false, SC_NO_CELL) != SC_STORE_OK or t_sc_store("Other", "z", "", "Notes", true, SC_NO_CELL) != SC_STORE_TAKEN then return 263 end
+    if not t_sc_delete("Notes") or t_sc_delete("Notes") then return 263 end
+    run_line("cat .shortcuts\r")
+    if not cap_is("cat .shortcuts\r\nOther\ty\r\ntamxos:/# ") then return 263 end
+    run_line("cat .desktop\r")
+    if not cap_is("cat .desktop\r\ntamxos:/# ") and not cap_has("No such file") and not cap_has("no such file") then return 263 end
+    run_line("rm .shortcuts\r")
+    run_line("rm .desktop\r")
+    run_line("rm pic.ppm\r")
+    run_line("rm big.ppm\r")
+    shell_shortcuts_changed <- shell_shortcuts_none
+
+    -- 215: Tab completes a command, a path under /boot and on TamFS, and lists the choices at the second Tab.
+    run_line("vers\t")
+    if not cap_is("version ") then return 215 end
+    run_line("\r")
+    if not cap_has("TamXOs 1.2.1") then return 215 end
+    run_line("u\t")
+    if not cap_is("u\x07") then return 215 end
+    run_line("\t")
+    if not cap_has("uptime  ") or not cap_has("umount  ") or not cap_ends("\r\ntamxos:/# u") then return 215 end
+    run_line("\x7fcat /boot/hel\t")
+    if not cap_ends("cat /boot/hello.txt ") then return 215 end
+    run_line("\r")
+    -- On FAT the typed case gives way to the name as the volume has it.
+    run_line("write /boot/UPPER.TXT up\r")
+    run_line("cat /boot/upp\t")
+    if not cap_is("cat /boot/upp\x08 \x08\x08 \x08\x08 \x08UPPER.TXT ") then return 215 end
+    run_line("\r")
+    if not cap_has("up") then return 215 end
+    run_line("rm /boot/UPPER.TXT\r")
+    run_line("write tab-file-xyz abc\r")
+    run_line("cat tab-f\t\r")
+    if not cap_has("cat tab-file-xyz \r\nabc") then return 215 end
+    run_line("ls /bo\t")
+    if not cap_ends("ls /boot/") then return 215 end
+    run_line("\r")
+    -- 216: a path in double quotes keeps its spaces, and Tab puts a name with a space into quotes.
+    run_line("mkdir \"/boot/two words\"\r")
+    if not cap_has("created directory /boot/two words") then return 216 end
+    run_line("write \"/boot/two words/a b.txt\" hi there\r")
+    if not cap_has("wrote 8 bytes") then return 216 end
+    run_line("cat \"/boot/two words/a b.txt\"\r")
+    if not cap_has("\r\nhi there\r\n") then return 216 end
+    run_line("cat /boot/tw\t")
+    if not cap_ends("\"/boot/two words/") then return 216 end
+    run_line("a\t")
+    if not cap_ends("a b.txt\" ") then return 216 end
+    run_line("\r")
+    if not cap_has("\r\nhi there\r\n") then return 216 end
+    run_line("cd \"/boot/two words\"\r")
+    run_line("ls\r")
+    if not cap_has("a b.txt 8") then return 216 end
+    run_line("cd /\r")
+    run_line("rm \"/boot/two words/a b.txt\"\r")
+    run_line("rmdir \"/boot/two words\"\r")
+    if not cap_has("removed directory /boot/two words") then return 216 end
+
+    run_line("cat nothing-like-this\t")
+    if not cap_ends("\x07") then return 215 end
+    run_line("\r")
+
+    -- 220-224: a locked disk: every shell knows only unlock and poweroff, unlock reads the passphrase without echo, a wrong one leaves the disk locked, the right one hands the rest of the boot to the main loop.
+    enter fs do
+        shell_crypt_unlock <- trust proc(@u8, u64) -> bool in fs unlock_stub
+        shell_disk_locked <- true
+        shell_unlock_done <- false
+    end
+    cap_clear()
+    shell_start(sh)
+    if not cap_has("The disk is locked: unlock asks for its passphrase, poweroff turns the machine off.\r\n") then return 220 end
+    run_line("ls\r")
+    if not cap_is("ls\r\nthe disk is locked: only unlock and poweroff work until it is unlocked\r\ntamxos:/# ") then return 221 end
+    run_line("unlock\r")
+    if not cap_is("unlock\r\ndisk passphrase: ") then return 222 end
+    run_line("wrong one\r")
+    if not cap_is("\r\nunlocking the disk ...\r\nunlock: wrong passphrase\r\ntamxos:/# ") or not lock_flags_are(true, false) then return 222 end
+    run_line("unlock\r")
+    run_line("right passphrase\r")
+    if not cap_has("unlock: the disk is unlocked; the boot goes on\r\n") or not lock_flags_are(false, true) then return 223 end
+    if cap_has("right passphrase") then return 223 end
+    enter fs do
+        shell_unlock_done <- false
+    end
+    run_line("unlock\r")
+    if not cap_has("the disk is not locked") then return 224 end
+    run_line("version\r")
+    if not cap_has("TamXOs ") then return 224 end
+    -- 225: hostname prints tamxos, refuses a bad name, writes a good one to /etc/hostname, which the prompt and the next load show.
+    run_line("hostname\r")
+    if not cap_is("hostname\r\ntamxos\r\ntamxos:/# ") then return 225 end
+    run_line("hostname -bad\r")
+    if not cap_has("a name is 1 to 63 letters") then return 225 end
+    run_line("hostname lenovo-2\r")
+    if not cap_is("hostname lenovo-2\r\nhostname lenovo-2\r\nlenovo-2:/# ") then return 225 end
+    if not hostname_read() then return 225 end
+    if host_name_size() != 8 or host_name_bytes()[0] != 'l' then return 225 end
+    host_name_reset()
+    return 0
+end
+
+static t_procs : [Process; 2]
+
+-- Puts the bytes of s into the console ring of guest g.
+proc t_con(g: @Guest, s: str) in any
+    for i in 0 .. s.len do vm_con_put(g, s.bytes[i]) end
+end
+
+-- True when the receive FIFO of g holds exactly the bytes of s.
+proc t_rx_is(g: @Guest, s: str) -> bool in any
+    sr = &g.serial
+    if vmserial_rx_len(sr) != s.len then return false end
+    for i in 0 .. s.len do
+        if sr.rx[(sr.rx_head + i) % VM_RX_CAP] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- M59b: vm send, vm console and the halt in ps and vm on a hand-made guest in slot 0 whose entry is process 7 in a table of two.
+proc test_vm_console() -> u64 in thread
+    sh = &test_shell
+    procs <- &t_procs[0]
+    proc_slots <- 2
+    vm_reset(0)
+    g = &vm_guests[0]
+    g.used <- true
+    g.kind <- VM_KIND_LINUX
+    g.entry <- 1
+    g.injected <- 12
+    vmserial_init(g)
+    p = &procs[1]
+    p.used <- true
+    p.pid <- 7
+    p.uid <- USERS_TAM
+    p.owner <- PROC_NONE
+    p.guest <- 1
+    p.state <- PROC_HALT
+    p.name_len <- 4
+    mem.copy(&p.name[0], &"vm t".bytes[0], 4)
+    vm_note(0, USERS_TAM, &p.pid)
+    -- 230: ps and vm show the halted guest, vm with the interrupts injected.
+    run_line("ps\r")
+    if not cap_has(" halt ") or not cap_has("vm t\r\n") then return 230 end
+    run_line("vm\r")
+    if not cap_has("guest 0 pid 7 halt") or not cap_has("linux exits 0 irq 12 ") then return 230 end
+    -- 242: vm shows a guest's disk in MiB with its reads and writes.
+    g.blk.sectors <- 131072
+    g.blk.reads <- 3
+    g.blk.writes <- 4
+    run_line("vm\r")
+    if not cap_has("linux exits 0 irq 12 disk 64M blk 3/4 ") then return 242 end
+    g.blk.sectors <- 0
+    -- 243: vm shows a guest's network card with its MAC in capitals and the frames received and sent (M60b).
+    g.net.tap <- 1
+    g.net.mac[0] <- 0x02
+    g.net.mac[1] <- 0x54
+    g.net.mac[2] <- 0x58
+    g.net.mac[3] <- 0x12
+    g.net.mac[4] <- 0xAB
+    g.net.mac[5] <- 0x57
+    g.net.rx_frames <- 5
+    g.net.tx_frames <- 6
+    run_line("vm\r")
+    if not cap_has("linux exits 0 irq 12 net 02:54:58:12:AB:57 rx 5 tx 6 ") then return 243 end
+    g.net.tap <- 0
+    run_line("vm\r")
+    if cap_has(" net ") then return 243 end
+    -- 245: vm shows a guest's vsock with its open connections and packets and its shared memory with the share's id (M61).
+    g.vsock.cid <- 3
+    g.vsock.conns[1].state <- VM_VSOCK_OPEN
+    g.vsock.conns[2].state <- VM_VSOCK_CLOSED
+    g.vsock.rx_packets <- 8
+    g.vsock.tx_packets <- 9
+    g.shm.share <- 3
+    g.shm.pages <- 1024
+    run_line("vm\r")
+    if not cap_has("irq 12 vsock 1 rx 8 tx 9 shm 4M id ") then return 245 end
+    g.vsock.cid <- 0
+    g.vsock.conns[1].state <- VM_VSOCK_FREE
+    g.vsock.conns[2].state <- VM_VSOCK_FREE
+    g.shm.share <- 0
+    g.shm.pages <- 0
+    run_line("vm\r")
+    if cap_has(" vsock ") or cap_has(" shm ") then return 245 end
+    -- 244: a start refused for want of a tap names it.
+    cap_clear()
+    if not shell_vm_start_fail(sh, VM_START_NO_TAP) or not cap_is("vm: no free tap\r\n") then return 244 end
+    -- 231: vm send types the rest of the line with its inner spaces and a newline; alone a newline; unknown ids and a full FIFO are refused.
+    run_line("vm send 7 uname  -a\r")
+    if not cap_is("vm send 7 uname  -a\r\ntamxos:/# ") or not t_rx_is(g, "uname  -a\n") then return 231 end
+    g.serial.rx_head <- g.serial.rx_tail
+    run_line("vm send 7\r")
+    if not t_rx_is(g, "\n") then return 231 end
+    run_line("vm send 9 x\r")
+    if not cap_is("vm send 9 x\r\nvm: no such guest\r\ntamxos:/# ") then return 231 end
+    run_line("vm send\r")
+    if not cap_has("\r\nusage: vm [hello") then return 231 end
+    for i in 0 .. 249 do vmserial_push(g, 'z') end
+    run_line("vm send 7 abcdef\r")
+    if not cap_is("vm send 7 abcdef\r\nvm: input full\r\ntamxos:/# ") or vmserial_rx_len(&g.serial) != 250 then return 231 end
+    g.serial.rx_head <- g.serial.rx_tail
+    -- 232: vm console shows the ring raw and switches the mode; the line feed after the command's return is dropped, keys go to the FIFO without echo.
+    t_con(g, "hello\r\n/ # ")
+    run_line("vm console 7\r")
+    if not cap_is("vm console 7\r\nhello\r\n/ # ") or sh.input != SHELL_INPUT_VM then return 232 end
+    run_line("\nls\x1b[A")
+    if cap_len != 0 or not t_rx_is(g, "ls\x1b[A") then return 232 end
+    g.serial.rx_head <- g.serial.rx_tail
+    -- 233: a step prints what came since, nothing when nothing came.
+    t_con(g, "ls\r\nbin\r\n")
+    cap_clear()
+    if not shell_pump(sh) or not cap_is("ls\r\nbin\r\n") then return 233 end
+    cap_clear()
+    if not shell_pump(sh) or cap_len != 0 then return 233 end
+    -- 234: Ctrl+] leaves with a line and the prompt.
+    run_line("\x1d")
+    if not cap_is("vm: console closed\r\ntamxos:/# ") or sh.input != SHELL_INPUT_LINE then return 234 end
+    -- 235: a guest that ends ends the mode once its last bytes are out; then it is no guest for console and send.
+    run_line("vm console 7\r")
+    if not cap_is("vm console 7\r\nhello\r\n/ # ls\r\nbin\r\n") then return 235 end
+    t_con(g, "bye")
+    p.state <- PROC_DONE
+    cap_clear()
+    if shell_pump(sh) or not cap_is("bye\r\nvm: guest ended\r\ntamxos:/# ") or sh.input != SHELL_INPUT_LINE then return 235 end
+    run_line("vm console 7\r")
+    if not cap_is("vm console 7\r\nvm: no such guest\r\ntamxos:/# ") then return 235 end
+    run_line("vm send 7 x\r")
+    if not cap_has("vm: no such guest") then return 235 end
+    -- 236: a slot used again ends the mode at once.
+    p.state <- PROC_HALT
+    run_line("vm console 7\r")
+    vm_pids[0] <- 8
+    cap_clear()
+    if shell_pump(sh) or not cap_is("\r\nvm: guest ended\r\ntamxos:/# ") then return 236 end
+    vm_pids[0] <- 7
+    -- 237: a cursor that fell behind the ring jumps to its oldest byte and a step prints one piece.
+    run_line("vm console 7\r")
+    for i in 0 .. 70000 do vm_con_put(g, 'a') end
+    cap_clear()
+    if not shell_pump(sh) or cap_len != SHELL_VM_PIECE or sh.vm_seen != g.con_total - VM_CON_CAP + SHELL_VM_PIECE then return 237 end
+    run_line("\x1d")
+    if not cap_is("\r\nvm: console closed\r\ntamxos:/# ") then return 237 end
+    -- 238: in a one-shot shell the mode runs and its end ends the shell.
+    sh.once <- true
+    run_line("vm console 7\r")
+    if sh.input != SHELL_INPUT_VM or shell_exited(sh) or not shell_in_console(sh) then return 238 end
+    run_line("\x1d")
+    if not cap_is("\r\nvm: console closed\r\n") or not shell_exited(sh) then return 238 end
+    shell_reset(sh)
+    sh.once <- false
+    -- 239: another user's guest is refused to a plain user.
+    vm_uids[0] <- 5
+    sh.admin <- false
+    run_line("vm send 7 x\r")
+    ok = cap_is("vm send 7 x\r\nvm: permission denied\r\ntamxos:/$ ")
+    sh.admin <- true
+    vm_uids[0] <- USERS_TAM
+    if not ok then return 239 end
+    r250 = test_vm_stream()
+    if r250 != 0 then return r250 end
+    vm_reset(0)
+    vm_pids[0] <- 0
+    proc_slots <- 0
+    return 0
+end
+
+-- A frame a stream test reads into, and the request record of service 55 that one test plays.
+static t_sbuf : [u8; 64]
+static t_lreq : [u8; 10000]
+static t_rreq : ProcGuestReadReq
+static t_freq : ProcGuestFindReq
+
+-- Appends n bytes at p to what connection c of guest 0 received, as the guest's driver would.
+proc t_in(c: u64, p: @u8, n: u64) in any
+    x = &vm_guests[0].vsock.conns[c % VM_VSOCK_CONNS]
+    for i in 0 .. n do x.in_buf[(x.in_tail + i) % VM_VSOCK_IN] <- p[i] end
+    x.in_tail <- x.in_tail + n
+end
+
+-- Appends the 4-byte length n of a frame to what connection c received.
+proc t_len(c: u64, n: u64) in any
+    var h: [u8; 4]
+    h[0] <- (n & 0xFF) as u8
+    h[1] <- ((n >> 8) & 0xFF) as u8
+    h[2] <- ((n >> 16) & 0xFF) as u8
+    h[3] <- ((n >> 24) & 0xFF) as u8
+    t_in(c, &h[0], 4)
+end
+
+-- Appends a whole frame holding the bytes of s, as the daemon sends it.
+proc t_frame(c: u64, s: str) in any
+    t_len(c, s.len)
+    t_in(c, &s.bytes[0], s.len)
+end
+
+-- Frees every connection of guest 0, as if the guest had taken them down.
+proc t_conns_free() in any
+    for i in 0 .. VM_VSOCK_CONNS do
+        x = &vm_guests[0].vsock.conns[i]
+        x.state <- VM_VSOCK_FREE
+        x.pending <- 0
+        x.out_n <- 0
+        x.in_head <- 0
+        x.in_tail <- 0
+    end
+end
+
+-- Opens a stream of owner to guest 7 with the request s and plays the guest's daemon taking it: the connection opened and the request sent; the stream's index, VM_NONE when anything differs.
+proc t_open(owner: u64, s: str) -> u64 in any
+    var h: u64 = 99
+    if vm_stream_open(owner, 7, USERS_TAM, true, &s.bytes[0], s.len, &h) != VM_ASK_OK then return VM_NONE end
+    st = vm_stream_at(h)
+    x = &vm_guests[0].vsock.conns[st.a.conn % VM_VSOCK_CONNS]
+    var got: u64 = 0
+    if vm_stream_read(h, &t_sbuf[0], 64, &got) != VM_STREAM_WAIT or st.moved or got != 0 then return VM_NONE end
+    x.state <- VM_VSOCK_OPEN
+    if vm_stream_sent(h) != VM_ASK_OK or not st.moved or x.out_n != s.len + 4 then return VM_NONE end
+    if x.out_buf[0] as u64 != s.len or x.out_buf[1] != 0 or x.out_buf[4] != s.bytes[0] or x.out_buf[3 + s.len] != s.bytes[s.len - 1] then return VM_NONE end
+    x.out_n <- 0
+    return h
+end
+
+-- True when the first n bytes of t_sbuf are the bytes of s and n is its length.
+proc t_sbuf_is(n: u64, s: str) -> bool in any
+    if n != s.len then return false end
+    for i in 0 .. n do
+        if t_sbuf[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- Streams (M64a) against guest 7 in slot 0, its daemon played on the connection's buffers: frames gathered across reads, a frame too big for the buffer skipped, the end frame, the first-frame and idle timeouts, the daemon's close as the end, guest_find, the services 55 to 57 for a program, proc_end closing a program's streams, and vm stream in the shell.
+proc test_vm_stream() -> u64 in thread
+    sh = &test_shell
+    g = &vm_guests[0]
+    p = &procs[1]
+    g.vsock.cid <- 3
+    t_conns_free()
+    atomic.store(&pit_tick_count, 50000)
+    -- 250: a stream opens, waits while the guest connects, sends its framed request once the connection is open, and gathers frames, a partial one across reads in the same buffer.
+    h = t_open(42, "stream 4 0")
+    if h != 0 then return 250 end
+    st = vm_stream_at(h)
+    c = st.a.conn
+    var got: u64 = 0
+    if vm_stream_read(h, &t_sbuf[0], 64, &got) != VM_STREAM_WAIT or st.moved then return 250 end
+    t_frame(c, "line 1")
+    t_len(c, 6)
+    t_in(c, &"li".bytes[0], 2)
+    if vm_stream_read(h, &t_sbuf[0], 64, &got) != VM_ASK_OK or not t_sbuf_is(got, "line 1") or st.frames != 1 then return 250 end
+    if vm_stream_read(h, &t_sbuf[0], 64, &got) != VM_STREAM_WAIT or got != 0 or not st.moved or st.fgot != 2 then return 250 end
+    t_in(c, &"ne 2".bytes[0], 4)
+    if vm_stream_read(h, &t_sbuf[0], 64, &got) != VM_ASK_OK or not t_sbuf_is(got, "line 2") or st.frames != 2 then return 250 end
+    -- 251: a frame larger than the buffer is drained and named, the next one still comes, and a frame of length 0 ends the stream, which says so again until it is closed.
+    t_frame(c, "abcdef")
+    t_frame(c, "xy")
+    if vm_stream_read(h, &t_sbuf[0], 4, &got) != VM_ASK_TOO_BIG or got != 0 then return 251 end
+    if vm_stream_read(h, &t_sbuf[0], 4, &got) != VM_ASK_OK or not t_sbuf_is(got, "xy") then return 251 end
+    t_len(c, 0)
+    if vm_stream_read(h, &t_sbuf[0], 64, &got) != VM_ASK_OK or got != 0 or st.a.phase != VM_ASK_DONE or st.frames != 4 then return 251 end
+    if vm_stream_read(h, &t_sbuf[0], 64, &got) != VM_ASK_OK or got != 0 or not st.used then return 251 end
+    if g.vsock.conns[c % VM_VSOCK_CONNS].pending & VMVSOCK_PEND_SHUTDOWN == 0 then return 251 end
+    vm_stream_close(h)
+    if st.used or vm_stream_read(h, &t_sbuf[0], 64, &got) != VM_ASK_NO_STREAM then return 251 end
+    -- 252: the first frame may take VM_STREAM_FIRST_MS, later ones VM_STREAM_IDLE_MS each.
+    t_conns_free()
+    h2 = t_open(42, "slow")
+    if h2 == VM_NONE then return 252 end
+    st2 = vm_stream_at(h2)
+    c2 = st2.a.conn
+    atomic.store(&pit_tick_count, 50000 + VM_STREAM_FIRST_MS / PROC_TICK_MS - 1)
+    if vm_stream_read(h2, &t_sbuf[0], 64, &got) != VM_STREAM_WAIT then return 252 end
+    t_frame(c2, "first")
+    if vm_stream_read(h2, &t_sbuf[0], 64, &got) != VM_ASK_OK or not t_sbuf_is(got, "first") then return 252 end
+    atomic.store(&pit_tick_count, 50000 + VM_STREAM_FIRST_MS / PROC_TICK_MS - 1 + VM_STREAM_IDLE_MS / PROC_TICK_MS - 1)
+    if vm_stream_read(h2, &t_sbuf[0], 64, &got) != VM_STREAM_WAIT then return 252 end
+    atomic.store(&pit_tick_count, 50000 + VM_STREAM_FIRST_MS / PROC_TICK_MS - 1 + VM_STREAM_IDLE_MS / PROC_TICK_MS)
+    if vm_stream_read(h2, &t_sbuf[0], 64, &got) != VM_ASK_TIMEOUT or got != 0 then return 252 end
+    vm_stream_close(h2)
+    t_conns_free()
+    atomic.store(&pit_tick_count, 60000)
+    h3 = t_open(42, "slower")
+    if h3 == VM_NONE then return 252 end
+    atomic.store(&pit_tick_count, 60000 + VM_STREAM_FIRST_MS / PROC_TICK_MS)
+    if vm_stream_read(h3, &t_sbuf[0], 64, &got) != VM_ASK_TIMEOUT then return 252 end
+    vm_stream_close(h3)
+    -- 253: the daemon closing the connection between frames ends the stream after at least one frame (the daemon of M61 after one answer); before any frame or inside one it is no daemon.
+    t_conns_free()
+    h4 = t_open(42, "uname")
+    if h4 == VM_NONE then return 253 end
+    c4 = vm_stream_at(h4).a.conn
+    t_frame(c4, "Linux")
+    g.vsock.conns[c4 % VM_VSOCK_CONNS].state <- VM_VSOCK_CLOSED
+    if vm_stream_read(h4, &t_sbuf[0], 64, &got) != VM_ASK_OK or not t_sbuf_is(got, "Linux") then return 253 end
+    if vm_stream_read(h4, &t_sbuf[0], 64, &got) != VM_ASK_OK or got != 0 or vm_stream_at(h4).frames != 1 then return 253 end
+    vm_stream_close(h4)
+    t_conns_free()
+    h5 = t_open(42, "uname")
+    if h5 == VM_NONE then return 253 end
+    g.vsock.conns[vm_stream_at(h5).a.conn % VM_VSOCK_CONNS].state <- VM_VSOCK_CLOSED
+    if vm_stream_read(h5, &t_sbuf[0], 64, &got) != VM_ASK_NO_DAEMON then return 253 end
+    vm_stream_close(h5)
+    t_conns_free()
+    h6 = t_open(42, "uname")
+    if h6 == VM_NONE then return 253 end
+    c6 = vm_stream_at(h6).a.conn
+    t_len(c6, 10)
+    t_in(c6, &"abc".bytes[0], 3)
+    g.vsock.conns[c6 % VM_VSOCK_CONNS].state <- VM_VSOCK_CLOSED
+    if vm_stream_read(h6, &t_sbuf[0], 64, &got) != VM_ASK_NO_DAEMON then return 253 end
+    vm_stream_close(h6)
+    -- 254: a guest that ended ends its streams; an unknown guest, no free stream and a request too big are refused at the open.
+    t_conns_free()
+    h7 = t_open(42, "uname")
+    if h7 == VM_NONE then return 254 end
+    p.state <- PROC_DONE
+    if vm_stream_read(h7, &t_sbuf[0], 64, &got) != VM_ASK_NO_DAEMON then return 254 end
+    p.state <- PROC_HALT
+    vm_stream_close(h7)
+    var hx: u64 = 0
+    if vm_stream_open(42, 9, USERS_TAM, true, &"x".bytes[0], 1, &hx) != VM_ASK_NO_GUEST then return 254 end
+    if vm_stream_open(42, 7, USERS_TAM, true, &t_sbuf[0], VM_ASK_MAX + 1, &hx) != VM_ASK_TOO_BIG then return 254 end
+    for i in 0 .. VM_STREAMS do vm_streams[i].used <- true end
+    if vm_stream_open(42, 7, USERS_TAM, true, &"x".bytes[0], 1, &hx) != VM_ASK_NO_STREAM then return 254 end
+    for i in 0 .. VM_STREAMS do vm_streams[i].used <- false end
+    -- 264: a long request (M72) goes out in pieces as the connection's buffer empties: 10000 bytes take three sends of at most 4096, each with the next bytes, and the stream waits for frames only after the last.
+    for i in 0 .. 10000 do t_lreq[i] <- (i & 0xFF) as u8 end
+    var hl: u64 = 99
+    if vm_stream_open(42, 7, USERS_TAM, true, &t_lreq[0], 10000, &hl) != VM_ASK_OK then return 264 end
+    stl = vm_stream_at(hl)
+    xl = &g.vsock.conns[stl.a.conn % VM_VSOCK_CONNS]
+    xl.state <- VM_VSOCK_OPEN
+    if vm_stream_sent(hl) != VM_STREAM_WAIT or xl.out_n != 4096 or stl.a.sent != 4096 then return 264 end
+    if xl.out_buf[0] != 0x10 or xl.out_buf[1] != 0x27 or xl.out_buf[4] != 0 or xl.out_buf[4095] != 0xFB then return 264 end
+    xl.out_n <- 0
+    if vm_stream_sent(hl) != VM_STREAM_WAIT or xl.out_n != 4096 or stl.a.sent != 8192 or xl.out_buf[0] != 0xFC then return 264 end
+    xl.out_n <- 0
+    if vm_stream_sent(hl) != VM_ASK_OK or xl.out_n != 1812 or stl.a.sent != 10004 or xl.out_buf[1811] != 15 then return 264 end
+    xl.out_n <- 0
+    vm_stream_close(hl)
+    -- 255: guest_find names the newest live Linux guest of that name the user may reach.
+    mem.copy(&g.name[0], &"linux".bytes[0], 5)
+    g.name_len <- 5
+    if vm_guest_find(&"linux".bytes[0], 5, USERS_TAM, false) != 7 or vm_guest_find(&"linux".bytes[0], 5, 5, true) != 7 then return 255 end
+    if vm_guest_find(&"linux".bytes[0], 5, 5, false) != 0 or vm_guest_find(&"linu".bytes[0], 4, USERS_TAM, false) != 0 or vm_guest_find(&"linuy".bytes[0], 5, USERS_TAM, false) != 0 then return 255 end
+    p.state <- PROC_DONE
+    if vm_guest_find(&"linux".bytes[0], 5, USERS_TAM, false) != 0 then return 255 end
+    p.state <- PROC_HALT
+    -- 256: the services for a program (entry 0): guest_find, a frame that is there for guest_read, a handle of another program or none refused, guest_close; proc_end closes what the program left open.
+    q = &procs[0]
+    q.used <- true
+    q.pid <- 5
+    q.uid <- USERS_TAM
+    q.admin <- true
+    q.owner <- PROC_NONE
+    q.parent <- PROC_NONE
+    q.win <- PROC_NONE
+    q.guest <- 0
+    q.state <- PROC_RUN
+    q.own <- SCHED_OWN_KERNEL
+    q.base <- 0
+    q.cap <- 0x800000000000
+    q.low <- 0x800000000000
+    q.heap <- 0x800000000000
+    t_freq.name <- trust u64 &"linux".bytes[0]
+    t_freq.n <- 5
+    if proc_sys_guest_find(q, &t_freq) != 7 then return 256 end
+    t_freq.n <- 33
+    if proc_sys_guest_find(q, &t_freq) != 0 then return 256 end
+    t_conns_free()
+    h8 = t_open(5, "stream 1 0")
+    if h8 == VM_NONE then return 256 end
+    t_frame(vm_stream_at(h8).a.conn, "line 0")
+    t_rreq.handle <- h8 + 1
+    t_rreq.out <- trust u64 &t_sbuf[0]
+    t_rreq.cap <- 64
+    if proc_sys_guest_read(q, q, &t_rreq) != VM_ASK_OK or not t_sbuf_is(t_rreq.got, "line 0") then return 256 end
+    t_rreq.handle <- 0
+    if proc_sys_guest_read(q, q, &t_rreq) != VM_ASK_NO_STREAM or t_rreq.got != 0 then return 256 end
+    t_rreq.handle <- h8 + 2
+    if proc_sys_guest_read(q, q, &t_rreq) != VM_ASK_NO_STREAM then return 256 end
+    if not vm_stream_owned(h8, 5) or vm_stream_owned(h8, 6) or vm_stream_owned(VM_STREAMS, 5) then return 256 end
+    h9 = t_open(5, "stream 9 0")
+    h10 = t_open(VM_STREAM_SHELL, "stream 9 0")
+    if h9 == VM_NONE or h10 == VM_NONE or h9 == h8 or h10 == h9 then return 256 end
+    vm_stream_close(h8)
+    proc_end(0, PROC_END_EXIT, 0)
+    if vm_streams[h9].used or not vm_streams[h10].used or q.state != PROC_DONE then return 256 end
+    vm_stream_close_pid(VM_STREAM_SHELL)
+    if not vm_streams[h10].used then return 256 end
+    vm_stream_close(h10)
+    q.used <- false
+    -- 257: vm stream prints every frame as a line as it arrives and the count at the end; usage and refusals as vm ask has them.
+    t_conns_free()
+    shell_set_pumped(sh, true)
+    run_line("vm stream 7 stream 2 0\r")
+    if not cap_is("vm stream 7 stream 2 0\r\n") or sh.job != SHELL_JOB_STREAM or sh.vm_stream == 0 then return 257 end
+    s1 = vm_stream_at(sh.vm_stream - 1)
+    if s1.owner != VM_STREAM_SHELL or not shell_pump(sh) then return 257 end
+    x1 = &g.vsock.conns[s1.a.conn % VM_VSOCK_CONNS]
+    x1.state <- VM_VSOCK_OPEN
+    if not shell_pump(sh) or not shell_pump(sh) or x1.out_n != 14 then return 257 end
+    x1.out_n <- 0
+    t_frame(s1.a.conn, "line 0")
+    t_frame(s1.a.conn, "line 1\n")
+    t_len(s1.a.conn, 0)
+    cap_clear()
+    var pumps: u64 = 0
+    while shell_pump(sh) and pumps < 20 do pumps <- pumps + 1 end
+    if not cap_is("line 0\r\nline 1\r\nvm: stream ended, 2 frames\r\ntamxos:/# ") or sh.job != SHELL_JOB_NONE or sh.vm_stream != 0 or s1.used then return 257 end
+    -- 259: vm stream gives its request the double quotes back that the shell took out of the line, so a JSON body reaches the daemon as typed.
+    t_conns_free()
+    run_line("vm stream 7 http POST 1 /x {\"a\":\"b c\"}\r")
+    if sh.job != SHELL_JOB_STREAM or sh.vm_stream == 0 then return 259 end
+    s9 = vm_stream_at(sh.vm_stream - 1)
+    if not shell_pump(sh) then return 259 end
+    x9 = &g.vsock.conns[s9.a.conn % VM_VSOCK_CONNS]
+    x9.state <- VM_VSOCK_OPEN
+    if not shell_pump(sh) or not shell_pump(sh) then return 259 end
+    want = "http POST 1 /x {\"a\":\"b c\"}"
+    if x9.out_n != want.len + 4 then return 259 end
+    for k in 0 .. want.len do
+        if x9.out_buf[4 + k] != want.bytes[k] then return 259 end
+    end
+    t_len(s9.a.conn, 0)
+    cap_clear()
+    var pumps9: u64 = 0
+    while shell_pump(sh) and pumps9 < 20 do pumps9 <- pumps9 + 1 end
+    if sh.job != SHELL_JOB_NONE or sh.vm_stream != 0 then return 259 end
+    run_line("vm stream 99 uname\r")
+    if not cap_is("vm stream 99 uname\r\nvm: no guest\r\ntamxos:/# ") then return 257 end
+    run_line("vm stream 7\r")
+    if not cap_has("\r\nusage: vm [hello") then return 257 end
+    -- 258: a timeout ends vm stream with its text, and a shell reset in the middle closes the stream.
+    t_conns_free()
+    atomic.store(&pit_tick_count, 70000)
+    run_line("vm stream 7 slow\r")
+    s2 = vm_stream_at(sh.vm_stream - 1)
+    g.vsock.conns[s2.a.conn % VM_VSOCK_CONNS].state <- VM_VSOCK_OPEN
+    shell_pump(sh)
+    shell_pump(sh)
+    atomic.store(&pit_tick_count, 70000 + VM_STREAM_FIRST_MS / PROC_TICK_MS)
+    cap_clear()
+    if shell_pump(sh) or not cap_is("vm: timeout\r\ntamxos:/# ") or s2.used then return 258 end
+    t_conns_free()
+    run_line("vm stream 7 slow\r")
+    s3 = vm_stream_at(sh.vm_stream - 1)
+    if not s3.used then return 258 end
+    shell_reset(sh)
+    if s3.used or sh.vm_stream != 0 or sh.job != SHELL_JOB_NONE then return 258 end
+    shell_set_pumped(sh, false)
+    t_conns_free()
+    g.vsock.cid <- 0
+    g.name_len <- 0
+    return 0
+end
+
+-- sc_store with the test's files in the root: .shortcuts, .desktop and pictures beside them.
+proc t_sc_store(name: str, cmd: str, pic: str, old: str, edit: bool, cell: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- sc_store(&".shortcuts".bytes[0], 10, &".desktop".bytes[0], 8, &"".bytes[0], 0, &name.bytes[0], name.len, &cmd.bytes[0], cmd.len, &pic.bytes[0], pic.len, &old.bytes[0], old.len, edit, cell)
+    end
+    return r
+end
+
+proc t_sc_delete(name: str) -> bool in any
+    var r = false
+    enter fs do
+        r <- sc_delete(&".shortcuts".bytes[0], 10, &".desktop".bytes[0], 8, &name.bytes[0], name.len)
+    end
+    return r
+end

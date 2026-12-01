@@ -1,0 +1,424 @@
+-- Host test of exfat.tmxl through /mnt in vfs.tmxl on the exFAT fixture of docker/dualboot/make-exfat-fixture.sh: the scan with label and serial, reading names without case and with umlauts, files in one run and in a chain, a directory of 300 long names, then directories, whole and streamed files, replacing, renaming and removing, a directory that grows, and after each a check that every cluster has one owner, the bitmap agrees, the sets and hashes are sound and the volume is clean.
+
+use "../vfs.tmxl"
+use "../parts.tmxl"
+
+-- sd0 holds the fixture as p1 from sector 2048, 32 MiB long; sector 0 holds the MBR.
+const P1_FIRST: u64 = 2048
+const P1_SECTORS: u64 = 65536
+const SD_SECTORS: u64 = 69632
+const BIG: u64 = 3000000
+const PIECE: u64 = 65536
+
+static fx_idx : str in fs = embed "data/exfat.idx"
+static fx_dat : str in fs = embed "data/exfat.dat"
+
+static disk : [u8; 35651584] in fs
+static buf : [u8; 65536] in fs
+static got : [u8; 65536] in fs
+static path : [u8; 256] in fs
+static path_len : u64 in fs
+static owner : [u8; 65536] in fs
+
+proc fa_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(b, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc fa_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(&disk[sector * BLK_SECTOR], b, count * BLK_SECTOR)
+    return true
+end
+
+proc fa_flush(i: u64) -> bool in fs
+    return true
+end
+
+proc fa_sectors(i: u64) -> u64 in fs
+    return SD_SECTORS
+end
+
+proc no_virtio() -> bool in fs
+    return false
+end
+
+proc no_count() -> u64 in fs
+    return 0
+end
+
+proc one() -> u64 in fs
+    return 1
+end
+
+proc no_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return 0
+end
+
+proc no_log(p: @u8, n: u64) in fs
+end
+
+proc clock() -> u64 in fs
+    return 1792000000
+end
+
+proc number(s: str, at: u64) -> u64 in fs
+    var v: u64 = 0
+    var i = at
+    while i < s.len and s.bytes[i] >= '0' and s.bytes[i] <= '9' do
+        v <- v * 10 + (s.bytes[i] - '0') as u64
+        i <- i + 1
+    end
+    return v
+end
+
+proc load() in fs
+    mem.set(&disk[0], 0, SD_SECTORS * BLK_SECTOR)
+    p = &disk[0]
+    mbr_put32(p, MBR_SIGNATURE, 0x1A2B3C4D)
+    p[MBR_TABLE + 4] <- 0x07
+    mbr_put32(p, MBR_TABLE + 8, P1_FIRST)
+    mbr_put32(p, MBR_TABLE + 12, P1_SECTORS)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    var at: u64 = 0
+    var data: u64 = 0
+    while at < fx_idx.len do
+        start = number(fx_idx, at)
+        while fx_idx.bytes[at] != ' ' do at <- at + 1 end
+        at <- at + 1
+        count = number(fx_idx, at)
+        while at < fx_idx.len and fx_idx.bytes[at] != 10 do at <- at + 1 end
+        at <- at + 1
+        mem.copy(&disk[(P1_FIRST + start) * BLK_SECTOR], &fx_dat.bytes[data], count * BLK_SECTOR)
+        data <- data + count * BLK_SECTOR
+    end
+end
+
+proc same(p: @u8, s: str) -> bool in fs
+    for k in 0 .. s.len do
+        if p[k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+proc set_path(s: str) in fs
+    mem.copy(&path[0], &s.bytes[0], s.len)
+    path_len <- s.len
+end
+
+proc add_path(s: str) in fs
+    mem.copy(&path[path_len], &s.bytes[0], s.len)
+    path_len <- path_len + s.len
+end
+
+proc add_dec(v: u64) in fs
+    path_len <- blkdev_put_dec(&path[0], 256, path_len, v)
+end
+
+proc kind_of(s: str) -> u64 in fs
+    return boot_kind(&s.bytes[0], s.len)
+end
+
+proc holds(s: str, t: str) -> bool in fs
+    if boot_size(&s.bytes[0], s.len) != t.len then return false end
+    if boot_read(&s.bytes[0], s.len, 0, &buf[0], 65536) != t.len then return false end
+    return same(&buf[0], t)
+end
+
+proc pattern(at: u64, salt: u64) -> u8 in fs
+    return ((at * 2654435761 + salt) >> 13 & 0xFF) as u8
+end
+
+proc stream(s: str, n: u64, salt: u64) -> bool in fs
+    if not boot_stream_begin(&s.bytes[0], s.len, n) then return false end
+    var at: u64 = 0
+    while at < n do
+        var part = n - at
+        if part > PIECE then part <- PIECE end
+        for k in 0 .. part do buf[k] <- pattern(at + k, salt) end
+        if not boot_stream_put(&buf[0], part) then
+            boot_stream_end(false)
+            return false
+        end
+        at <- at + part
+    end
+    return boot_stream_end(true)
+end
+
+proc pattern_ok(s: str, n: u64, salt: u64) -> bool in fs
+    if boot_size(&s.bytes[0], s.len) != n then return false end
+    var at: u64 = 0
+    while at < n do
+        var part = n - at
+        if part > PIECE then part <- PIECE end
+        if boot_read(&s.bytes[0], s.len, at, &got[0], part) != part then return false end
+        for k in 0 .. part do
+            if got[k] != pattern(at + k, salt) then return false end
+        end
+        at <- at + part
+    end
+    return true
+end
+
+proc blocks_ok(s: str, name: str, n: u64) -> bool in fs
+    var line: [u8; 64]
+    var total: u64 = 0
+    for k in 0 .. n do
+        var l = blkdev_put_str(&line[0], 64, 0, name)
+        l <- blkdev_put_str(&line[0], 64, l, " block ")
+        l <- blkdev_put_dec(&line[0], 64, l, k)
+        l <- blkdev_put_str(&line[0], 64, l, "\n")
+        if boot_read(&s.bytes[0], s.len, k * 4096, &buf[0], l) != l then return false end
+        for j in 0 .. l do
+            if buf[j] != line[j] then return false end
+        end
+        total <- k * 4096 + l
+    end
+    return boot_size(&s.bytes[0], s.len) == total
+end
+
+proc lines(got_n: u64) -> u64 in fs
+    var n: u64 = 0
+    for k in 0 .. got_n do
+        if buf[k] == 10 then n <- n + 1 end
+    end
+    return n
+end
+
+-- The consistency check
+
+static bad : u64 in fs
+
+-- Claims the n clusters of a stream for the check; a cluster claimed twice is a fault.
+proc claim(first: u64, nofat: bool, size: u64) in fs
+    if first == 0 or size == 0 then return end
+    n = (size + ex_cluster - 1) / ex_cluster
+    var c = first
+    for k in 0 .. n do
+        if not ex_valid(c) then
+            bad <- 1
+            return
+        end
+        if owner[c] != 0 then bad <- 2 end
+        owner[c] <- 1
+        if nofat then c <- c + 1 else c <- ex_fat_get(c) end
+    end
+end
+
+-- Walks a directory and everything below it, claiming the clusters of each stream and checking each name's hash.
+proc check_dir(d: @ExDir, depth: u64) in fs
+    if depth > 8 then
+        bad <- 3
+        return
+    end
+    var off: u64 = 0
+    while off < d.size do
+        if not ex_ent(d, off) then
+            bad <- 4
+            return
+        end
+        t = ex_sec[ex_e] as u64
+        if t == 0 then return end
+        if t == EX_T_FILE then
+            if not ex_read_set(d, off) then
+                bad <- 5
+                return
+            end
+            if ex_r16(&ex_set[32], 4) != ex_name_hash(&ex_s_name[0], ex_s_namelen) then bad <- 6 end
+            count = ex_set_count
+            claim(ex_s_first, ex_s_flags & EX_F_NOFAT != 0, ex_s_size)
+            if ex_s_attr & EX_A_DIR != 0 then
+                var sub: ExDir
+                ex_dir_of_set(d, &sub)
+                check_dir(&sub, depth + 1)
+            end
+            off <- off + 32 * count
+        else
+            if t == EX_T_BITMAP or t == EX_T_UPCASE then
+                e = &ex_sec[ex_e]
+                claim(ex_r32(e, 20), false, ex_r64(e, 24))
+            end
+            off <- off + 32
+        end
+    end
+end
+
+-- 0 when every cluster has one owner and the bitmap says the same, the free count agrees and the volume is clean; the fault otherwise.
+proc consistent() -> u64 in fs
+    mem.set(&owner[0], 0, 65536)
+    bad <- 0
+    var root: ExDir
+    if not ex_root_dir(&root) then return 1 end
+    claim(root.first, false, root.size)
+    check_dir(&root, 0)
+    if bad != 0 then return 10 + bad end
+    var free: u64 = 0
+    for c in 2 .. ex_clusters + 2 do
+        used = ex_bm_get(c)
+        if used != (owner[c] != 0) then return 20 end
+        if not used then free <- free + 1 end
+    end
+    if free != ex_free then return 21 end
+    if disk[P1_FIRST * 512 + 0x6A] & 2 != 0 then return 22 end
+    return 0
+end
+
+-- The steps
+
+proc check_scan() -> u64 in fs
+    load()
+    blkdev_scan()
+    if mounts_scan() != 1 then return 100 end
+    c = mounts_cand_find(&"sd0p1".bytes[0], 5)
+    if c == MOUNTS_NONE then return 101 end
+    cand = mounts_cand_at(c)
+    if cand.kind != MOUNTS_KIND_EXFAT or cand.id_len != 4 then return 102 end
+    if cand.label_len != 7 or not same(&cand.label[0], "FIXTURE") then return 103 end
+    fs = mounts_cand_fs(cand)
+    if fs.len != 5 or not same(&fs.bytes[0], "exfat") then return 104 end
+    if mounts_attach(cand, &"x".bytes[0], 1) != MOUNTS_OK then return 105 end
+    mnt_allowed <- true
+    r = consistent()
+    if r != 0 then return 1000 + r end
+    return 0
+end
+
+proc check_read() -> u64 in fs
+    if not holds("/mnt/x/Users/testuser/Documents/small.txt", "hello exfat\n") then return 110 end
+    if not holds("/mnt/x/users/TESTUSER/documents/SMALL.txt", "hello exfat\n") then return 111 end
+    if not holds("/mnt/x/Grüße.txt", "umlauts\n") or not holds("/mnt/x/GRÜßE.TXT", "umlauts\n") then return 112 end
+    if not blocks_ok("/mnt/x/Users/testuser/big.bin", "big.bin", 300) then return 113 end
+    if not blocks_ok("/mnt/x/frag.bin", "frag", 100) then return 114 end
+    if boot_size(&"/mnt/x/empty.txt".bytes[0], 16) != 0 or kind_of("/mnt/x/Users") != FAT_KIND_DIR then return 115 end
+    if kind_of("/mnt/x/nothing") != FAT_KIND_NONE or fat_error() != FAT_E_NOT_FOUND then return 116 end
+    n = boot_list(&"/mnt/x/many".bytes[0], 11, &buf[0], 65536)
+    if n == FAT_NONE or lines(n) != 300 then return 117 end
+    for i in 0 .. 300 do
+        set_path("/mnt/x/many/a-rather-long-name-for-the-exfat-directory-")
+        add_dec(i)
+        add_path(".txt")
+        if boot_read(&path[0], path_len, 0, &got[0], 64) == FAT_NONE then return 118 end
+    end
+    return 0
+end
+
+proc check_write() -> u64 in fs
+    if not boot_mkdir(&"/mnt/x/new".bytes[0], 10) or kind_of("/mnt/x/new") != FAT_KIND_DIR then return 120 end
+    if boot_mkdir(&"/mnt/x/NEW".bytes[0], 10) or fat_error() != FAT_E_EXISTS then return 121 end
+    for k in 0 .. 5000 do buf[k] <- (k * 7) as u8 end
+    if not boot_write_file(&"/mnt/x/new/hello".bytes[0], 16, &buf[0], 5000) then return 122 end
+    if boot_read(&"/mnt/x/new/hello".bytes[0], 16, 0, &got[0], 5000) != 5000 then return 123 end
+    for k in 0 .. 5000 do
+        if got[k] != (k * 7) as u8 then return 123 end
+    end
+    gd = "/mnt/x/new/a/b/Größere Datei mit langem Namen.txt"
+    if not boot_write_file(&gd.bytes[0], gd.len, &buf[0], 0) then return 124 end
+    if kind_of("/mnt/x/new/a/b/größere datei mit langem namen.txt") != FAT_KIND_FILE then return 124 end
+    if not stream("/mnt/x/new/big", BIG, 5) or not pattern_ok("/mnt/x/new/big", BIG, 5) then return 125 end
+    r = consistent()
+    if r != 0 then return 1100 + r end
+    -- Replacing: the old clusters go back.
+    if not stream("/mnt/x/Users/testuser/Documents/small.txt", 9000, 9) or not pattern_ok("/mnt/x/Users/testuser/Documents/small.txt", 9000, 9) then return 126 end
+    if not stream("/mnt/x/new/big", 3000, 11) or not pattern_ok("/mnt/x/new/big", 3000, 11) then return 127 end
+    r2 = consistent()
+    if r2 != 0 then return 1200 + r2 end
+    -- The directory of 300 names grows by more clusters.
+    for i in 0 .. 200 do
+        set_path("/mnt/x/many/another-name-that-is-long-enough-for-three-entries-")
+        add_dec(i)
+        if not boot_write_file(&path[0], path_len, &buf[0], 10) then return 128 end
+    end
+    n = boot_list(&"/mnt/x/many".bytes[0], 11, &buf[0], 65536)
+    if n == FAT_NONE or lines(n) != 500 then return 129 end
+    r3 = consistent()
+    if r3 != 0 then return 1300 + r3 end
+    return 0
+end
+
+proc rename(a: str, b: str) -> bool in fs
+    return boot_rename(&a.bytes[0], a.len, &b.bytes[0], b.len)
+end
+
+proc check_change() -> u64 in fs
+    if not rename("/mnt/x/new/hello", "/mnt/x/new/hello2") or kind_of("/mnt/x/new/hello") != FAT_KIND_NONE then return 140 end
+    if not rename("/mnt/x/new/hello2", "/mnt/x/Users/hello3") or boot_size(&"/mnt/x/Users/hello3".bytes[0], 19) != 5000 then return 141 end
+    if not rename("/mnt/x/new/a", "/mnt/x/Users/a") or kind_of("/mnt/x/Users/a/b/Größere Datei mit langem Namen.txt") != FAT_KIND_FILE then return 142 end
+    if rename("/mnt/x/Users", "/mnt/x/Users/a/inside") or fat_error() != FAT_E_DENIED then return 143 end
+    if not rename("/mnt/x/Users/hello3", "/mnt/x/frag.bin") or boot_size(&"/mnt/x/frag.bin".bytes[0], 15) != 5000 then return 144 end
+    if boot_remove(&"/mnt/x/Users/a".bytes[0], 14) or fat_error() != FAT_E_NOT_EMPTY then return 145 end
+    gr = "/mnt/x/Users/a/b/Größere Datei mit langem Namen.txt"
+    if not boot_remove(&gr.bytes[0], gr.len) then return 146 end
+    if not boot_remove(&"/mnt/x/Users/a/b".bytes[0], 16) or not boot_remove(&"/mnt/x/Users/a".bytes[0], 14) then return 147 end
+    if not boot_remove(&"/mnt/x/new/big".bytes[0], 14) or not boot_remove(&"/mnt/x/new".bytes[0], 10) then return 148 end
+    if boot_remove(&"/mnt/x".bytes[0], 6) then return 149 end
+    for i in 0 .. 200 do
+        set_path("/mnt/x/many/another-name-that-is-long-enough-for-three-entries-")
+        add_dec(i)
+        if not boot_remove(&path[0], path_len) then return 150 end
+    end
+    r = consistent()
+    if r != 0 then return 1400 + r end
+    -- A copy of the volume mounted again reads the same.
+    k = mounts_find(&"x".bytes[0], 1)
+    if not mounts_detach(k) then return 151 end
+    c = mounts_cand_find(&"sd0p1".bytes[0], 5)
+    mounts_scan()
+    if mounts_attach(mounts_cand_at(mounts_cand_find(&"sd0p1".bytes[0], 5)), &"x".bytes[0], 1) != MOUNTS_OK then return 152 end
+    if not pattern_ok("/mnt/x/Users/testuser/Documents/small.txt", 9000, 9) or boot_size(&"/mnt/x/frag.bin".bytes[0], 15) != 5000 then return 153 end
+    r2 = consistent()
+    if r2 != 0 then return 1500 + r2 end
+    return 0
+end
+
+proc run() -> u64 in fs
+    blkdev_virtio_ready <- no_virtio
+    blkdev_nvme_count <- no_count
+    blkdev_usb_count <- no_count
+    blkdev_ahci_count <- one
+    blkdev_ahci_sectors <- fa_sectors
+    blkdev_ahci_read <- fa_read
+    blkdev_ahci_write <- fa_write
+    blkdev_ahci_flush <- fa_flush
+    blkdev_ahci_model <- no_model
+    blkdev_log <- no_log
+    ex_clock <- clock
+    mounts_log <- no_log
+    r1 = check_scan()
+    if r1 != 0 then return r1 end
+    r2 = check_read()
+    if r2 != 0 then return r2 end
+    r3 = check_write()
+    if r3 != 0 then return r3 end
+    return check_change()
+end
+
+proc t_main(u: u64) -> u64 in fs
+    r = run()
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_virtio_sectors <- virtio_blk_sectors
+    blkdev_virtio_read <- virtio_blk_read
+    blkdev_virtio_write <- virtio_blk_write
+    blkdev_virtio_flush <- virtio_blk_flush
+    blkdev_nvme_count <- nvme_count
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_usb_count <- msc_count
+    blkdev_log <- fs_klog
+    mounts_log <- fs_klog
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

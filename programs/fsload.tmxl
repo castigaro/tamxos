@@ -1,0 +1,135 @@
+-- Threads at work on files (M53b): "fsload T K R" starts T threads, 16 without words, each of which writes its own file of K KiB in pieces of 4 KiB, reads it back, checks every byte and removes it, R rounds; each logs what it found.
+
+use "/lib/sys.tmxl"
+use "/lib/thread.tmxl"
+
+const PIECE: u64 = 4096
+const THREADS_MAX: u64 = 64
+
+static args : [u8; 64]
+static words : [u64; 3]
+static nwords : u64
+
+-- What the threads share: the size of a file in pieces, the rounds, and the bytes all of them checked.
+static pieces : u64 shared
+static rounds : u64 shared
+static checked : u64 shared
+
+-- Each thread's request, name and piece; a request may not point into a frame.
+record Area
+    req  : FileReq
+    name : [u8; 16]
+    buf  : [u8; 4096]
+end
+
+static areas : [Area; 64] shared
+
+proc parse_args() in any
+    n = sys_args(&args[0], 64)
+    nwords <- 0
+    var at: u64 = 0
+    while at < n and nwords < 3 do
+        while at < n and args[at] == ' ' do at <- at + 1 end
+        if at >= n then break end
+        var v: u64 = 0
+        while at < n and args[at] != ' ' do
+            if args[at] >= '0' and args[at] <= '9' then v <- v * 10 + (args[at] - '0') as u64 end
+            at <- at + 1
+        end
+        words[nwords] <- v
+        nwords <- nwords + 1
+    end
+end
+
+-- The byte at offset at of thread k's file in round r.
+proc pattern(k: u64, r: u64, at: u64) -> u8 in any
+    return (at * 13 + k * 31 + r * 7 + at / 4096) as u8
+end
+
+-- Writes, reads back, checks and removes the thread's file in every round; the number of wrong bytes, pieces and calls.
+proc worker(k: u64) -> u64 in worker
+    a = &areas[k % 64]
+    name = &a.name[0]
+    mem.copy(name, &"fsload-".bytes[0], 7)
+    a.name[7] <- (k / 10 % 10) as u8 + '0'
+    a.name[8] <- (k % 10) as u8 + '0'
+    mem.copy(&a.name[9], &".bin".bytes[0], 4)
+    buf = &a.buf[0]
+    req = &a.req
+    req.path <- name
+    req.path_len <- 13
+    req.buf <- buf
+    req.len <- PIECE
+    var bad: u64 = 0
+    n = atomic.load(&pieces)
+    for r in 0 .. atomic.load(&rounds) do
+        for p in 0 .. n do
+            for i in 0 .. PIECE do buf[i] <- pattern(k, r, p * PIECE + i) end
+            req.offset <- p * PIECE
+            if not sys_write_file(req, p == 0) then bad <- bad + 1 end
+        end
+        for p in 0 .. n do
+            mem.set(buf, 0, PIECE)
+            req.offset <- p * PIECE
+            if sys_read(req) != PIECE then
+                bad <- bad + 1
+            else
+                for i in 0 .. PIECE do
+                    if buf[i] != pattern(k, r, p * PIECE + i) then bad <- bad + 1 end
+                end
+                atomic.add(&checked, PIECE)
+            end
+        end
+        if not sys_remove(name, 13) then bad <- bad + 1 end
+    end
+    return bad
+end
+
+proc kmain(u: u64) -> u64 in boot
+    parse_args()
+    var t: u64 = 16
+    var kib: u64 = 256
+    var r: u64 = 4
+    if nwords > 0 and words[0] > 0 and words[0] <= THREADS_MAX then t <- words[0] end
+    if nwords > 1 and words[1] >= 4 then kib <- words[1] end
+    if nwords > 2 and words[2] > 0 then r <- words[2] end
+    atomic.store(&pieces, kib * 1024 / PIECE)
+    atomic.store(&rounds, r)
+    atomic.store(&checked, 0)
+    sys_print("fsload: ")
+    sys_print_dec(t)
+    sys_print(" threads, ")
+    sys_print_dec(kib)
+    sys_print(" KiB each, ")
+    sys_print_dec(r)
+    sys_print(" rounds\n")
+    t0 = sys_uptime_ms()
+    var ids: [u64; 64]
+    var started: u64 = 0
+    for i in 0 .. t do
+        id = thread_start(worker, i)
+        if id != 0 then
+            ids[started % 64] <- id
+            started <- started + 1
+        end
+    end
+    var bad: u64 = 0
+    for i in 0 .. started do bad <- bad + thread_join(ids[i % 64]) end
+    t1 = sys_uptime_ms()
+    sys_print("fsload: ")
+    sys_print_dec(started)
+    sys_print(" threads checked ")
+    sys_print_dec(atomic.load(&checked) / 1024)
+    sys_print(" KiB in ")
+    sys_print_dec(t1 - t0)
+    sys_print(" ms on ")
+    sys_print_dec(sys_cores())
+    sys_print(" cores, ")
+    sys_print_dec(bad)
+    if bad == 0 and started == t then
+        sys_print(" errors, ok\n")
+        return 0
+    end
+    sys_print(" errors, wrong\n")
+    return 1
+end

@@ -1,0 +1,269 @@
+-- The editor's drawing: the toolbar, the tabs, the text with line numbers, the colours of the compiler's lexer, the selection, the bracket match and the problem's underline, and the status line.
+
+use "/lib/tamxl/lexer.tmxl"
+
+-- The colours of the VS Code theme "TamXOs Dark".
+const EC_TEXT: u32 = 0xE0E0E0
+const EC_KEYWORD: u32 = 0xFF8800
+const EC_COMMENT: u32 = 0x7F9F7F
+const EC_STRING: u32 = 0xE6C07B
+const EC_NUMBER: u32 = 0x8FC3FF
+const EC_TYPE: u32 = 0xA9C7E8
+const EC_CALL: u32 = 0xFFD9A8
+const EC_BUILTIN: u32 = 0x9AA8BC
+const EC_BAD: u32 = 0xFF5C5C
+const EC_LINE_NO: u32 = 0x66768C
+const EC_CURRENT: u32 = 0x161008
+const EC_SELECT: u32 = 0x2A3A55
+const EC_ERROR: u32 = 0xFF5C5C
+const EC_LINE_MAX: u64 = 1024
+
+static ev_line : [u8; 1024]
+static ev_colour : [u32; 1024]
+-- The line as cells: each character's glyph, colour and byte offset in the line.
+static ev_cell_ch : [u8; 1024]
+static ev_cell_fg : [u32; 1024]
+static ev_cell_at : [u64; 1024]
+static ev_tok : JlTok
+
+-- The colour of every byte of the line in ev_line: tokens of the lexer copy, or an asm body's text with its comment.
+proc ev_colour_line(n: u64, asm_body: bool) in any
+    if asm_body then
+        var c = EC_TYPE
+        for i in 0 .. n do
+            if ev_line[i] == '-' and i + 1 < n and ev_line[i + 1] == '-' then c <- EC_COMMENT end
+            ev_colour[i] <- c
+        end
+        return
+    end
+    var at: u64 = 0
+    while tl_next(&ev_line[0], n, at, &ev_tok) do
+        k = ev_tok.kind
+        var c = EC_TEXT
+        if k == TL_KW then
+            c <- EC_KEYWORD
+            if ev_tok.val == TL_KW_TRUE or ev_tok.val == TL_KW_FALSE then c <- EC_NUMBER end
+        elif k == TL_COMMENT then
+            c <- EC_COMMENT
+        elif k == TL_STR or k == TL_CHAR then
+            c <- EC_STRING
+        elif k == TL_INT or k == TL_FLOAT then
+            c <- EC_NUMBER
+        elif k == TL_BAD then
+            c <- EC_BAD
+        elif k == TL_IDENT then
+            c <- ev_ident_colour(ev_tok.start, ev_tok.len, n)
+        end
+        for i in ev_tok.start .. ev_tok.start + ev_tok.len do ev_colour[i] <- c end
+        at <- ev_tok.start + ev_tok.len
+    end
+end
+
+-- Types are the checker's names and names in capitals with small letters; a name before ( is a call, sys, mem and cpu before . are built in.
+proc ev_ident_colour(s: u64, n: u64, len: u64) -> u32 in any
+    p = &ev_line[s]
+    if tl_is_type_name(p, n) then return EC_TYPE end
+    if p[0] >= 'A' and p[0] <= 'Z' then
+        for i in 1 .. n do
+            if p[i] >= 'a' and p[i] <= 'z' then return EC_TYPE end
+        end
+    end
+    var j = s + n
+    while j < len and ev_line[j] == ' ' do j <- j + 1 end
+    if j < len and ev_line[j] == '(' then return EC_CALL end
+    if j < len and ev_line[j] == '.' and n == 3 then
+        if ui_bytes_equal(p, 3, &"sys".bytes[0], 3) or ui_bytes_equal(p, 3, &"mem".bytes[0], 3) or ui_bytes_equal(p, 3, &"cpu".bytes[0], 3) then return EC_BUILTIN end
+    end
+    return EC_TEXT
+end
+
+-- Keeps the cursor's line and column inside the view.
+proc ev_scroll_to_cursor(t: @EdText) in any
+    k = ed_line_of(t, t.cursor)
+    col = ed_col_of(t, t.cursor)
+    rows = edit_text_rows()
+    cols = edit_code_cols()
+    if k < t.top then t.top <- k end
+    if k >= t.top + rows then t.top <- k + 1 - rows end
+    if col < t.left then t.left <- col end
+    if col >= t.left + cols then t.left <- col + 1 - cols end
+end
+
+-- The bracket at or just before the cursor and its partner, ED_NONE for none.
+proc ev_brackets(t: @EdText, a: @u64, b: @u64) in any
+    a^ <- ED_NONE
+    b^ <- ED_NONE
+    var m = ed_match_bracket(t, t.cursor)
+    if m != ED_NONE then
+        a^ <- t.cursor
+        b^ <- m
+        return
+    end
+    if t.cursor > 0 then
+        m <- ed_match_bracket(t, t.cursor - 1)
+        if m != ED_NONE then
+            a^ <- t.cursor - 1
+            b^ <- m
+        end
+    end
+end
+
+proc ev_draw_text(u: @Ui) in any
+    ui_fill(u, edit_text_x, EDIT_TEXT_Y, edit_w - edit_text_x, edit_text_rows() * UI_ROW_H, UI_BLACK)
+    tab = edit_tab()
+    if tab == UI_NONE then
+        ui_str(u, edit_code_x, EDIT_TEXT_Y + 20, "Enter on a file in the tree opens it, Ctrl+N makes a new one.", UI_TEXT_DIM, UI_BLACK)
+        ui_str(u, edit_code_x, EDIT_TEXT_Y + 40, "F4 moves between tree, text and the pane below, F10 quits.", UI_TEXT_DIM, UI_BLACK)
+        return
+    end
+    tb = &edit_tabs[tab]
+    t = &tb.text
+    ed_lines(t)
+    rows = edit_text_rows()
+    cols = edit_code_cols()
+    cur_line = ed_line_of(t, t.cursor)
+    sa = ed_sel_a(t)
+    sb = ed_sel_b(t)
+    var ba: u64 = 0
+    var bb: u64 = 0
+    ev_brackets(t, &ba, &bb)
+    for r in 0 .. rows do
+        k = t.top + r
+        if k >= t.line_n then break end
+        y = EDIT_TEXT_Y + r * UI_ROW_H
+        var row_bg = UI_BLACK
+        if k == cur_line then row_bg <- EC_CURRENT end
+        ui_fill(u, edit_text_x, y, edit_w - edit_text_x, UI_ROW_H, row_bg)
+        var fg = EC_LINE_NO
+        if k == cur_line then fg <- EC_KEYWORD end
+        ui_dec_right(u, edit_text_x, y + 1, k + 1, 5, fg, row_bg)
+        if tb.err_line == k + 1 then ui_fill(u, edit_text_x + 44, y + 1, 4, 8, EC_ERROR) end
+        a = ed_line_start(t, k)
+        e = ed_line_end(t, k)
+        var n = e - a
+        if n > EC_LINE_MAX then n <- EC_LINE_MAX end
+        ed_copy(t, a, n, &ev_line[0])
+        ev_colour_line(n, t.asm_line[k] == 1)
+        var m: u64 = 0
+        var j: u64 = 0
+        while j < n do
+            len = ui_utf8_len_at(&ev_line[0], n, j)
+            ev_cell_ch[m] <- ui_utf8_cell(&ev_line[j], len)
+            ev_cell_fg[m] <- ev_colour[j]
+            ev_cell_at[m] <- j
+            m <- m + 1
+            j <- j + len
+        end
+        for c in 0 .. cols do
+            i = t.left + c
+            x = edit_code_x + c * UI_GLYPH_W
+            var pos = a + n + i - m
+            if i < m then pos <- a + ev_cell_at[i] end
+            var bg = row_bg
+            if pos >= sa and pos < sb and i <= m then bg <- EC_SELECT end
+            if i < m then
+                var ch = ev_cell_ch[i]
+                if ch == 9 then ch <- ' ' end
+                ui_glyph(u, x, y + 1, ch, ev_cell_fg[i], bg)
+                if pos == ba or pos == bb then ui_frame(u, x, y, UI_GLYPH_W, UI_ROW_H, EC_KEYWORD) end
+            elif bg != row_bg then
+                ui_fill(u, x, y + 1, UI_GLYPH_W, UI_GLYPH_H, bg)
+            end
+        end
+        if tb.err_line == k + 1 then
+            var w = m
+            if w < t.left + 1 then w <- t.left + 1 end
+            w <- w - t.left
+            if w > cols then w <- cols end
+            ui_fill(u, edit_code_x, y + 9, w * UI_GLYPH_W, 1, EC_ERROR)
+        end
+        if k == cur_line and edit_focus == FOCUS_TEXT then
+            col = ed_col_of(t, t.cursor)
+            if col >= t.left and col - t.left < cols then
+                ui_fill(u, edit_code_x + (col - t.left) * UI_GLYPH_W, y, 2, UI_ROW_H, EC_KEYWORD)
+            end
+        end
+    end
+    ev_draw_bar(u, t)
+end
+
+-- The scroll bar at the text's right edge with its thumb.
+proc ev_draw_bar(u: @Ui, t: @EdText) in any
+    x = edit_w - EDIT_BAR_W
+    ui_fill(u, x, EDIT_TEXT_Y, EDIT_BAR_W, edit_text_rows() * UI_ROW_H, UI_PANEL_DIM)
+    var at: u64 = 0
+    var h: u64 = 0
+    edit_thumb(t, &at, &h)
+    var c = UI_TEXT_DIM
+    if edit_bar_drag then c <- UI_ACCENT end
+    ui_fill(u, x + 2, EDIT_TEXT_Y + at, EDIT_BAR_W - 4, h, c)
+end
+
+-- The tabs row: each open file's name with * while changed and an x to close it.
+proc ev_draw_tabs(u: @Ui) in any
+    ui_fill(u, edit_text_x, EDIT_TABS_Y, edit_w - edit_text_x, UI_ROW_H + 2, UI_BG)
+    var x = edit_text_x
+    for k in 0 .. edit_order_n do
+        i = edit_order[k]
+        tb = &edit_tabs[i]
+        s = edit_name_start(&tb.path[0], tb.path_len)
+        n = ui_utf8_skip(&tb.path[s], tb.path_len - s, 0, 20)
+        w = (ui_utf8_count(&tb.path[s], n) + 4) * UI_GLYPH_W
+        var bg = UI_PANEL_DIM
+        var fg = UI_TEXT_DIM
+        if i == edit_cur then
+            bg <- UI_PANEL
+            fg <- UI_ACCENT
+        end
+        if x + w > edit_w then break end
+        ui_fill(u, x, EDIT_TABS_Y, w, UI_ROW_H + 2, bg)
+        cx = ui_text(u, x + 4, EDIT_TABS_Y + 2, &tb.path[s], n, fg, bg)
+        if tb.text.changed then ui_glyph(u, cx, EDIT_TABS_Y + 2, '*', UI_MARK, bg) end
+        ui_glyph(u, x + w - 12, EDIT_TABS_Y + 2, 'x', UI_TEXT_DIM, bg)
+        edit_tab_x0[k] <- x
+        edit_tab_x1[k] <- x + w
+        x <- x + w + 2
+    end
+end
+
+proc ev_draw_toolbar(u: @Ui) in any
+    ui_fill(u, 0, 0, edit_w, EDIT_TOOL_H, UI_BG)
+    for i in 0 .. EDIT_BUTTONS do
+        var hot = false
+        if i == BTN_STOP then hot <- edit_child != 0 end
+        if edit_buttons[i].w > 0 then ui_button_draw(u, &edit_buttons[i], hot) end
+    end
+    -- The root of the tree at the right end.
+    n = et_root_len
+    if edit_buttons_end + 16 + UI_GLYPH_W > edit_w then return end
+    cols = (edit_w - edit_buttons_end - 16) / UI_GLYPH_W
+    var s: u64 = 0
+    while ui_utf8_count(&et_root[s], n - s) > cols do s <- s + ui_utf8_len_at(&et_root[0], n, s) end
+    ui_text(u, edit_w - ui_utf8_count(&et_root[s], n - s) * UI_GLYPH_W - 4, 3, &et_root[s], n - s, UI_TEXT_DIM, UI_BG)
+end
+
+-- The status line: the file, line and column, the changes, the run, and the last message.
+proc ev_draw_status(u: @Ui) in any
+    ui_fill(u, 0, edit_status_y, edit_w, UI_ROW_H + 2, UI_PANEL)
+    var x: u64 = 4
+    tab = edit_tab()
+    if tab != UI_NONE then
+        tb = &edit_tabs[tab]
+        t = &tb.text
+        k = ed_line_of(t, t.cursor)
+        x <- ui_str(u, x, edit_status_y + 2, "Ln ", UI_TEXT_DIM, UI_PANEL)
+        x <- ui_dec(u, x, edit_status_y + 2, k + 1, UI_TEXT, UI_PANEL)
+        x <- ui_str(u, x, edit_status_y + 2, ", Col ", UI_TEXT_DIM, UI_PANEL)
+        x <- ui_dec(u, x, edit_status_y + 2, ed_col_of(t, t.cursor) + 1, UI_TEXT, UI_PANEL)
+        if t.changed then x <- ui_str(u, x + 16, edit_status_y + 2, "changed", UI_MARK, UI_PANEL) end
+        x <- x + 16
+    end
+    if edit_child != 0 then
+        x <- ui_str(u, x, edit_status_y + 2, "running ", UI_ACCENT, UI_PANEL)
+        x <- ui_dec(u, x, edit_status_y + 2, edit_child, UI_ACCENT, UI_PANEL)
+        x <- x + 16
+    end
+    if x + 4 + UI_GLYPH_W > edit_w then return end
+    cols = (edit_w - x - 4) / UI_GLYPH_W
+    ui_text_cols(u, x, edit_status_y + 2, &edit_message[0], edit_message_len, cols, UI_TEXT, UI_PANEL)
+end

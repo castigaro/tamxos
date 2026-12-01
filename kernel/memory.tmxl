@@ -1,0 +1,188 @@
+-- The memory reserve of the system (M47): what the kernel keeps back from programs, from a floor and its own peak learned across boots, and the pressure levels.
+
+use "etc.tmxl"
+use "memlevel.tmxl"
+use "pmm.tmxl"
+use "fs.tmxl"
+use "keys.tmxl"
+use "users.tmxl"
+use "serial.tmxl"
+use "pit.tmxl"
+
+const MEM_MIB: u64 = 1048576
+const MEM_KIB: u64 = 1024
+const MEM_HWM_PATH: str = "/etc/memhwm"
+const MEM_HWM_MODE_64: u64 = 52
+-- The peak is written at most once a minute, and only when it moved by a MiB.
+const MEM_SAVE_TICKS: u64 = 6000
+const MEM_SAVE_STEP: u64 = 1048576
+
+-- The peak of the last boots in bytes, already decayed by a tenth, and what the file holds now.
+static mem_learned: u64 shared
+static mem_written: u64
+static mem_next_save: u64
+-- The process slots the floor counts, set once the process table is sized.
+static mem_slots: u64 shared = 8
+-- The cores the reserve counts, and the level mem_poll last saw.
+static mem_cores: u64 shared = 1
+static mem_level_seen: u64 = MEM_GREEN
+-- The tick since which the level has been green, for the caches (M56a).
+static mem_green_since: u64
+-- Called with the new level whenever mem_poll sees it change.
+static mem_level_hook : proc(u64) in any = mem_level_unset
+
+-- The parts of the reserve in bytes, worked out by mem_reserve.
+record MemReserve
+    usable : u64
+    free   : u64
+    floor  : u64
+    peak   : u64
+    kernel : u64
+    admin  : u64
+    total  : u64
+    level  : u64
+    -- The caches' frames in bytes, counted in free; programs get only the rest (M56a).
+    cache  : u64
+end
+
+-- A level must have been green this long before the caches grow again.
+const MEM_CALM_TICKS: u64 = 3000
+
+-- The caches' part of the floor on a machine of usable bytes: a hundredth, 4 MiB to 1 GiB.
+proc mem_cache_bytes(usable: u64) -> u64 in any
+    var cache = usable / 100
+    if cache < 4 * MEM_MIB then cache <- 4 * MEM_MIB end
+    if cache > 1024 * MEM_MIB then cache <- 1024 * MEM_MIB end
+    return cache
+end
+
+-- The floor the kernel keeps for itself on a machine of usable bytes and cores: 16 MiB, 512 KiB per core, page tables for all of it, 64 KiB per process slot and the caches.
+proc mem_floor(usable: u64, cores: u64) -> u64 in any
+    return 16 * MEM_MIB + cores * 512 * MEM_KIB + usable / 512 + atomic.load(&mem_slots) * 64 * MEM_KIB + mem_cache_bytes(usable)
+end
+
+-- The admin share: 32 MiB or a 256th, whichever is more, so that a shell, kill and a login always work.
+proc mem_admin(usable: u64) -> u64 in any
+    if usable / 256 > 32 * MEM_MIB then return usable / 256 end
+    return 32 * MEM_MIB
+end
+
+-- Fills r for usable and free bytes, the kernel's peak in bytes and the number of cores.
+proc mem_reserve_of(r: @MemReserve, usable: u64, free: u64, peak: u64, cores: u64) in any
+    r.usable <- usable
+    r.free <- free
+    r.cache <- 0
+    r.floor <- mem_floor(usable, cores)
+    r.peak <- peak
+    r.kernel <- r.floor
+    if peak + peak / 4 > r.kernel then r.kernel <- peak + peak / 4 end
+    r.admin <- mem_admin(usable)
+    r.total <- r.kernel + r.admin
+    if free >= 2 * r.total then
+        r.level <- MEM_GREEN
+    elif free >= r.total then
+        r.level <- MEM_YELLOW
+    elif free >= r.kernel then
+        r.level <- MEM_RED
+    else
+        r.level <- MEM_BLACK
+    end
+end
+
+-- The reserve now, from the frame allocator and the learned peak; the caches' frames count as free, since they go back at yellow.
+proc mem_reserve(r: @MemReserve, cores: u64) in any
+    var peak = pmm_peak_frames() * FRAME_SIZE
+    learned = atomic.load(&mem_learned)
+    if learned > peak then peak <- learned end
+    free = (pmm_free_frames() + pmm_owned_frames(PMM_OWN_CACHE)) * FRAME_SIZE
+    mem_reserve_of(r, pmm_total_frames() * FRAME_SIZE, free, peak, cores)
+    r.cache <- pmm_owned_frames(PMM_OWN_CACHE) * FRAME_SIZE
+end
+
+-- What a plain user's program may still take, and an admin's.
+proc mem_for_programs(r: @MemReserve, admin: bool) -> u64 in any
+    var keep = r.total
+    if admin then keep <- r.kernel end
+    if r.free <= keep + r.cache then return 0 end
+    return r.free - r.cache - keep
+end
+
+-- The bytes that must stay free when a program of a plain user, or of an admin, takes memory.
+proc mem_keep(admin: bool) -> u64 in any
+    var r: MemReserve
+    mem_reserve(&r, atomic.load(&mem_cores))
+    if admin then return r.kernel end
+    return r.total
+end
+
+proc mem_level_unset(level: u64) in any
+end
+
+proc mem_level_name(level: u64) -> str in any
+    if level == MEM_GREEN then return "green" end
+    if level == MEM_YELLOW then return "yellow" end
+    if level == MEM_RED then return "red" end
+    return "black"
+end
+
+-- The decimal number of KiB at the start of b, 0 when there is none.
+proc mem_parse_kib(b: @u8, n: u64) -> u64 in any
+    var v: u64 = 0
+    var i: u64 = 0
+    while i < n and i < 19 and b[i] >= '0' and b[i] <= '9' do
+        v <- v * 10 + (b[i] - '0') as u64
+        i <- i + 1
+    end
+    return v * MEM_KIB
+end
+
+-- Reads the peak of the last boots from /etc/memhwm and keeps nine tenths of it.
+proc mem_load() in boot
+    atomic.store(&mem_learned, 0)
+    mem_written <- 0
+    mem_next_save <- pit_ticks() + MEM_SAVE_TICKS
+    var buf: [u8; 32]
+    got = etc_read(MEM_HWM_PATH, &buf[0], 32)
+    stored = mem_parse_kib(&buf[0], got)
+    mem_written <- stored
+    atomic.store(&mem_learned, stored / 10 * 9)
+    if stored > 0 then
+        serial_puts("memory: peak of the last boots ")
+        serial_put_dec(stored / MEM_KIB)
+        serial_line(" KiB")
+    end
+end
+
+-- Tells the level hook when the pressure level changed, and writes the learned peak, the larger of this boot's and the decayed old one, once a minute when it moved by a MiB.
+proc mem_poll() in any
+    var r: MemReserve
+    mem_reserve(&r, atomic.load(&mem_cores))
+    if r.level != mem_level_seen then
+        if r.level == MEM_GREEN then mem_green_since <- pit_ticks() end
+        atomic.store(&mem_level_now, r.level)
+        mem_level_seen <- r.level
+        mem_level_hook(r.level)
+    end
+    var grow: u64 = 0
+    if r.level == MEM_GREEN and pit_ticks() >= mem_green_since + MEM_CALM_TICKS then grow <- 1 end
+    atomic.store(&mem_grow_ok, grow)
+    if pit_ticks() < mem_next_save then return end
+    mem_next_save <- pit_ticks() + MEM_SAVE_TICKS
+    var peak = pmm_peak_frames() * FRAME_SIZE
+    learned = atomic.load(&mem_learned)
+    if learned > peak then peak <- learned end
+    if peak + MEM_SAVE_STEP > mem_written and peak < mem_written + MEM_SAVE_STEP then return end
+    var text: [u8; 24]
+    var digits: [u8; 20]
+    var v = peak / MEM_KIB
+    var k: u64 = 0
+    loop
+        digits[k % 20] <- (v % 10) as u8 + '0'
+        v <- v / 10
+        k <- k + 1
+        if v == 0 or k == 20 then break end
+    end
+    for i in 0 .. k do text[i] <- digits[(k - 1 - i) % 20] end
+    text[k] <- 10
+    if etc_write(MEM_HWM_PATH, &text[0], k + 1, MEM_HWM_MODE_64) then mem_written <- peak end
+end

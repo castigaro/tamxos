@@ -1,0 +1,120 @@
+-- Crash harness for the journal tests: a 2 MiB RAM disk whose writes fail after the N-th, the failing one dropped, torn after its first half or written without its middle third, and a loop that crashes an operation at every N, then crashes the recovery, and checks after each mount that fs_check and the image check find no fault and the operation is there completely or not at all.
+
+use "../fs.tmxl"
+use "fs_check.tmxl"
+
+const DISK_SIZE: u64 = 2097152
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+const OLD: u64 = 0
+const NEW: u64 = 1
+const PART: u64 = 2
+const BROKEN: u64 = 3
+-- How the failing write treats the disk: not at all, its first half, or everything but its middle third.
+const TEAR_NONE: u64 = 0
+const TEAR_HALF: u64 = 1
+const TEAR_MIDDLE: u64 = 2
+const TEARS: u64 = 3
+
+static disk : [u8; DISK_SIZE] in fs
+static base : [u8; DISK_SIZE] in fs
+static crashed : [u8; DISK_SIZE] in fs
+-- While armed, writes_left more writes succeed and the next one fails as tear says, and so does every later one.
+static armed : bool in fs
+static writes_left : u64 in fs
+static tear : u64 in fs
+static hit : bool in fs
+-- Numbers of writes crash_op steps by; 1 tries every one.
+static crash_step : u64 in fs = 1
+proc crash_run_unset(op: u64) -> bool in fs
+    return false
+end
+
+proc crash_state_unset(op: u64) -> u64 in fs
+    return BROKEN
+end
+
+-- The operation under test and the check of the mounted state, which says OLD, NEW, PART (a prefix of a split change) or BROKEN.
+static crash_run : proc(u64) -> bool in fs in fs = crash_run_unset
+static crash_state : proc(u64) -> u64 in fs in fs = crash_state_unset
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if armed then
+        if hit then return false end
+        if writes_left == 0 then
+            hit <- true
+            if tear == TEAR_HALF then
+                mem.copy(&disk[sector * BLK_SECTOR], buf, count / 2 * BLK_SECTOR)
+            elif tear == TEAR_MIDDLE then
+                third = count / 3
+                mem.copy(&disk[sector * BLK_SECTOR], buf, third * BLK_SECTOR)
+                rest = count - 2 * third
+                mem.copy(&disk[(sector + 2 * third) * BLK_SECTOR], &buf[2 * third * BLK_SECTOR], rest * BLK_SECTOR)
+            end
+            return false
+        end
+        writes_left <- writes_left - 1
+    end
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+proc crash_setup() in fs
+    blk_sectors <- DISK_SECTORS
+    blk_read <- ram_read
+    blk_write <- ram_write
+end
+
+proc arm(n: u64, how: u64) in fs
+    armed <- true
+    writes_left <- n
+    tear <- how
+    hit <- false
+end
+
+-- Mounts the disk, checks it with fs_check and the image check and returns the state op reports; BROKEN when anything fails.
+proc check_disk(op: u64) -> u64 in fs
+    if not fs_mount() then return BROKEN end
+    var c: FsCheck
+    if not fs_check(&c) or c.faults != 0 then return BROKEN end
+    if fsck(&disk[0]) != FSCK_OK then return BROKEN end
+    return crash_state(op)
+end
+
+-- Crashes op on the base image after every crash_step-th number of writes and every tear until it completes, with up to recoveries crashes of the recovery after each; 0 when every case passed, else the number of the failing check.
+proc crash_op(op: u64, recoveries: u64) -> u64 in fs
+    var olds: u64 = 0
+    var n: u64 = 0
+    loop
+        for how in 0 .. TEARS do
+            mem.copy(&disk[0], &base[0], DISK_SIZE)
+            if not fs_mount() then return 1 end
+            arm(n, how)
+            done = crash_run(op)
+            armed <- false
+            if not hit then
+                if not done or check_disk(op) != NEW then return 2 end
+                if olds == 0 then return 3 end
+                return 0
+            end
+            mem.copy(&crashed[0], &disk[0], DISK_SIZE)
+            st = check_disk(op)
+            if st == BROKEN then return 4 end
+            if st == OLD then olds <- olds + 1 end
+            for m in 0 .. recoveries do
+                mem.copy(&disk[0], &crashed[0], DISK_SIZE)
+                arm(m, how)
+                fs_mount()
+                armed <- false
+                if check_disk(op) != st then return 5 end
+            end
+        end
+        n <- n + crash_step
+        if n > 1000 then return 6 end
+    end
+    return 7
+end

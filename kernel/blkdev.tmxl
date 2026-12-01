@@ -1,0 +1,646 @@
+-- Table of the block devices of the virtio, NVMe, AHCI and USB mass storage drivers, and the root disk that the blk hooks point at.
+
+use "blk.tmxl"
+use "crc32.tmxl"
+use "serial.tmxl"
+use "virtio_blk.tmxl"
+use "ahci.tmxl"
+use "nvme.tmxl"
+use "usb/msc.tmxl"
+use "gpt.tmxl"
+use "mbr.tmxl"
+
+const BLKDEV_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const BLKDEV_MAX: u64 = 12
+const BLKDEV_NAME_CAP: u64 = 8
+
+const BLKDEV_VIRTIO: u64 = 1
+const BLKDEV_NVME: u64 = 2
+const BLKDEV_AHCI: u64 = 3
+const BLKDEV_USB: u64 = 4
+
+const BLKDEV_STATE_ROOT: u64 = 1
+const BLKDEV_STATE_TAMXOS: u64 = 2
+const BLKDEV_STATE_GPT: u64 = 3
+const BLKDEV_STATE_MBR: u64 = 4
+const BLKDEV_STATE_BLANK: u64 = 5
+const BLKDEV_STATE_UNKNOWN: u64 = 6
+
+-- A disk is blank when this many sectors (1 MiB) at each end read as zeros.
+const BLKDEV_MIB_SECTORS: u64 = 2048
+const BLKDEV_CHUNK_SECTORS: u64 = 128
+const BLKDEV_CHUNK_BYTES: u64 = 65536
+const BLKDEV_LINE_CAP: u64 = 160
+const BLKDEV_MODEL_CAP: u64 = 64
+
+-- The GPT of a device as blkdev_gpt reads it: none, valid without TamFS, or valid with a TamFS partition.
+const BLKDEV_GPT_NONE: u64 = 0
+const BLKDEV_GPT_FOREIGN: u64 = 1
+const BLKDEV_GPT_TAMFS: u64 = 2
+
+record BlkdevEntry
+    name     : [u8; 8]
+    name_len : u64
+    kind     : u64
+    index    : u64
+    sectors  : u64
+end
+
+static blkdev_table : [BlkdevEntry; 12] in fs
+static blkdev_entries : u64 in fs
+static blkdev_root_index : u64 in fs = 0xFFFFFFFFFFFFFFFF
+-- A root on a TamXOs partition: the blk hooks see the partition from its first sector on as a whole TamXOs disk.
+static blkdev_root_part : bool in fs
+static blkdev_root_base : u64 in fs
+static blkdev_root_span : u64 in fs
+static blkdev_root_number : u64 in fs
+
+-- Driver entry points behind the dispatch; tests replace them with RAM-backed fakes.
+static blkdev_virtio_ready : proc() -> bool in fs in fs = virtio_blk_ready
+static blkdev_virtio_sectors : proc() -> u64 in fs in fs = virtio_blk_sectors
+static blkdev_virtio_read : proc(u64, u64, @u8) -> bool in fs in fs = virtio_blk_read
+static blkdev_virtio_write : proc(u64, u64, @u8) -> bool in fs in fs = virtio_blk_write
+static blkdev_virtio_flush : proc() -> bool in fs in fs = virtio_blk_flush
+static blkdev_nvme_count : proc() -> u64 in fs in fs = nvme_count
+static blkdev_nvme_sectors : proc(u64) -> u64 in fs in fs = nvme_sectors
+static blkdev_nvme_read : proc(u64, u64, u64, @u8) -> bool in fs in fs = nvme_read
+static blkdev_nvme_write : proc(u64, u64, u64, @u8) -> bool in fs in fs = nvme_write
+static blkdev_nvme_flush : proc(u64) -> bool in fs in fs = nvme_flush
+static blkdev_nvme_model : proc(u64, @u8, u64) -> u64 in fs in fs = nvme_model
+static blkdev_ahci_count : proc() -> u64 in fs in fs = ahci_count
+static blkdev_ahci_sectors : proc(u64) -> u64 in fs in fs = ahci_sectors
+static blkdev_ahci_read : proc(u64, u64, u64, @u8) -> bool in fs in fs = ahci_read
+static blkdev_ahci_write : proc(u64, u64, u64, @u8) -> bool in fs in fs = ahci_write
+static blkdev_ahci_flush : proc(u64) -> bool in fs in fs = ahci_flush
+static blkdev_ahci_model : proc(u64, @u8, u64) -> u64 in fs in fs = ahci_model
+static blkdev_usb_count : proc() -> u64 in fs in fs = msc_count
+static blkdev_usb_sectors : proc(u64) -> u64 in fs in fs = msc_sectors
+static blkdev_usb_read : proc(u64, u64, u64, @u8) -> bool in fs in fs = msc_read
+static blkdev_usb_write : proc(u64, u64, u64, @u8) -> bool in fs in fs = msc_write
+static blkdev_usb_flush : proc(u64) -> bool in fs in fs = msc_flush
+static blkdev_usb_model : proc(u64, @u8, u64) -> u64 in fs in fs = msc_model
+-- Line output for the root choice; tests capture it.
+static blkdev_log : proc(@u8, u64) in fs in fs = fs_klog
+
+static blkdev_sector : [u8; 512] in fs
+static blkdev_hdr : [u8; 512] in fs
+static blkdev_array : [u8; 16384] in fs
+static blkdev_chunk : [u8; 65536] in fs
+static blkdev_line : [u8; 160] in fs
+static blkdev_model_buf : [u8; 64] in fs
+-- The msc indexes the table covers.
+static blkdev_usb_seen : u64 in fs
+
+-- Text building into a byte buffer: each helper appends and returns the new length, never past cap.
+
+proc blkdev_put_bytes(out: @u8, cap: u64, len: u64, p: @u8, n: u64) -> u64 in fs
+    var l = len
+    for i in 0 .. n do
+        if l < cap then
+            out[l] <- p[i]
+            l <- l + 1
+        end
+    end
+    return l
+end
+
+proc blkdev_put_str(out: @u8, cap: u64, len: u64, s: str) -> u64 in fs
+    return blkdev_put_bytes(out, cap, len, &s.bytes[0], s.len)
+end
+
+proc blkdev_put_dec(out: @u8, cap: u64, len: u64, v: u64) -> u64 in fs
+    var digits: [u8; 20]
+    var d: u64 = 20
+    var x = v
+    loop
+        d <- d - 1
+        digits[d] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    return blkdev_put_bytes(out, cap, len, &digits[d], 20 - d)
+end
+
+-- The table
+
+proc blkdev_kind_prefix(kind: u64) -> str in fs
+    if kind == BLKDEV_VIRTIO then return "vd" end
+    if kind == BLKDEV_NVME then return "nvme" end
+    if kind == BLKDEV_USB then return "ub" end
+    return "sd"
+end
+
+-- Appends a device of the kind, numbered after the devices of that kind already in the table; a USB disk keeps its msc index as its number.
+proc blkdev_add(kind: u64, index: u64, sectors: u64) in fs
+    if blkdev_entries == BLKDEV_MAX or sectors == 0 then return end
+    var number: u64 = 0
+    for i in 0 .. blkdev_entries do
+        if blkdev_table[i].kind == kind then number <- number + 1 end
+    end
+    if kind == BLKDEV_USB then number <- index end
+    e = &blkdev_table[blkdev_entries]
+    e.kind <- kind
+    e.index <- index
+    e.sectors <- sectors
+    e.name_len <- blkdev_put_str(&e.name[0], BLKDEV_NAME_CAP, 0, blkdev_kind_prefix(kind))
+    e.name_len <- blkdev_put_dec(&e.name[0], BLKDEV_NAME_CAP, e.name_len, number)
+    blkdev_entries <- blkdev_entries + 1
+end
+
+-- Fills the table from the drivers in the order virtio, NVMe, AHCI, USB; the root is chosen afresh afterwards.
+proc blkdev_scan() in fs
+    -- USB sticks that usb enumerated wait to be taken over first.
+    msc_poll()
+    blkdev_entries <- 0
+    blkdev_root_index <- BLKDEV_NONE
+    if blkdev_virtio_ready() then
+        blkdev_add(BLKDEV_VIRTIO, 0, blkdev_virtio_sectors())
+    end
+    n = blkdev_nvme_count()
+    for i in 0 .. n do
+        blkdev_add(BLKDEV_NVME, i, blkdev_nvme_sectors(i))
+    end
+    a = blkdev_ahci_count()
+    for i in 0 .. a do
+        blkdev_add(BLKDEV_AHCI, i, blkdev_ahci_sectors(i))
+    end
+    u = blkdev_usb_count()
+    for i in 0 .. u do
+        blkdev_add(BLKDEV_USB, i, blkdev_usb_sectors(i))
+    end
+    blkdev_usb_seen <- u
+end
+
+-- Takes the sizes of the NVMe disks afresh after a controller went to a guest or came back (M62): an entry keeps its place and its name with no sectors while its disk is away, and namespaces new to the driver are appended.
+proc blkdev_refresh() in fs
+    var next: u64 = 0
+    for i in 0 .. blkdev_entries do
+        e = &blkdev_table[i]
+        if e.kind == BLKDEV_NVME then
+            e.sectors <- blkdev_nvme_sectors(e.index)
+            if e.index + 1 > next then next <- e.index + 1 end
+        end
+    end
+    n = blkdev_nvme_count()
+    for j in next .. n do
+        blkdev_add(BLKDEV_NVME, j, blkdev_nvme_sectors(j))
+    end
+end
+
+-- True for an entry whose disk is handed to a guest; disks and the lookup by name leave it out.
+proc blkdev_away(i: u64) -> bool in fs
+    if i >= blkdev_entries then return false end
+    return blkdev_table[i].kind == BLKDEV_NVME and blkdev_table[i].sectors == 0
+end
+
+-- The driver's index of the device behind entry i, BLKDEV_NONE for none.
+proc blkdev_driver_index(i: u64) -> u64 in fs
+    if i >= blkdev_entries then return BLKDEV_NONE end
+    return blkdev_table[i].index
+end
+
+-- Appends the USB disks attached since the last scan; their msc indexes are never given out again, so the entries before them keep their places.
+proc blkdev_add_plugged() -> bool in fs
+    msc_poll()
+    u = blkdev_usb_count()
+    if u <= blkdev_usb_seen then return false end
+    for i in blkdev_usb_seen .. u do
+        blkdev_add(BLKDEV_USB, i, blkdev_usb_sectors(i))
+    end
+    blkdev_usb_seen <- u
+    return true
+end
+
+-- True for a USB disk that was pulled after it entered the table.
+proc blkdev_gone(i: u64) -> bool in fs
+    if i >= blkdev_entries then return true end
+    e = &blkdev_table[i]
+    return e.kind == BLKDEV_USB and blkdev_usb_sectors(e.index) == 0
+end
+
+proc blkdev_count() -> u64 in fs
+    return blkdev_entries
+end
+
+proc blkdev_root() -> u64 in fs
+    return blkdev_root_index
+end
+
+proc blkdev_kind(i: u64) -> u64 in fs
+    if i >= blkdev_entries then return 0 end
+    return blkdev_table[i].kind
+end
+
+-- The driver's name of the device's kind, as `disks` and the root log print it.
+proc blkdev_kind_name(i: u64) -> str in fs
+    k = blkdev_kind(i)
+    if k == BLKDEV_VIRTIO then return "virtio" end
+    if k == BLKDEV_NVME then return "nvme" end
+    if k == BLKDEV_AHCI then return "ahci" end
+    if k == BLKDEV_USB then return "usb" end
+    return "none"
+end
+
+proc blkdev_name(i: u64, out: @u8, cap: u64) -> u64 in fs
+    if i >= blkdev_entries then return 0 end
+    e = &blkdev_table[i]
+    return blkdev_put_bytes(out, cap, 0, &e.name[0], e.name_len)
+end
+
+proc blkdev_find(name: @u8, len: u64) -> u64 in fs
+    for i in 0 .. blkdev_entries do
+        e = &blkdev_table[i]
+        if e.name_len == len and not blkdev_away(i) then
+            var same = true
+            for k in 0 .. len do
+                if e.name[k] != name[k] then
+                    same <- false
+                    break
+                end
+            end
+            if same then return i end
+        end
+    end
+    return BLKDEV_NONE
+end
+
+proc blkdev_sectors(i: u64) -> u64 in fs
+    if i >= blkdev_entries then return 0 end
+    return blkdev_table[i].sectors
+end
+
+-- The model text of the device, empty for the virtio disk.
+proc blkdev_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    if i >= blkdev_entries then return 0 end
+    e = &blkdev_table[i]
+    var n: u64 = 0
+    if e.kind == BLKDEV_NVME then
+        n <- blkdev_nvme_model(e.index, out, cap)
+    elif e.kind == BLKDEV_AHCI then
+        n <- blkdev_ahci_model(e.index, out, cap)
+    elif e.kind == BLKDEV_USB then
+        n <- blkdev_usb_model(e.index, out, cap)
+    end
+    if n > cap then n <- cap end
+    return n
+end
+
+-- Access to the raw devices, below the encryption of M17
+
+proc blkdev_fits(i: u64, sector: u64, count: u64) -> bool in fs
+    if i >= blkdev_entries then return false end
+    d = blkdev_table[i].sectors
+    return sector <= d and count <= d - sector
+end
+
+proc blkdev_read(i: u64, sector: u64, count: u64, buf: @u8) -> bool in fs
+    if not blkdev_fits(i, sector, count) then return false end
+    e = &blkdev_table[i]
+    if e.kind == BLKDEV_VIRTIO then return blkdev_virtio_read(sector, count, buf) end
+    if e.kind == BLKDEV_NVME then return blkdev_nvme_read(e.index, sector, count, buf) end
+    if e.kind == BLKDEV_USB then return blkdev_usb_read(e.index, sector, count, buf) end
+    return blkdev_ahci_read(e.index, sector, count, buf)
+end
+
+proc blkdev_write(i: u64, sector: u64, count: u64, buf: @u8) -> bool in fs
+    if not blkdev_fits(i, sector, count) then return false end
+    e = &blkdev_table[i]
+    if e.kind == BLKDEV_VIRTIO then return blkdev_virtio_write(sector, count, buf) end
+    if e.kind == BLKDEV_NVME then return blkdev_nvme_write(e.index, sector, count, buf) end
+    if e.kind == BLKDEV_USB then return blkdev_usb_write(e.index, sector, count, buf) end
+    return blkdev_ahci_write(e.index, sector, count, buf)
+end
+
+proc blkdev_flush(i: u64) -> bool in fs
+    if i >= blkdev_entries then return false end
+    e = &blkdev_table[i]
+    if e.kind == BLKDEV_VIRTIO then return blkdev_virtio_flush() end
+    if e.kind == BLKDEV_NVME then return blkdev_nvme_flush(e.index) end
+    if e.kind == BLKDEV_USB then return blkdev_usb_flush(e.index) end
+    return blkdev_ahci_flush(e.index)
+end
+
+-- What a disk holds
+
+-- Reads the GPT whose header the device has at lba and tells whether it is valid and names a TamFS partition.
+proc blkdev_gpt_at(i: u64, lba: u64) -> u64 in fs
+    if not blkdev_read(i, lba, 1, &blkdev_hdr[0]) then return BLKDEV_GPT_NONE end
+    if not gpt_header_ok(&blkdev_hdr[0], lba) then return BLKDEV_GPT_NONE end
+    h = trust @GptHeader &blkdev_hdr[0]
+    count = h.entry_count as u64
+    bytes = count * GPT_ENTRY_SIZE
+    sectors = (bytes + BLK_SECTOR - 1) / BLK_SECTOR
+    if h.entries_lba < 2 then return BLKDEV_GPT_NONE end
+    mem.set(&blkdev_array[0], 0, GPT_ARRAY_BYTES)
+    if not blkdev_read(i, h.entries_lba, sectors, &blkdev_array[0]) then return BLKDEV_GPT_NONE end
+    if crc32(&blkdev_array[0], bytes) != h.entries_crc then return BLKDEV_GPT_NONE end
+    for k in 0 .. count do
+        e = trust @GptEntry &blkdev_array[k * GPT_ENTRY_SIZE]
+        if gpt_kind(e) == GPT_KIND_TAMFS then return BLKDEV_GPT_TAMFS end
+    end
+    return BLKDEV_GPT_FOREIGN
+end
+
+-- The primary GPT of the device, else its backup in the last sector.
+proc blkdev_gpt(i: u64) -> u64 in fs
+    d = blkdev_sectors(i)
+    if d < 2 * GPT_TAIL + 2 then return BLKDEV_GPT_NONE end
+    g = blkdev_gpt_at(i, 1)
+    if g != BLKDEV_GPT_NONE then return g end
+    return blkdev_gpt_at(i, d - 1)
+end
+
+-- True when the device holds a TamXOs disk: a GPT with the TamFS type, or TamXOs's stage 1 in sector 0.
+proc blkdev_tamxos(i: u64) -> bool in fs
+    if i >= blkdev_entries then return false end
+    if blkdev_gpt(i) == BLKDEV_GPT_TAMFS then return true end
+    if not blkdev_read(i, 0, 1, &blkdev_sector[0]) then return false end
+    return gpt_stage1(&blkdev_sector[0])
+end
+
+-- True when the sectors read without error and are all zero.
+proc blkdev_zero_range(i: u64, first: u64, count: u64) -> bool in fs
+    var done: u64 = 0
+    while done < count do
+        var n = count - done
+        if n > BLKDEV_CHUNK_SECTORS then n <- BLKDEV_CHUNK_SECTORS end
+        if not blkdev_read(i, first + done, n, &blkdev_chunk[0]) then return false end
+        if not gpt_zero(&blkdev_chunk[0], n * BLK_SECTOR) then return false end
+        done <- done + n
+    end
+    return true
+end
+
+-- True when the first and the last MiB of the device read as zeros; a read error counts as not blank.
+proc blkdev_blank(i: u64) -> bool in fs
+    d = blkdev_sectors(i)
+    if d == 0 then return false end
+    var n = BLKDEV_MIB_SECTORS
+    if n > d then n <- d end
+    if not blkdev_zero_range(i, 0, n) then return false end
+    return blkdev_zero_range(i, d - n, n)
+end
+
+-- One of root, tamxos, gpt, mbr, blank and unknown, in that order of precedence.
+proc blkdev_state(i: u64) -> u64 in fs
+    if i >= blkdev_entries then return BLKDEV_STATE_UNKNOWN end
+    if i == blkdev_root_index then return BLKDEV_STATE_ROOT end
+    g = blkdev_gpt(i)
+    if g == BLKDEV_GPT_TAMFS then return BLKDEV_STATE_TAMXOS end
+    if not blkdev_read(i, 0, 1, &blkdev_sector[0]) then return BLKDEV_STATE_UNKNOWN end
+    p = &blkdev_sector[0]
+    if gpt_stage1(p) then return BLKDEV_STATE_TAMXOS end
+    if g == BLKDEV_GPT_FOREIGN or gpt_mbr_protective(p) then return BLKDEV_STATE_GPT end
+    if p[510] == 0x55 and p[511] == 0xAA then return BLKDEV_STATE_MBR end
+    if blkdev_blank(i) then return BLKDEV_STATE_BLANK end
+    return BLKDEV_STATE_UNKNOWN
+end
+
+proc blkdev_state_name(state: u64) -> str in fs
+    if state == BLKDEV_STATE_ROOT then return "root" end
+    if state == BLKDEV_STATE_TAMXOS then return "tamxos" end
+    if state == BLKDEV_STATE_GPT then return "gpt" end
+    if state == BLKDEV_STATE_MBR then return "mbr" end
+    if state == BLKDEV_STATE_BLANK then return "blank" end
+    return "unknown"
+end
+
+-- The line of `disks` for the device without its line end: name, kind, size, model (- when it has none) and state.
+proc blkdev_describe(i: u64, out: @u8, cap: u64) -> u64 in fs
+    if i >= blkdev_entries then return 0 end
+    d = blkdev_sectors(i)
+    var n = blkdev_name(i, out, cap)
+    n <- blkdev_put_str(out, cap, n, " ")
+    n <- blkdev_put_str(out, cap, n, blkdev_kind_name(i))
+    n <- blkdev_put_str(out, cap, n, " ")
+    n <- blkdev_put_dec(out, cap, n, d)
+    n <- blkdev_put_str(out, cap, n, " sectors ")
+    n <- blkdev_put_dec(out, cap, n, d / BLKDEV_MIB_SECTORS)
+    n <- blkdev_put_str(out, cap, n, " MiB ")
+    m = blkdev_model(i, &blkdev_model_buf[0], BLKDEV_MODEL_CAP)
+    if m == 0 then
+        n <- blkdev_put_str(out, cap, n, "-")
+    else
+        n <- blkdev_put_bytes(out, cap, n, &blkdev_model_buf[0], m)
+    end
+    n <- blkdev_put_str(out, cap, n, " ")
+    return blkdev_put_str(out, cap, n, blkdev_state_name(blkdev_state(i)))
+end
+
+-- The root disk
+
+proc blkdev_root_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if blkdev_root_part and (sector > blkdev_root_span or count > blkdev_root_span - sector) then return false end
+    return blkdev_read(blkdev_root_index, blkdev_root_base + sector, count, buf)
+end
+
+proc blkdev_root_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if blkdev_root_part and (sector > blkdev_root_span or count > blkdev_root_span - sector) then return false end
+    return blkdev_write(blkdev_root_index, blkdev_root_base + sector, count, buf)
+end
+
+-- True when the root is a TamXOs partition on a disk it shares with other systems.
+proc blkdev_root_partition() -> bool in fs
+    return blkdev_root_part
+end
+
+-- The root partition's first sector on its disk, 0 for a whole disk.
+proc blkdev_root_first() -> u64 in fs
+    return blkdev_root_base
+end
+
+-- The root partition's number in its disk's table, 0 for a whole disk.
+proc blkdev_root_part_number() -> u64 in fs
+    return blkdev_root_number
+end
+
+-- Makes the device the root: the blk hooks and sizes point at it, so GPT, the window, the encryption, TamFS and the ESP use it.
+proc blkdev_use_root(i: u64) -> bool in fs
+    if i >= blkdev_entries then return false end
+    blkdev_root_index <- i
+    blkdev_root_part <- false
+    blkdev_root_base <- 0
+    blkdev_root_span <- 0
+    blkdev_root_number <- 0
+    blk_read <- blkdev_root_read
+    blk_write <- blkdev_root_write
+    blk_sectors <- blkdev_table[i].sectors
+    blk_device_sectors <- blkdev_table[i].sectors
+    return true
+end
+
+-- Makes the partition [first, first + sectors) of the device the root, numbered number in its table.
+proc blkdev_use_root_part(i: u64, number: u64, first: u64, sectors: u64) -> bool in fs
+    if not blkdev_use_root(i) then return false end
+    blkdev_root_part <- true
+    blkdev_root_base <- first
+    blkdev_root_span <- sectors
+    blkdev_root_number <- number
+    blk_sectors <- sectors
+    blk_device_sectors <- sectors
+    return true
+end
+
+-- The boot disk as the firmware path names it: BLKDEV_BOOT_DISK matches a GPT's disk GUID, BLKDEV_BOOT_PART one of its partition GUIDs, BLKDEV_BOOT_MBR an MBR signature in bytes 0-3 and a partition's first sector in bytes 8-15.
+const BLKDEV_BOOT_NONE: u64 = 0
+const BLKDEV_BOOT_DISK: u64 = 1
+const BLKDEV_BOOT_PART: u64 = 2
+const BLKDEV_BOOT_MBR: u64 = 3
+
+static blkdev_boot_match : u64 in fs
+static blkdev_boot_guid : [u8; 16] in fs
+
+-- Takes what stage 2 or the UEFI loader found out about the boot disk; kmain calls it before pmm may reuse the BootInfo's page.
+proc blkdev_set_boot(kind: u64, guid: @u8) in fs
+    blkdev_boot_match <- BLKDEV_BOOT_NONE
+    if kind != BLKDEV_BOOT_DISK and kind != BLKDEV_BOOT_PART and kind != BLKDEV_BOOT_MBR then return end
+    if gpt_zero(guid, 16) then return end
+    mem.copy(&blkdev_boot_guid[0], guid, 16)
+    blkdev_boot_match <- kind
+end
+
+proc blkdev_same_guid(a: @u8, b: @u8) -> bool in fs
+    for k in 0 .. 16 do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+-- True when the GPT that blkdev_gpt_at left in blkdev_hdr and blkdev_array carries the boot GUID.
+proc blkdev_boot_in_gpt() -> bool in fs
+    h = trust @GptHeader &blkdev_hdr[0]
+    if blkdev_boot_match == BLKDEV_BOOT_DISK then
+        return blkdev_same_guid(&h.disk_guid[0], &blkdev_boot_guid[0])
+    end
+    for k in 0 .. h.entry_count as u64 do
+        e = trust @GptEntry &blkdev_array[k * GPT_ENTRY_SIZE]
+        if blkdev_same_guid(&e.part_guid[0], &blkdev_boot_guid[0]) then return true end
+    end
+    return false
+end
+
+proc blkdev_boot_u64(at: u64) -> u64 in fs
+    var v: u64 = 0
+    for k in 0 .. 8 do
+        v <- v | (blkdev_boot_guid[at + k] as u64 << (8 * k) as u32)
+    end
+    return v
+end
+
+-- The index in mbr_parts of the TamXOs partition stage 2 booted from when the device is its disk, else MBR_MAX; mbr_parts then holds the device's table.
+proc blkdev_booted_part(i: u64) -> u64 in fs
+    if blkdev_boot_match != BLKDEV_BOOT_MBR then return MBR_MAX end
+    if mbr_scan(blkdev_read, i, blkdev_sectors(i)) != MBR_OK then return MBR_MAX end
+    if mbr_disk_signature != blkdev_boot_u64(0) & 0xFFFFFFFF then return MBR_MAX end
+    k = mbr_tamxos_at(blkdev_boot_u64(8))
+    if k == MBR_MAX then return MBR_MAX end
+    if mbr_parts[k].sectors <= GPT_FS_FIRST then return MBR_MAX end
+    if not blkdev_read(i, mbr_parts[k].first, 1, &blkdev_sector[0]) then return MBR_MAX end
+    if not gpt_stage1(&blkdev_sector[0]) then return MBR_MAX end
+    return k
+end
+
+-- True when the device is the disk the firmware booted from, by its primary GPT or else its backup.
+proc blkdev_booted(i: u64) -> bool in fs
+    if blkdev_boot_match == BLKDEV_BOOT_NONE or blkdev_boot_match == BLKDEV_BOOT_MBR then return false end
+    d = blkdev_sectors(i)
+    if d < 2 * GPT_TAIL + 2 then return false end
+    if blkdev_gpt_at(i, 1) != BLKDEV_GPT_NONE and blkdev_boot_in_gpt() then return true end
+    if blkdev_gpt_at(i, d - 1) != BLKDEV_GPT_NONE then return blkdev_boot_in_gpt() end
+    return false
+end
+
+-- True when the firmware named the disk it booted from.
+proc blkdev_boot_hinted() -> bool in fs
+    return blkdev_boot_match != BLKDEV_BOOT_NONE
+end
+
+-- True when the scan holds the TamXOs disk the firmware booted from.
+proc blkdev_boot_found() -> bool in fs
+    for i in 0 .. blkdev_entries do
+        if blkdev_booted(i) and blkdev_tamxos(i) then return true end
+        if blkdev_booted_part(i) != MBR_MAX then return true end
+    end
+    return false
+end
+
+-- Takes the TamXOs disk the firmware booted from, else the first device with a TamXOs disk, else vd0, which alone may be set up from blank; else there is no root.
+proc blkdev_choose_root() in fs
+    blkdev_root_index <- BLKDEV_NONE
+    blkdev_root_part <- false
+    -- Booted from a TamXOs partition, its disk is the root and the partition the window onto it.
+    for i in 0 .. blkdev_entries do
+        k = blkdev_booted_part(i)
+        if k != MBR_MAX then
+            e = &mbr_parts[k]
+            number = e.number
+            first = e.first
+            sectors = e.sectors
+            blkdev_use_root_part(i, number, first, sectors)
+            var n = blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, 0, "kernel: root disk ")
+            n <- blkdev_put_bytes(&blkdev_line[0], BLKDEV_LINE_CAP, n, &blkdev_table[i].name[0], blkdev_table[i].name_len)
+            n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, " partition ")
+            n <- blkdev_put_dec(&blkdev_line[0], BLKDEV_LINE_CAP, n, number)
+            n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, " (")
+            n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, blkdev_kind_name(i))
+            n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, ", sectors ")
+            n <- blkdev_put_dec(&blkdev_line[0], BLKDEV_LINE_CAP, n, first)
+            n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, "+")
+            n <- blkdev_put_dec(&blkdev_line[0], BLKDEV_LINE_CAP, n, sectors)
+            n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, ", boot partition)")
+            blkdev_log(&blkdev_line[0], n)
+            return
+        end
+    end
+    var pick = BLKDEV_NONE
+    var booted = false
+    for i in 0 .. blkdev_entries do
+        if blkdev_booted(i) and blkdev_tamxos(i) then
+            pick <- i
+            booted <- true
+            break
+        end
+    end
+    if pick == BLKDEV_NONE then
+        for i in 0 .. blkdev_entries do
+            if blkdev_tamxos(i) then
+                pick <- i
+                break
+            end
+        end
+    end
+    if pick == BLKDEV_NONE then
+        pick <- blkdev_find(&"vd0".bytes[0], 3)
+    end
+    if pick == BLKDEV_NONE then
+        n = blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, 0, "kernel: no root disk")
+        blkdev_log(&blkdev_line[0], n)
+        return
+    end
+    blkdev_use_root(pick)
+    var n = blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, 0, "kernel: root disk ")
+    n <- blkdev_put_bytes(&blkdev_line[0], BLKDEV_LINE_CAP, n, &blkdev_table[pick].name[0], blkdev_table[pick].name_len)
+    n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, " (")
+    n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, blkdev_kind_name(pick))
+    n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, ", ")
+    n <- blkdev_put_dec(&blkdev_line[0], BLKDEV_LINE_CAP, n, blkdev_table[pick].sectors)
+    n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, " sectors")
+    if booted then
+        n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, ", boot disk")
+    end
+    n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, n, ")")
+    blkdev_log(&blkdev_line[0], n)
+    if blkdev_boot_match != BLKDEV_BOOT_NONE and not booted then
+        n <- blkdev_put_str(&blkdev_line[0], BLKDEV_LINE_CAP, 0, "kernel: the boot disk is not among the TamXOs disks")
+        blkdev_log(&blkdev_line[0], n)
+    end
+end
+
+static blkdev_probe : [u8; 512] in fs
+
+-- Passes when there is a root disk and its sector 0 can be read.
+proc blkdev_selftest() -> bool in fs
+    root = blkdev_root()
+    if root == BLKDEV_NONE then return false end
+    return blkdev_read(root, 0, 1, &blkdev_probe[0])
+end

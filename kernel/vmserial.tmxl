@@ -1,0 +1,141 @@
+-- The 16550 of a guest (M59a): the registers at VM_PORT_SERIAL as a Linux kernel probes and drives them, transmit into the console ring, receive from a FIFO the host side fills.
+
+use "guest.tmxl"
+
+-- Register bits: IER's receive and transmit interrupts, FCR's FIFO enable and clears, LCR's divisor latch, MCR's loopback, LSR's data ready and empty transmitter.
+const VMSERIAL_IER_RX: u64 = 0x01
+const VMSERIAL_IER_TX: u64 = 0x02
+const VMSERIAL_FCR_ENABLE: u64 = 0x01
+const VMSERIAL_FCR_CLEAR_RX: u64 = 0x02
+const VMSERIAL_LCR_DLAB: u64 = 0x80
+const VMSERIAL_MCR_LOOP: u64 = 0x10
+const VMSERIAL_LSR_DR: u64 = 0x01
+const VMSERIAL_LSR_EMPTY: u64 = 0x60
+-- The modem status outside loopback: CTS, DSR and DCD on.
+const VMSERIAL_MSR_LINES: u64 = 0xB0
+
+-- Puts the port into its reset state for a new guest.
+proc vmserial_init(g: @Guest) in any
+    s = &g.serial
+    s.ier <- 0
+    s.lcr <- 0
+    s.mcr <- 0
+    s.fcr <- 0
+    s.scr <- 0
+    s.dll <- 0
+    s.dlm <- 0
+    s.rx_head <- 0
+    s.rx_tail <- 0
+    s.thr_pending <- 0
+end
+
+-- The bytes waiting in the receive FIFO.
+proc vmserial_rx_len(s: @VmSerial) -> u64 in any
+    return atomic.load(&s.rx_tail) - s.rx_head
+end
+
+-- The interrupt identification: no interrupt (1), received data (4) before an empty transmitter (2) while one is pending, with bits 7:6 set while the FIFO is on; the FIFO's trigger level is one byte.
+proc vmserial_iir(s: @VmSerial) -> u64 in any
+    var id: u64 = 0x01
+    if s.ier & VMSERIAL_IER_RX != 0 and vmserial_rx_len(s) != 0 then
+        id <- 0x04
+    elif s.ier & VMSERIAL_IER_TX != 0 and s.thr_pending != 0 then
+        id <- 0x02
+    end
+    if s.fcr & VMSERIAL_FCR_ENABLE != 0 then id <- id | 0xC0 end
+    return id
+end
+
+-- The modem status: CTS, DSR and DCD, or in loopback the MCR's DTR, RTS, OUT1 and OUT2 as DSR, CTS, RI and DCD.
+proc vmserial_msr(s: @VmSerial) -> u64 in any
+    if s.mcr & VMSERIAL_MCR_LOOP == 0 then return VMSERIAL_MSR_LINES end
+    var v: u64 = 0
+    if s.mcr & 0x01 != 0 then v <- v | 0x20 end
+    if s.mcr & 0x02 != 0 then v <- v | 0x10 end
+    if s.mcr & 0x04 != 0 then v <- v | 0x40 end
+    if s.mcr & 0x08 != 0 then v <- v | 0x80 end
+    return v
+end
+
+-- A read of register reg (0 to 7) by the guest, the byte it gets.
+proc vmserial_in(g: @Guest, reg: u64) -> u64 in any
+    s = &g.serial
+    dlab = s.lcr & VMSERIAL_LCR_DLAB != 0
+    if reg == 0 then
+        if dlab then return s.dll end
+        if vmserial_rx_len(s) == 0 then return 0 end
+        c = s.rx[s.rx_head % VM_RX_CAP] as u64
+        s.rx_head <- s.rx_head + 1
+        return c
+    elif reg == 1 then
+        if dlab then return s.dlm end
+        return s.ier
+    elif reg == 2 then
+        id = vmserial_iir(s)
+        if id & 0x0F == 0x02 then s.thr_pending <- 0 end
+        return id
+    elif reg == 3 then
+        return s.lcr
+    elif reg == 4 then
+        return s.mcr
+    elif reg == 5 then
+        if vmserial_rx_len(s) != 0 then return VMSERIAL_LSR_EMPTY | VMSERIAL_LSR_DR end
+        return VMSERIAL_LSR_EMPTY
+    elif reg == 6 then
+        return vmserial_msr(s)
+    elif reg == 7 then
+        return s.scr
+    end
+    return 0xFF
+end
+
+-- A write of value to register reg (0 to 7) by the guest; a transmitted byte goes to the console ring (and for the hello guest to out as in M58), or back into the receive FIFO in loopback, and leaves the transmitter empty at once, so its interrupt is pending, as when IER's transmit bit rises.
+proc vmserial_out(g: @Guest, reg: u64, value: u64) in any
+    s = &g.serial
+    v = value & 0xFF
+    dlab = s.lcr & VMSERIAL_LCR_DLAB != 0
+    if reg == 0 then
+        if dlab then
+            s.dll <- v
+        elif s.mcr & VMSERIAL_MCR_LOOP != 0 then
+            vmserial_push(g, v as u8)
+        else
+            vm_con_put(g, v as u8)
+            if g.kind == VM_KIND_HELLO then vm_out_byte(g, v as u8) end
+        end
+        if not dlab then s.thr_pending <- 1 end
+    elif reg == 1 then
+        if dlab then
+            s.dlm <- v
+        else
+            if s.ier & VMSERIAL_IER_TX == 0 and v & VMSERIAL_IER_TX != 0 then s.thr_pending <- 1 end
+            s.ier <- v & 0x0F
+        end
+    elif reg == 2 then
+        if (v xor s.fcr) & VMSERIAL_FCR_ENABLE != 0 or v & VMSERIAL_FCR_CLEAR_RX != 0 then
+            s.rx_head <- atomic.load(&s.rx_tail)
+        end
+        s.fcr <- v & 0xC9
+    elif reg == 3 then
+        s.lcr <- v
+    elif reg == 4 then
+        s.mcr <- v & 0x1F
+    elif reg == 7 then
+        s.scr <- v
+    end
+end
+
+-- Hands a byte from the host side to the receive FIFO, from any core: the byte is written before the tail moves; false when the FIFO is full.
+proc vmserial_push(g: @Guest, c: u8) -> bool in any
+    s = &g.serial
+    tail = atomic.load(&s.rx_tail)
+    if tail - s.rx_head >= VM_RX_CAP then return false end
+    s.rx[tail % VM_RX_CAP] <- c
+    atomic.store(&s.rx_tail, tail + 1)
+    return true
+end
+
+-- The port's interrupt line: high while IIR reports an interrupt.
+proc vmserial_irq(g: @Guest) -> bool in any
+    return vmserial_iir(&g.serial) & 0x01 == 0
+end

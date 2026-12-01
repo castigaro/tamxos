@@ -1,0 +1,304 @@
+-- Host test of mnt.tmxl and /mnt in vfs.tmxl on the ext4 fixture of docker/dualboot/make-fixture.sh: mounting, lookups, listings, file contents with holes and many blocks, links, an htree directory, refusals and a damaged inode.
+
+use "../vfs.tmxl"
+use "../parts.tmxl"
+
+-- sd0 holds the fixture as p1 from sector 2048, 32 MiB long; sector 0 holds the MBR.
+const P1_FIRST: u64 = 2048
+const P1_SECTORS: u64 = 65536
+const SD_SECTORS: u64 = 69632
+
+static fx_idx : str in fs = embed "data/ext4.idx"
+static fx_dat : str in fs = embed "data/ext4.dat"
+
+static disk : [u8; 35651584] in fs
+static buf : [u8; 65536] in fs
+static line : [u8; 512] in fs
+
+proc fa_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(b, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc fa_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return false
+end
+
+proc fa_flush(i: u64) -> bool in fs
+    return true
+end
+
+proc fa_sectors(i: u64) -> u64 in fs
+    return SD_SECTORS
+end
+
+proc no_virtio() -> bool in fs
+    return false
+end
+
+proc no_count() -> u64 in fs
+    return 0
+end
+
+proc one() -> u64 in fs
+    return 1
+end
+
+proc no_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return 0
+end
+
+proc no_log(p: @u8, n: u64) in fs
+end
+
+proc number(s: str, at: u64) -> u64 in fs
+    var v: u64 = 0
+    var i = at
+    while i < s.len and s.bytes[i] >= '0' and s.bytes[i] <= '9' do
+        v <- v * 10 + (s.bytes[i] - '0') as u64
+        i <- i + 1
+    end
+    return v
+end
+
+-- Lays out sd0: an MBR with p1, then the fixture's nonzero sectors as the idx file lists them.
+proc load() in fs
+    mem.set(&disk[0], 0, SD_SECTORS * BLK_SECTOR)
+    p = &disk[0]
+    mbr_put32(p, MBR_SIGNATURE, 0x1A2B3C4D)
+    p[MBR_TABLE + 4] <- 0x83
+    mbr_put32(p, MBR_TABLE + 8, P1_FIRST)
+    mbr_put32(p, MBR_TABLE + 12, P1_SECTORS)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    var at: u64 = 0
+    var data: u64 = 0
+    while at < fx_idx.len do
+        start = number(fx_idx, at)
+        while fx_idx.bytes[at] != ' ' do at <- at + 1 end
+        at <- at + 1
+        count = number(fx_idx, at)
+        while at < fx_idx.len and fx_idx.bytes[at] != 10 do at <- at + 1 end
+        at <- at + 1
+        mem.copy(&disk[(P1_FIRST + start) * BLK_SECTOR], &fx_dat.bytes[data], count * BLK_SECTOR)
+        data <- data + count * BLK_SECTOR
+    end
+end
+
+proc setup() in fs
+    blkdev_virtio_ready <- no_virtio
+    blkdev_nvme_count <- no_count
+    blkdev_usb_count <- no_count
+    blkdev_ahci_count <- one
+    blkdev_ahci_sectors <- fa_sectors
+    blkdev_ahci_read <- fa_read
+    blkdev_ahci_write <- fa_write
+    blkdev_ahci_flush <- fa_flush
+    blkdev_ahci_model <- no_model
+    blkdev_log <- no_log
+end
+
+proc same_as(p: @u8, n: u64, s: str) -> bool in fs
+    if n != s.len then return false end
+    for k in 0 .. n do
+        if p[k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+proc starts(p: @u8, n: u64, s: str) -> bool in fs
+    if n < s.len then return false end
+    return same_as(p, s.len, s)
+end
+
+proc kind(path: str) -> u64 in fs
+    return boot_kind(&path.bytes[0], path.len)
+end
+
+proc size(path: str) -> u64 in fs
+    return boot_size(&path.bytes[0], path.len)
+end
+
+proc read(path: str, offset: u64, cap: u64) -> u64 in fs
+    return boot_read(&path.bytes[0], path.len, offset, &buf[0], cap)
+end
+
+-- Counts the entries of a directory under /mnt and checks that one line equals want; FAT_NONE on an error.
+proc count_with(path: str, want: str) -> u64 in fs
+    r = vfs_mnt_part(&path.bytes[0], path.len)
+    if r == FAT_NONE then return FAT_NONE end
+    if not mnt_list_open(&path.bytes[r], path.len - r) then return FAT_NONE end
+    var seen = false
+    loop
+        got = mnt_list_next(&line[0], 512)
+        if got == FAT_NONE then return FAT_NONE end
+        if got == 0 then break end
+        if same_as(&line[0], got - 1, want) then seen <- true end
+    end
+    if not seen then return FAT_NONE end
+    return mnt_list_count
+end
+
+proc check_mount() -> u64 in fs
+    -- Nothing mounted: /mnt is an ordinary TamFS path.
+    p = "/mnt/x/t"
+    if vfs_boot(&p.bytes[0], p.len) or mounts_any() then return 100 end
+    if mnt_mount(0, 0, 2048) != MNT_E_MAGIC or mnt_mounted() then return 101 end
+    if mnt_mount(0, P1_FIRST, 4) != MNT_E_READ then return 102 end
+    -- The scan finds the one ext partition, named as parts names it.
+    if mounts_scan() != 1 then return 103 end
+    c = mounts_cand_find(&"sd0p1".bytes[0], 5)
+    if c != 0 then return 104 end
+    cand = mounts_cand_at(c)
+    if cand.kind != MOUNTS_KIND_EXT or cand.first != P1_FIRST or cand.id_len != 16 then return 105 end
+    fs = mounts_cand_fs(cand)
+    if not same_as(&fs.bytes[0], fs.len, "ext4") then return 106 end
+    if mounts_attach(cand, &"x/".bytes[0], 2) != MOUNTS_E_NAME then return 107 end
+    if mounts_attach(cand, &"x".bytes[0], 1) != MOUNTS_OK then return 108 end
+    if mounts_attach(cand, &"y".bytes[0], 1) != MOUNTS_E_TWICE then return 109 end
+    if mounts_on_partition(0, P1_FIRST) != mounts_find(&"x".bytes[0], 1) then return 110 end
+    if not vfs_boot(&p.bytes[0], p.len) or not vfs_last_mnt or not vfs_boot(&"mnt".bytes[0], 3) then return 111 end
+    if vfs_mnt(&"/mnth".bytes[0], 5) or vfs_mnt(&"/boot/mnt".bytes[0], 9) then return 112 end
+    -- Only admins read under /mnt, the list of mounts included.
+    mnt_allowed <- false
+    if kind("/mnt/x/t") != FAT_KIND_NONE or fat_error() != FAT_E_DENIED then return 113 end
+    if kind("/mnt") != FAT_KIND_NONE or fat_error() != FAT_E_DENIED then return 114 end
+    mnt_allowed <- true
+    if kind("/mnt/y") != FAT_KIND_NONE or fat_error() != FAT_E_NOT_FOUND then return 115 end
+    top = "/mnt"
+    got = boot_list(&top.bytes[0], top.len, &buf[0], 4096)
+    if got != 3 or not same_as(&buf[0], 3, "x/\n") or fat_list_count != 1 then return 116 end
+    return 0
+end
+
+proc check_files() -> u64 in fs
+    if kind("/mnt") != FAT_KIND_DIR or kind("/mnt/x/t/a") != FAT_KIND_DIR then return 200 end
+    if kind("/mnt/x/t/a/f0") != FAT_KIND_FILE or kind("/mnt/x/t/a/short") != MNT_KIND_LINK then return 201 end
+    if kind("/mnt/x/t/a/sub/deep/leaf") != FAT_KIND_FILE then return 202 end
+    if kind("/mnt/x/t/nothing") != FAT_KIND_NONE or fat_error() != FAT_E_NOT_FOUND then return 203 end
+    if kind("/mnt/x/t/a/f0/x") != FAT_KIND_NONE or fat_error() != FAT_E_NOT_DIR then return 204 end
+    -- A one-block file and its contents.
+    if size("/mnt/x/t/a/f0") != 12 then return 205 end
+    got = read("/mnt/x/t/a/f0", 0, 4096)
+    if got != 12 or not same_as(&buf[0], 12, "one block 0\n") then return 206 end
+    if read("/mnt/x/t/a/f0", 4, 3) != 3 or not same_as(&buf[0], 3, "blo") then return 207 end
+    if read("/mnt/x/t/a/f0", 12, 10) != 0 then return 208 end
+    -- 300 blocks: the last one, one in the middle, and a read across a block boundary.
+    if size("/mnt/x/t/large") != 299 * 4096 + 16 then return 209 end
+    if read("/mnt/x/t/large", 150 * 4096, 16) != 16 or not same_as(&buf[0], 16, "large block 150\n") then return 210 end
+    if read("/mnt/x/t/large", 299 * 4096, 100) != 16 or not same_as(&buf[0], 16, "large block 299\n") then return 211 end
+    if read("/mnt/x/t/large", 4096 - 2, 20) != 20 or buf[0] != 0 or not starts(&buf[2], 18, "large block 1\n") then return 212 end
+    -- Holes read as zeros.
+    if size("/mnt/x/t/a/sparse") != 20 * 4096 then return 213 end
+    if read("/mnt/x/t/a/sparse", 0, 13) != 13 or not same_as(&buf[0], 13, "sparse start\n") then return 214 end
+    if read("/mnt/x/t/a/sparse", 9 * 4096, 14) != 14 or not same_as(&buf[0], 14, "sparse middle\n") then return 215 end
+    if read("/mnt/x/t/a/sparse", 19 * 4096, 11) != 11 or not same_as(&buf[0], 11, "sparse end\n") then return 216 end
+    mem.set(&buf[0], 0xAA, 4096)
+    if read("/mnt/x/t/a/sparse", 4096, 4096) != 4096 then return 217 end
+    for k in 0 .. 4096 do
+        if buf[k] != 0 then return 218 end
+    end
+    -- A directory or a link is no file to read.
+    if size("/mnt/x/t/a") != FAT_NONE or fat_error() != FAT_E_IS_DIR then return 219 end
+    if size("/mnt/x/t/a/short") != FAT_NONE or fat_error() != FAT_E_NOT_FILE then return 220 end
+    return 0
+end
+
+proc check_lists() -> u64 in fs
+    -- 30 files, the sub directory, two links, and the files added later.
+    n = count_with("/mnt/x/t/a", "f0 12")
+    if n == FAT_NONE or n < 33 then return 300 end
+    if count_with("/mnt/x/t/a", "sub/") == FAT_NONE then return 301 end
+    if count_with("/mnt/x/t/a", "short -> f0") == FAT_NONE then return 302 end
+    if count_with("/mnt/x/t/a", "long -> ../../a/sub/deep/leaf/../../deep/leaf/../../../a/sub/deep/leaf/x") == FAT_NONE then return 303 end
+    -- The htree directory lists every entry once.
+    if count_with("/mnt/x/t/big", "a-rather-long-file-name-for-the-htree-119 12") != 120 then return 305 end
+    if kind("/mnt/x/t/big/a-rather-long-file-name-for-the-htree-77") != FAT_KIND_FILE then return 306 end
+    -- The fallback listing of boot_list fills a buffer.
+    lp = "/mnt/x/t/a/sub"
+    got = boot_list(&lp.bytes[0], lp.len, &buf[0], 4096)
+    if got != 6 or not same_as(&buf[0], 6, "deep/\n") then return 307 end
+    return 0
+end
+
+proc check_refusals() -> u64 in fs
+    t = "x"
+    w = "/mnt/x/new"
+    if boot_write_file(&w.bytes[0], w.len, &t.bytes[0], 1) or fat_error() != FAT_E_READ_ONLY then return 400 end
+    d = "/mnt/x/t/new"
+    if boot_mkdir(&d.bytes[0], d.len) or fat_error() != FAT_E_READ_ONLY then return 401 end
+    r = "/mnt/x/t/a/f0"
+    if boot_remove(&r.bytes[0], r.len) or fat_error() != FAT_E_READ_ONLY then return 402 end
+    top = "/mnt"
+    if boot_mkdir(&top.bytes[0], top.len) or fat_error() != FAT_E_READ_ONLY then return 409 end
+    -- A damaged inode fails its checksum.
+    if kind("/mnt/x/t/a/f1") != FAT_KIND_FILE then return 403 end
+    ino = mnt_ino_num
+    g = (ino - 1) / mnt_ipg
+    at = (ino - 1) % mnt_ipg * mnt_isize
+    gd = &disk[(P1_FIRST + (mnt_first_data + 1) * mnt_spb) * BLK_SECTOR + g * mnt_dsize]
+    table = mnt_r32(gd, 8) | (mnt_r32(gd, 0x28) << 32)
+    hit = (P1_FIRST + table * mnt_spb) * BLK_SECTOR + at
+    disk[hit + 0x1A] <- disk[hit + 0x1A] xor 1
+    mnt_ibuf_blk <- MNT_NONE
+    mnt_ino_num <- 0
+    if kind("/mnt/x/t/a/f1") != FAT_KIND_NONE or fat_error() != FAT_E_DAMAGED then return 404 end
+    disk[hit + 0x1A] <- disk[hit + 0x1A] xor 1
+    mnt_ibuf_blk <- MNT_NONE
+    if kind("/mnt/x/t/a/f1") != FAT_KIND_FILE then return 405 end
+    -- A file system with meta_bg is refused, and after umount /mnt is TamFS again.
+    sb = &disk[(P1_FIRST + 2) * BLK_SECTOR]
+    sb[0x60] <- sb[0x60] | 0x10
+    if mnt_mount(0, P1_FIRST, P1_SECTORS) != MNT_E_FEATURE or mnt_mounted() then return 406 end
+    -- The mount no longer reads while its volume is refused, and reads again once it is sound.
+    if kind("/mnt/x/t") != FAT_KIND_NONE or fat_error() != FAT_E_DAMAGED then return 407 end
+    sb[0x60] <- sb[0x60] & 0xEF
+    if kind("/mnt/x/t") != FAT_KIND_DIR then return 408 end
+    if not mounts_detach(mounts_find(&"x".bytes[0], 1)) then return 410 end
+    p = "/mnt/x/t"
+    if mnt_mounted() or mounts_any() or vfs_boot(&p.bytes[0], p.len) then return 411 end
+    return 0
+end
+
+proc run() -> u64 in fs
+    setup()
+    load()
+    blkdev_scan()
+    if blkdev_count() != 1 then return 1 end
+    r1 = check_mount()
+    if r1 != 0 then return r1 end
+    r2 = check_files()
+    if r2 != 0 then return r2 end
+    r3 = check_lists()
+    if r3 != 0 then return r3 end
+    return check_refusals()
+end
+
+proc t_main(u: u64) -> u64 in fs
+    r = run()
+    for k in 0 .. MOUNTS_MAX do mounts_detach(k) end
+    mnt_umount()
+    mnt_allowed <- false
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_nvme_count <- nvme_count
+    blkdev_usb_count <- msc_count
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_log <- fs_klog
+    blkdev_entries <- 0
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

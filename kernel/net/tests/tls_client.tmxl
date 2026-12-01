@@ -1,0 +1,437 @@
+-- Minimal TLS 1.3 client for the host tests of tls.tmxl: x25519, ChaCha20-Poly1305, the server's CertificateVerify checked with p256_verify, and offers that can be made wrong on purpose.
+
+use "../tls.tmxl"
+
+const TLC_OUT_CAP: u64 = 40960
+const TLC_PLAIN_CAP: u64 = 40960
+const TLC_HS_CAP: u64 = 8192
+
+-- ClientHello options: no supported_versions, AES suites only, x25519 only in supported_groups, no ECDSA P-256, no x25519 at all, a 32-byte session id, TLS 1.2 as the only version.
+const TLC_OPT_NO_VERSIONS: u64 = 1
+const TLC_OPT_AES_ONLY: u64 = 2
+const TLC_OPT_NO_SHARE: u64 = 4
+const TLC_OPT_NO_SIG: u64 = 8
+const TLC_OPT_NO_X25519: u64 = 16
+const TLC_OPT_SID: u64 = 32
+const TLC_OPT_TLS12: u64 = 64
+-- The second ClientHello after a HelloRetryRequest again lacks the x25519 share.
+const TLC_OPT_NO_SHARE_AGAIN: u64 = 128
+-- The client's Finished carries a wrong verify_data under the right keys.
+const TLC_OPT_BAD_FINISHED: u64 = 256
+
+const TLC_ST_HELLO: u64 = 0
+const TLC_ST_FLIGHT: u64 = 1
+const TLC_ST_READY: u64 = 2
+const TLC_ST_FAILED: u64 = 3
+
+record TlsClient
+    state      : u64
+    opts       : u64
+    retried    : bool
+    alert      : u8
+    got_alert  : bool
+    sig_ok     : bool
+    fin_ok     : bool
+    have_key   : bool
+    ccs_seen   : u64
+    hash       : Sha256
+    rd         : TlsDir
+    wr         : TlsDir
+    priv       : [secret u8; 32]
+    pub        : [u8; 32]
+    c_secret   : [secret u8; 32]
+    s_secret   : [secret u8; 32]
+    master     : [secret u8; 32]
+    server_key : [u8; 65]
+    rec_len    : u64
+    hs_len     : u64
+    out_len    : u64
+    plain_len  : u64
+    rec        : [u8; TLS_REC_CAP]
+    hs         : [u8; TLC_HS_CAP]
+    out        : [u8; TLC_OUT_CAP]
+    plain      : [u8; TLC_PLAIN_CAP]
+end
+
+static tlc_msg : [u8; 4096] in net
+
+proc tlc_add(cl: @TlsClient, data: @u8, len: u64) in net
+    sha256_update(&cl.hash, data, len)
+end
+
+proc tlc_plain_record(cl: @TlsClient, ctype: u8, data: @u8, len: u64) in net
+    o = &cl.out[cl.out_len]
+    o[0] <- ctype
+    o[1] <- 3
+    o[2] <- 1
+    tls_put16(&o[3], len)
+    mem.copy(&o[5], data, len)
+    cl.out_len <- cl.out_len + 5 + len
+end
+
+proc tlc_sealed(cl: @TlsClient, inner: u8, data: @u8, len: u64) in net
+    cl.out_len <- cl.out_len + tls_seal(&cl.wr, inner, data, len, &cl.out[cl.out_len])
+end
+
+proc tlc_ext16(m: @u8, p: u64, v: u64) -> u64 in net
+    tls_put16(&m[p], v)
+    return p + 2
+end
+
+-- Builds the ClientHello for the options in tlc_msg, adds it to the transcript and queues it.
+proc tlc_send_hello(cl: @TlsClient) in net
+    m = &tlc_msg[0]
+    o = cl.opts
+    m[0] <- TLS_HS_CLIENT_HELLO
+    m[4] <- 3
+    m[5] <- 3
+    random_bytes(&m[6], 32)
+    var p: u64 = 38
+    if o & TLC_OPT_SID != 0 then
+        m[p] <- 32
+        for i in 0 .. 32 do
+            m[p + 1 + i] <- (0xA0 + i) as u8
+        end
+        p <- p + 33
+    else
+        m[p] <- 0
+        p <- p + 1
+    end
+    if o & TLC_OPT_AES_ONLY != 0 then
+        p <- tlc_ext16(m, p, 4)
+        p <- tlc_ext16(m, p, 0x1301)
+        p <- tlc_ext16(m, p, 0x1302)
+    else
+        p <- tlc_ext16(m, p, 6)
+        p <- tlc_ext16(m, p, 0x1301)
+        p <- tlc_ext16(m, p, 0x1303)
+        p <- tlc_ext16(m, p, 0x1302)
+    end
+    m[p] <- 1
+    m[p + 1] <- 0
+    p <- p + 2
+    ext = p
+    p <- p + 2
+    -- server_name "tamxos", which the server ignores.
+    p <- tlc_ext16(m, p, 0)
+    p <- tlc_ext16(m, p, 11)
+    p <- tlc_ext16(m, p, 9)
+    m[p] <- 0
+    p <- tlc_ext16(m, p + 1, 6)
+    mem.copy(&m[p], &"tamxos".bytes[0], 6)
+    p <- p + 6
+    p <- tlc_ext16(m, p, TLS_EXT_SUPPORTED_GROUPS)
+    if o & TLC_OPT_NO_X25519 != 0 then
+        p <- tlc_ext16(m, p, 4)
+        p <- tlc_ext16(m, p, 2)
+        p <- tlc_ext16(m, p, 0x0017)
+    else
+        p <- tlc_ext16(m, p, 6)
+        p <- tlc_ext16(m, p, 4)
+        p <- tlc_ext16(m, p, 0x0017)
+        p <- tlc_ext16(m, p, TLS_GROUP_X25519)
+    end
+    p <- tlc_ext16(m, p, TLS_EXT_KEY_SHARE)
+    no_share = o & TLC_OPT_NO_X25519 != 0 or (o & TLC_OPT_NO_SHARE != 0 and not cl.retried) or (o & TLC_OPT_NO_SHARE_AGAIN != 0 and cl.retried)
+    if no_share then
+        p <- tlc_ext16(m, p, 71)
+        p <- tlc_ext16(m, p, 69)
+        p <- tlc_ext16(m, p, 0x0017)
+        p <- tlc_ext16(m, p, 65)
+        m[p] <- 4
+        for i in 1 .. 65 do
+            m[p + i] <- i as u8
+        end
+        p <- p + 65
+    else
+        p <- tlc_ext16(m, p, 38)
+        p <- tlc_ext16(m, p, 36)
+        p <- tlc_ext16(m, p, TLS_GROUP_X25519)
+        p <- tlc_ext16(m, p, 32)
+        mem.copy(&m[p], &cl.pub[0], 32)
+        p <- p + 32
+    end
+    p <- tlc_ext16(m, p, TLS_EXT_SIGNATURE_ALGORITHMS)
+    if o & TLC_OPT_NO_SIG != 0 then
+        p <- tlc_ext16(m, p, 4)
+        p <- tlc_ext16(m, p, 2)
+        p <- tlc_ext16(m, p, 0x0804)
+    else
+        p <- tlc_ext16(m, p, 6)
+        p <- tlc_ext16(m, p, 4)
+        p <- tlc_ext16(m, p, 0x0804)
+        p <- tlc_ext16(m, p, TLS_SIG_ECDSA_P256)
+    end
+    if o & TLC_OPT_NO_VERSIONS == 0 then
+        p <- tlc_ext16(m, p, TLS_EXT_SUPPORTED_VERSIONS)
+        p <- tlc_ext16(m, p, 3)
+        m[p] <- 2
+        if o & TLC_OPT_TLS12 != 0 then
+            p <- tlc_ext16(m, p + 1, 0x0303)
+        else
+            p <- tlc_ext16(m, p + 1, TLS_VERSION_13)
+        end
+    end
+    tls_put16(&m[ext], p - ext - 2)
+    tls_put24(&m[1], p - 4)
+    tlc_add(cl, m, p)
+    tlc_plain_record(cl, TLS_CT_HANDSHAKE, m, p)
+end
+
+proc tlc_init(cl: @TlsClient, opts: u64) in net
+    mem.set(trust @u8 cl, 0, sizeof(TlsClient))
+    cl.opts <- opts
+    sha256_init(&cl.hash)
+    random_bytes(&cl.priv[0], 32)
+    x25519_base(&cl.pub[0], &cl.priv[0])
+    tlc_send_hello(cl)
+end
+
+proc tlc_fail(cl: @TlsClient) in net
+    cl.state <- TLC_ST_FAILED
+end
+
+-- Handles ServerHello or HelloRetryRequest; the latter restarts the transcript with message_hash and sends the second ClientHello.
+proc tlc_server_hello(cl: @TlsClient, msg: @u8, len: u64) in net
+    var shared: [secret u8; 32]
+    var hs: [secret u8; 32]
+    var th: [u8; 32]
+    var peer: [u8; 32]
+    m = &msg[4]
+    n = len - 4
+    if n < 38 or m[0] != 3 or m[1] != 3 then
+        tlc_fail(cl)
+        return
+    end
+    var retry = true
+    for i in 0 .. 32 do
+        if m[2 + i] != tls_retry_random[i] then retry <- false end
+    end
+    sid = m[34] as u64
+    var p = 35 + sid
+    if tls_get16(&m[p]) != TLS_SUITE_CHACHA or m[p + 2] != 0 then
+        tlc_fail(cl)
+        return
+    end
+    p <- p + 5
+    var version = false
+    var share = false
+    while p + 4 <= n do
+        et = tls_get16(&m[p])
+        el = tls_get16(&m[p + 2])
+        e = &m[p + 4]
+        if et == TLS_EXT_SUPPORTED_VERSIONS and el == 2 and tls_get16(e) == TLS_VERSION_13 then version <- true end
+        if et == TLS_EXT_KEY_SHARE and tls_get16(e) == TLS_GROUP_X25519 then
+            if retry and el == 2 then share <- true end
+            if not retry and el == 36 and tls_get16(&e[2]) == 32 then
+                mem.copy(&peer[0], &e[4], 32)
+                share <- true
+            end
+        end
+        p <- p + 4 + el
+    end
+    if not version or not share then
+        tlc_fail(cl)
+        return
+    end
+    if retry then
+        if cl.retried then
+            tlc_fail(cl)
+            return
+        end
+        var mh: [u8; 4]
+        tls_transcript(&cl.hash, &th[0])
+        sha256_init(&cl.hash)
+        mh[0] <- TLS_HS_MESSAGE_HASH
+        mh[3] <- 32
+        tlc_add(cl, &mh[0], 4)
+        tlc_add(cl, &th[0], 32)
+        tlc_add(cl, msg, len)
+        cl.retried <- true
+        tlc_send_hello(cl)
+        return
+    end
+    tlc_add(cl, msg, len)
+    x25519(&shared[0], &cl.priv[0], &peer[0])
+    tls_schedule(&shared[0], &hs[0], &cl.master[0])
+    tls_transcript(&cl.hash, &th[0])
+    hkdf_derive_secret(&hs[0], "c hs traffic", &th[0], &cl.c_secret[0])
+    hkdf_derive_secret(&hs[0], "s hs traffic", &th[0], &cl.s_secret[0])
+    tls_dir_keys(&cl.rd, &cl.s_secret[0])
+    tls_dir_keys(&cl.wr, &cl.c_secret[0])
+    cl.state <- TLC_ST_FLIGHT
+end
+
+-- Finds the uncompressed P-256 key in the certificate: the BIT STRING 03 42 00 04 of its SubjectPublicKeyInfo.
+proc tlc_certificate(cl: @TlsClient, msg: @u8, len: u64) in net
+    if len < 11 then return end
+    cert = &msg[11]
+    cl_len = tls_get24(&msg[8])
+    if cl_len + 13 > len or cl_len < 70 then return end
+    for i in 0 .. cl_len - 69 do
+        if not cl.have_key and cert[i] == 0x03 and cert[i + 1] == 0x42 and cert[i + 2] == 0 and cert[i + 3] == 4 then
+            mem.copy(&cl.server_key[0], &cert[i + 3], 65)
+            cl.have_key <- true
+        end
+    end
+end
+
+proc tlc_certificate_verify(cl: @TlsClient, msg: @u8, len: u64) in net
+    var th: [u8; 32]
+    var sig: [u8; 64]
+    if len < 8 or tls_get16(&msg[4]) != TLS_SIG_ECDSA_P256 or tls_get16(&msg[6]) + 8 != len or not cl.have_key then return end
+    tls_transcript(&cl.hash, &th[0])
+    tls_cv_hash(&th[0], &th[0])
+    if not ecdsa_from_der(&msg[8], len - 8, &sig[0]) then return end
+    cl.sig_ok <- p256_verify(&cl.server_key[0], &th[0], &sig[0])
+end
+
+-- Checks the server Finished, answers with the client Finished and switches both directions to the application keys.
+proc tlc_server_finished(cl: @TlsClient, msg: @u8, len: u64) in net
+    var th: [u8; 32]
+    var want: [secret u8; 32]
+    var fin: [u8; 36]
+    if len != 36 then return end
+    tls_transcript(&cl.hash, &th[0])
+    tls_finished(&cl.s_secret[0], &th[0], &want[0])
+    var same = true
+    for i in 0 .. 32 do
+        if msg[4 + i] != trust u8 want[i] then same <- false end
+    end
+    cl.fin_ok <- same
+    tlc_add(cl, msg, len)
+    tls_transcript(&cl.hash, &th[0])
+    tls_finished(&cl.c_secret[0], &th[0], &want[0])
+    fin[0] <- TLS_HS_FINISHED
+    fin[3] <- 32
+    for i in 0 .. 32 do
+        fin[4 + i] <- want[i]
+    end
+    if cl.opts & TLC_OPT_BAD_FINISHED != 0 then fin[4] <- fin[4] xor 1 end
+    -- A client in the middlebox compatibility mode sends its ChangeCipherSpec before the Finished.
+    if cl.opts & TLC_OPT_SID != 0 then
+        var one: [u8; 1]
+        one[0] <- 1
+        tlc_plain_record(cl, TLS_CT_CCS, &one[0], 1)
+    end
+    tlc_sealed(cl, TLS_CT_HANDSHAKE, &fin[0], 36)
+    hkdf_derive_secret(&cl.master[0], "c ap traffic", &th[0], &cl.c_secret[0])
+    hkdf_derive_secret(&cl.master[0], "s ap traffic", &th[0], &cl.s_secret[0])
+    tls_dir_keys(&cl.rd, &cl.s_secret[0])
+    tls_dir_keys(&cl.wr, &cl.c_secret[0])
+    cl.state <- TLC_ST_READY
+end
+
+proc tlc_message(cl: @TlsClient, msg: @u8, len: u64) in net
+    t = msg[0]
+    if t == TLS_HS_SERVER_HELLO and cl.state == TLC_ST_HELLO then
+        tlc_server_hello(cl, msg, len)
+    elif t == TLS_HS_ENCRYPTED_EXTENSIONS and cl.state == TLC_ST_FLIGHT then
+        tlc_add(cl, msg, len)
+    elif t == TLS_HS_CERTIFICATE and cl.state == TLC_ST_FLIGHT then
+        tlc_certificate(cl, msg, len)
+        tlc_add(cl, msg, len)
+    elif t == TLS_HS_CERTIFICATE_VERIFY and cl.state == TLC_ST_FLIGHT then
+        tlc_certificate_verify(cl, msg, len)
+        tlc_add(cl, msg, len)
+    elif t == TLS_HS_FINISHED and cl.state == TLC_ST_FLIGHT then
+        tlc_server_finished(cl, msg, len)
+    elif t == TLS_HS_KEY_UPDATE and cl.state == TLC_ST_READY and len == 5 then
+        tls_next_secret(&cl.rd, &cl.s_secret[0])
+    else
+        tlc_fail(cl)
+    end
+end
+
+proc tlc_handshake(cl: @TlsClient, data: @u8, len: u64) in net
+    mem.copy(&cl.hs[cl.hs_len], data, len)
+    cl.hs_len <- cl.hs_len + len
+    var pos: u64 = 0
+    while pos + 4 <= cl.hs_len and cl.state != TLC_ST_FAILED do
+        l = tls_get24(&cl.hs[pos + 1])
+        if pos + 4 + l > cl.hs_len then break end
+        tlc_message(cl, &cl.hs[pos], 4 + l)
+        pos <- pos + 4 + l
+    end
+    if pos < cl.hs_len then mem.copy(&cl.hs[0], &cl.hs[pos], cl.hs_len - pos) end
+    cl.hs_len <- cl.hs_len - pos
+end
+
+proc tlc_record(cl: @TlsClient) in net
+    ctype = cl.rec[0]
+    n = tls_get16(&cl.rec[3])
+    if ctype == TLS_CT_CCS then
+        cl.ccs_seen <- cl.ccs_seen + 1
+        return
+    end
+    var inner = ctype
+    var m = n
+    if ctype == TLS_CT_APPDATA then
+        if not cl.rd.on then
+            tlc_fail(cl)
+            return
+        end
+        m <- tls_open(&cl.rd, &cl.rec[0], n)
+        if m >= TLS_NONE - 1 then
+            tlc_fail(cl)
+            return
+        end
+        inner <- cl.rec[5 + m]
+    end
+    if inner == TLS_CT_HANDSHAKE then
+        tlc_handshake(cl, &cl.rec[5], m)
+    elif inner == TLS_CT_ALERT and m == 2 then
+        cl.alert <- cl.rec[6]
+        cl.got_alert <- true
+    elif inner == TLS_CT_APPDATA and cl.state == TLC_ST_READY then
+        mem.copy(&cl.plain[cl.plain_len], &cl.rec[5], m)
+        cl.plain_len <- cl.plain_len + m
+    else
+        tlc_fail(cl)
+    end
+end
+
+-- Takes bytes from the server, a record at a time.
+proc tlc_input(cl: @TlsClient, data: @u8, len: u64) in net
+    var used: u64 = 0
+    while used < len do
+        var need: u64 = 5
+        if cl.rec_len >= 5 then need <- 5 + tls_get16(&cl.rec[3]) end
+        var take = need - cl.rec_len
+        if take > len - used then take <- len - used end
+        mem.copy(&cl.rec[cl.rec_len], &data[used], take)
+        cl.rec_len <- cl.rec_len + take
+        used <- used + take
+        if cl.rec_len >= 5 and cl.rec_len == 5 + tls_get16(&cl.rec[3]) then
+            tlc_record(cl)
+            cl.rec_len <- 0
+        end
+    end
+end
+
+-- Queues application data as records of at most 16384 bytes.
+proc tlc_send(cl: @TlsClient, data: @u8, len: u64) in net
+    var pos: u64 = 0
+    while pos < len do
+        var n = len - pos
+        if n > TLS_MAX_PLAIN then n <- TLS_MAX_PLAIN end
+        tlc_sealed(cl, TLS_CT_APPDATA, &data[pos], n)
+        pos <- pos + n
+    end
+end
+
+-- Sends a KeyUpdate, asking the server to update too when request is set, and moves the write keys on.
+proc tlc_key_update(cl: @TlsClient, request: bool) in net
+    var ku: [u8; 5]
+    ku[0] <- TLS_HS_KEY_UPDATE
+    ku[3] <- 1
+    if request then ku[4] <- 1 end
+    tlc_sealed(cl, TLS_CT_HANDSHAKE, &ku[0], 5)
+    tls_next_secret(&cl.wr, &cl.c_secret[0])
+end
+
+proc tlc_close(cl: @TlsClient) in net
+    var a: [u8; 2]
+    a[0] <- 1
+    tlc_sealed(cl, TLS_CT_ALERT, &a[0], 2)
+end

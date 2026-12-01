@@ -1,0 +1,162 @@
+-- Consistency check of a TamFS 3 image in memory for the host tests: every block, the journal's included, is used once and as the bitmap says, extents are sorted and in range, and every inode but the root is named once by the directory its parent field gives.
+
+use "../fs.tmxl"
+
+const FSCK_MAX_BLOCKS: u64 = 16384
+const FSCK_MAX_INODES: u64 = 16384
+const FSCK_OK: u64 = 0
+const FSCK_SUPER: u64 = 1
+const FSCK_TWICE: u64 = 2
+const FSCK_RANGE: u64 = 3
+const FSCK_ORDER: u64 = 4
+const FSCK_BITMAP: u64 = 5
+const FSCK_ENTRY: u64 = 6
+const FSCK_LINKS: u64 = 7
+const FSCK_PARENT: u64 = 8
+const FSCK_FREE: u64 = 9
+const FSCK_SIZE: u64 = 10
+const FSCK_NAME: u64 = 11
+
+static fsck_used : [u8; FSCK_MAX_BLOCKS] in fs
+static fsck_links : [u32; FSCK_MAX_INODES] in fs
+static fsck_img : @u8 in fs
+static fsck_count : u64 in fs
+static fsck_data : u64 in fs
+-- Number of blocks the last check found in use, for comparisons in the tests.
+static fsck_blocks_used : u64 in fs
+
+proc fsck_super() -> @TamSuper in fs
+    return trust @TamSuper &fsck_img[0]
+end
+
+-- Extent i of an inode in the image, from the inode or its indirect block.
+proc fsck_ext(p: @TamInode, i: u64) -> @TamExtent in fs
+    if i < FS_EXT_INODE then return &p.ext[i] end
+    return trust @TamExtent &fsck_img[p.indirect as u64 * FS_BLOCK + (i - FS_EXT_INODE) * FS_EXTENT_SIZE]
+end
+
+-- Device block of file block b of an inode in the image, 0 for a hole.
+proc fsck_map(p: @TamInode, b: u64) -> u64 in fs
+    for i in 0 .. p.extents as u64 do
+        e = fsck_ext(p, i)
+        if b >= e.logical as u64 and b < e.logical as u64 + e.count as u64 then return e.start as u64 + b - e.logical as u64 end
+    end
+    return 0
+end
+
+-- Inode n of the image, found through the extents of the table.
+proc fsck_inode(n: u64) -> @TamInode in fs
+    s = fsck_super()
+    dev = fsck_map(&s.table, n / FS_INODES_PER_BLOCK)
+    return trust @TamInode &fsck_img[dev * FS_BLOCK + (n % FS_INODES_PER_BLOCK) * FS_INODE_SIZE]
+end
+
+proc fsck_mark(b: u64) -> u64 in fs
+    if b < fsck_data or b >= fsck_count then return FSCK_RANGE end
+    if fsck_used[b] != 0 then return FSCK_TWICE end
+    fsck_used[b] <- 1
+    return FSCK_OK
+end
+
+-- Marks the blocks of an inode and checks that its extents are sorted, disjoint and inside the file size limit.
+proc fsck_mark_inode(p: @TamInode) -> u64 in fs
+    n = p.extents as u64
+    if n > FS_EXT_MAX then return FSCK_ORDER end
+    if n > FS_EXT_INODE then
+        r = fsck_mark(p.indirect as u64)
+        if r != FSCK_OK then return r end
+    elif p.indirect != 0 then
+        return FSCK_ORDER
+    end
+    var next: u64 = 0
+    for i in 0 .. n do
+        e = fsck_ext(p, i)
+        if e.count == 0 or (i > 0 and e.logical as u64 < next) then return FSCK_ORDER end
+        next <- e.logical as u64 + e.count as u64
+        for k in 0 .. e.count as u64 do
+            r = fsck_mark(e.start as u64 + k)
+            if r != FSCK_OK then return r end
+        end
+    end
+    return FSCK_OK
+end
+
+-- Checks the image at img against itself and against the free count of the mounted file system; FSCK_OK or the first problem found.
+proc fsck(img: @u8) -> u64 in fs
+    fsck_img <- img
+    s = fsck_super()
+    if not fs_same(img, &FS_MAGIC.bytes[0], FS_MAGIC_LEN) and not fs_same(img, &FS2_MAGIC.bytes[0], FS_MAGIC_LEN) then return FSCK_SUPER end
+    fsck_count <- s.block_count
+    fsck_data <- s.data_block
+    if fsck_count > FSCK_MAX_BLOCKS or s.data_block != 1 + s.bitmap_blocks then return FSCK_SUPER end
+    inodes = s.table.size / FS_INODE_SIZE
+    if inodes > FSCK_MAX_INODES or s.table.size % FS_BLOCK != 0 then return FSCK_SUPER end
+    mem.set(&fsck_used[0], 0, FSCK_MAX_BLOCKS)
+    for b in 0 .. fsck_data do
+        fsck_used[b] <- 1
+    end
+    for k in 0 .. s.journal_blocks do
+        r0 = fsck_mark(s.journal_start + k)
+        if r0 != FSCK_OK then return r0 end
+    end
+    for n in 0 .. inodes do
+        fsck_links[n] <- 0
+    end
+    r = fsck_mark_inode(&s.table)
+    if r != FSCK_OK then return r end
+    if fsck_inode(0).kind != 0 or fsck_inode(FS_ROOT).kind as u64 != FS_KIND_DIR or fsck_inode(FS_ROOT).parent as u64 != FS_ROOT then return FSCK_SUPER end
+    for n in 1 .. inodes do
+        p = fsck_inode(n)
+        if p.kind != 0 then
+            if p.kind as u64 > FS_KIND_DIR or p.mode as u64 > FS_MODE_MAX then return FSCK_ENTRY end
+            r2 = fsck_mark_inode(p)
+            if r2 != FSCK_OK then return r2 end
+            if p.kind as u64 == FS_KIND_DIR then
+                if p.size % FS_DIRENT_SIZE != 0 then return FSCK_SIZE end
+                slots = p.size / FS_DIRENT_SIZE
+                for sl in 0 .. slots do
+                    dev = fsck_map(p, sl / FS_DIRENTS_PER_BLOCK)
+                    if dev == 0 then return FSCK_SIZE end
+                    e = trust @TamDirEntry &img[dev * FS_BLOCK + (sl % FS_DIRENTS_PER_BLOCK) * FS_DIRENT_SIZE]
+                    if e.inode != 0 then
+                        c = e.inode as u64
+                        if c <= FS_ROOT or c >= inodes then return FSCK_ENTRY end
+                        child = fsck_inode(c)
+                        if child.kind != e.kind or child.kind == 0 then return FSCK_ENTRY end
+                        if child.parent as u64 != n then return FSCK_PARENT end
+                        fsck_links[c] <- fsck_links[c] + 1
+                        nl = e.len as u64
+                        if nl == 0 or nl > FS_NAME_MAX then return FSCK_NAME end
+                        for k in 0 .. nl do
+                            if e.name[k] == '/' or e.name[k] == 0 then return FSCK_NAME end
+                        end
+                        if nl == 1 and e.name[0] == '.' then return FSCK_NAME end
+                        if nl == 2 and e.name[0] == '.' and e.name[1] == '.' then return FSCK_NAME end
+                        for sl2 in sl + 1 .. slots do
+                            dev2 = fsck_map(p, sl2 / FS_DIRENTS_PER_BLOCK)
+                            f = trust @TamDirEntry &img[dev2 * FS_BLOCK + (sl2 % FS_DIRENTS_PER_BLOCK) * FS_DIRENT_SIZE]
+                            if f.inode != 0 and f.len == e.len and fs_same(&f.name[0], &e.name[0], nl) then return FSCK_NAME end
+                        end
+                    else
+                        for k in 0 .. FS_DIRENT_SIZE do
+                            if img[dev * FS_BLOCK + (sl % FS_DIRENTS_PER_BLOCK) * FS_DIRENT_SIZE + k] != 0 then return FSCK_ENTRY end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for n in 2 .. inodes do
+        p = fsck_inode(n)
+        if p.kind != 0 and fsck_links[n] != 1 then return FSCK_LINKS end
+    end
+    var used: u64 = 0
+    for b in 0 .. fsck_count do
+        bit = (img[FS_BLOCK + b / 8] as u64 >> (b % 8)) & 1
+        if bit != fsck_used[b] as u64 then return FSCK_BITMAP end
+        used <- used + bit
+    end
+    fsck_blocks_used <- used
+    if fs_mounted() and fs_free_blocks() != fsck_count - used then return FSCK_FREE end
+    return FSCK_OK
+end

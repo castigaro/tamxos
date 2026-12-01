@@ -1,0 +1,1200 @@
+-- The file manager of TamXOs (ADR 0050): two panes over every volume, the keys of the two-pane managers, the mouse with drags and a menu, copies with progress and the properties; F3 starts the viewer and F4 the editor.
+
+use "ops.tmxl"
+
+-- The window opens at 760 x 500 and may grow to what the screen allows when maximized.
+const FM_START_W: u64 = 760
+const FM_START_H: u64 = 500
+const FM_TITLE: str = "Files"
+const FM_PANE_Y: u64 = 16
+const FM_MIN_W: u64 = 200
+const FM_MIN_H: u64 = 150
+const FM_ONE_PANE_W: u64 = 480
+const FM_BAR_ONE_ROW_W: u64 = 536
+const FM_BAR_H: u64 = 14
+
+-- The states: the panes, a dialog, the menu.
+const ST_NORMAL: u64 = 0
+const ST_DIALOG: u64 = 1
+const ST_MENU: u64 = 3
+
+-- The dialogs by purpose.
+const DLG_COPY: u64 = 1
+const DLG_MOVE: u64 = 2
+const DLG_RENAME: u64 = 3
+const DLG_MKDIR: u64 = 4
+const DLG_DELETE: u64 = 5
+const DLG_MASK: u64 = 6
+const DLG_PROPS: u64 = 7
+const DLG_MESSAGE: u64 = 8
+const DLG_CHMOD: u64 = 9
+const DLG_CHOWN: u64 = 10
+
+-- The menus: the context menu and the bookmarks.
+const MENU_CONTEXT: u64 = 1
+const MENU_BOOKMARKS: u64 = 2
+const BOOKMARKS_FIXED: u64 = 3
+
+-- The pixels, reserved for the largest window the screen allows (M56b), with sys_reserve's call into a grant of u32 pixels.
+static fm_px_grant : UiPixels
+static fm_pixels : @u32
+static fm_area_w : u64 = FM_START_W
+static fm_area_h : u64 = FM_START_H
+static fm_bar_rows : u64 = 1
+-- The window's size and the places that follow from it.
+static fm_w : u64 = 760
+static fm_h : u64 = 500
+static fm_pane_w : u64
+static fm_pane_h : u64
+static fm_bar_y : u64
+static fm_status_y : u64
+static fm_hint_y : u64
+-- Set by every event that changes what the window shows; a plain move of the pointer does not.
+static fm_redraw : bool
+static fm_ui : Ui
+static fm_req : WinReq
+static fm_ev : Event
+static fm_keys : UiKeys
+static fm_cur_key : UiKey
+static fm_active : u64
+static fm_state : u64
+static fm_quit : bool
+static fm_dialog : UiDialog
+static fm_menu : UiMenu
+static fm_menu_kind : u64
+static fm_message : [u8; 128]
+static fm_message_len : u64
+static fm_home : [u8; 256]
+static fm_home_len : u64
+static fm_ptr_x : u64
+static fm_ptr_y : u64
+static fm_drag_pane : u64 = UI_NONE
+static fm_drag_index : u64
+static fm_prop_path : [u8; 256]
+static fm_prop_len : u64
+static fm_bookmark_names : [u8; 512]
+static fm_bookmark_lens : [u64; 16]
+static fm_bookmark_count : u64
+-- Scratch paths and buffers the requests point at, since a request may not hold a pointer to a local.
+static fm_path_a : [u8; 256]
+static fm_path_b : [u8; 256]
+static fm_listing : [u8; 1024]
+static fm_stat : Stat
+static fm_spawn : SpawnReq
+static fm_diag : Diag
+
+-- Places the panes, the key bar, the status and the hints for a window of w x h.
+proc fm_layout(w: u64, h: u64) in any
+    fm_w <- w
+    fm_h <- h
+    fm_bar_rows <- 1
+    if w < FM_BAR_ONE_ROW_W then fm_bar_rows <- 2 end
+    bar_h = fm_bar_rows * FM_BAR_H
+    fm_pane_w <- (w - 12) / 2
+    if fm_one_pane() then fm_pane_w <- w - 8 end
+    fm_pane_h <- h - 52 - bar_h
+    fm_bar_y <- h - 32 - bar_h
+    fm_status_y <- h - 28
+    fm_hint_y <- h - 14
+end
+
+-- A window narrower than FM_ONE_PANE_W shows only the active pane, over the whole width.
+proc fm_one_pane() -> bool in any
+    return fm_w < FM_ONE_PANE_W
+end
+
+-- Places the panes side by side, or both over the whole width in a narrow window, where only the active one is drawn.
+proc fm_place_panes() in any
+    if fm_one_pane() then
+        fm_pane_place(fm_pane(0), 4, FM_PANE_Y, fm_pane_w, fm_pane_h)
+        fm_pane_place(fm_pane(1), 4, FM_PANE_Y, fm_pane_w, fm_pane_h)
+    else
+        fm_pane_place(fm_pane(0), 4, FM_PANE_Y, fm_pane_w, fm_pane_h)
+        fm_pane_place(fm_pane(1), 4 + fm_pane_w + 4, FM_PANE_Y, fm_pane_w, fm_pane_h)
+    end
+end
+
+proc fm_active_pane() -> @FmPane in any
+    return fm_pane(fm_active)
+end
+
+proc fm_other_pane() -> @FmPane in any
+    return fm_pane(1 - fm_active)
+end
+
+proc fm_say(s: str) in any
+    fm_message_len <- ui_copy_str(&fm_message[0], 128, s)
+end
+
+proc fm_say_bytes(p: @u8, n: u64) in any
+    var count = n
+    if count > 128 then count <- 128 end
+    mem.copy(&fm_message[0], p, count)
+    fm_message_len <- count
+end
+
+-- Says what went wrong with a prefix.
+proc fm_say_error(prefix: str, code: u64) in any
+    var n = ui_copy_str(&fm_message[0], 128, prefix)
+    n <- n + ui_copy_str(&fm_message[n], 128 - n, ": ")
+    n <- n + ui_copy_str(&fm_message[n], 128 - n, sys_error_text(code))
+    fm_message_len <- n
+end
+
+-- Drawing
+
+-- The label of a cell of the two-row key bar of a narrow window.
+proc fm_bar_cell(i: u64) -> str in any
+    if i == 0 then return "View" end
+    if i == 1 then return "Edit" end
+    if i == 2 then return "Copy" end
+    if i == 3 then return "Move" end
+    if i == 4 then return "Mkdir" end
+    if i == 5 then return "Delete" end
+    if i == 6 then return "Quit" end
+    return "Pane"
+end
+
+proc fm_draw_bar(u: @Ui) in any
+    ui_fill(u, 0, fm_bar_y, fm_w, fm_bar_rows * FM_BAR_H, UI_PANEL)
+    if fm_bar_rows > 1 then
+        cw = fm_w / 4
+        for i in 0 .. 8 do
+            label = fm_bar_cell(i)
+            var x = (i % 4) * cw + 2
+            if cw > label.len * UI_GLYPH_W then x <- (i % 4) * cw + (cw - label.len * UI_GLYPH_W) / 2 end
+            y = fm_bar_y + (i / 4) * FM_BAR_H + 3
+            if i % 4 > 0 then ui_fill(u, (i % 4) * cw, y - 2, 1, FM_BAR_H - 2, UI_BORDER) end
+            ui_str(u, x, y, label, UI_TEXT, UI_PANEL)
+        end
+        return
+    end
+    var x: u64 = 8
+    x <- ui_str(u, x, fm_bar_y + 3, "F3", UI_ACCENT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, " View  ", UI_TEXT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, "F4", UI_ACCENT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, " Edit  ", UI_TEXT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, "F5", UI_ACCENT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, " Copy  ", UI_TEXT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, "F6", UI_ACCENT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, " Move  ", UI_TEXT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, "F7", UI_ACCENT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, " Mkdir  ", UI_TEXT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, "F8", UI_ACCENT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, " Delete  ", UI_TEXT, UI_PANEL)
+    x <- ui_str(u, x, fm_bar_y + 3, "F10", UI_ACCENT, UI_PANEL)
+    ui_str(u, x, fm_bar_y + 3, " Quit", UI_TEXT, UI_PANEL)
+end
+
+proc fm_draw_status(u: @Ui) in any
+    ui_fill(u, 0, fm_status_y, fm_w, fm_h - fm_status_y, UI_BG)
+    if fm_job_running() then
+        j = &fm_job
+        var x: u64 = 8
+        if j.kind == OP_COPY then x <- ui_str(u, x, fm_status_y + 1, "copying ", UI_TEXT, UI_BG) end
+        if j.kind == OP_MOVE then x <- ui_str(u, x, fm_status_y + 1, "moving ", UI_TEXT, UI_BG) end
+        if j.kind == OP_DELETE then x <- ui_str(u, x, fm_status_y + 1, "deleting ", UI_TEXT, UI_BG) end
+        x <- ui_text(u, x, fm_status_y + 1, &j.cur_name[0], j.cur_len, UI_ACCENT, UI_BG)
+        if j.file_active then
+            x <- ui_str(u, x, fm_status_y + 1, "  ", UI_TEXT, UI_BG)
+            x <- ui_dec(u, x, fm_status_y + 1, j.file_off / 1024, UI_TEXT, UI_BG)
+            x <- ui_str(u, x, fm_status_y + 1, " of ", UI_TEXT, UI_BG)
+            x <- ui_dec(u, x, fm_status_y + 1, j.file_size / 1024, UI_TEXT, UI_BG)
+            x <- ui_str(u, x, fm_status_y + 1, " KiB", UI_TEXT, UI_BG)
+        end
+        x <- ui_str(u, x, fm_status_y + 1, "  (", UI_TEXT_DIM, UI_BG)
+        x <- ui_dec(u, x, fm_status_y + 1, j.done_files, UI_TEXT_DIM, UI_BG)
+        ui_str(u, x, fm_status_y + 1, " done, Esc stops)", UI_TEXT_DIM, UI_BG)
+    else
+        p = fm_active_pane()
+        var x: u64 = 8
+        if p.filter_len > 0 then
+            x <- ui_str(u, x, fm_status_y + 1, "filter: ", UI_TEXT_DIM, UI_BG)
+            x <- ui_text(u, x, fm_status_y + 1, &p.filter[0], p.filter_len, UI_ACCENT, UI_BG)
+            x <- ui_str(u, x, fm_status_y + 1, "  ", UI_TEXT, UI_BG)
+        end
+        ui_text(u, x, fm_status_y + 1, &fm_message[0], fm_message_len, UI_TEXT, UI_BG)
+    end
+    hint = "Tab pane  Ins mark  Ctrl+S sort  Ctrl+M mask  Ctrl+P props  Ctrl+D compare  Ctrl+B bookmarks  Ctrl+O shell  Ctrl+R reread"
+    ui_text_cols(u, 8, fm_hint_y + 1, &hint.bytes[0], hint.len, (fm_w - 8) / UI_GLYPH_W, UI_TEXT_DIM, UI_BG)
+end
+
+proc fm_draw_title(u: @Ui) in any
+    ui_fill(u, 0, 0, fm_w, FM_PANE_Y, UI_BG)
+    x = ui_str(u, 8, 3, FM_TITLE, UI_ACCENT, UI_BG)
+    if fm_one_pane() then
+        x2 = ui_str(u, x, 3, "  pane ", UI_TEXT_DIM, UI_BG)
+        ui_str(u, ui_dec(u, x2, 3, fm_active + 1, UI_TEXT_DIM, UI_BG), 3, "/2, Tab switches", UI_TEXT_DIM, UI_BG)
+        return
+    end
+    ui_str(u, x, 3, "  two panes over /, /boot, /mnt and the home", UI_TEXT_DIM, UI_BG)
+end
+
+proc fm_draw_panes(u: @Ui) in any
+    if fm_one_pane() then
+        fm_pane_draw(u, fm_active_pane(), true)
+        return
+    end
+    fm_pane_draw(u, fm_pane(0), fm_active == 0)
+    fm_pane_draw(u, fm_pane(1), fm_active == 1)
+end
+
+-- Draws everything of the current state.
+proc fm_draw_all() in any
+    u = &fm_ui
+    fm_draw_title(u)
+    fm_draw_panes(u)
+    fm_draw_bar(u)
+    fm_draw_status(u)
+    if fm_state == ST_DIALOG then fm_dialog_draw(u, &fm_dialog) end
+    if fm_state == ST_MENU then ui_menu_draw(u, &fm_menu) end
+end
+
+-- Dialogs
+
+-- Lays a dialog out as the toolkit does and pulls it into a window narrower than the box, with narrower buttons.
+proc fm_dialog_fit(u: @Ui, d: @UiDialog) in any
+    for i in 0 .. d.button_count do d.buttons[i].w <- UI_DIALOG_BUTTON_W end
+    ui_dialog_layout(d, u)
+    if d.w <= u.width then return end
+    d.x <- 0
+    d.w <- u.width
+    if d.has_field then
+        d.field.x <- 8
+        d.field.w <- d.w - 16
+    end
+    n = d.button_count
+    if n == 0 then return end
+    var bw = (d.w - 8 - (n - 1) * 4) / n
+    if bw > UI_DIALOG_BUTTON_W then bw <- UI_DIALOG_BUTTON_W end
+    var bx = d.w - 4 - n * bw - (n - 1) * 4
+    for i in 0 .. n do
+        d.buttons[i].x <- bx
+        d.buttons[i].w <- bw
+        bx <- bx + bw + 4
+    end
+end
+
+-- Draws an open dialog fitted to the window, its title and lines cut to the box.
+proc fm_dialog_draw(u: @Ui, d: @UiDialog) in any
+    if not d.open then return end
+    fm_dialog_fit(u, d)
+    ui_fill(u, d.x, d.y, d.w, d.h, UI_PANEL)
+    ui_frame(u, d.x, d.y, d.w, d.h, UI_BORDER)
+    ui_fill(u, d.x + 1, d.y + 1, d.w - 2, 12, UI_BORDER)
+    ui_text_cols(u, d.x + 6, d.y + 3, &d.title[0], d.title_len, (d.w - 8) / UI_GLYPH_W, UI_ACCENT, UI_BORDER)
+    cols = (d.w - 16) / UI_GLYPH_W
+    for i in 0 .. d.line_count do
+        ui_text_cols(u, d.x + 12, d.y + 12 + 8 + i * UI_ROW_H, &d.lines[i * UI_DIALOG_LINE], d.line_len[i], cols, UI_TEXT, UI_PANEL)
+    end
+    field_focus = d.has_field and d.selected == d.button_count
+    if d.has_field then ui_field_draw(u, &d.field, field_focus) end
+    for i in 0 .. d.button_count do
+        ui_button_draw(u, &d.buttons[i], i == d.selected)
+    end
+end
+
+proc fm_open_dialog(purpose: u64, title: str) in any
+    ui_dialog_open(&fm_dialog, title, purpose)
+    fm_state <- ST_DIALOG
+end
+
+-- A line with a prefix and the other pane's path.
+proc fm_dialog_target_line(prefix: str) in any
+    var line: [u8; 300]
+    n = ui_copy_str(&line[0], 64, prefix)
+    m = fm_pane_shown_path(fm_other_pane(), &line[n], 200)
+    ui_dialog_line_bytes(&fm_dialog, &line[0], n + m)
+end
+
+-- The dialogs for the marked entries or the one under the cursor.
+proc fm_ask_operation(purpose: u64) in any
+    p = fm_active_pane()
+    if p.shown == 0 then
+        fm_say("nothing to do here")
+        return
+    end
+    var count = fm_pane_marked_count(p)
+    var line: [u8; 64]
+    var n: u64 = 0
+    if count == 0 then
+        count <- 1
+        n <- fm_pane_name(p, p.list.cursor, &line[0], 60)
+    else
+        n <- ui_put_dec(&line[0], 0, count)
+        n <- n + ui_copy_str(&line[n], 60, " marked entries")
+    end
+    if purpose == DLG_COPY then
+        fm_open_dialog(DLG_COPY, "copy")
+        ui_dialog_line_bytes(&fm_dialog, &line[0], n)
+        fm_dialog_target_line("to ")
+        ui_dialog_button(&fm_dialog, "copy")
+        ui_dialog_button(&fm_dialog, "cancel")
+    elif purpose == DLG_MOVE then
+        fm_open_dialog(DLG_MOVE, "move")
+        ui_dialog_line_bytes(&fm_dialog, &line[0], n)
+        fm_dialog_target_line("to ")
+        ui_dialog_button(&fm_dialog, "move")
+        ui_dialog_button(&fm_dialog, "cancel")
+    else
+        fm_open_dialog(DLG_DELETE, "delete")
+        ui_dialog_line_bytes(&fm_dialog, &line[0], n)
+        ui_dialog_line(&fm_dialog, "Delete for good?")
+        ui_dialog_button(&fm_dialog, "delete")
+        ui_dialog_button(&fm_dialog, "cancel")
+    end
+end
+
+-- F6 with both panes in the same directory renames the entry under the cursor.
+proc fm_ask_move() in any
+    p = fm_active_pane()
+    o = fm_other_pane()
+    if p.shown == 0 then
+        fm_say("nothing to do here")
+        return
+    end
+    if ui_bytes_equal(&p.path[0], p.path_len, &o.path[0], o.path_len) then
+        var name: [u8; 256]
+        n = fm_pane_name(p, p.list.cursor, &name[0], 255)
+        fm_open_dialog(DLG_RENAME, "rename")
+        ui_dialog_line(&fm_dialog, "New name:")
+        ui_dialog_field(&fm_dialog, &name[0], n)
+        ui_dialog_button(&fm_dialog, "rename")
+        ui_dialog_button(&fm_dialog, "cancel")
+        fm_dialog.selected <- fm_dialog.button_count
+        return
+    end
+    fm_ask_operation(DLG_MOVE)
+end
+
+proc fm_ask_mkdir() in any
+    fm_open_dialog(DLG_MKDIR, "new directory")
+    ui_dialog_line(&fm_dialog, "Name:")
+    ui_dialog_field(&fm_dialog, &"".bytes[0], 0)
+    ui_dialog_button(&fm_dialog, "create")
+    ui_dialog_button(&fm_dialog, "cancel")
+    fm_dialog.selected <- fm_dialog.button_count
+end
+
+proc fm_ask_mask() in any
+    p = fm_active_pane()
+    fm_open_dialog(DLG_MASK, "mask")
+    ui_dialog_line(&fm_dialog, "Show the files matching (*.tmxl, a*, text; empty for all):")
+    ui_dialog_field(&fm_dialog, &p.mask[0], p.mask_len)
+    ui_dialog_button(&fm_dialog, "apply")
+    ui_dialog_button(&fm_dialog, "cancel")
+    fm_dialog.selected <- fm_dialog.button_count
+end
+
+proc fm_message_dialog(title: str, text: str) in any
+    fm_open_dialog(DLG_MESSAGE, title)
+    ui_dialog_line(&fm_dialog, text)
+    ui_dialog_button(&fm_dialog, "ok")
+end
+
+-- The properties of the entry under the cursor: kind, size, owner and mode from stat, with chmod and chown as buttons.
+proc fm_ask_props() in any
+    p = fm_active_pane()
+    if p.shown == 0 then
+        fm_say("nothing to show here")
+        return
+    end
+    fm_prop_len <- fm_pane_full(p, p.list.cursor, &fm_prop_path[0], 256)
+    var sr: StatReq
+    sr.path <- &fm_prop_path[0]
+    sr.path_len <- fm_prop_len
+    sr.out <- &fm_stat
+    if not sys_stat(&sr) then
+        fm_say_error("properties", sys_errno())
+        return
+    end
+    st = &fm_stat
+    fm_open_dialog(DLG_PROPS, "properties")
+    var line: [u8; 64]
+    var n = ui_copy_str(&line[0], 64, "name: ")
+    n <- n + fm_pane_name(p, p.list.cursor, &line[n], 56)
+    ui_dialog_line_bytes(&fm_dialog, &line[0], n)
+    n <- ui_copy_str(&line[0], 64, "kind: ")
+    if st.kind == FILE_KIND_DIR then
+        n <- n + ui_copy_str(&line[n], 32, "directory")
+    elif st.kind == FILE_KIND_FILE then
+        n <- n + ui_copy_str(&line[n], 32, "file, ")
+        n <- ui_put_dec(&line[0], n, st.size)
+        n <- n + ui_copy_str(&line[n], 32, " bytes")
+    elif st.kind == FILE_KIND_LINK then
+        n <- n + ui_copy_str(&line[n], 32, "link")
+    else
+        n <- n + ui_copy_str(&line[n], 32, "other")
+    end
+    ui_dialog_line_bytes(&fm_dialog, &line[0], n)
+    n <- ui_copy_str(&line[0], 64, "owner: ")
+    n <- ui_put_dec(&line[0], n, st.owner)
+    n <- n + ui_copy_str(&line[n], 32, "  mode: ")
+    line[n] <- ((st.mode >> 3) & 7) as u8 + '0'
+    line[n + 1] <- (st.mode & 7) as u8 + '0'
+    n <- n + 2
+    n <- n + ui_copy_str(&line[n], 32, "  stamp: ")
+    n <- ui_put_dec(&line[0], n, st.stamp)
+    ui_dialog_line_bytes(&fm_dialog, &line[0], n)
+    ui_dialog_button(&fm_dialog, "chmod")
+    ui_dialog_button(&fm_dialog, "chown")
+    ui_dialog_button(&fm_dialog, "close")
+    fm_dialog.selected <- 2
+end
+
+proc fm_ask_chmod() in any
+    fm_open_dialog(DLG_CHMOD, "chmod")
+    ui_dialog_line(&fm_dialog, "Two octal digits, owner then others (rwx as 4+2+1):")
+    ui_dialog_field(&fm_dialog, &"64".bytes[0], 2)
+    ui_dialog_button(&fm_dialog, "set")
+    ui_dialog_button(&fm_dialog, "cancel")
+    fm_dialog.selected <- fm_dialog.button_count
+end
+
+proc fm_ask_chown() in any
+    fm_open_dialog(DLG_CHOWN, "chown")
+    ui_dialog_line(&fm_dialog, "The user's number (0 is the system, 1 is tam):")
+    ui_dialog_field(&fm_dialog, &"1".bytes[0], 1)
+    ui_dialog_button(&fm_dialog, "set")
+    ui_dialog_button(&fm_dialog, "cancel")
+    fm_dialog.selected <- fm_dialog.button_count
+end
+
+-- The number in the dialog's field, UI_NONE when it is not one.
+proc fm_field_number(base: u64) -> u64 in any
+    f = &fm_dialog.field
+    if f.len == 0 then return UI_NONE end
+    var v: u64 = 0
+    for i in 0 .. f.len do
+        c = f.text[i]
+        if c < '0' or c >= '0' + base as u8 then return UI_NONE end
+        v <- v * base + (c - '0') as u64
+    end
+    return v
+end
+
+-- Starts the job the dialog confirmed.
+proc fm_start_job(kind: u64) in any
+    p = fm_active_pane()
+    o = fm_other_pane()
+    var dst = &o.path[0]
+    var dn = o.path_len
+    if kind == OP_DELETE then
+        dst <- &p.path[0]
+        dn <- p.path_len
+    end
+    if not fm_job_start(kind, p, dst, dn) then
+        fm_say("nothing to do")
+        return
+    end
+    fm_say("")
+end
+
+-- Ends a job: the panes are read again and the message says how it went.
+proc fm_job_finished() in any
+    j = &fm_job
+    if j.state == OP_DONE then
+        var line: [u8; 64]
+        var n = ui_put_dec(&line[0], 0, j.done_files)
+        n <- n + ui_copy_str(&line[n], 40, " done")
+        fm_say_bytes(&line[0], n)
+    elif j.state == OP_STOPPED then
+        fm_say("stopped")
+    else
+        fm_say_error("failed", j.err)
+    end
+    j.state <- OP_IDLE
+    fm_pane_clear_marks(fm_pane(0))
+    fm_pane_clear_marks(fm_pane(1))
+    fm_pane_reread(fm_pane(0), &"".bytes[0], 0)
+    fm_pane_reread(fm_pane(1), &"".bytes[0], 0)
+end
+
+-- Acts on the dialog's ok with its selected button.
+proc fm_dialog_ok() in any
+    d = &fm_dialog
+    purpose = d.purpose
+    choice = d.selected
+    p = fm_active_pane()
+    ui_dialog_close(d)
+    fm_state <- ST_NORMAL
+    if purpose == DLG_COPY and choice == 0 then
+        fm_start_job(OP_COPY)
+    elif purpose == DLG_MOVE and choice == 0 then
+        fm_start_job(OP_MOVE)
+    elif purpose == DLG_DELETE and choice == 0 then
+        fm_start_job(OP_DELETE)
+    elif purpose == DLG_RENAME and choice == 0 then
+        on = fm_pane_full(p, p.list.cursor, &fm_path_a[0], 256)
+        nn = fm_join(&p.path[0], p.path_len, &d.field.text[0], d.field.len, &fm_path_b[0], 256)
+        if on == 0 or nn == 0 or d.field.len == 0 then
+            fm_say("rename: bad name")
+            return
+        end
+        var rr: RenameReq
+        rr.old <- &fm_path_a[0]
+        rr.old_len <- on
+        rr.new <- &fm_path_b[0]
+        rr.new_len <- nn
+        if sys_rename(&rr) then
+            fm_say("renamed")
+            fm_pane_reread(p, &d.field.text[0], d.field.len)
+            fm_pane_reread(fm_other_pane(), &"".bytes[0], 0)
+        else
+            fm_say_error("rename", sys_errno())
+        end
+    elif purpose == DLG_MKDIR and choice == 0 then
+        var path: [u8; 256]
+        n = fm_join(&p.path[0], p.path_len, &d.field.text[0], d.field.len, &path[0], 256)
+        if n == 0 or d.field.len == 0 then
+            fm_say("mkdir: bad name")
+            return
+        end
+        if sys_mkdir(&path[0], n) then
+            fm_say("created")
+            fm_pane_reread(p, &d.field.text[0], d.field.len)
+            fm_pane_reread(fm_other_pane(), &"".bytes[0], 0)
+        else
+            fm_say_error("mkdir", sys_errno())
+        end
+    elif purpose == DLG_MASK and choice == 0 then
+        var n = d.field.len
+        if n > 32 then n <- 32 end
+        mem.copy(&p.mask[0], &d.field.text[0], n)
+        p.mask_len <- n
+        fm_pane_arrange(p)
+    elif purpose == DLG_PROPS then
+        if choice == 0 then fm_ask_chmod() end
+        if choice == 1 then fm_ask_chown() end
+    elif purpose == DLG_CHMOD and choice == 0 then
+        v = fm_field_number(8)
+        if v == UI_NONE or d.field.len != 2 then
+            fm_say("chmod: two octal digits")
+            return
+        end
+        if sys_chmod(&fm_prop_path[0], fm_prop_len, v) then fm_say("mode set") else fm_say_error("chmod", sys_errno()) end
+        fm_pane_reread(p, &"".bytes[0], 0)
+    elif purpose == DLG_CHOWN and choice == 0 then
+        v = fm_field_number(10)
+        if v == UI_NONE then
+            fm_say("chown: a number")
+            return
+        end
+        if sys_chown(&fm_prop_path[0], fm_prop_len, v) then fm_say("owner set") else fm_say_error("chown", sys_errno()) end
+        fm_pane_reread(p, &"".bytes[0], 0)
+    end
+end
+
+-- The viewer and the editor
+
+-- Starts a program of the system on the path under the cursor.
+proc fm_start_on_cursor(program: str, what: str) -> bool in any
+    p = fm_active_pane()
+    if p.shown == 0 then return false end
+    n = fm_pane_full(p, p.list.cursor, &fm_path_a[0], 256)
+    fm_spawn.path <- &program.bytes[0]
+    fm_spawn.path_len <- program.len
+    fm_spawn.args <- &fm_path_a[0]
+    fm_spawn.args_len <- n
+    if n > 128 then fm_spawn.args_len <- 128 end
+    fm_spawn.flags <- 0
+    fm_spawn.diag <- &fm_diag
+    if sys_spawn_with(&fm_spawn) == SYS_FAIL then
+        fm_say_error(what, sys_errno())
+        return false
+    end
+    return true
+end
+
+-- Enters a directory, or starts the viewer on a file under the cursor.
+proc fm_view_file() in any
+    p = fm_active_pane()
+    if p.shown == 0 then return end
+    e = fm_pane_entry(p, p.list.cursor)
+    if e.kind == FILE_KIND_DIR then
+        fm_pane_enter(p)
+        return
+    end
+    if e.kind != FILE_KIND_FILE then
+        fm_say("not a file")
+        return
+    end
+    if fm_start_on_cursor("/programs/view/main.tmxl", "view") then fm_say("the viewer starts") end
+end
+
+-- Starts the editor on the file or directory under the cursor.
+proc fm_edit_file() in any
+    if fm_start_on_cursor("/programs/edit/main.tmxl", "edit") then fm_say("the editor starts") end
+end
+
+-- The menus
+
+proc fm_open_context_menu(x: u64, y: u64) in any
+    m = &fm_menu
+    ui_menu_init(m, x, y, 176)
+    ui_menu_add(m, "View", "F3")
+    ui_menu_add(m, "Copy", "F5")
+    ui_menu_add(m, "Move", "F6")
+    ui_menu_add(m, "Rename", "")
+    ui_menu_add(m, "New directory", "F7")
+    ui_menu_add(m, "Delete", "F8")
+    ui_menu_add(m, "Properties", "^P")
+    ui_menu_add(m, "Compare panes", "^D")
+    ui_menu_add(m, "Bookmarks", "^B")
+    ui_menu_add(m, "Shell here", "^O")
+    ui_menu_add(m, "Quit", "F10")
+    ui_menu_open(m, &fm_ui, x, y)
+    fm_menu_kind <- MENU_CONTEXT
+    fm_state <- ST_MENU
+end
+
+-- The bookmarks: the root, /boot, the home and every mount.
+proc fm_open_bookmarks(x: u64, y: u64) in any
+    m = &fm_menu
+    ui_menu_init(m, x, y, 176)
+    ui_menu_add(m, "/", "")
+    ui_menu_add(m, "/boot", "")
+    ui_menu_add(m, "home", "")
+    fm_bookmark_count <- 0
+    var r: DirReq
+    r.path <- &"/mnt".bytes[0]
+    r.path_len <- 4
+    r.buf <- &fm_listing[0]
+    r.cap <- 1024
+    n = sys_dir(&r)
+    if n != SYS_FAIL then
+        var at: u64 = 0
+        while at < n and fm_bookmark_count < 8 do
+            var e = at
+            while e < n and fm_listing[e] != 10 do e <- e + 1 end
+            var i = at
+            var spaces: u64 = 0
+            while i < e and spaces < 3 do
+                if fm_listing[i] == ' ' then spaces <- spaces + 1 end
+                i <- i + 1
+            end
+            if i < e then
+                var count = e - i
+                if count > 28 then count <- 28 end
+                k = fm_bookmark_count
+                fm_bookmark_names[k * 32] <- '/'
+                mem.copy(&fm_bookmark_names[k * 32 + 1], &"mnt/".bytes[0], 4)
+                mem.copy(&fm_bookmark_names[k * 32 + 5], &fm_listing[i], count)
+                fm_bookmark_lens[k] <- count + 5
+                var label: [u8; 32]
+                mem.copy(&label[0], &fm_bookmark_names[k * 32], count + 5)
+                if m.count < UI_MENU_MAX then
+                    idx = m.count
+                    mem.copy(&m.labels[idx * UI_MENU_LABEL], &label[0], count + 5)
+                    m.lens[idx] <- count + 5
+                    m.hint_len[idx] <- 0
+                    m.count <- m.count + 1
+                end
+                fm_bookmark_count <- k + 1
+            end
+            at <- e + 1
+        end
+    end
+    ui_menu_open(m, &fm_ui, x, y)
+    fm_menu_kind <- MENU_BOOKMARKS
+    fm_state <- ST_MENU
+end
+
+-- Goes to a bookmark in the active pane.
+proc fm_goto_bookmark(item: u64) in any
+    p = fm_active_pane()
+    if item == 0 then
+        fm_pane_set_path(p, &"/".bytes[0], 1)
+    elif item == 1 then
+        fm_pane_set_path(p, &"/boot".bytes[0], 5)
+    elif item == 2 then
+        fm_pane_set_path(p, &fm_home[0], fm_home_len)
+    else
+        k = item - BOOKMARKS_FIXED
+        if k >= fm_bookmark_count then return end
+        fm_pane_set_path(p, &fm_bookmark_names[k * 32 + 1], fm_bookmark_lens[k] - 1)
+    end
+    p.filter_len <- 0
+    fm_pane_read(p)
+    p.list.cursor <- 0
+    p.list.top <- 0
+    if p.err != 0 then fm_say_error("open", p.err) end
+end
+
+proc fm_menu_chosen(item: u64) in any
+    if fm_menu_kind == MENU_BOOKMARKS then
+        fm_goto_bookmark(item)
+        return
+    end
+    if item == 0 then
+        fm_view_file()
+    elif item == 1 then
+        fm_ask_operation(DLG_COPY)
+    elif item == 2 then
+        fm_ask_operation(DLG_MOVE)
+    elif item == 3 then
+        fm_ask_rename()
+    elif item == 4 then
+        fm_ask_mkdir()
+    elif item == 5 then
+        fm_ask_operation(DLG_DELETE)
+    elif item == 6 then
+        fm_ask_props()
+    elif item == 7 then
+        fm_compare_panes()
+    elif item == 8 then
+        fm_open_bookmarks(fm_ptr_x, fm_ptr_y)
+    elif item == 9 then
+        fm_open_shell()
+    elif item == 10 then
+        fm_quit <- true
+    end
+end
+
+proc fm_ask_rename() in any
+    p = fm_active_pane()
+    if p.shown == 0 then
+        fm_say("nothing to rename")
+        return
+    end
+    var name: [u8; 256]
+    n = fm_pane_name(p, p.list.cursor, &name[0], 255)
+    fm_open_dialog(DLG_RENAME, "rename")
+    ui_dialog_line(&fm_dialog, "New name:")
+    ui_dialog_field(&fm_dialog, &name[0], n)
+    ui_dialog_button(&fm_dialog, "rename")
+    ui_dialog_button(&fm_dialog, "cancel")
+    fm_dialog.selected <- fm_dialog.button_count
+end
+
+-- Marks in both panes the entries whose name is missing in the other pane or whose size differs.
+proc fm_compare_panes() in any
+    a = fm_pane(0)
+    b = fm_pane(1)
+    var marks: u64 = 0
+    for i in 0 .. a.shown do
+        ea = fm_pane_entry(a, i)
+        var found = false
+        for k in 0 .. b.shown do
+            eb = fm_pane_entry(b, k)
+            if ui_bytes_equal(&a.raw[ea.off], ea.nlen, &b.raw[eb.off], eb.nlen) then
+                found <- ea.size == eb.size and ea.kind == eb.kind
+            end
+        end
+        ea.marked <- not found
+        if not found then marks <- marks + 1 end
+    end
+    for i in 0 .. b.shown do
+        eb = fm_pane_entry(b, i)
+        var found = false
+        for k in 0 .. a.shown do
+            ea = fm_pane_entry(a, k)
+            if ui_bytes_equal(&a.raw[ea.off], ea.nlen, &b.raw[eb.off], eb.nlen) then
+                found <- ea.size == eb.size and ea.kind == eb.kind
+            end
+        end
+        eb.marked <- not found
+        if not found then marks <- marks + 1 end
+    end
+    var line: [u8; 64]
+    var n = ui_put_dec(&line[0], 0, marks)
+    n <- n + ui_copy_str(&line[n], 40, " entries differ")
+    fm_say_bytes(&line[0], n)
+end
+
+proc fm_open_shell() in any
+    p = fm_active_pane()
+    if sys_open_shell(&p.path[0], p.path_len) then fm_say("shell opened") else fm_say("no shell: is this your desktop session?") end
+end
+
+-- Keys
+
+proc fm_cycle_sort() in any
+    p = fm_active_pane()
+    p.sort <- (p.sort + 1) % 3
+    fm_pane_arrange(p)
+end
+
+-- A key in the panes.
+proc fm_key_normal(k: @UiKey) in any
+    p = fm_active_pane()
+    if k.code == UI_KEY_TAB then
+        fm_active <- 1 - fm_active
+        return
+    end
+    if k.code == UI_KEY_F1 + 9 or ui_key_ctrl(k, 'q') then
+        fm_quit <- true
+        return
+    end
+    if k.code == UI_KEY_ESC then
+        p.filter_len <- 0
+        fm_pane_arrange(p)
+        fm_say("")
+        return
+    end
+    if k.code == UI_KEY_F1 + 2 then
+        fm_view_file()
+        return
+    end
+    if k.code == UI_KEY_F1 + 3 then
+        fm_edit_file()
+        return
+    end
+    if k.code == UI_KEY_F1 + 4 then
+        fm_ask_operation(DLG_COPY)
+        return
+    end
+    if k.code == UI_KEY_F1 + 5 then
+        fm_ask_move()
+        return
+    end
+    if k.code == UI_KEY_F1 + 6 then
+        fm_ask_mkdir()
+        return
+    end
+    if k.code == UI_KEY_F1 + 7 then
+        fm_ask_operation(DLG_DELETE)
+        return
+    end
+    if ui_key_ctrl(k, 'r') then
+        fm_pane_reread(fm_pane(0), &"".bytes[0], 0)
+        fm_pane_reread(fm_pane(1), &"".bytes[0], 0)
+        fm_say("read again")
+        return
+    end
+    if ui_key_ctrl(k, 's') then
+        fm_cycle_sort()
+        return
+    end
+    if ui_key_ctrl(k, 'm') then
+        fm_ask_mask()
+        return
+    end
+    if ui_key_ctrl(k, 'p') then
+        fm_ask_props()
+        return
+    end
+    if ui_key_ctrl(k, 'd') then
+        fm_compare_panes()
+        return
+    end
+    if ui_key_ctrl(k, 'b') then
+        fm_open_bookmarks(p.x + 8, p.y + 28)
+        return
+    end
+    if ui_key_ctrl(k, 'o') then
+        fm_open_shell()
+        return
+    end
+    if k.code == UI_KEY_INSERT or (k.code == UI_KEY_CHAR and k.ch == ' ' and p.filter_len == 0) then
+        fm_pane_toggle_mark(p)
+        var down: UiKey
+        down.code <- UI_KEY_DOWN
+        ui_list_key(&p.list, &down)
+        return
+    end
+    if k.code == UI_KEY_BACKSPACE then
+        if p.filter_len > 0 then
+            p.filter_len <- p.filter_len - ui_utf8_len_before(&p.filter[0], p.filter_len)
+            fm_pane_arrange(p)
+            return
+        end
+        if not fm_pane_leave(p) then fm_say("at the root") end
+        return
+    end
+    if k.code == UI_KEY_ENTER then
+        if p.shown == 0 then return end
+        e = fm_pane_entry(p, p.list.cursor)
+        if e.kind == FILE_KIND_DIR then
+            if not fm_pane_enter(p) then fm_say("cannot enter") end
+            if p.err != 0 then fm_say_error("open", p.err) end
+        else
+            fm_view_file()
+        end
+        return
+    end
+    if k.code == UI_KEY_CHAR and not k.ctrl then
+        var b: [u8; 2]
+        n = ui_utf8_put(&b[0], k.ch)
+        if p.filter_len + n <= 32 then
+            mem.copy(&p.filter[p.filter_len], &b[0], n)
+            p.filter_len <- p.filter_len + n
+            fm_pane_arrange(p)
+            p.list.cursor <- 0
+            ui_list_clamp(&p.list)
+        end
+        return
+    end
+    ui_list_key(&p.list, k)
+end
+
+proc fm_key(k: @UiKey) in any
+    if fm_job_running() then
+        if k.code == UI_KEY_ESC then fm_job_stop() end
+        return
+    end
+    if fm_state == ST_DIALOG then
+        act = ui_dialog_key(&fm_dialog, k)
+        if act == UI_ACT_OK then fm_dialog_ok() end
+        if act == UI_ACT_CANCEL then
+            ui_dialog_close(&fm_dialog)
+            fm_state <- ST_NORMAL
+        end
+        return
+    end
+    if fm_state == ST_MENU then
+        act = ui_menu_key(&fm_menu, k)
+        if act == UI_ACT_ITEM then
+            fm_state <- ST_NORMAL
+            fm_menu_chosen(fm_menu.selected)
+        elif act == UI_ACT_CANCEL then
+            fm_state <- ST_NORMAL
+        end
+        return
+    end
+    fm_key_normal(k)
+end
+
+-- The mouse
+
+-- The pane whose list holds the point, UI_NONE outside both; in a narrow window only the active one.
+proc fm_pane_at(x: u64, y: u64) -> u64 in any
+    if fm_one_pane() then
+        a = fm_active_pane()
+        if ui_hit(a.x, a.y, a.w, a.h, x, y) then return fm_active end
+        return UI_NONE
+    end
+    for i in 0 .. 2 do
+        p = fm_pane(i)
+        if ui_hit(p.x, p.y, p.w, p.h, x, y) then return i end
+    end
+    return UI_NONE
+end
+
+-- The key bar's command under the point; the two-row bar has four cells a row.
+proc fm_bar_press(x: u64, y: u64) in any
+    if fm_bar_rows > 1 then
+        i = ((y - fm_bar_y) / FM_BAR_H) * 4 + x * 4 / fm_w
+        if i == 0 then fm_view_file() end
+        if i == 1 then fm_edit_file() end
+        if i == 2 then fm_ask_operation(DLG_COPY) end
+        if i == 3 then fm_ask_move() end
+        if i == 4 then fm_ask_mkdir() end
+        if i == 5 then fm_ask_operation(DLG_DELETE) end
+        if i == 6 then fm_quit <- true end
+        if i == 7 then fm_active <- 1 - fm_active end
+        return
+    end
+    if x < 8 then return end
+    col = (x - 8) / UI_GLYPH_W
+    if col < 9 then
+        fm_view_file()
+    elif col < 18 then
+        fm_edit_file()
+    elif col < 27 then
+        fm_ask_operation(DLG_COPY)
+    elif col < 36 then
+        fm_ask_move()
+    elif col < 46 then
+        fm_ask_mkdir()
+    elif col < 57 then
+        fm_ask_operation(DLG_DELETE)
+    elif col < 66 then
+        fm_quit <- true
+    end
+end
+
+proc fm_press(x: u64, y: u64, buttons: u64) in any
+    if fm_job_running() then return end
+    if fm_state == ST_DIALOG then
+        act = ui_dialog_click(&fm_dialog, x, y)
+        if act == UI_ACT_OK then fm_dialog_ok() end
+        return
+    end
+    if fm_state == ST_MENU then
+        act = ui_menu_click(&fm_menu, x, y)
+        fm_state <- ST_NORMAL
+        if act == UI_ACT_ITEM then fm_menu_chosen(fm_menu.selected) end
+        return
+    end
+    if y >= fm_bar_y and y < fm_bar_y + fm_bar_rows * FM_BAR_H then
+        if buttons & 1 != 0 then fm_bar_press(x, y) end
+        return
+    end
+    i = fm_pane_at(x, y)
+    if i == UI_NONE then return end
+    fm_active <- i
+    p = fm_pane(i)
+    if buttons & 1 != 0 and fm_pane_up_hit(p, x, y) then
+        fm_pane_leave(p)
+        fm_drag_pane <- UI_NONE
+        return
+    end
+    if buttons & 2 != 0 then
+        ui_list_click(&p.list, x, y, 0)
+        fm_open_context_menu(x, y)
+        return
+    end
+    act = ui_list_click(&p.list, x, y, sys_uptime_ms())
+    if act == UI_ACT_OPEN then
+        e = fm_pane_entry(p, p.list.cursor)
+        if e.kind == FILE_KIND_DIR then fm_pane_enter(p) else fm_view_file() end
+        fm_drag_pane <- UI_NONE
+        return
+    end
+    if act == UI_ACT_CHANGED then
+        fm_drag_pane <- i
+        fm_drag_index <- p.list.cursor
+    end
+end
+
+-- A release in the other pane after a press on an entry copies that entry there.
+proc fm_release(x: u64, y: u64) in any
+    if fm_drag_pane == UI_NONE then return end
+    from = fm_drag_pane
+    fm_drag_pane <- UI_NONE
+    if fm_state != ST_NORMAL or fm_job_running() then return end
+    target = fm_pane_at(x, y)
+    if target == UI_NONE or target == from then return end
+    p = fm_pane(from)
+    if fm_drag_index >= p.shown then return end
+    fm_active <- from
+    fm_pane_clear_marks(p)
+    fm_pane_entry(p, fm_drag_index).marked <- true
+    p.list.cursor <- fm_drag_index
+    ui_list_clamp(&p.list)
+    fm_ask_operation(DLG_COPY)
+end
+
+proc fm_wheel(delta: i64) in any
+    if fm_state != ST_NORMAL then return end
+    var i = fm_pane_at(fm_ptr_x, fm_ptr_y)
+    if i == UI_NONE then i <- fm_active end
+    ui_list_wheel(&fm_pane(i).list, delta)
+end
+
+-- Events
+
+-- Takes the size the desktop asks for: the panes are placed again, everything is drawn for the new rows and the window takes the size.
+proc fm_resize(w: u64, h: u64) in any
+    if w < FM_MIN_W or h < FM_MIN_H or w > 4096 or h > 4096 or w * h > fm_area_w * fm_area_h then return end
+    fm_layout(w, h)
+    fm_place_panes()
+    fm_ui.width <- w
+    fm_ui.height <- h
+    ui_fill(&fm_ui, 0, 0, w, h, UI_BG)
+    fm_draw_all()
+    sys_resize(w, h)
+    fm_ui.dirty <- false
+    sys_print("files: size ")
+    sys_print_dec(w)
+    sys_print("x")
+    sys_print_dec(h)
+    sys_print("\n")
+end
+
+proc fm_event(e: @Event) in any
+    if e.kind != EV_MOVE then fm_redraw <- true end
+    if e.kind == EV_KEY then
+        if ui_keys_feed(&fm_keys, e.a as u8, &fm_cur_key) then fm_key(&fm_cur_key) end
+    elif e.kind == EV_DOWN then
+        fm_ptr_x <- e.a
+        fm_ptr_y <- e.b
+        fm_press(e.a, e.b, e.c)
+    elif e.kind == EV_UP then
+        fm_ptr_x <- e.a
+        fm_ptr_y <- e.b
+        fm_release(e.a, e.b)
+    elif e.kind == EV_MOVE then
+        fm_ptr_x <- e.a
+        fm_ptr_y <- e.b
+    elif e.kind == EV_WHEEL then
+        fm_wheel(e.a as i64)
+    elif e.kind == EV_RESIZE then
+        fm_resize(e.a, e.b)
+    elif e.kind == EV_CLOSE then
+        fm_quit <- true
+    end
+end
+
+-- Reserves the pixels for every size the window may take, as ui_win_area gives them, and sets the opening size; false when the memory is refused.
+proc fm_take_pixels() -> bool in any
+    area = ui_win_area(FM_START_W, FM_START_H)
+    fm_area_w <- area >> 32
+    fm_area_h <- area & 0xFFFFFFFF
+    fit = ui_win_fit(FM_START_W, FM_START_H, FM_MIN_W, FM_MIN_H)
+    fm_w <- fit >> 32
+    fm_h <- fit & 0xFFFFFFFF
+    fm_pixels <- ui_take_pixels(&fm_px_grant, fm_area_w, fm_area_h)
+    return fm_pixels != 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    title = "Files"
+    if not fm_take_pixels() then
+        sys_print("files: no memory for the window\n")
+        return 3
+    end
+    fm_req.pixels <- fm_pixels
+    fm_req.width <- fm_w
+    fm_req.height <- fm_h
+    fm_req.title <- &title.bytes[0]
+    fm_req.title_len <- title.len
+    if not sys_window(&fm_req) then
+        sys_print("files: no window; start it from a desktop session\n")
+        return 1
+    end
+    if not ui_init(&fm_ui, fm_pixels, fm_w, fm_h) then
+        sys_print("files: no font\n")
+        return 2
+    end
+    ui_keys_reset(&fm_keys)
+    -- The working directory comes without its leading slash; the panes keep paths from the root.
+    fm_home[0] <- '/'
+    fm_home_len <- 1 + sys_cwd(&fm_home[1], 254)
+    fm_layout(fm_w, fm_h)
+    fm_pane_init(fm_pane(0), 0, 4, FM_PANE_Y, fm_pane_w, fm_pane_h)
+    fm_pane_init(fm_pane(1), 1, 4 + fm_pane_w + 4, FM_PANE_Y, fm_pane_w, fm_pane_h)
+    fm_place_panes()
+    sys_resizable(fm_area_w, fm_area_h)
+    fm_pane_set_path(fm_pane(0), &fm_home[0], fm_home_len)
+    fm_pane_read(fm_pane(0))
+    fm_pane_read(fm_pane(1))
+    fm_active <- 0
+    fm_state <- ST_NORMAL
+    fm_say("F10 quits")
+    ui_fill(&fm_ui, 0, 0, fm_w, fm_h, UI_BG)
+    fm_draw_all()
+    ui_flush(&fm_ui)
+    loop
+        if fm_job_running() then
+            for k in 0 .. 4 do
+                if fm_job_running() then fm_job_step() end
+            end
+            if not fm_job_running() then fm_job_finished() end
+            while sys_event(&fm_ev, false) do fm_event(&fm_ev) end
+            if ui_keys_flush(&fm_keys, &fm_cur_key) then fm_key(&fm_cur_key) end
+            fm_draw_all()
+            ui_flush(&fm_ui)
+            sys_yield()
+        else
+            if not sys_event(&fm_ev, true) then
+                sys_yield()
+            else
+                fm_event(&fm_ev)
+                while sys_event(&fm_ev, false) do fm_event(&fm_ev) end
+                if ui_keys_flush(&fm_keys, &fm_cur_key) then
+                    fm_key(&fm_cur_key)
+                    fm_redraw <- true
+                end
+                if fm_redraw then
+                    fm_redraw <- false
+                    fm_draw_all()
+                    ui_flush(&fm_ui)
+                end
+            end
+        end
+        if fm_quit then return 0 end
+    end
+    return 0
+end

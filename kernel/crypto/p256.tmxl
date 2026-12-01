@@ -1,0 +1,548 @@
+-- NIST P-256 with ECDSA-SHA256 (FIPS 186-4, RFC 6979): numbers are 8 little-endian limbs of 32 bits in u64, field elements in Montgomery form.
+
+use "sha2.tmxl"
+
+const P256_MASK: u64 = 0xFFFFFFFF
+
+static p256_p: [u64; 8] shared = [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0, 1, 0xFFFFFFFF]
+static p256_n: [u64; 8] shared = [0xFC632551, 0xF3B9CAC2, 0xA7179E84, 0xBCE6FAAD, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0xFFFFFFFF]
+-- Montgomery constant -n^-1 mod 2^32; for p it is 1.
+const P256_N0: u64 = 0xEE00BC4F
+static p256_r2p: [u64; 8] shared = [3, 0, 0xFFFFFFFF, 0xFFFFFFFB, 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 4]
+static p256_r2n: [u64; 8] shared = [0xBE79EEA2, 0x83244C95, 0x49BD6FA6, 0x4699799C, 0x2B6BEC59, 0x2845B239, 0xF3D95620, 0x66E12D94]
+-- One in Montgomery form, 2^256 mod p and 2^256 mod n.
+static p256_onep: [u64; 8] shared = [1, 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFE, 0]
+static p256_onen: [u64; 8] shared = [0x039CDAAF, 0x0C46353D, 0x58E8617B, 0x43190552, 0, 0, 0xFFFFFFFF, 0]
+static p256_one: [u64; 8] shared = [1]
+static p256_pm2: [u64; 8] shared = [0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0, 1, 0xFFFFFFFF]
+static p256_nm2: [u64; 8] shared = [0xFC63254F, 0xF3B9CAC2, 0xA7179E84, 0xBCE6FAAD, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0xFFFFFFFF]
+-- The curve constant b and the base point G in Montgomery form.
+static p256_bm: [u64; 8] shared = [0x29C4BDDF, 0xD89CDF62, 0x78843090, 0xACF005CD, 0xF7212ED6, 0xE5A220AB, 0x04874834, 0xDC30061D]
+static p256_g: [u64; 24] shared = [
+    0x18A9143C, 0x79E730D4, 0x5FEDB601, 0x75BA95FC, 0x77622510, 0x79FB732B, 0xA53755C6, 0x18905F76,
+    0xCE95560A, 0xDDF25357, 0xBA19E45C, 0x8B4AB8E4, 0xDD21F325, 0xD2E88688, 0x25885D85, 0x8571FF18,
+    1, 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFE, 0
+]
+
+proc p256_copy(r: @u64, a: @u64, n: u64) in any
+    for i in 0 .. n do
+        r[i] <- a[i]
+    end
+end
+
+-- Writes t or t - m to r: t - m unless t is below m and has no carry bit top.
+proc p256_reduce_once(r: @u64, t: @u64, top: u64, m: @u64) in any
+    var d: [u64; 8]
+    var bw: u64 = 0
+    for i in 0 .. 8 do
+        x = t[i] - m[i] - bw
+        d[i] <- x & P256_MASK
+        bw <- x >> 63
+    end
+    mask = 0 - (bw & (top xor 1))
+    for i in 0 .. 8 do
+        r[i] <- (t[i] & mask) | (d[i] & ~mask)
+    end
+end
+
+-- Montgomery product a * b / 2^256 mod m for a, b below m; r may alias a or b.
+proc p256_mont_mul(r: @u64, a: @u64, b: @u64, m: @u64, m0: u64) in any
+    var t: [u64; 10]
+    for i in 0 .. 8 do
+        ai = a[i]
+        var c: u64 = 0
+        for j in 0 .. 8 do
+            x = t[j] + ai * b[j] + c
+            t[j] <- x & P256_MASK
+            c <- x >> 32
+        end
+        y = t[8] + c
+        t[8] <- y & P256_MASK
+        t[9] <- y >> 32
+        q = (t[0] * m0) & P256_MASK
+        var d: u64 = (t[0] + q * m[0]) >> 32
+        for j in 1 .. 8 do
+            z = t[j] + q * m[j] + d
+            t[j - 1] <- z & P256_MASK
+            d <- z >> 32
+        end
+        w = t[8] + d
+        t[7] <- w & P256_MASK
+        t[8] <- t[9] + (w >> 32)
+    end
+    p256_reduce_once(r, &t[0], t[8], m)
+end
+
+-- r = a + b mod m for a, b below m; r may alias a or b.
+proc p256_mod_add(r: @u64, a: @u64, b: @u64, m: @u64) in any
+    var s: [u64; 8]
+    var c: u64 = 0
+    for i in 0 .. 8 do
+        x = a[i] + b[i] + c
+        s[i] <- x & P256_MASK
+        c <- x >> 32
+    end
+    p256_reduce_once(r, &s[0], c, m)
+end
+
+-- r = a - b mod m for a, b below m; r may alias a or b.
+proc p256_mod_sub(r: @u64, a: @u64, b: @u64, m: @u64) in any
+    var d: [u64; 8]
+    var bw: u64 = 0
+    for i in 0 .. 8 do
+        x = a[i] - b[i] - bw
+        d[i] <- x & P256_MASK
+        bw <- x >> 63
+    end
+    mask = 0 - bw
+    var c: u64 = 0
+    for i in 0 .. 8 do
+        y = d[i] + (m[i] & mask) + c
+        r[i] <- y & P256_MASK
+        c <- y >> 32
+    end
+end
+
+-- r = a^e in the Montgomery domain of m for a public exponent e; one is 2^256 mod m and r may alias a.
+proc p256_mod_pow(r: @u64, a: @u64, e: @u64, m: @u64, m0: u64, one: @u64) in any
+    var acc: [u64; 8]
+    var base: [u64; 8]
+    p256_copy(&acc[0], one, 8)
+    p256_copy(&base[0], a, 8)
+    var i: u64 = 256
+    while i > 0 do
+        i <- i - 1
+        p256_mont_mul(&acc[0], &acc[0], &acc[0], m, m0)
+        if (e[i >> 5] >> (i & 31)) & 1 == 1 then
+            p256_mont_mul(&acc[0], &acc[0], &base[0], m, m0)
+        end
+    end
+    p256_copy(r, &acc[0], 8)
+end
+
+proc p256_fmul(r: @u64, a: @u64, b: @u64) in any
+    p256_mont_mul(r, a, b, &p256_p[0], 1)
+end
+
+proc p256_fadd(r: @u64, a: @u64, b: @u64) in any
+    p256_mod_add(r, a, b, &p256_p[0])
+end
+
+proc p256_fsub(r: @u64, a: @u64, b: @u64) in any
+    p256_mod_sub(r, a, b, &p256_p[0])
+end
+
+-- Reads 32 big-endian bytes into 8 limbs.
+proc p256_load(r: @u64, b: @u8) in any
+    for i in 0 .. 8 do
+        k = 28 - 4 * i
+        r[i] <- b[k] as u64 << 24 | b[k + 1] as u64 << 16 | b[k + 2] as u64 << 8 | b[k + 3] as u64
+    end
+end
+
+-- Writes 8 limbs as 32 big-endian bytes.
+proc p256_store(b: @u8, a: @u64) in any
+    for i in 0 .. 8 do
+        k = 28 - 4 * i
+        b[k] <- (a[i] >> 24) as u8
+        b[k + 1] <- (a[i] >> 16) as u8
+        b[k + 2] <- (a[i] >> 8) as u8
+        b[k + 3] <- a[i] as u8
+    end
+end
+
+-- 1 when a is below m, else 0, without branching on a.
+proc p256_lt(a: @u64, m: @u64) -> u64 in any
+    var bw: u64 = 0
+    for i in 0 .. 8 do
+        bw <- (a[i] - m[i] - bw) >> 63
+    end
+    return bw
+end
+
+-- 1 when a is zero, else 0, without branching on a.
+proc p256_is_zero(a: @u64) -> u64 in any
+    var z: u64 = 0
+    for i in 0 .. 8 do
+        z <- z | a[i]
+    end
+    return ((z | (0 - z)) >> 63) xor 1
+end
+
+-- The identity of the group in projective coordinates, (0 : 1 : 0).
+proc p256_set_identity(r: @u64) in any
+    for i in 0 .. 24 do
+        r[i] <- 0
+    end
+    p256_copy(&r[8], &p256_onep[0], 8)
+end
+
+-- Complete projective addition for a = -3 (Renes, Costello, Batina 2016, algorithm 4); r may alias p or q.
+proc p256_point_add(r: @u64, p: @u64, q: @u64) in any
+    var tv: [u64; 64]
+    t0 = &tv[0]
+    t1 = &tv[8]
+    t2 = &tv[16]
+    t3 = &tv[24]
+    t4 = &tv[32]
+    x3 = &tv[40]
+    y3 = &tv[48]
+    z3 = &tv[56]
+    p256_fmul(t0, &p[0], &q[0])
+    p256_fmul(t1, &p[8], &q[8])
+    p256_fmul(t2, &p[16], &q[16])
+    p256_fadd(t3, &p[0], &p[8])
+    p256_fadd(t4, &q[0], &q[8])
+    p256_fmul(t3, t3, t4)
+    p256_fadd(t4, t0, t1)
+    p256_fsub(t3, t3, t4)
+    p256_fadd(t4, &p[8], &p[16])
+    p256_fadd(x3, &q[8], &q[16])
+    p256_fmul(t4, t4, x3)
+    p256_fadd(x3, t1, t2)
+    p256_fsub(t4, t4, x3)
+    p256_fadd(x3, &p[0], &p[16])
+    p256_fadd(y3, &q[0], &q[16])
+    p256_fmul(x3, x3, y3)
+    p256_fadd(y3, t0, t2)
+    p256_fsub(y3, x3, y3)
+    p256_fmul(z3, &p256_bm[0], t2)
+    p256_fsub(x3, y3, z3)
+    p256_fadd(z3, x3, x3)
+    p256_fadd(x3, x3, z3)
+    p256_fsub(z3, t1, x3)
+    p256_fadd(x3, t1, x3)
+    p256_fmul(y3, &p256_bm[0], y3)
+    p256_fadd(t1, t2, t2)
+    p256_fadd(t2, t1, t2)
+    p256_fsub(y3, y3, t2)
+    p256_fsub(y3, y3, t0)
+    p256_fadd(t1, y3, y3)
+    p256_fadd(y3, t1, y3)
+    p256_fadd(t1, t0, t0)
+    p256_fadd(t0, t1, t0)
+    p256_fsub(t0, t0, t2)
+    p256_fmul(t1, t4, y3)
+    p256_fmul(t2, t0, y3)
+    p256_fmul(y3, x3, z3)
+    p256_fadd(y3, y3, t2)
+    p256_fmul(x3, t3, x3)
+    p256_fsub(x3, x3, t1)
+    p256_fmul(z3, t4, z3)
+    p256_fmul(t1, t3, t0)
+    p256_fadd(z3, z3, t1)
+    p256_copy(r, x3, 24)
+end
+
+-- Complete projective doubling for a = -3 (Renes, Costello, Batina 2016, algorithm 6); r may alias p.
+proc p256_point_double(r: @u64, p: @u64) in any
+    var tv: [u64; 56]
+    t0 = &tv[0]
+    t1 = &tv[8]
+    t2 = &tv[16]
+    t3 = &tv[24]
+    x3 = &tv[32]
+    y3 = &tv[40]
+    z3 = &tv[48]
+    p256_fmul(t0, &p[0], &p[0])
+    p256_fmul(t1, &p[8], &p[8])
+    p256_fmul(t2, &p[16], &p[16])
+    p256_fmul(t3, &p[0], &p[8])
+    p256_fadd(t3, t3, t3)
+    p256_fmul(z3, &p[0], &p[16])
+    p256_fadd(z3, z3, z3)
+    p256_fmul(y3, &p256_bm[0], t2)
+    p256_fsub(y3, y3, z3)
+    p256_fadd(x3, y3, y3)
+    p256_fadd(y3, x3, y3)
+    p256_fsub(x3, t1, y3)
+    p256_fadd(y3, t1, y3)
+    p256_fmul(y3, x3, y3)
+    p256_fmul(x3, x3, t3)
+    p256_fadd(t3, t2, t2)
+    p256_fadd(t2, t2, t3)
+    p256_fmul(z3, &p256_bm[0], z3)
+    p256_fsub(z3, z3, t2)
+    p256_fsub(z3, z3, t0)
+    p256_fadd(t3, z3, z3)
+    p256_fadd(z3, z3, t3)
+    p256_fadd(t3, t0, t0)
+    p256_fadd(t0, t3, t0)
+    p256_fsub(t0, t0, t2)
+    p256_fmul(t0, t0, z3)
+    p256_fadd(y3, y3, t0)
+    p256_fmul(t0, &p[8], &p[16])
+    p256_fadd(t0, t0, t0)
+    p256_fmul(z3, t0, z3)
+    p256_fsub(x3, x3, z3)
+    p256_fmul(z3, t0, t1)
+    p256_fadd(z3, z3, z3)
+    p256_fadd(z3, z3, z3)
+    p256_copy(r, x3, 24)
+end
+
+-- Copies entry idx of a table of 16 points to r, reading every entry so that idx leaves no trace in time or memory accesses.
+proc p256_select(r: @u64, table: @u64, idx: secret u64) in any
+    for k in 0 .. 24 do
+        r[k] <- 0
+    end
+    for j in 0 .. 16 do
+        mask = 0 - (idx == j) as u64
+        for k in 0 .. 24 do
+            r[k] <- r[k] | (table[24 * j + k] & mask)
+        end
+    end
+end
+
+-- Sets r to s times q for the scalar s in 8 limbs, with fixed 4-bit windows; r must not alias q.
+proc p256_scalar_mult(r: @u64, s: secret@u64, q: @u64) in any
+    var table: [u64; 384]
+    var sel: [u64; 24]
+    p256_set_identity(&table[0])
+    p256_copy(&table[24], q, 24)
+    for i in 2 .. 16 do
+        p256_point_add(&table[24 * i], &table[24 * (i - 1)], q)
+    end
+    p256_set_identity(r)
+    var w: u64 = 64
+    while w > 0 do
+        w <- w - 1
+        if w != 63 then
+            p256_point_double(r, r)
+            p256_point_double(r, r)
+            p256_point_double(r, r)
+            p256_point_double(r, r)
+        end
+        nib = (s[w >> 3] >> ((w & 7) * 4)) & 15
+        p256_select(&sel[0], &table[0], nib)
+        p256_point_add(r, r, &sel[0])
+    end
+    mem.set(trust @u8 &sel[0], 0, 192)
+end
+
+-- Writes the affine coordinates of p as plain limbs; the identity gives (0, 0).
+proc p256_to_affine(x: @u64, y: @u64, p: @u64) in any
+    var zi: [u64; 8]
+    p256_mod_pow(&zi[0], &p[16], &p256_pm2[0], &p256_p[0], 1, &p256_onep[0])
+    p256_fmul(x, &p[0], &zi[0])
+    p256_fmul(y, &p[8], &zi[0])
+    p256_fmul(x, x, &p256_one[0])
+    p256_fmul(y, y, &p256_one[0])
+end
+
+-- Reduces 32 big-endian bytes to a scalar below n; zero becomes 1, so a valid scalar stays as it is.
+proc p256_scalar_from_bytes(d: secret@u64, b: secret@u8) in any
+    var t: [secret u64; 8]
+    p256_load(&t[0], b)
+    p256_reduce_once(d, &t[0], 0, &p256_n[0])
+    d[0] <- d[0] | p256_is_zero(d)
+    mem.set(trust @u8 &t[0], 0, 64)
+end
+
+-- Writes the uncompressed public key 04 || x || y (65 bytes) of the private scalar derived from the 32-byte seed.
+proc p256_keypair(seed: secret@u8, pub: @u8) in any
+    var d: [secret u64; 8]
+    var pt: [u64; 24]
+    var x: [u64; 8]
+    var y: [u64; 8]
+    p256_scalar_from_bytes(&d[0], seed)
+    p256_scalar_mult(&pt[0], &d[0], &p256_g[0])
+    p256_to_affine(&x[0], &y[0], &pt[0])
+    pub[0] <- 4
+    p256_store(&pub[1], &x[0])
+    p256_store(&pub[33], &y[0])
+    mem.set(trust @u8 &d[0], 0, 64)
+end
+
+-- Computes HMAC-SHA256 under the 32-byte key k over the m bytes in buf into out.
+proc p256_hmac(k: secret@u8, buf: secret@u8, m: u64, out: secret@u8) in any
+    hmac_sha256(k, 32, buf, m, out)
+end
+
+-- Signs the 32-byte hash with the scalar from priv and writes r || s (64 big-endian bytes) to sig; k follows RFC 6979, with the 32 bytes of nonce_seed as additional data unless it is 0.
+proc p256_sign(priv: secret@u8, hash: @u8, nonce_seed: secret@u8, sig: @u8) in any
+    var d: [secret u64; 8]
+    var e: [u64; 8]
+    var k: [secret u64; 8]
+    var kk: [secret u8; 32]
+    var vv: [secret u8; 32]
+    var buf: [secret u8; 129]
+    var pt: [u64; 24]
+    var x: [u64; 8]
+    var y: [u64; 8]
+    var r: [u64; 8]
+    var t: [secret u64; 8]
+    var s: [secret u64; 8]
+    p256_scalar_from_bytes(&d[0], priv)
+    p256_load(&e[0], hash)
+    p256_reduce_once(&e[0], &e[0], 0, &p256_n[0])
+
+    -- RFC 6979 3.2: buf holds V || flag || int2octets(d) || bits2octets(hash) || extra.
+    var m: u64 = 97
+    p256_store(&buf[33], &d[0])
+    p256_store(&buf[65], &e[0])
+    if nonce_seed != 0 then
+        for i in 0 .. 32 do
+            buf[97 + i] <- nonce_seed[i]
+        end
+        m <- 129
+    end
+    for i in 0 .. 32 do
+        vv[i] <- 1
+    end
+    for round in 0 .. 2 do
+        mem.copy(&buf[0], &vv[0], 32)
+        buf[32] <- round as u8
+        p256_hmac(&kk[0], &buf[0], m, &kk[0])
+        p256_hmac(&kk[0], &vv[0], 32, &vv[0])
+    end
+    loop
+        p256_hmac(&kk[0], &vv[0], 32, &vv[0])
+        p256_load(&k[0], &vv[0])
+        ok = p256_lt(&k[0], &p256_n[0]) & (p256_is_zero(&k[0]) xor 1)
+        if ok == 1 then
+            p256_scalar_mult(&pt[0], &k[0], &p256_g[0])
+            p256_to_affine(&x[0], &y[0], &pt[0])
+            p256_reduce_once(&r[0], &x[0], 0, &p256_n[0])
+            -- s = k^-1 (e + r d) mod n, with r d and the sum in plain form and k^-1 in Montgomery form.
+            p256_mont_mul(&t[0], &r[0], &p256_r2n[0], &p256_n[0], P256_N0)
+            p256_mont_mul(&t[0], &t[0], &d[0], &p256_n[0], P256_N0)
+            p256_mod_add(&t[0], &t[0], &e[0], &p256_n[0])
+            p256_mont_mul(&s[0], &k[0], &p256_r2n[0], &p256_n[0], P256_N0)
+            p256_mod_pow(&s[0], &s[0], &p256_nm2[0], &p256_n[0], P256_N0, &p256_onen[0])
+            p256_mont_mul(&s[0], &s[0], &t[0], &p256_n[0], P256_N0)
+            if p256_is_zero(&r[0]) == 0 and p256_is_zero(&s[0]) == 0 then break end
+        end
+        mem.copy(&buf[0], &vv[0], 32)
+        buf[32] <- 0
+        p256_hmac(&kk[0], &buf[0], 33, &kk[0])
+        p256_hmac(&kk[0], &vv[0], 32, &vv[0])
+    end
+    p256_store(sig, &r[0])
+    p256_store(&sig[32], &s[0])
+    mem.set(trust @u8 &d[0], 0, 64)
+    mem.set(trust @u8 &k[0], 0, 64)
+    mem.set(trust @u8 &t[0], 0, 64)
+    mem.set(trust @u8 &s[0], 0, 64)
+    mem.set(&kk[0], 0, 32)
+    mem.set(&vv[0], 0, 32)
+    mem.set(&buf[0], 0, 129)
+end
+
+-- Decodes the 65-byte uncompressed key into a projective point in Montgomery form; false when it is not on the curve.
+proc p256_decode_point(pt: @u64, pub: @u8) -> bool in any
+    var lhs: [u64; 8]
+    var rhs: [u64; 8]
+    var t: [u64; 8]
+    if pub[0] != 4 then return false end
+    p256_load(&pt[0], &pub[1])
+    p256_load(&pt[8], &pub[33])
+    if p256_lt(&pt[0], &p256_p[0]) == 0 or p256_lt(&pt[8], &p256_p[0]) == 0 then return false end
+    p256_fmul(&pt[0], &pt[0], &p256_r2p[0])
+    p256_fmul(&pt[8], &pt[8], &p256_r2p[0])
+    p256_copy(&pt[16], &p256_onep[0], 8)
+    p256_fmul(&lhs[0], &pt[8], &pt[8])
+    p256_fmul(&rhs[0], &pt[0], &pt[0])
+    p256_fmul(&rhs[0], &rhs[0], &pt[0])
+    p256_fadd(&t[0], &pt[0], &pt[0])
+    p256_fadd(&t[0], &t[0], &pt[0])
+    p256_fsub(&rhs[0], &rhs[0], &t[0])
+    p256_fadd(&rhs[0], &rhs[0], &p256_bm[0])
+    p256_fsub(&t[0], &lhs[0], &rhs[0])
+    return p256_is_zero(&t[0]) == 1
+end
+
+-- Checks the signature r || s (64 bytes) over the 32-byte hash against the 65-byte uncompressed public key.
+proc p256_verify(pub: @u8, hash: @u8, sig: @u8) -> bool in any
+    var q: [u64; 24]
+    var p1: [u64; 24]
+    var p2: [u64; 24]
+    var r: [u64; 8]
+    var s: [u64; 8]
+    var e: [u64; 8]
+    var w: [u64; 8]
+    var u1: [secret u64; 8]
+    var u2: [secret u64; 8]
+    var x: [u64; 8]
+    var y: [u64; 8]
+    if not p256_decode_point(&q[0], pub) then return false end
+    p256_load(&r[0], sig)
+    p256_load(&s[0], &sig[32])
+    if p256_is_zero(&r[0]) == 1 or p256_lt(&r[0], &p256_n[0]) == 0 then return false end
+    if p256_is_zero(&s[0]) == 1 or p256_lt(&s[0], &p256_n[0]) == 0 then return false end
+    p256_load(&e[0], hash)
+    p256_reduce_once(&e[0], &e[0], 0, &p256_n[0])
+    p256_mont_mul(&w[0], &s[0], &p256_r2n[0], &p256_n[0], P256_N0)
+    p256_mod_pow(&w[0], &w[0], &p256_nm2[0], &p256_n[0], P256_N0, &p256_onen[0])
+    p256_mont_mul(&u1[0], &e[0], &w[0], &p256_n[0], P256_N0)
+    p256_mont_mul(&u2[0], &r[0], &w[0], &p256_n[0], P256_N0)
+    p256_scalar_mult(&p1[0], &u1[0], &p256_g[0])
+    p256_scalar_mult(&p2[0], &u2[0], &q[0])
+    p256_point_add(&p1[0], &p1[0], &p2[0])
+    if p256_is_zero(&p1[16]) == 1 then return false end
+    p256_to_affine(&x[0], &y[0], &p1[0])
+    p256_reduce_once(&x[0], &x[0], 0, &p256_n[0])
+    var d: u64 = 0
+    for i in 0 .. 8 do
+        d <- d | (x[i] xor r[i])
+    end
+    return d == 0
+end
+
+-- Encodes one 32-byte big-endian unsigned number as a DER INTEGER at out and returns its length.
+proc ecdsa_der_int(v: @u8, out: @u8) -> u64 in any
+    var i: u64 = 0
+    while i < 31 and v[i] == 0 do
+        i <- i + 1
+    end
+    var n: u64 = 32 - i
+    out[0] <- 0x02
+    var at: u64 = 2
+    if v[i] >= 0x80 then
+        out[2] <- 0
+        at <- 3
+        n <- n + 1
+    end
+    out[1] <- n as u8
+    for j in i .. 32 do
+        out[at] <- v[j]
+        at <- at + 1
+    end
+    return at
+end
+
+-- Encodes the signature r || s (64 bytes) as a DER SEQUENCE of two INTEGERs (at most 72 bytes) and returns its length.
+proc ecdsa_der(sig: @u8, out: @u8) -> u64 in any
+    a = ecdsa_der_int(sig, &out[2])
+    b = ecdsa_der_int(&sig[32], &out[2 + a])
+    out[0] <- 0x30
+    out[1] <- (a + b) as u8
+    return 2 + a + b
+end
+
+-- Reads one DER INTEGER of at most 32 value bytes at der[at] into the 32 big-endian bytes v and returns the position after it, or 0 when it is malformed.
+proc ecdsa_der_read_int(der: @u8, len: u64, at: u64, v: @u8) -> u64 in any
+    if at + 2 > len or der[at] != 0x02 then return 0 end
+    var n = der[at + 1] as u64
+    var p = at + 2
+    if n == 0 or n > 33 or p + n > len or der[p] >= 0x80 then return 0 end
+    if n > 1 and der[p] == 0 and der[p + 1] < 0x80 then return 0 end
+    if n == 33 then
+        if der[p] != 0 then return 0 end
+        p <- p + 1
+        n <- 32
+    end
+    mem.set(v, 0, 32)
+    for i in 0 .. n do
+        v[32 - n + i] <- der[p + i]
+    end
+    return p + n
+end
+
+-- Decodes a DER SEQUENCE of two INTEGERs of len bytes into r || s (64 bytes); false when it is malformed.
+proc ecdsa_from_der(der: @u8, len: u64, sig: @u8) -> bool in any
+    if len < 8 or len > 72 or der[0] != 0x30 or der[1] as u64 != len - 2 then return false end
+    a = ecdsa_der_read_int(der, len, 2, sig)
+    if a == 0 then return false end
+    return ecdsa_der_read_int(der, len, a, &sig[32]) == len
+end

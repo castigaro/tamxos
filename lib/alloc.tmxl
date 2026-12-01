@@ -1,0 +1,135 @@
+-- Divides memory that sys_reserve granted into blocks (M50): first fit over a list of headers in the area itself, neighbours merged when freed, and every answer a Grant, so that a refusal has to be handled as with the kernel's.
+
+use "/lib/sys.tmxl"
+
+-- A block's header: its size with the header in the first 8 bytes, 1 when in use in the next 8.
+const ALLOC_HEAD: u64 = 16
+-- Blocks are multiples of 16 bytes, and a rest smaller than this stays with the block it was cut from.
+const ALLOC_ALIGN: u64 = 16
+const ALLOC_MIN: u64 = 32
+
+-- An area to divide: its bytes, its size, the bytes in blocks in use with their headers, and with grows the grant to extend through sys_grow while the area is the program's last.
+record Alloc
+    base  : @u8
+    size  : u64
+    used  : u64
+    grows : bool
+    grant : Grant
+end
+
+proc alloc_get(a: @Alloc, at: u64) -> u64 in any
+    var v: u64 = 0
+    for i in 0 .. 8 do v <- v | (a.base[at + i] as u64) << (i * 8) end
+    return v
+end
+
+proc alloc_put(a: @Alloc, at: u64, v: u64) in any
+    for i in 0 .. 8 do a.base[at + i] <- (v >> (i * 8)) as u8 end
+end
+
+-- Takes the area of size bytes at base as one free block; with grows, the area may get longer through sys_grow when nothing fits.
+proc alloc_init(a: @Alloc, base: @u8, size: u64, grows: bool) in any
+    a.base <- base
+    a.size <- size & ~(ALLOC_ALIGN - 1)
+    a.used <- 0
+    a.grows <- grows
+    a.grant <- Grant.granted(base)
+    if a.size >= ALLOC_MIN then
+        alloc_put(a, 0, a.size)
+        alloc_put(a, 8, 0)
+    else
+        a.size <- 0
+    end
+end
+
+-- Merges the free block at at with the free blocks that follow it.
+proc alloc_merge(a: @Alloc, at: u64) in any
+    var size = alloc_get(a, at)
+    loop
+        next = at + size
+        if next >= a.size or alloc_get(a, next + 8) != 0 then break end
+        size <- size + alloc_get(a, next)
+    end
+    alloc_put(a, at, size)
+end
+
+-- The free block of at least need bytes, first fit, or a.size for none; the largest free block's size goes to most.
+proc alloc_find(a: @Alloc, need: u64, most: @u64) -> u64 in any
+    var at: u64 = 0
+    most^ <- 0
+    while at < a.size do
+        if alloc_get(a, at + 8) == 0 then
+            alloc_merge(a, at)
+            size = alloc_get(a, at)
+            if size >= need then return at end
+            if size > most^ then most^ <- size end
+        end
+        at <- at + alloc_get(a, at)
+    end
+    return a.size
+end
+
+-- Lengthens the area by at least more bytes through sys_grow; false when the kernel refuses or the area does not grow.
+proc alloc_extend(a: @Alloc, more: u64) -> bool in any
+    if not a.grows then return false end
+    a.grant <- Grant.granted(a.base)
+    sys_grow(&a.grant, a.size + more)
+    match a.grant
+    case granted(p) then
+        old = a.size
+        a.size <- (a.size + more) & ~(ALLOC_ALIGN - 1)
+        alloc_put(a, old, a.size - old)
+        alloc_put(a, old + 8, 0)
+        return true
+    case refused then
+        return false
+    end
+    return false
+end
+
+-- A block of at least n zeroed bytes into g: granted with its first byte, or refused with the largest free block's bytes (beyond its header).
+proc alloc_take(a: @Alloc, n: u64, g: @Grant) in any
+    need = (n + ALLOC_HEAD + ALLOC_ALIGN - 1) & ~(ALLOC_ALIGN - 1)
+    var most: u64 = 0
+    var at = alloc_find(a, need, &most)
+    if at == a.size and alloc_extend(a, need) then at <- alloc_find(a, need, &most) end
+    if at == a.size or n == 0 then
+        var free: u64 = 0
+        if most > ALLOC_HEAD then free <- most - ALLOC_HEAD end
+        g^ <- Grant.refused(free)
+        return
+    end
+    size = alloc_get(a, at)
+    if size - need >= ALLOC_MIN then
+        alloc_put(a, at + need, size - need)
+        alloc_put(a, at + need + 8, 0)
+        alloc_put(a, at, need)
+    end
+    alloc_put(a, at + 8, 1)
+    got = alloc_get(a, at)
+    a.used <- a.used + got
+    mem.set(&a.base[at + ALLOC_HEAD], 0, got - ALLOC_HEAD)
+    g^ <- Grant.granted(&a.base[at + ALLOC_HEAD])
+end
+
+-- Gives the block that starts at p back; false when p is no block in use of this area.
+proc alloc_give(a: @Alloc, p: @u8) -> bool in any
+    var at: u64 = 0
+    while at < a.size do
+        size = alloc_get(a, at)
+        if &a.base[at + ALLOC_HEAD] == p then
+            if alloc_get(a, at + 8) == 0 then return false end
+            alloc_put(a, at + 8, 0)
+            a.used <- a.used - size
+            alloc_merge(a, at)
+            return true
+        end
+        at <- at + size
+    end
+    return false
+end
+
+-- The bytes of the area not in blocks in use, headers of free blocks included.
+proc alloc_free(a: @Alloc) -> u64 in any
+    return a.size - a.used
+end

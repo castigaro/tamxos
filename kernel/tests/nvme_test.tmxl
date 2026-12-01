@@ -1,0 +1,618 @@
+-- Host test of the NVMe driver against a controller model that runs submission entries on a doorbell write and posts completions with the phase.
+use "../nvme.tmxl"
+
+const BASE: u64 = 0xFEB00000
+-- CAP: MQES 2047, CQR, TO 20; DSTRD 1 (8-byte doorbell stride), NVM command set, MPSMIN 0.
+const CAP_LO: u32 = 0x140107FF
+const CAP_HI: u32 = 0x21
+const STRIDE: u64 = 8
+const DISK_SECTORS: u64 = 2048
+const NS2_SECTORS: u64 = 1000
+
+-- Register writes of the driver as offset and value, in order.
+static wr_off : [u64; 64] in fs
+static wr_val : [u32; 64] in fs
+static wr_count : u64 in fs
+
+static m_cc : u32 in fs
+static m_csts : u32 in fs
+static m_aqa : u32 in fs
+static m_asq : u64 in fs
+static m_acq : u64 in fs
+static m_fail_enable : bool in fs
+static m_never_complete : bool in fs
+static m_error_next : bool in fs
+static m_bad_doorbell : u64 in fs
+-- Per queue 0 (admin) and 1 (I/O): base addresses, sizes, model head and tail, phase.
+static m_sq : [u64; 2] in fs
+static m_cq : [u64; 2] in fs
+static m_size : [u64; 2] in fs
+static m_sq_head : [u64; 2] in fs
+static m_cq_tail : [u64; 2] in fs
+static m_phase : [u32; 2] in fs
+static m_cq_head_db : [u64; 2] in fs
+static m_cq_dw11 : u32 in fs
+static m_sq_dw11 : u32 in fs
+static m_io_commands : u64 in fs
+static m_flushes : u64 in fs
+static m_flush_nsid : u32 in fs
+static m_last : [u32; 16] in fs
+static m_mdts : u8 in fs
+static storage : [u8; 1048576] in fs
+
+static map_base : u64 in fs
+static map_size : u64 in fs
+static cfg_command : u32
+static clock : u64 in fs
+
+static log_text : [u8; 2048] in fs
+static log_len : u64 in fs
+static log_lines : u64 in fs
+
+static src : [u8; 160000] in fs
+static dst : [u8; 160000] in fs
+static name : [u8; 64] in fs
+
+proc fake_cfg_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
+    if offset == 4 then return cfg_command end
+    return 0
+end
+
+proc fake_cfg_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
+    if offset == 4 then cfg_command <- value end
+end
+
+proc fake_map(phys: u64, size: u64) -> bool in fs
+    map_base <- phys
+    if size > map_size then map_size <- size end
+    return true
+end
+
+proc fake_clock() -> u64 in fs
+    clock <- clock + 1
+    return clock
+end
+
+proc capture(p: @u8, n: u64) in fs
+    for i in 0 .. n do
+        if log_len < 2048 then
+            log_text[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < 2048 then
+        log_text[log_len] <- 10
+        log_len <- log_len + 1
+    end
+    log_lines <- log_lines + 1
+end
+
+-- True when the captured log holds s followed by a line end.
+proc log_has(s: str) -> bool in fs
+    if s.len + 1 > log_len then return false end
+    for at in 0 .. log_len - s.len do
+        var same = true
+        for k in 0 .. s.len do
+            if log_text[at + k] != s.bytes[k] then same <- false end
+        end
+        if same and log_text[at + s.len] == 10 and (at == 0 or log_text[at - 1] == 10) then return true end
+    end
+    return false
+end
+
+proc put32(addr: u64, v: u32) in fs
+    p = trust @u32 addr
+    p[0] <- v
+end
+
+proc get32(addr: u64) -> u32 in fs
+    p = trust @u32 addr
+    return p[0]
+end
+
+proc put8(addr: u64, v: u8) in fs
+    p = trust @u8 addr
+    p[0] <- v
+end
+
+proc reg_read(addr: u64) -> u32 in fs
+    off = addr - BASE
+    if off == 0x00 then return CAP_LO end
+    if off == 0x04 then return CAP_HI end
+    if off == 0x14 then return m_cc end
+    if off == 0x1C then return m_csts end
+    return 0
+end
+
+-- Writes 4096 bytes of identify data for cns and nsid to addr; false for an unknown namespace.
+proc identify(addr: u64, cns: u32, nsid: u32) -> bool in fs
+    mem.set(trust @u8 addr, 0, 4096)
+    if cns == 1 then
+        for k in 24 .. 64 do put8(addr + k, ' ') end
+        model = "QEMU NVMe Ctrl"
+        for k in 0 .. model.len do put8(addr + 24 + k, model.bytes[k]) end
+        put8(addr + 77, m_mdts)
+        put32(addr + 516, 2)
+        return true
+    end
+    if cns == 2 then
+        put32(addr, 1)
+        put32(addr + 4, 2)
+        return true
+    end
+    if cns == 0 and nsid == 1 then
+        put32(addr, DISK_SECTORS as u32)
+        put8(addr + 25, 1)
+        put8(addr + 26, 0)
+        put8(addr + 130, 9)
+        put8(addr + 134, 12)
+        return true
+    end
+    if cns == 0 and nsid == 2 then
+        put32(addr, NS2_SECTORS as u32)
+        put8(addr + 25, 1)
+        put8(addr + 26, 1)
+        put8(addr + 130, 9)
+        put8(addr + 134, 12)
+        return true
+    end
+    return false
+end
+
+-- Address of data page k of a transfer described by prp1 and prp2.
+proc prp_page(prp1: u64, prp2: u64, pages: u64, k: u64) -> u64 in fs
+    if k == 0 then return prp1 end
+    if pages == 2 then return prp2 end
+    list = trust @u64 prp2
+    return list[k - 1]
+end
+
+-- Runs one submission entry and returns its status field.
+proc execute(q: u64, e: u64) -> u32 in fs
+    opcode = get32(e) & 0xFF
+    nsid = get32(e + 4)
+    prp1 = get32(e + 24) as u64 | (get32(e + 28) as u64) << 32
+    prp2 = get32(e + 32) as u64 | (get32(e + 36) as u64) << 32
+    dw10 = get32(e + 40)
+    dw11 = get32(e + 44)
+    dw12 = get32(e + 48)
+    if q == 0 then
+        if opcode == 0x06 then
+            if not identify(prp1, dw10 & 0xFF, nsid) then return 0x0B end
+            return 0
+        end
+        if opcode == 0x05 then
+            if dw10 & 0xFFFF != 1 then return 0x101 end
+            m_cq[1] <- prp1
+            m_size[1] <- (dw10 >> 16) as u64 + 1
+            m_cq_dw11 <- dw11
+            return 0
+        end
+        if opcode == 0x01 then
+            if dw10 & 0xFFFF != 1 or (dw10 >> 16) as u64 + 1 != m_size[1] then return 0x101 end
+            m_sq[1] <- prp1
+            m_sq_dw11 <- dw11
+            m_sq_head[1] <- 0
+            m_cq_tail[1] <- 0
+            m_phase[1] <- 1
+            return 0
+        end
+        return 0x01
+    end
+    m_io_commands <- m_io_commands + 1
+    for k in 0 .. 16 do m_last[k] <- get32(e + k * 4) end
+    if m_error_next then
+        m_error_next <- false
+        return 0x281
+    end
+    if nsid != 1 then return 0x0B end
+    if opcode == 0x00 then
+        m_flushes <- m_flushes + 1
+        m_flush_nsid <- nsid
+        return 0
+    end
+    if opcode != 0x01 and opcode != 0x02 then return 0x01 end
+    slba = dw10 as u64 | (dw11 as u64) << 32
+    nlb = (dw12 & 0xFFFF) as u64 + 1
+    if slba + nlb > DISK_SECTORS then return 0x80 end
+    bytes = nlb * 512
+    pages = (bytes + 4095) / 4096
+    for k in 0 .. pages do
+        page = trust @u8 prp_page(prp1, prp2, pages, k)
+        var n: u64 = 4096
+        if bytes - k * 4096 < n then n <- bytes - k * 4096 end
+        at = slba * 512 + k * 4096
+        if opcode == 0x01 then
+            mem.copy(&storage[at], page, n)
+        else
+            mem.copy(page, &storage[at], n)
+        end
+    end
+    return 0
+end
+
+-- Consumes the entries of queue q up to tail and posts one completion each.
+proc ring(q: u64, tail: u64) in fs
+    if m_never_complete then return end
+    if m_sq[q] == 0 or m_cq[q] == 0 or m_size[q] == 0 then
+        m_bad_doorbell <- m_bad_doorbell + 1
+        return
+    end
+    while m_sq_head[q] != tail do
+        e = m_sq[q] + m_sq_head[q] * 64
+        cid = get32(e) >> 16
+        status = execute(q, e)
+        m_sq_head[q] <- (m_sq_head[q] + 1) % m_size[q]
+        c = m_cq[q] + m_cq_tail[q] * 16
+        put32(c, 0)
+        put32(c + 4, 0)
+        put32(c + 8, m_sq_head[q] as u32 | (q as u32) << 16)
+        put32(c + 12, cid | m_phase[q] << 16 | status << 17)
+        m_cq_tail[q] <- m_cq_tail[q] + 1
+        if m_cq_tail[q] == m_size[q] then
+            m_cq_tail[q] <- 0
+            m_phase[q] <- m_phase[q] xor 1
+        end
+    end
+end
+
+proc reg_write(addr: u64, value: u32) in fs
+    off = addr - BASE
+    if wr_count < 64 then
+        wr_off[wr_count] <- off
+        wr_val[wr_count] <- value
+        wr_count <- wr_count + 1
+    end
+    if off == 0x14 then
+        m_cc <- value
+        if value & 1 == 0 then
+            m_csts <- 0
+            for q in 0 .. 2 do
+                m_sq[q] <- 0
+                m_cq[q] <- 0
+                m_size[q] <- 0
+            end
+        elif m_fail_enable then
+            m_csts <- 2
+        else
+            m_csts <- 1
+            m_sq[0] <- m_asq
+            m_cq[0] <- m_acq
+            m_size[0] <- (m_aqa & 0xFFF) as u64 + 1
+            m_sq_head[0] <- 0
+            m_cq_tail[0] <- 0
+            m_phase[0] <- 1
+        end
+    elif off == 0x24 then
+        m_aqa <- value
+    elif off == 0x28 then
+        m_asq <- (m_asq & ~0xFFFFFFFF) | value as u64
+    elif off == 0x2C then
+        m_asq <- (m_asq & 0xFFFFFFFF) | (value as u64) << 32
+    elif off == 0x30 then
+        m_acq <- (m_acq & ~0xFFFFFFFF) | value as u64
+    elif off == 0x34 then
+        m_acq <- (m_acq & 0xFFFFFFFF) | (value as u64) << 32
+    elif off >= 0x1000 then
+        slot = (off - 0x1000) / STRIDE
+        if (off - 0x1000) % STRIDE != 0 or slot > 3 then
+            m_bad_doorbell <- m_bad_doorbell + 1
+        elif slot % 2 == 0 then
+            ring(slot / 2, value as u64)
+        else
+            m_cq_head_db[slot / 2] <- value as u64
+        end
+    end
+end
+
+-- Puts the model into the state firmware leaves: enabled and ready, with one NVMe function in the PCI table.
+proc reset_model() in fs
+    wr_count <- 0
+    m_cc <- 0x00460001
+    m_csts <- 1
+    m_aqa <- 0
+    m_asq <- 0
+    m_acq <- 0
+    m_fail_enable <- false
+    m_never_complete <- false
+    m_error_next <- false
+    m_bad_doorbell <- 0
+    m_io_commands <- 0
+    m_flushes <- 0
+    m_mdts <- 7
+    map_base <- 0
+    map_size <- 0
+    log_len <- 0
+    log_lines <- 0
+end
+
+-- The PCI side of the model: the command register and the controller's entry in the table.
+proc reset_pci() in any
+    cfg_command <- 0x0007
+    d = &pci_devices[0]
+    d.bus <- 0
+    d.dev <- 4
+    d.func <- 0
+    d.class <- 1
+    d.subclass <- 8
+    d.prog_if <- 2
+    d.header <- 0
+    d.bar[0] <- (BASE as u32) | 0x4
+    d.bar[1] <- 0
+    pci_device_count <- 1
+end
+
+proc fill(p: @u8, n: u64, seed: u64) in fs
+    for k in 0 .. n do
+        p[k] <- ((k * 7 + seed + k / 512) & 0xFF) as u8
+    end
+end
+
+proc same(a: @u8, b: @u8, n: u64) -> bool in fs
+    for k in 0 .. n do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+proc last_prp1() -> u64 in fs
+    return m_last[6] as u64 | (m_last[7] as u64) << 32
+end
+
+proc last_prp2() -> u64 in fs
+    return m_last[8] as u64 | (m_last[9] as u64) << 32
+end
+
+proc t_part0() -> u64 in fs
+    nvme_read32 <- reg_read
+    nvme_write32 <- reg_write
+    nvme_map <- fake_map
+    nvme_clock <- fake_clock
+    nvme_log <- capture
+
+    -- No controller in the PCI table.
+    reset_model()
+    return 0
+end
+
+proc t_part1() -> u64 in fs
+    if not log_has("nvme: none") or log_lines != 1 then return 2 end
+    if nvme_read(0, 0, 1, &dst[0]) then return 3 end
+
+    -- A controller that reports a fatal status on enable.
+    reset_model()
+    return 0
+end
+
+proc t_part2() -> u64 in fs
+    m_fail_enable <- true
+    return 0
+end
+
+proc t_part3() -> u64 in fs
+    if not log_has("nvme: controller 00:04.0 failed to enable") then return 5 end
+    if not log_has("nvme: none") then return 6 end
+
+    -- Admin setup: disable, queues, enable, in this order and with these values.
+    reset_model()
+    return 0
+end
+
+proc t_part4() -> u64 in fs
+    if map_base != BASE or map_size < 0x1000 + 4 * STRIDE then return 12 end
+    if wr_count < 7 then return 13 end
+    if wr_off[0] != 0x14 or wr_val[0] != 0x00460000 then return 14 end
+    if wr_off[1] != 0x24 or wr_val[1] != 0x000F000F then return 15 end
+    if wr_off[2] != 0x28 or wr_off[3] != 0x2C or wr_off[4] != 0x30 or wr_off[5] != 0x34 then return 16 end
+    if wr_off[6] != 0x14 or wr_val[6] != 0x00460001 then return 17 end
+    if m_asq == 0 or m_asq & 0xFFF != 0 or m_acq & 0xFFF != 0 or m_asq == m_acq then return 18 end
+    if m_size[0] != 16 then return 19 end
+    -- The first admin command rings SQ 0 tail at 0x1000 and then CQ 0 head at 0x1000 + stride.
+    if wr_off[7] != 0x1000 or wr_val[7] != 1 or wr_off[8] != 0x1008 or wr_val[8] != 1 then return 20 end
+    if m_bad_doorbell != 0 then return 21 end
+
+    -- I/O queues: 64 entries, physically contiguous, no interrupts, SQ 1 on CQ 1.
+    if m_size[1] != 64 or m_cq_dw11 != 1 or m_sq_dw11 != 0x10001 then return 22 end
+    if m_sq[1] & 0xFFF != 0 or m_cq[1] & 0xFFF != 0 or m_sq[1] == m_cq[1] then return 23 end
+
+    -- Identify: the model trimmed, namespace 1 offered, the 4 KiB format of namespace 2 refused.
+    if nvme_count() != 1 or nvme_sectors(0) != DISK_SECTORS or nvme_sectors(1) != 0 then return 24 end
+    n = nvme_model(0, &name[0], 64)
+    if n != 14 or name[0] != 'Q' or name[13] != 'l' then return 25 end
+    if nvme_model(0, &name[0], 4) != 4 or nvme_model(1, &name[0], 64) != 0 then return 26 end
+    if not log_has("nvme: nvme0 namespace 1 QEMU NVMe Ctrl, 2048 sectors") then return 27 end
+    if not log_has("nvme: namespace 2 has 4096-byte sectors, not offered") then return 28 end
+    if log_lines != 2 then return 29 end
+    if nvme_parse_namespace(trust @u8 nvme_page(NVME_PAGE_IDENTIFY)) != 0 or nvme_last_status != 4096 then return 30 end
+
+    -- PRPs: one page without PRP2, two pages with the second page, 32 pages with a list.
+    fill(&storage[0], 1048576, 3)
+    if not nvme_read(0, 0, 8, &dst[0]) then return 40 end
+    bounce = last_prp1()
+    if bounce == 0 or bounce & 0xFFF != 0 or last_prp2() != 0 or m_last[12] != 7 then return 41 end
+    if not same(&dst[0], &storage[0], 4096) then return 42 end
+    if not nvme_read(0, 1, 16, &dst[0]) then return 43 end
+    if last_prp1() != bounce or last_prp2() != bounce + 4096 or m_last[10] != 1 then return 44 end
+    if not nvme_read(0, 0, 256, &dst[0]) then return 45 end
+    list = trust @u64 last_prp2()
+    if last_prp2() & 0xFFF != 0 or list[0] != bounce + 4096 or list[30] != bounce + 31 * 4096 then return 46 end
+    if m_last[12] != 255 or not same(&dst[0], &storage[0], 131072) then return 47 end
+
+    -- Round trips with odd alignments, split at 256 sectors.
+    fill(&src[0], 160000, 11)
+    before = m_io_commands
+    if not nvme_write(0, 5, 300, &src[3]) then return 50 end
+    if m_io_commands != before + 2 then return 51 end
+    if not same(&storage[5 * 512], &src[3], 300 * 512) then return 52 end
+    if not nvme_read(0, 5, 300, &dst[7]) then return 53 end
+    if not same(&dst[7], &src[3], 300 * 512) then return 54 end
+    if nvme_read(0, 2047, 2, &dst[0]) or nvme_write(0, 2048, 1, &src[0]) then return 55 end
+    if not nvme_read(0, 2047, 1, &dst[0]) then return 56 end
+    if nvme_read(1, 0, 1, &dst[0]) then return 57 end
+    if not nvme_flush(0) or m_flushes != 1 or m_flush_nsid != 1 then return 58 end
+
+    -- An error status fails the request, and the next one works.
+    m_error_next <- true
+    if nvme_read(0, 0, 1, &dst[0]) then return 60 end
+    if nvme_last_status != 0x281 then return 61 end
+    if not nvme_read(0, 9, 1, &dst[0]) or not same(&dst[0], &storage[9 * 512], 512) then return 62 end
+
+    -- A phase wrap: 70 more commands through the 64-entry queue.
+    start_phase = m_phase[1]
+    for k in 0 .. 70 do
+        if not nvme_read(0, k, 1, &dst[0]) then return 70 end
+        if not same(&dst[0], &storage[k * 512], 512) then return 71 end
+    end
+    if m_phase[1] == start_phase or m_io_commands < 64 then return 72 end
+    if m_cq_head_db[1] != m_cq_tail[1] or m_bad_doorbell != 0 then return 73 end
+
+    -- A controller that never completes times out once and stays offline.
+    m_never_complete <- true
+    lines = log_lines
+    if nvme_read(0, 0, 1, &dst[0]) then return 80 end
+    if log_lines != lines + 1 or not log_has("nvme: controller 00:04.0 timed out; its disks are offline") then return 81 end
+    if nvme_write(0, 0, 1, &src[0]) or nvme_flush(0) then return 82 end
+    if log_lines != lines + 1 then return 83 end
+
+    -- A controller limited by MDTS 2 splits into 32-sector requests.
+    reset_model()
+    return 0
+end
+
+proc t_part5() -> u64 in fs
+    m_mdts <- 2
+    return 0
+end
+
+proc t_part6() -> u64 in fs
+    before2 = m_io_commands
+    if not nvme_read(0, 0, 100, &dst[0]) or m_io_commands != before2 + 4 then return 91 end
+    if not same(&dst[0], &storage[0], 100 * 512) then return 92 end
+    return 0
+end
+
+-- 100 (M62): the disk table holds nvme0, which as the root keeps its controller from a release.
+proc t_part7() -> u64 in fs
+    blkdev_scan()
+    if blkdev_count() != 1 or blkdev_kind(0) != BLKDEV_NVME or blkdev_sectors(0) != DISK_SECTORS then return 100 end
+    if blkdev_find(&"nvme0".bytes[0], 5) != 0 or blkdev_away(0) then return 100 end
+    blkdev_use_root(0)
+    wr_count <- 0
+    log_len <- 0
+    return 0
+end
+
+-- 101: the refusal touched no register and was logged; a mount on the disk refuses too.
+proc t_part8() -> u64 in fs
+    if wr_count != 0 or m_csts != 1 or blkdev_away(0) then return 101 end
+    if not log_has("nvme: controller 00:04.0 is in use") then return 101 end
+    blkdev_root_index <- BLKDEV_NONE
+    m = mounts_slot(0)
+    m.used <- true
+    m.dev <- 0
+    return 0
+end
+
+proc t_part9() -> u64 in fs
+    if wr_count != 0 then return 102 end
+    mounts_slot(0).used <- false
+    log_len <- 0
+    return 0
+end
+
+-- 103: a release clears CC.EN and waits for RDY 0; the entry keeps its place without sectors, the name is gone and I/O is refused.
+proc t_part10() -> u64 in fs
+    if wr_count != 1 or wr_off[0] != 0x14 or wr_val[0] & 1 != 0 or m_csts != 0 then return 103 end
+    if not log_has("nvme: controller 00:04.0 released") then return 103 end
+    if blkdev_count() != 1 or not blkdev_away(0) or blkdev_sectors(0) != 0 then return 104 end
+    if blkdev_find(&"nvme0".bytes[0], 5) != BLKDEV_NONE then return 104 end
+    if nvme_read(0, 0, 1, &dst[0]) or blkdev_read(0, 0, 1, &dst[0]) then return 105 end
+    if nvme_count() != 1 or nvme_sectors(0) != 0 then return 105 end
+    log_len <- 0
+    return 0
+end
+
+-- 106: a reclaim sets the controller up again in the namespace's old place, under its old name, and its data reads as before.
+proc t_part11() -> u64 in fs
+    if m_csts != 1 or nvme_count() != 1 or nvme_sectors(0) != DISK_SECTORS then return 106 end
+    if not log_has("nvme: nvme0 namespace 1 QEMU NVMe Ctrl, 2048 sectors") then return 106 end
+    if blkdev_count() != 1 or blkdev_away(0) or blkdev_sectors(0) != DISK_SECTORS then return 107 end
+    if blkdev_find(&"nvme0".bytes[0], 5) != 0 then return 107 end
+    if not blkdev_read(0, 7, 3, &dst[0]) or not same(&dst[0], &storage[7 * 512], 3 * 512) then return 108 end
+    return 0
+end
+
+-- The model and the checks run inside the domain fs, the driver's boot procedures and the PCI fakes outside.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    pci_cfg_read <- fake_cfg_read
+    pci_cfg_write <- fake_cfg_write
+    enter fs do
+        r <- t_part0()
+    end
+    if r != 0 then return r end
+    reset_pci()
+    pci_device_count <- 0
+    if nvme_init() != 0 then return 1 end
+    enter fs do
+        r <- t_part1()
+    end
+    if r != 0 then return r end
+    reset_pci()
+    enter fs do
+        r <- t_part2()
+    end
+    if r != 0 then return r end
+    if nvme_init() != 0 then return 4 end
+    enter fs do
+        r <- t_part3()
+    end
+    if r != 0 then return r end
+    reset_pci()
+    if nvme_init() != 1 then return 10 end
+    if cfg_command & 0x406 != 0x406 then return 11 end
+    enter fs do
+        r <- t_part4()
+    end
+    if r != 0 then return r end
+    reset_pci()
+    enter fs do
+        r <- t_part5()
+    end
+    if r != 0 then return r end
+    if nvme_init() != 1 then return 90 end
+    enter fs do
+        r <- t_part6()
+    end
+    if r != 0 then return r end
+    enter fs do
+        r <- t_part7()
+    end
+    if r != 0 then return r end
+    nvc = &pci_devices[0]
+    if nvme_release(nvc) then return 100 end
+    enter fs do
+        r <- t_part8()
+    end
+    if r != 0 then return r end
+    if nvme_release(nvc) then return 102 end
+    enter fs do
+        r <- t_part9()
+    end
+    if r != 0 then return r end
+    if not nvme_release(nvc) then return 103 end
+    enter fs do
+        r <- t_part10()
+    end
+    if r != 0 then return r end
+    if nvme_release(nvc) then return 105 end
+    cfg_command <- 0
+    if not nvme_reclaim(nvc) then return 106 end
+    if cfg_command & 0x406 != 0x406 then return 106 end
+    if nvme_reclaim(nvc) then return 106 end
+    enter fs do
+        r <- t_part11()
+    end
+    if r != 0 then return r end
+    return 0
+end

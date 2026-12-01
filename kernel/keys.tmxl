@@ -1,0 +1,467 @@
+-- The keys from the .env that QEMU passes as the fw_cfg file opt/tamxos/keys (host key seed, authorized keys, the password hash of tam, the disk passphrase) and the host key kept on the disk.
+
+use "serial.tmxl"
+use "fwcfg.tmxl"
+use "ssh/random.tmxl"
+use "fs.tmxl"
+use "etc.tmxl"
+use "crypto/pbkdf2.tmxl"
+
+const KEYS_FWCFG_NAME: str = "opt/tamxos/keys"
+const KEYS_FILE_MAX: u64 = 4096
+const KEYS_LEN: u64 = 32
+const KEYS_AUTHORIZED_CAP: u64 = 2048
+const KEYS_LINE_MAX: u64 = 96
+const KEYS_BAD: u64 = 0xFFFFFFFFFFFFFFFF
+const KEYS_NAME_NONE: u64 = 0
+const KEYS_NAME_HOST_SEED: u64 = 1
+const KEYS_NAME_AUTHORIZED: u64 = 2
+const KEYS_NAME_PASSWORD: u64 = 4
+const KEYS_NAME_DISK_PASS: u64 = 16
+const KEYS_NAME_ALL: u64 = 23
+-- The old name of the password hash, recognized only to say that it is ignored.
+const KEYS_NAME_OLD_PASSWORD: u64 = 8
+const KEYS_SOURCE_NO_DEVICE: u64 = 0
+const KEYS_SOURCE_NO_FILE: u64 = 1
+const KEYS_SOURCE_FILE: u64 = 2
+-- Where the host key came from: fw_cfg, the file /etc/ssh/host_key, or the random pool.
+const KEYS_HOST_FWCFG: u64 = 0
+const KEYS_HOST_DISK: u64 = 1
+const KEYS_HOST_NEW: u64 = 2
+const KEYS_HOST_KEY_PATH: str = "/etc/ssh/host_key"
+-- Permission bits written as two octal digits, owner then others: 60 is rw------ for the system only, 75 rwxr-x.
+const KEYS_MODE_60: u64 = 6 * 8 + 0
+const KEYS_MODE_75: u64 = 7 * 8 + 5
+-- A disk passphrase holds 8 to 128 printable ASCII bytes, the ones the boot prompt can type.
+const KEYS_DISK_PASS_MIN: u64 = 8
+const KEYS_DISK_PASS_MAX: u64 = 128
+
+-- The Ed25519 seed of the host key; keys_load fills it from the random pool when the .env gives none.
+static keys_host_seed : [secret u8; 32]
+static keys_host_seed_given : bool
+static keys_host_source : u64 = KEYS_HOST_NEW
+-- The Ed25519 public keys allowed to log in, 32 bytes each back to back; an all-zero key is a disabled slot.
+static keys_authorized : [u8; 2048]
+static keys_authorized_len : u64
+-- The TAMXOS_PASSWORD hash string that seeds tam in /etc/users: empty when none was given, "*" for no password.
+static keys_password : [u8; 128]
+static keys_password_len : u64
+-- TAMXOS_DISK_PASSPHRASE until keys_disk_passphrase hands it out or keys_load wipes it.
+static keys_disk_pass : [secret u8; 128]
+static keys_disk_pass_len : u64
+-- True once keys_read has read fw_cfg, so keys_load does not read it again.
+static keys_read_done : bool
+-- True when the .env still names TAMXOS_PASSWORD_SHA256.
+static keys_old_password : bool
+-- The KEYS_NAME_ bits of the names whose last value was malformed and left unset.
+static keys_bad : u64
+static keys_source : u64
+static keys_truncated : bool
+static keys_file : [u8; 4096]
+static keys_hex : [u8; 2048]
+static keys_line : [u8; 96]
+
+proc keys_clear_host_seed() in any
+    mem.set(&keys_host_seed[0], 0, KEYS_LEN)
+    keys_host_seed_given <- false
+end
+
+-- Wipes the disk passphrase.
+proc keys_disk_wipe() in any
+    mem.set(&keys_disk_pass[0], 0, KEYS_DISK_PASS_MAX)
+    keys_disk_pass_len <- 0
+end
+
+proc keys_reset() in any
+    keys_clear_host_seed()
+    keys_disk_wipe()
+    mem.set(&keys_authorized[0], 0, KEYS_AUTHORIZED_CAP)
+    keys_authorized_len <- 0
+    mem.set(&keys_password[0], 0, PBKDF2_TEXT_MAX)
+    keys_password_len <- 0
+    keys_old_password <- false
+    keys_bad <- 0
+end
+
+proc keys_all_zero(p: @u8, len: u64) -> bool in any
+    var acc: u8 = 0
+    for i in 0 .. len do
+        acc <- acc | p[i]
+    end
+    return acc == 0
+end
+
+-- Takes a 32-byte host key seed; an all-zero seed counts as none, so a random host key replaces it.
+proc keys_set_host_seed(p: @u8, len: u64) -> bool in any
+    keys_clear_host_seed()
+    if len != KEYS_LEN then return false end
+    mem.copy(&keys_host_seed[0], p, KEYS_LEN)
+    keys_host_seed_given <- not keys_all_zero(p, KEYS_LEN)
+    return true
+end
+
+-- Takes one or more 32-byte public keys; any other length leaves no key.
+proc keys_set_authorized(p: @u8, len: u64) -> bool in any
+    mem.set(&keys_authorized[0], 0, KEYS_AUTHORIZED_CAP)
+    keys_authorized_len <- 0
+    if len == 0 or len % KEYS_LEN != 0 or len > KEYS_AUTHORIZED_CAP then return false end
+    mem.copy(&keys_authorized[0], p, len)
+    keys_authorized_len <- len
+    return true
+end
+
+-- Takes the hash string of tam's password or "*" for none; anything else leaves no value.
+proc keys_set_password(p: @u8, len: u64) -> bool in any
+    mem.set(&keys_password[0], 0, PBKDF2_TEXT_MAX)
+    keys_password_len <- 0
+    var count: u64 = 0
+    var salt: [u8; 16]
+    var hash: [u8; 32]
+    if not (len == 1 and p[0] == '*') and not pbkdf2_parse(p, len, &count, &salt[0], &hash[0]) then return false end
+    mem.copy(&keys_password[0], p, len)
+    keys_password_len <- len
+    return true
+end
+
+proc keys_authorized_count() -> u64 in any
+    return keys_authorized_len / KEYS_LEN
+end
+
+-- Takes a disk passphrase of 8 to 128 printable ASCII bytes; anything else leaves none.
+proc keys_set_disk_pass(p: @u8, len: u64) -> bool in any
+    keys_disk_wipe()
+    if len < KEYS_DISK_PASS_MIN or len > KEYS_DISK_PASS_MAX then return false end
+    for i in 0 .. len do
+        if p[i] < 32 or p[i] > 126 then return false end
+    end
+    mem.copy(&keys_disk_pass[0], p, len)
+    keys_disk_pass_len <- len
+    return true
+end
+
+-- True while a disk passphrase from the .env waits to be used.
+proc keys_disk_passphrase_given() -> bool in any
+    return keys_disk_pass_len != 0
+end
+
+-- Copies the disk passphrase into out and wipes the kept copy; 0 when there is none or it does not fit cap.
+proc keys_disk_passphrase(out: @u8, cap: u64) -> u64 in any
+    n = keys_disk_pass_len
+    if n == 0 or n > cap then
+        keys_disk_wipe()
+        return 0
+    end
+    mem.copy(out, &keys_disk_pass[0], n)
+    keys_disk_wipe()
+    return n
+end
+
+-- True when fw_cfg carried the keys file, which tells a container from a real PC.
+proc keys_from_fwcfg() -> bool in any
+    return keys_source == KEYS_SOURCE_FILE
+end
+
+-- The number of authorized keys that are not disabled all-zero slots.
+proc keys_authorized_active() -> u64 in any
+    var n: u64 = 0
+    for k in 0 .. keys_authorized_count() do
+        if not keys_all_zero(&keys_authorized[k * KEYS_LEN], KEYS_LEN) then n <- n + 1 end
+    end
+    return n
+end
+
+-- True when TAMXOS_PASSWORD holds a hash string rather than "*" or nothing.
+proc keys_password_on() -> bool in any
+    return keys_password_len > 1
+end
+
+proc keys_is_space(c: u8) -> bool in any
+    return c == ' ' or c == 0x09 or c == 0x0B or c == 0x0C or c == 0x0D
+end
+
+-- The value of a hex digit, 16 for any other byte.
+proc keys_hex_digit(c: u8) -> u64 in any
+    if c >= '0' and c <= '9' then return (c - '0') as u64 end
+    if c >= 'a' and c <= 'f' then return (c - 'a') as u64 + 10 end
+    if c >= 'A' and c <= 'F' then return (c - 'A') as u64 + 10 end
+    return 16
+end
+
+-- Decodes hex digits with blanks anywhere between them, as the seed's decode_hex does; KEYS_BAD for a bad digit, an odd count or more than cap bytes.
+proc keys_hex_decode(p: @u8, len: u64, out: @u8, cap: u64) -> u64 in any
+    var count: u64 = 0
+    var high: u64 = 16
+    for i in 0 .. len do
+        if not keys_is_space(p[i]) then
+            d = keys_hex_digit(p[i])
+            if d == 16 then return KEYS_BAD end
+            if high == 16 then
+                high <- d
+            else
+                if count >= cap then return KEYS_BAD end
+                out[count] <- (high << 4 | d) as u8
+                count <- count + 1
+                high <- 16
+            end
+        end
+    end
+    if high != 16 then return KEYS_BAD end
+    return count
+end
+
+proc keys_name_is(p: @u8, len: u64, s: str) -> bool in any
+    if len != s.len then return false end
+    for i in 0 .. len do
+        if p[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc keys_name(p: @u8, len: u64) -> u64 in any
+    if keys_name_is(p, len, "TAMXOS_HOST_SEED") then return KEYS_NAME_HOST_SEED end
+    if keys_name_is(p, len, "TAMXOS_AUTHORIZED_KEY") then return KEYS_NAME_AUTHORIZED end
+    if keys_name_is(p, len, "TAMXOS_PASSWORD") then return KEYS_NAME_PASSWORD end
+    if keys_name_is(p, len, "TAMXOS_DISK_PASSPHRASE") then return KEYS_NAME_DISK_PASS end
+    if keys_name_is(p, len, "TAMXOS_PASSWORD_SHA256") then return KEYS_NAME_OLD_PASSWORD end
+    return KEYS_NAME_NONE
+end
+
+-- Stores one value; an empty value leaves the key unset, a malformed one does too and marks the name in keys_bad.
+proc keys_assign(name: u64, v: @u8, len: u64) in any
+    keys_bad <- keys_bad & (KEYS_NAME_ALL xor name)
+    var n: u64 = 0
+    if len != 0 and name != KEYS_NAME_PASSWORD and name != KEYS_NAME_DISK_PASS then
+        n <- keys_hex_decode(v, len, &keys_hex[0], KEYS_AUTHORIZED_CAP)
+    end
+    var ok = true
+    if name == KEYS_NAME_HOST_SEED then
+        keys_clear_host_seed()
+        if len != 0 then ok <- n != KEYS_BAD and keys_set_host_seed(&keys_hex[0], n) end
+    elif name == KEYS_NAME_AUTHORIZED then
+        keys_set_authorized(&keys_hex[0], 0)
+        if len != 0 then ok <- n != KEYS_BAD and keys_set_authorized(&keys_hex[0], n) end
+    elif name == KEYS_NAME_DISK_PASS then
+        keys_disk_wipe()
+        if len != 0 then ok <- keys_set_disk_pass(v, len) end
+    else
+        keys_set_password(v, 0)
+        if len != 0 then ok <- keys_set_password(v, len) end
+    end
+    if not ok then keys_bad <- keys_bad | name end
+    mem.set(&keys_hex[0], 0, KEYS_AUTHORIZED_CAP)
+end
+
+-- Handles one line without its LF: blanks and a CR around it, `#` comments, NAME=VALUE with blanks around `=` and one pair of quotes around the value.
+proc keys_parse_line(line: @u8, len: u64) in any
+    var a: u64 = 0
+    var b = len
+    while a < b and keys_is_space(line[a]) do a <- a + 1 end
+    while b > a and keys_is_space(line[b - 1]) do b <- b - 1 end
+    if a == b or line[a] == '#' then return end
+    var eq = a
+    while eq < b and line[eq] != '=' do eq <- eq + 1 end
+    if eq == b then return end
+    var name_end = eq
+    while name_end > a and keys_is_space(line[name_end - 1]) do name_end <- name_end - 1 end
+    name = keys_name(&line[a], name_end - a)
+    if name == KEYS_NAME_NONE then return end
+    if name == KEYS_NAME_OLD_PASSWORD then
+        keys_old_password <- true
+        return
+    end
+    var vs = eq + 1
+    while vs < b and keys_is_space(line[vs]) do vs <- vs + 1 end
+    var ve = b
+    if ve - vs >= 2 and (line[vs] == '"' or line[vs] == '\'') and line[ve - 1] == line[vs] then
+        vs <- vs + 1
+        ve <- ve - 1
+    end
+    keys_assign(name, &line[vs], ve - vs)
+end
+
+-- Reads .env-style text with LF or CRLF lines and an optional UTF-8 byte order mark; the last line for a name wins; true when no value was malformed.
+proc keys_parse(text: @u8, len: u64) -> bool in any
+    keys_reset()
+    var start: u64 = 0
+    if len >= 3 and text[0] == 0xEF and text[1] == 0xBB and text[2] == 0xBF then start <- 3 end
+    var pos = start
+    while pos <= len do
+        if pos == len or text[pos] == 0x0A then
+            keys_parse_line(&text[start], pos - start)
+            start <- pos + 1
+        end
+        pos <- pos + 1
+    end
+    return keys_bad == 0
+end
+
+proc keys_put(out: @u8, cap: u64, pos: u64, s: str) -> u64 in any
+    var p = pos
+    for i in 0 .. s.len do
+        if p < cap then
+            out[p] <- s.bytes[i]
+            p <- p + 1
+        end
+    end
+    return p
+end
+
+proc keys_put_dec(out: @u8, cap: u64, pos: u64, v: u64) -> u64 in any
+    var digits: [u8; 20]
+    var n = v
+    var i: u64 = 20
+    loop
+        i <- i - 1
+        digits[i] <- (n % 10) as u8 + '0'
+        n <- n / 10
+        if n == 0 then break end
+    end
+    var p = pos
+    while i < 20 do
+        if p < cap then
+            out[p] <- digits[i]
+            p <- p + 1
+        end
+        i <- i + 1
+    end
+    return p
+end
+
+-- Writes the boot summary such as "keys: fw_cfg, host key from disk, 2 authorized keys, password off" into out and returns its length.
+proc keys_describe(out: @u8, cap: u64) -> u64 in any
+    var p = keys_put(out, cap, 0, "keys: ")
+    if keys_source == KEYS_SOURCE_FILE then
+        p <- keys_put(out, cap, p, "fw_cfg, ")
+    elif keys_source == KEYS_SOURCE_NO_FILE then
+        p <- keys_put(out, cap, p, "no fw_cfg file, ")
+    else
+        p <- keys_put(out, cap, p, "no fw_cfg device, ")
+    end
+    if keys_host_seed_given then
+        p <- keys_put(out, cap, p, "host key from fw_cfg, ")
+    elif keys_host_source == KEYS_HOST_DISK then
+        p <- keys_put(out, cap, p, "host key from disk, ")
+    else
+        p <- keys_put(out, cap, p, "new host key, ")
+    end
+    active = keys_authorized_active()
+    p <- keys_put_dec(out, cap, p, active)
+    if active == 1 then
+        p <- keys_put(out, cap, p, " authorized key, ")
+    else
+        p <- keys_put(out, cap, p, " authorized keys, ")
+    end
+    if keys_password_on() then
+        p <- keys_put(out, cap, p, "password on")
+    else
+        p <- keys_put(out, cap, p, "password off")
+    end
+    return p
+end
+
+proc keys_report_bad(name: u64, s: str) in any
+    if keys_bad & name != 0 then
+        serial_puts("keys: ")
+        serial_puts(s)
+        serial_line(" is malformed and ignored")
+    end
+end
+
+-- Creates a directory of the system with the bits 75 when it is missing; true when it exists afterwards.
+proc keys_system_dir(path: str) -> bool in fs
+    var st: FsStat
+    if fs_stat(&path.bytes[0], path.len, &st) then return st.kind == FS_KIND_DIR end
+    if not fs_mkdir(&path.bytes[0], path.len) then return false end
+    fs_chown(&path.bytes[0], path.len, FS_UID_SYSTEM)
+    return fs_chmod(&path.bytes[0], path.len, KEYS_MODE_75)
+end
+
+-- Writes data as a file of the system that only the system and admins may read or write.
+proc keys_system_file(path: str, data: @u8, len: u64) -> bool in fs
+    p = &path.bytes[0]
+    if not fs_truncate(p, path.len, 0) or not fs_write(p, path.len, 0, data, len) then return false end
+    if not fs_chown(p, path.len, FS_UID_SYSTEM) then return false end
+    return fs_chmod(p, path.len, KEYS_MODE_60)
+end
+
+-- Reads the 32-byte host key seed from /etc/ssh/host_key; false when the file is missing, has another size or holds zeros.
+proc keys_host_from_disk() -> bool in any
+    got = etc_read_full(KEYS_HOST_KEY_PATH, &keys_host_seed[0], KEYS_LEN)
+    if got == FS_NONE then return false end
+    if got != KEYS_LEN or keys_all_zero(&keys_host_seed[0], KEYS_LEN) then
+        keys_clear_host_seed()
+        return false
+    end
+    return true
+end
+
+-- Keeps a newly drawn host key seed in /etc/ssh/host_key, so the next boot presents the same host key.
+proc keys_host_to_disk() -> bool in any
+    if not etc_dir("/etc") or not etc_dir("/etc/ssh") then return false end
+    return etc_write(KEYS_HOST_KEY_PATH, &keys_host_seed[0], KEYS_LEN, KEYS_MODE_60)
+end
+
+-- Takes the host key seed from fw_cfg, else from the disk, else from the random pool and stores that one on the disk.
+proc keys_choose_host_key() in any
+    if keys_host_seed_given then
+        keys_host_source <- KEYS_HOST_FWCFG
+    elif keys_host_from_disk() then
+        keys_host_source <- KEYS_HOST_DISK
+    else
+        random_reseed()
+        random_bytes(&keys_host_seed[0], KEYS_LEN)
+        keys_host_source <- KEYS_HOST_NEW
+        if etc_mounted() and not keys_host_to_disk() then
+            serial_line("keys: cannot write /etc/ssh/host_key, the host key changes with the next boot")
+        end
+    end
+end
+
+-- Reads the keys from fw_cfg and reports malformed values; runs before the disk is unlocked and mounted.
+proc keys_read() in boot
+    keys_reset()
+    keys_read_done <- true
+    keys_truncated <- false
+    keys_source <- KEYS_SOURCE_NO_DEVICE
+    if fwcfg_present() then
+        keys_source <- KEYS_SOURCE_NO_FILE
+        var size: u64 = 0
+        selector = fwcfg_find(KEYS_FWCFG_NAME, &size)
+        if selector != 0 then
+            keys_source <- KEYS_SOURCE_FILE
+            var n = size
+            if n > KEYS_FILE_MAX then
+                fwcfg_read(selector, &keys_file[0], KEYS_FILE_MAX)
+                keys_truncated <- true
+                n <- KEYS_FILE_MAX
+                while n > 0 and keys_file[n - 1] != 0x0A do n <- n - 1 end
+            else
+                fwcfg_read(selector, &keys_file[0], n)
+            end
+            keys_parse(&keys_file[0], n)
+            mem.set(&keys_file[0], 0, KEYS_FILE_MAX)
+        end
+    end
+    if keys_truncated then
+        serial_line("keys: fw_cfg file larger than 4096 bytes, only its first lines are read")
+    end
+    keys_report_bad(KEYS_NAME_HOST_SEED, "TAMXOS_HOST_SEED")
+    keys_report_bad(KEYS_NAME_AUTHORIZED, "TAMXOS_AUTHORIZED_KEY")
+    keys_report_bad(KEYS_NAME_PASSWORD, "TAMXOS_PASSWORD")
+    keys_report_bad(KEYS_NAME_DISK_PASS, "TAMXOS_DISK_PASSPHRASE")
+    if keys_old_password then
+        serial_line("keys: TAMXOS_PASSWORD_SHA256 is no longer used; set TAMXOS_PASSWORD")
+    end
+end
+
+-- Reads the keys unless keys_read did, wipes an unused disk passphrase, chooses the host key and prints the summary line; the file system must be mounted first.
+proc keys_load() in boot
+    if not keys_read_done then keys_read() end
+    keys_disk_wipe()
+    keys_choose_host_key()
+    len = keys_describe(&keys_line[0], KEYS_LINE_MAX)
+    for i in 0 .. len do
+        serial_putc(keys_line[i])
+    end
+    serial_line("")
+end

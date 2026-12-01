@@ -1,0 +1,112 @@
+-- HKDF with HMAC-SHA256 (RFC 5869) and the HKDF-Expand-Label and Derive-Secret of TLS 1.3 (RFC 8446 section 7.1).
+
+use "sha2.tmxl"
+
+const HKDF_HASH_LEN: u64 = 32
+const HKDF_LABEL_PREFIX: str = "tls13 "
+
+-- An HMAC-SHA256 computation in progress: the inner hash running and the outer hash keyed and waiting.
+record HkdfHmac
+    inner : Sha256
+    outer : Sha256
+end
+
+proc hkdf_hmac_init(h: @HkdfHmac, key: secret@u8, key_len: u64) in any
+    var k0: [secret u8; 64]
+    var pad: [u8; 64]
+    if key_len > 64 then
+        sha256(key, key_len, &k0[0])
+    else
+        for i in 0 .. key_len do
+            k0[i] <- key[i]
+        end
+    end
+    for i in 0 .. 64 do
+        pad[i] <- k0[i] xor 0x36
+    end
+    sha256_init(&h.inner)
+    sha256_update(&h.inner, &pad[0], 64)
+    for i in 0 .. 64 do
+        pad[i] <- k0[i] xor 0x5c
+    end
+    sha256_init(&h.outer)
+    sha256_update(&h.outer, &pad[0], 64)
+    for i in 0 .. 64 do
+        k0[i] <- 0
+    end
+    mem.set(&pad[0], 0, 64)
+end
+
+proc hkdf_hmac_update(h: @HkdfHmac, data: @u8, len: u64) in any
+    sha256_update(&h.inner, data, len)
+end
+
+-- Writes the 32-byte MAC and wipes both hash states.
+proc hkdf_hmac_final(h: @HkdfHmac, out: secret@u8) in any
+    var inner: [u8; 32]
+    sha256_final(&h.inner, &inner[0])
+    sha256_update(&h.outer, &inner[0], 32)
+    sha256_final(&h.outer, out)
+    mem.set(&inner[0], 0, 32)
+    mem.set(trust @u8 h, 0, sizeof(HkdfHmac))
+end
+
+-- HKDF-Extract: PRK = HMAC(salt, IKM); an empty salt stands for 32 zero bytes, which HMAC pads to the same key.
+proc hkdf_extract(salt: secret@u8, salt_len: u64, ikm: secret@u8, ikm_len: u64, prk: secret@u8) in any
+    var h: HkdfHmac
+    hkdf_hmac_init(&h, salt, salt_len)
+    hkdf_hmac_update(&h, ikm, ikm_len)
+    hkdf_hmac_final(&h, prk)
+end
+
+-- HKDF-Expand: out_len bytes (at most 255 * 32) of T(1) | T(2) | ... with T(i) = HMAC(PRK, T(i-1) | info | i).
+proc hkdf_expand(prk: secret@u8, info: @u8, info_len: u64, out: secret@u8, out_len: u64) in any
+    var h: HkdfHmac
+    var t: [secret u8; 32]
+    var ctr: [u8; 1]
+    var done: u64 = 0
+    var index: u64 = 1
+    while done < out_len and index <= 255 do
+        hkdf_hmac_init(&h, prk, HKDF_HASH_LEN)
+        if index > 1 then hkdf_hmac_update(&h, &t[0], HKDF_HASH_LEN) end
+        hkdf_hmac_update(&h, info, info_len)
+        ctr[0] <- index as u8
+        hkdf_hmac_update(&h, &ctr[0], 1)
+        hkdf_hmac_final(&h, &t[0])
+        var n = out_len - done
+        if n > HKDF_HASH_LEN then n <- HKDF_HASH_LEN end
+        for i in 0 .. n do
+            out[done + i] <- t[i]
+        end
+        done <- done + n
+        index <- index + 1
+    end
+    for i in 0 .. 32 do
+        t[i] <- 0
+    end
+end
+
+-- HKDF-Expand-Label: the info is the length, "tls13 " and the label, and the context, each with its length prefix; the context is at most 64 bytes.
+proc hkdf_expand_label(sec: secret@u8, label: str, ctx: @u8, ctx_len: u64, out: secret@u8, out_len: u64) in any
+    var info: [u8; 2 + 1 + 6 + 32 + 1 + 64]
+    p = HKDF_LABEL_PREFIX
+    var n: u64 = 0
+    if label.len > 32 or ctx_len > 64 then return end
+    info[0] <- (out_len >> 8) as u8
+    info[1] <- out_len as u8
+    info[2] <- (p.len + label.len) as u8
+    mem.copy(&info[3], &p.bytes[0], p.len)
+    n <- 3 + p.len
+    if label.len > 0 then mem.copy(&info[n], &label.bytes[0], label.len) end
+    n <- n + label.len
+    info[n] <- ctx_len as u8
+    n <- n + 1
+    if ctx_len > 0 then mem.copy(&info[n], ctx, ctx_len) end
+    n <- n + ctx_len
+    hkdf_expand(sec, &info[0], n, out, out_len)
+end
+
+-- Derive-Secret: a 32-byte HKDF-Expand-Label over a 32-byte transcript hash.
+proc hkdf_derive_secret(sec: secret@u8, label: str, hash: @u8, out: secret@u8) in any
+    hkdf_expand_label(sec, label, hash, HKDF_HASH_LEN, out, HKDF_HASH_LEN)
+end

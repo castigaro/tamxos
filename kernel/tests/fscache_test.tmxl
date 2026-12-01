@@ -1,0 +1,158 @@
+-- Host test of the file cache that grows from frames (M56a) on a RAM disk of 8 MiB and a test pmm: it grows in steps once the memory may grow, a file larger than the base is then read without the disk, and at yellow every frame goes back with no stale block left behind.
+
+use "../fs.tmxl"
+
+const T_FRAMES: u64 = 1400
+const T_ARENA_SIZE: u64 = 5738496
+const T_TABLE_SIZE: u64 = 65536
+const T_DISK_SIZE: u64 = 8388608
+const T_DISK_SECTORS: u64 = T_DISK_SIZE / BLK_SECTOR
+-- The test file: 600 blocks, more than the base of 256 entries.
+const T_FILE_BLOCKS: u64 = 600
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+static t_disk : [u8; T_DISK_SIZE] in fs
+static t_reads : u64 in fs
+static t_buf : [u8; 4096] in fs
+
+proc t_disk_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > T_DISK_SECTORS then return false end
+    t_reads <- t_reads + 1
+    mem.copy(buf, &t_disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc t_disk_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > T_DISK_SECTORS then return false end
+    mem.copy(&t_disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+-- Writes block k of the test file filled with v.
+proc t_put(k: u64, v: u8) -> bool in fs
+    mem.set(&t_buf[0], v, 4096)
+    return fs_write(&"big".bytes[0], 3, k * 4096, &t_buf[0], 4096)
+end
+
+-- Whether block k of the test file holds v throughout.
+proc t_is(k: u64, v: u8) -> bool in fs
+    if fs_read(&"big".bytes[0], 3, k * 4096, &t_buf[0], 4096) != 4096 then return false end
+    for i in 0 .. 4096 do
+        if t_buf[i] != v then return false end
+    end
+    return true
+end
+
+-- Reads the whole test file twice and answers the disk reads the second pass took, FS_NONE when a block is wrong.
+proc t_twice() -> u64 in fs
+    var r0: u64 = 0
+    for pass in 0 .. 2 do
+        r0 <- t_reads
+        for k in 0 .. T_FILE_BLOCKS do
+            if not t_is(k, (k % 200) as u8 + 1) then return FS_NONE end
+        end
+    end
+    return t_reads - r0
+end
+
+-- Polls the cache until it stops changing, at most n times.
+proc t_grow(n: u64) in fs
+    for i in 0 .. n do fs_cache_poll() end
+end
+
+proc t_main() -> u64 in fs
+    blk_sectors <- T_DISK_SECTORS
+    blk_read <- t_disk_read
+    blk_write <- t_disk_write
+    if not fs_format(T_DISK_SECTORS) then return 2 end
+    for k in 0 .. T_FILE_BLOCKS do
+        if not t_put(k, (k % 200) as u8 + 1) then return 2 end
+    end
+
+    -- 2: with the base alone a second pass over 600 blocks goes to the disk again; the goal rounds down to a power of two of entries.
+    a = t_twice()
+    if fs_cache_bytes() != 1048576 or a == FS_NONE or a < T_FILE_BLOCKS / 2 then return 2 end
+    fs_cache_size(5 * 1048576)
+    if fs_cache_goal != 1024 then return 2 end
+    fs_cache_poll()
+    if fs_cache_bytes() != 1048576 then return 2 end
+
+    -- 3: while the memory may grow the cache takes frames in steps of FS_CACHE_STEP and doubles its entries when a step is complete, up to the goal.
+    atomic.store(&mem_grow_ok, 1)
+    fs_cache_poll()
+    if fs_cache_n != 512 or fs_cache_built != 512 then return 3 end
+    t_grow(4)
+    if fs_cache_n != 1024 or fs_cache_built != 1024 or fs_cache_bytes() != 4194304 then return 3 end
+    if pmm_owned_frames(PMM_OWN_CACHE) != 768 + 3 then return 3 end
+    t_grow(2)
+    if fs_cache_built != 1024 then return 3 end
+
+    -- 4: a pass loads every block, the next one reads nothing from the disk.
+    if t_twice() != 0 then return 4 end
+
+    -- 5: a block written now lands in an entry beyond the base, whose old copy in the base the larger cache passes by; after the shrink at yellow the base is clear, so the block reads as written.
+    for k in 0 .. T_FILE_BLOCKS do
+        if not t_put(k, 0xEE) then return 5 end
+    end
+    atomic.store(&mem_grow_ok, 0)
+    atomic.store(&mem_level_now, MEM_YELLOW)
+    fs_cache_poll()
+    if fs_cache_n != 256 or fs_cache_built != 256 or fs_cache_dropped() != 1 or pmm_owned_frames(PMM_OWN_CACHE) != 0 then return 5 end
+    for k in 0 .. T_FILE_BLOCKS do
+        if not t_is(k, 0xEE) then return 5 end
+    end
+
+    -- 6: at yellow it stays small even when growing would be allowed; back at green it grows again.
+    atomic.store(&mem_grow_ok, 1)
+    t_grow(3)
+    if fs_cache_built != 256 then return 6 end
+    atomic.store(&mem_level_now, MEM_GREEN)
+    t_grow(3)
+    if fs_cache_n != 1024 then return 6 end
+    for k in 0 .. T_FILE_BLOCKS do
+        if not t_is(k, 0xEE) then return 6 end
+    end
+
+    -- 7: block 300 read while the cache holds 256 entries sits in the base; written once it holds 1024, it lands beyond the base; after a shrink it must read as written, not as the base's copy.
+    atomic.store(&mem_grow_ok, 0)
+    atomic.store(&mem_level_now, MEM_YELLOW)
+    fs_cache_poll()
+    atomic.store(&mem_level_now, MEM_GREEN)
+    if fs_cache_n != 256 or not t_is(300, 0xEE) then return 7 end
+    atomic.store(&mem_grow_ok, 1)
+    t_grow(3)
+    if fs_cache_n != 1024 or not t_put(300, 0x55) then return 7 end
+    atomic.store(&mem_grow_ok, 0)
+    atomic.store(&mem_level_now, MEM_YELLOW)
+    fs_cache_poll()
+    atomic.store(&mem_level_now, MEM_GREEN)
+    if fs_cache_n != 256 or not t_is(300, 0x55) then return 7 end
+    return 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- T_FRAMES * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    if not pmm_init(&t_info, KERNEL_LOAD) then return 1 end
+    var r: u64 = 0
+    enter fs do
+        r <- t_main()
+    end
+    return r
+end

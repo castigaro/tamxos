@@ -1,0 +1,529 @@
+-- Host test of remote.tmxl: the desktop login (challenge, proof, fake challenge from the host seed, failure limit, input gate, session policy, the end of the session after logout) over both transports, the page and the WebSocket upgrade.
+
+use "../remote.tmxl"
+use "../../tests/desk_outside.tmxl"
+use "../../crypto/pbkdf2.tmxl"
+
+const T_W: u32 = 64
+const T_H: u32 = 64
+const T_PASSWORD: str = "secret password"
+-- PBKDF2-HMAC-SHA256 of T_PASSWORD with the salt 00..0f and 1000 iterations, and the proof for the nonce 10..1f, both from Python's hashlib and hmac.
+const T_HASH_HEX: str = "587837037e36bd2b4e01fd8f484e286f2a34bee6eae96cd2e6446a990cfc1841"
+const T_PROOF_HEX: str = "fde45ac18331510feeabed5770475241135e9e0b2aada4926d9c0c0cad6ea4e1"
+-- HMAC-SHA256 under the host seed 01..20 over "tamxos-desktop-fake-salt", and the first 16 bytes of HMAC-SHA256 under that over "zed", both from Python's hmac.
+const T_FAKE_KEY_HEX: str = "fc481eb01efd96a24bc47aede2eb4d69fa7ae33b7e6a2b53480b7e33ec5a5d66"
+const T_ZED_SALT_HEX: str = "0a003e111f3108acb5ef09c79c91c9ba"
+
+static t_pixels : [u32; 4096]
+static t_cap_px : [u32; 256]
+static t_hash : [u8; 32]
+static t_msg : [u8; 128]
+static t_msg_len : u64
+static t_last : [u8; 37]
+
+-- Stand-in user table: tam is 1 and an admin, ann 2, bob 3, nopw 4 without a password; the three with a password share T_PASSWORD.
+proc t_find(name: @u8, len: u64) -> u32 in any
+    if str_equal_bytes("tam", name, len) then return 1 end
+    if str_equal_bytes("ann", name, len) then return 2 end
+    if str_equal_bytes("bob", name, len) then return 3 end
+    if str_equal_bytes("nopw", name, len) then return 4 end
+    return USERS_NONE
+end
+
+proc t_user_hash(uid: u32, iterations: @u64, salt: @u8, hash: @u8) -> bool in any
+    if uid == 0 or uid > 3 then return false end
+    iterations^ <- 1000
+    for i in 0 .. 16 do
+        salt[i] <- i as u8
+    end
+    mem.copy(hash, &t_hash[0], 32)
+    return true
+end
+
+proc t_admin(uid: u32) -> bool in any
+    return uid == 1
+end
+
+proc t_hex_value(c: u8) -> u8 in any
+    if c >= 'a' then return c - 'a' + 10 end
+    return c - '0'
+end
+
+-- True when the bytes equal the lowercase hex string.
+proc t_hex_is(p: @u8, len: u64, hex: str) -> bool in any
+    if hex.len != 2 * len then return false end
+    for i in 0 .. len do
+        if p[i] != (t_hex_value(hex.bytes[2 * i]) << 4 | t_hex_value(hex.bytes[2 * i + 1])) then return false end
+    end
+    return true
+end
+
+-- Copies the message that starts at `at` in the viewer's output into t_msg (cut at 128 bytes) and returns the offset after it, 0 when there is none.
+proc t_take(v: @RemoteViewer, at: u64) -> u64 in any
+    var len: u64 = 0
+    var head: u64 = 0
+    if v.state == REMOTE_STATE_WS then
+        if at + 2 > v.out_len then return 0 end
+        len <- (v.out[at + 1] & 0x7f) as u64
+        head <- 2
+        if len == 126 then
+            len <- v.out[at + 2] as u64 << 8 | v.out[at + 3] as u64
+            head <- 4
+        end
+    else
+        if at + 4 > v.out_len then return 0 end
+        len <- v.out[at] as u64 << 24 | v.out[at + 1] as u64 << 16 | v.out[at + 2] as u64 << 8 | v.out[at + 3] as u64
+        head <- 4
+    end
+    if at + head + len > v.out_len then return 0 end
+    var n = len
+    if n > 128 then n <- 128 end
+    mem.copy(&t_msg[0], &v.out[at + head], n)
+    t_msg_len <- len
+    return at + head + len
+end
+
+-- Counts the TILE messages in the viewer's output.
+proc t_tiles(v: @RemoteViewer) -> u64 in any
+    var count: u64 = 0
+    var at: u64 = 0
+    loop
+        next = t_take(v, at)
+        if next == 0 then break end
+        if t_msg[0] == REMOTE_MSG_TILE then count <- count + 1 end
+        at <- next
+    end
+    return count
+end
+
+-- True when a message of that kind waits in the viewer's output; t_msg then holds it.
+proc t_find_msg(v: @RemoteViewer, kind: u8) -> bool in any
+    var at: u64 = 0
+    loop
+        next = t_take(v, at)
+        if next == 0 then return false end
+        if t_msg[0] == kind then return true end
+        at <- next
+    end
+end
+
+-- Hands one client message to the viewer in the framing of its transport and runs it; afterwards t_msg holds the first answer.
+proc t_send(v: @RemoteViewer, payload: @u8, len: u64) in thread
+    v.out_len <- 0
+    t_msg_len <- 0
+    t_msg[0] <- 0
+    p = v.in_len
+    if v.state == REMOTE_STATE_WS then
+        v.inbuf[p] <- 0x82
+        v.inbuf[p + 1] <- len as u8
+        mem.copy(&v.inbuf[p + 2], payload, len)
+        v.in_len <- p + 2 + len
+    else
+        v.inbuf[p] <- (len >> 24) as u8
+        v.inbuf[p + 1] <- (len >> 16) as u8
+        v.inbuf[p + 2] <- (len >> 8) as u8
+        v.inbuf[p + 3] <- len as u8
+        mem.copy(&v.inbuf[p + 4], payload, len)
+        v.in_len <- p + 4 + len
+    end
+    remote_serve(v)
+    t_take(v, 0)
+end
+
+proc t_send_user(v: @RemoteViewer, name: str) in thread
+    var msg: [u8; 32]
+    msg[0] <- REMOTE_MSG_LOGIN_USER
+    mem.copy(&msg[1], &name.bytes[0], name.len)
+    t_send(v, &msg[0], 1 + name.len)
+    if t_msg[0] == REMOTE_MSG_LOGIN_CHALLENGE then
+        mem.copy(&t_last[0], &t_msg[0], REMOTE_CHALLENGE_LEN)
+    end
+end
+
+-- Answers the last challenge with a proof under t_hash, with one bit flipped when `wrong` is set.
+proc t_send_proof(v: @RemoteViewer, wrong: bool) in thread
+    var msg: [u8; 33]
+    msg[0] <- REMOTE_MSG_LOGIN_PROOF
+    remote_proof(&t_hash[0], &t_last[21], &msg[1])
+    if wrong then msg[7] <- msg[7] xor 0x10 end
+    t_send(v, &msg[0], 33)
+end
+
+-- Logs in with T_PASSWORD and returns the first byte of the answer to the proof.
+proc t_login(v: @RemoteViewer, name: str) -> u8 in thread
+    t_send_user(v, name)
+    if t_msg[0] != REMOTE_MSG_LOGIN_CHALLENGE then return 0 end
+    t_send_proof(v, false)
+    return t_msg[0]
+end
+
+-- True when the last challenge carries the fake salt that the key derived from the host seed 01..20 gives for the name.
+proc t_fake_salt_is(name: str) -> bool in any
+    var fake_key: [u8; 32]
+    for i in 0 .. 32 do
+        fake_key[i] <- t_hex_value(T_FAKE_KEY_HEX.bytes[2 * i]) << 4 | t_hex_value(T_FAKE_KEY_HEX.bytes[2 * i + 1])
+    end
+    var mac: [u8; 32]
+    hmac_sha256(&fake_key[0], 32, &name.bytes[0], name.len, &mac[0])
+    for i in 0 .. 16 do
+        if t_last[5 + i] != mac[i] then return false end
+    end
+    return true
+end
+
+-- The offset after the blank line that ends an HTTP header in the viewer's output, 0 when there is none.
+proc t_header_end(v: @RemoteViewer) -> u64 in any
+    var i: u64 = 0
+    while i + 4 <= v.out_len do
+        if v.out[i] == 13 and v.out[i + 1] == 10 and v.out[i + 2] == 13 and v.out[i + 3] == 10 then return i + 4 end
+        i <- i + 1
+    end
+    return 0
+end
+
+proc t_iterations() -> u64 in any
+    return t_last[1] as u64 << 24 | t_last[2] as u64 << 16 | t_last[3] as u64 << 8 | t_last[4] as u64
+end
+
+proc kmain(u: u64) -> u64 in boot
+    -- 1: G's PBKDF2 and the proof agree with .NET on the login vector, which the browser and native clients check too.
+    var salt: [u8; 16]
+    var nonce: [u8; 16]
+    for i in 0 .. 16 do
+        salt[i] <- i as u8
+        nonce[i] <- (16 + i) as u8
+    end
+    pbkdf2_sha256(&T_PASSWORD.bytes[0], T_PASSWORD.len, &salt[0], 16, 1000, &t_hash[0], 32)
+    if not t_hex_is(&t_hash[0], 32, T_HASH_HEX) then return 1 end
+    var proof: [u8; 32]
+    remote_proof(&t_hash[0], &nonce[0], &proof[0])
+    if not t_hex_is(&proof[0], 32, T_PROOF_HEX) then return 1 end
+
+    -- 2: a raw viewer gets INFO at once and no tiles before it logs in.
+    desk_test_fb(&t_pixels[0], T_W * 4, T_W, T_H)
+    remote_find_user <- t_find
+    remote_user_hash <- t_user_hash
+    desk_test_admin(t_admin)
+    for i in 0 .. 32 do
+        keys_host_seed[i] <- (i + 1) as u8
+    end
+    remote_login_keys()
+    if not t_hex_is(&remote_login_secret[0], 32, T_FAKE_KEY_HEX) then return 2 end
+    if desk_test_user() != USERS_NONE then return 2 end
+    a = &remote_slots[0]
+    remote_attach(a, 0, REMOTE_STATE_RAW)
+    if t_take(a, 0) != 9 or t_msg[0] != REMOTE_MSG_INFO or t_msg[2] != 64 or t_msg[4] != 64 then return 2 end
+    a.out_len <- 0
+    remote_serve(a)
+    if a.out_len != 0 or a.auth != REMOTE_AUTH_NONE then return 2 end
+
+    -- 3: keys and refresh before the login are ignored; a proof without a challenge fails.
+    var key: [u8; 2]
+    key[0] <- REMOTE_MSG_KEY
+    key[1] <- 'x'
+    t_send(a, &key[0], 2)
+    var refresh: [u8; 1]
+    refresh[0] <- REMOTE_MSG_REFRESH
+    t_send(a, &refresh[0], 1)
+    if a.out_len != 0 or remote_keys != 0 then return 3 end
+    var paste: [u8; 3]
+    paste[0] <- REMOTE_MSG_PASTE
+    paste[1] <- 'h'
+    paste[2] <- 'i'
+    t_send(a, &paste[0], 3)
+    if a.out_len != 0 or remote_pastes != 0 then return 3 end
+    var keycode: [u8; 4]
+    keycode[0] <- REMOTE_MSG_KEYCODE
+    keycode[1] <- 0x01
+    keycode[2] <- 0x48
+    keycode[3] <- 1
+    t_send(a, &keycode[0], 4)
+    if remote_keycodes != 0 then return 3 end
+    t_send_proof(a, false)
+    if t_msg[0] != REMOTE_MSG_LOGIN_FAIL or t_msg[1] != REMOTE_LOGIN_DENIED or a.failures != 1 then return 3 end
+
+    -- 4: ann gets her salt and count, a correct proof logs her in and makes her the owner; then tiles flow and keys count.
+    t_send_user(a, "ann")
+    if t_msg[0] != REMOTE_MSG_LOGIN_CHALLENGE or t_msg_len != 37 or t_iterations() != 1000 then return 4 end
+    for i in 0 .. 16 do
+        if t_last[5 + i] != i as u8 then return 4 end
+    end
+    t_send_proof(a, false)
+    if t_msg[0] != REMOTE_MSG_LOGIN_OK or t_msg_len != 4 or t_msg[1] != 'a' or t_msg[3] != 'n' then return 4 end
+    if a.auth != REMOTE_AUTH_OK or desk_test_user() != 2 or desk_test_user() != 2 or t_tiles(a) != 4 then return 4 end
+    a.out_len <- 0
+    remote_serve(a)
+    if t_tiles(a) != 0 then return 4 end
+    desk_test_pixel(40, 5, 0x00FF00)
+    remote_serve(a)
+    if t_tiles(a) != 1 then return 4 end
+    t_send(a, &key[0], 2)
+    if remote_keys != 1 then return 4 end
+    var wheel: [u8; 2]
+    wheel[0] <- REMOTE_MSG_WHEEL
+    wheel[1] <- 0xFF
+    t_send(a, &wheel[0], 2)
+    t_send(a, &wheel[0], 1)
+    if remote_wheels != 1 then return 4 end
+    -- 4b: a paste from a logged-in viewer fills the clipboard and counts (M65); a change of the clipboard reaches the viewer once as a CLIP message, a paste of one byte too; a message of a single byte is no paste.
+    t_send(a, &paste[0], 3)
+    var clip: [u8; 8]
+    if remote_pastes != 1 or proc_clip_get(&clip[0], 8) != 2 or clip[0] != 'h' or clip[1] != 'i' then return 4 end
+    t_send(a, &paste[0], 1)
+    if remote_pastes != 1 then return 4 end
+    -- 4c: a key code from a logged-in viewer counts (M77); one shorter than code and state is no key code.
+    t_send(a, &keycode[0], 4)
+    t_send(a, &keycode[0], 3)
+    if remote_keycodes != 1 then return 4 end
+    -- 4d: a relative travel from a logged-in viewer counts (M79), a short one does not; a program taking the mouse sends CAPTURE 1 once, letting it go CAPTURE 0.
+    var rel: [u8; 6]
+    rel[0] <- REMOTE_MSG_MOUSE_REL
+    rel[1] <- 0xFF
+    rel[2] <- 0xFE
+    rel[3] <- 0x00
+    rel[4] <- 0x03
+    rel[5] <- 1
+    t_send(a, &rel[0], 6)
+    t_send(a, &rel[0], 5)
+    if remote_mouse_rels != 1 then return 4 end
+    a.out_len <- 0
+    w4 = desk_test_capture(99, &t_cap_px[0], true)
+    if w4 == DESK_NONE then return 4 end
+    remote_serve(a)
+    if not t_find_msg(a, REMOTE_MSG_CAPTURE) or t_msg_len != 2 or t_msg[1] != 1 or not a.capture then return 4 end
+    a.out_len <- 0
+    remote_serve(a)
+    if t_find_msg(a, REMOTE_MSG_CAPTURE) then return 4 end
+    desk_test_mouse_raw(w4, false)
+    a.out_len <- 0
+    remote_serve(a)
+    if not t_find_msg(a, REMOTE_MSG_CAPTURE) or t_msg[1] != 0 or a.capture or remote_captures_sent != 2 then return 4 end
+    desk_test_close(w4)
+    a.out_len <- 0
+    a.out_len <- 0
+    remote_clip_set(&"yo".bytes[0], 2)
+    remote_serve(a)
+    if not t_find_msg(a, REMOTE_MSG_CLIP) or t_msg_len != 3 or t_msg[1] != 'y' or t_msg[2] != 'o' or a.clip_sent != remote_clip_gen then return 4 end
+    a.out_len <- 0
+    remote_serve(a)
+    if t_find_msg(a, REMOTE_MSG_CLIP) or remote_clips_sent != 1 then return 4 end
+    proc_clip_hook <- remote_clip_set
+    proc_clip_put(&"abc".bytes[0], 3)
+    a.out_len <- 0
+    remote_serve(a)
+    if not t_find_msg(a, REMOTE_MSG_CLIP) or t_msg_len != 4 or t_msg[3] != 'c' then return 4 end
+    a.out_len <- 0
+
+    -- 5: over a WebSocket bob is refused while ann owns the desktop, tam joins as an admin; ann joins on a third viewer.
+    b = &remote_slots[1]
+    remote_attach(b, 0, REMOTE_STATE_WS)
+    if b.out_len != 0 then return 5 end
+    if t_login(b, "bob") != REMOTE_MSG_LOGIN_FAIL or t_msg[1] != REMOTE_LOGIN_BUSY then return 5 end
+    if b.auth != REMOTE_AUTH_NONE or desk_test_user() != 2 then return 5 end
+    if t_login(b, "tam") != REMOTE_MSG_LOGIN_OK or b.auth != REMOTE_AUTH_OK or desk_test_user() != 2 then return 5 end
+    c = &remote_slots[2]
+    remote_attach(c, 0, REMOTE_STATE_RAW)
+    if t_login(c, "ann") != REMOTE_MSG_LOGIN_OK or remote_logged_in() != 3 then return 5 end
+
+    -- 6: an unknown user and one without a password get the default count and a salt from the boot secret that stays the same per name; their proofs fail.
+    d = &remote_slots[3]
+    remote_attach(d, 0, REMOTE_STATE_RAW)
+    t_send_user(d, "zed")
+    if t_msg[0] != REMOTE_MSG_LOGIN_CHALLENGE or t_msg_len != 37 then return 6 end
+    if t_iterations() != USERS_ITERATIONS or not t_fake_salt_is("zed") then return 6 end
+    if not t_hex_is(&t_last[5], 16, T_ZED_SALT_HEX) then return 6 end
+    mem.copy(&nonce[0], &t_last[21], 16)
+    t_send_user(d, "zed")
+    if not t_fake_salt_is("zed") then return 6 end
+    var same_nonce = true
+    for i in 0 .. 16 do
+        if nonce[i] != t_last[21 + i] then same_nonce <- false end
+    end
+    if same_nonce then return 6 end
+    t_send_user(d, "zee")
+    if t_fake_salt_is("zed") or not t_fake_salt_is("zee") then return 6 end
+    -- A new name while a challenge is open counts as a failed try.
+    if d.failures != 2 then return 6 end
+    remote_attach(d, 0, REMOTE_STATE_RAW)
+    t_send_user(d, "zee")
+    t_send_proof(d, false)
+    if t_msg[0] != REMOTE_MSG_LOGIN_FAIL or t_msg[1] != REMOTE_LOGIN_DENIED or d.failures != 1 then return 6 end
+    if t_login(d, "nopw") != REMOTE_MSG_LOGIN_FAIL or not t_fake_salt_is("nopw") or d.failures != 2 then return 6 end
+    if t_iterations() != USERS_ITERATIONS then return 6 end
+
+    -- 7: the third failure, a wrong proof for ann, closes the connection and nothing after it is handled.
+    t_send_user(d, "ann")
+    t_send_proof(d, true)
+    if t_msg[0] != REMOTE_MSG_LOGIN_FAIL or d.state != REMOTE_STATE_CLOSING or d.auth != REMOTE_AUTH_NONE then return 7 end
+    d.out_len <- 0
+    var user: [u8; 4]
+    user[0] <- REMOTE_MSG_LOGIN_USER
+    user[1] <- 'a'
+    user[2] <- 'n'
+    user[3] <- 'n'
+    remote_handle_message(d, &user[0], 4)
+    if d.out_len != 0 then return 7 end
+    remote_release(d)
+    if d.state != REMOTE_STATE_IDLE or desk_test_user() != 2 then return 7 end
+
+    -- 8: a name longer than 16 bytes fails at once without a challenge.
+    remote_attach(d, 0, REMOTE_STATE_RAW)
+    d.out_len <- 0
+    t_send_user(d, "abcdefghijklmnopq")
+    if t_msg[0] != REMOTE_MSG_LOGIN_FAIL or d.failures != 1 then return 8 end
+
+    -- 9: the session ends with the last logged-in viewer; then bob may log in and owns the desktop.
+    remote_release(a)
+    if desk_test_user() != 2 or desk_test_user() != 2 then return 9 end
+    remote_release(b)
+    if desk_test_user() != 2 then return 9 end
+    remote_release(c)
+    if desk_test_user() != USERS_NONE or desk_test_user() != USERS_NONE or remote_logged_in() != 0 then return 9 end
+    if t_login(d, "bob") != REMOTE_MSG_LOGIN_OK or desk_test_user() != 3 or desk_test_user() != 3 then return 9 end
+
+    -- 10: after LOGIN_OK the login messages are ignored.
+    d.out_len <- 0
+    remote_handle_message(d, &user[0], 4)
+    if d.out_len != 0 or d.auth != REMOTE_AUTH_OK or desk_test_user() != 3 then return 10 end
+    remote_release(d)
+    if desk_test_user() != USERS_NONE then return 10 end
+
+    -- 11: GET / sends the page, which is larger than the output buffer, in pieces behind its header.
+    h = &remote_slots[0]
+    remote_attach(h, 0, REMOTE_STATE_HTTP)
+    get = "GET / HTTP/1.1\r\nHost: tamxos\r\n\r\n"
+    mem.copy(&h.inbuf[0], &get.bytes[0], get.len)
+    h.in_len <- get.len
+    remote_serve(h)
+    head = t_header_end(h)
+    if h.state != REMOTE_STATE_PAGE or head == 0 or not str_equal_bytes("HTTP/1.1 200 OK", &h.out[0], 15) then return 11 end
+    h.out_len <- 0
+    var sent: u64 = 0
+    var rounds: u64 = 0
+    while h.state == REMOTE_STATE_PAGE and rounds < 8 do
+        remote_serve(h)
+        for i in 0 .. h.out_len do
+            if h.out[i] != remote_page.bytes[sent + i] then return 11 end
+        end
+        sent <- sent + h.out_len
+        h.out_len <- 0
+        rounds <- rounds + 1
+    end
+    if h.state != REMOTE_STATE_CLOSING or sent != remote_page.len or rounds == 0 then return 11 end
+    remote_release(h)
+
+    -- 12: GET /ws switches to a WebSocket viewer that gets INFO and has not logged in.
+    remote_attach(h, 0, REMOTE_STATE_HTTP)
+    up = "GET /ws HTTP/1.1\r\nHost: tamxos\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    mem.copy(&h.inbuf[0], &up.bytes[0], up.len)
+    h.in_len <- up.len
+    remote_serve(h)
+    p = t_header_end(h)
+    if h.state != REMOTE_STATE_WS or h.auth != REMOTE_AUTH_NONE or p == 0 then return 12 end
+    if not str_equal_bytes("HTTP/1.1 101", &h.out[0], 12) or h.out[p] != 0x82 or h.out[p + 1] != 5 or h.out[p + 2] != REMOTE_MSG_INFO then return 12 end
+    remote_release(h)
+
+    -- 13: logout ends the session; the logged-in viewers get LOGIN_FAIL with reason 3 and close, one that is still logging in stays, and the next login owns a fresh session.
+    desk_ended_remote <- remote_session_ended
+    remote_attach(a, 0, REMOTE_STATE_RAW)
+    remote_attach(b, 0, REMOTE_STATE_WS)
+    remote_attach(c, 0, REMOTE_STATE_RAW)
+    if t_login(a, "ann") != REMOTE_MSG_LOGIN_OK or t_login(b, "tam") != REMOTE_MSG_LOGIN_OK then return 13 end
+    t_send_user(c, "bob")
+    if c.auth != REMOTE_AUTH_CHALLENGED or desk_test_user() != 2 then return 13 end
+    a.out_len <- 0
+    b.out_len <- 0
+    c.out_len <- 0
+    desk_test_end_session()
+    if desk_test_user() != USERS_NONE or remote_logged_in() != 0 then return 13 end
+    if a.state != REMOTE_STATE_CLOSING or a.auth != REMOTE_AUTH_NONE or b.state != REMOTE_STATE_CLOSING or b.auth != REMOTE_AUTH_NONE then return 13 end
+    if a.out_len != 6 or a.out[3] != 2 or a.out[4] != REMOTE_MSG_LOGIN_FAIL or a.out[5] != REMOTE_LOGIN_ENDED then return 13 end
+    if b.out_len != 4 or b.out[0] != 0x82 or b.out[1] != 2 or b.out[2] != REMOTE_MSG_LOGIN_FAIL or b.out[3] != REMOTE_LOGIN_ENDED then return 13 end
+    if c.state != REMOTE_STATE_RAW or c.auth != REMOTE_AUTH_CHALLENGED or c.out_len != 0 then return 13 end
+    remote_release(a)
+    remote_release(b)
+    t_send_proof(c, false)
+    if t_msg[0] != REMOTE_MSG_LOGIN_OK or desk_test_user() != 3 then return 13 end
+    remote_release(c)
+    if desk_test_user() != USERS_NONE then return 13 end
+
+    -- 14: a connection that does not log in within REMOTE_LOGIN_TICKS is closed, on either transport and in the HTTP state too; a logged-in WebSocket viewer gets a ping every REMOTE_PING_TICKS and nothing else changes for it (0.56.1).
+    t0 = pit_ticks()
+    remote_attach(a, 0, REMOTE_STATE_RAW)
+    a.out_len <- 0
+    remote_attach(b, 0, REMOTE_STATE_WS)
+    remote_attach(c, 0, REMOTE_STATE_HTTP)
+    atomic.store(&pit_tick_count, t0 + REMOTE_LOGIN_TICKS - 1)
+    remote_serve(a)
+    remote_serve(c)
+    if a.state != REMOTE_STATE_RAW or c.state != REMOTE_STATE_HTTP then return 14 end
+    if t_login(b, "ann") != REMOTE_MSG_LOGIN_OK then return 14 end
+    atomic.store(&pit_tick_count, t0 + REMOTE_LOGIN_TICKS + 1)
+    -- The login's own serve may have pinged already; the next ping is due now.
+    b.ping_at <- t0 + REMOTE_LOGIN_TICKS + 1
+    refused0 = remote_refused
+    remote_serve(a)
+    remote_serve(c)
+    b.out_len <- 0
+    remote_serve(b)
+    if a.state != REMOTE_STATE_CLOSING or c.state != REMOTE_STATE_CLOSING or remote_refused != refused0 + 2 then return 14 end
+    if b.state != REMOTE_STATE_WS or b.auth != REMOTE_AUTH_OK then return 14 end
+    -- The ping: a frame with the opcode 9 and no payload, once, then again REMOTE_PING_TICKS later.
+    if b.out_len != 2 or b.out[0] != 0x89 or b.out[1] != 0 then return 14 end
+    b.out_len <- 0
+    remote_serve(b)
+    if b.out_len != 0 then return 14 end
+    atomic.store(&pit_tick_count, t0 + REMOTE_LOGIN_TICKS + 1 + REMOTE_PING_TICKS)
+    remote_serve(b)
+    if b.out_len != 2 or b.out[0] != 0x89 then return 14 end
+
+    -- 15: sound (0.60.0): a start reaches the WebSocket viewer as AUDIO_START with the rate and the channels, then the bytes put since the start in pieces, nothing twice; a stop arrives as AUDIO_STOP; a viewer far behind skips to half a ring before the end; the native viewer gets the same (0.61.0).
+    remote_release(c)
+    remote_attach(c, 0, REMOTE_STATE_RAW)
+    if t_login(c, "ann") != REMOTE_MSG_LOGIN_OK then return 15 end
+    b.out_len <- 0
+    c.out_len <- 0
+    var pcm: [u8; 16]
+    for k in 0 .. 16 do pcm[k] <- k as u8 end
+    remote_audio_hook(PROC_AUDIO_START, &pcm[0], 48000, 2)
+    remote_audio_hook(PROC_AUDIO_PUT, &pcm[0], 16, 0)
+    remote_serve(b)
+    if not t_find_msg(b, REMOTE_MSG_AUDIO_START) or t_msg_len != 6 or t_msg[1] != 0 or t_msg[3] != 0xBB or t_msg[4] != 0x80 or t_msg[5] != 2 then return 15 end
+    if not t_find_msg(b, REMOTE_MSG_AUDIO) or t_msg_len != 17 or t_msg[1] != 0 or t_msg[16] != 15 then return 15 end
+    remote_serve(c)
+    if not t_find_msg(c, REMOTE_MSG_AUDIO_START) or t_msg_len != 6 or t_msg[5] != 2 then return 15 end
+    if not t_find_msg(c, REMOTE_MSG_AUDIO) or t_msg_len != 17 or t_msg[16] != 15 then return 15 end
+    b.out_len <- 0
+    remote_serve(b)
+    if t_find_msg(b, REMOTE_MSG_AUDIO) or t_find_msg(b, REMOTE_MSG_AUDIO_START) then return 15 end
+    for k in 0 .. 80 do remote_audio_hook(PROC_AUDIO_PUT, &remote_audio[0], 4096, 0) end
+    remote_serve(b)
+    if remote_audio_w - b.audio_pos > REMOTE_AUDIO_CAP / 2 then return 15 end
+    b.out_len <- 0
+    remote_audio_hook(PROC_AUDIO_STOP, &pcm[0], 0, 0)
+    remote_serve(b)
+    if not t_find_msg(b, REMOTE_MSG_AUDIO_STOP) or t_find_msg(b, REMOTE_MSG_AUDIO) then return 15 end
+
+    -- 16: the counters behind viewers (M67, 0.62.0): b sent tiles and sound pieces, skipped once when far behind and kept the most bytes it was behind; a piece that finds no room in the output buffer waits and is counted; a fresh attach starts every counter at 0.
+    if b.tiles_n == 0 or b.audio_n == 0 or b.audio_skips != 1 or b.audio_behind_max < REMOTE_AUDIO_CAP / 2 then return 16 end
+    held = b.audio_held
+    remote_audio_hook(PROC_AUDIO_START, &pcm[0], 48000, 2)
+    remote_audio_hook(PROC_AUDIO_PUT, &pcm[0], 16, 0)
+    b.out_len <- REMOTE_OUT_CAP - 100
+    remote_serve(b)
+    if b.audio_held != held + 1 or b.audio_gen != remote_audio_gen then return 16 end
+    b.out_len <- 0
+    pieces_before = b.audio_n
+    remote_serve(b)
+    if b.audio_n != pieces_before + 1 or not t_find_msg(b, REMOTE_MSG_AUDIO) then return 16 end
+    remote_audio_hook(PROC_AUDIO_STOP, &pcm[0], 0, 0)
+    remote_release(b)
+    remote_attach(b, 0, REMOTE_STATE_WS)
+    if b.tiles_n != 0 or b.tiles_held != 0 or b.audio_n != 0 or b.audio_held != 0 or b.audio_skips != 0 or b.audio_behind_max != 0 then return 16 end
+    remote_release(a)
+    remote_release(b)
+    remote_release(c)
+    if desk_test_user() != USERS_NONE then return 14 end
+
+    return 0
+end

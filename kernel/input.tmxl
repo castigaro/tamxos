@@ -1,0 +1,158 @@
+-- Local input from every source: key bytes in scan code set 1 from PS/2 and USB keyboards, pointer events from PS/2 and USB mice and USB tablets.
+
+use "ps2.tmxl"
+use "fb.tmxl"
+use "pit.tmxl"
+use "usb/xhci.tmxl"
+use "usb/usb.tmxl"
+use "usb/hid.tmxl"
+
+const INPUT_EVENTS: u64 = 64
+const INPUT_EVENTS_MASK: u64 = 63
+
+-- One pointer event of a USB mouse (relative) or tablet (absolute, already scaled to the screen).
+record InputPointer
+    absolute : bool
+    dx       : i64
+    dy       : i64
+    x        : u32
+    y        : u32
+    buttons  : u8
+    -- Wheel notches of a mouse, positive towards the user.
+    wheel    : i64
+end
+
+static input_events : [InputPointer; 64] in usb
+static input_head : u64 in usb
+static input_tail : u64 in usb
+static input_dropped : u64 in usb
+
+-- The screen size tablets are scaled to and the clock of key repeat; host tests replace them.
+static input_screen_w : u64 in usb
+static input_screen_h : u64 in usb
+static input_clock : proc() -> u64 in usb in usb = usb_ticks
+
+-- Appends a pointer event; a full queue drops it and counts.
+proc input_push(absolute: bool, dx: i64, dy: i64, x: u32, y: u32, buttons: u8, wheel: i64) in usb
+    if input_head - input_tail >= INPUT_EVENTS then
+        input_dropped <- input_dropped + 1
+        return
+    end
+    e = &input_events[input_head & INPUT_EVENTS_MASK]
+    e.absolute <- absolute
+    e.dx <- dx
+    e.dy <- dy
+    e.x <- x
+    e.y <- y
+    e.buttons <- buttons
+    e.wheel <- wheel
+    input_head <- input_head + 1
+end
+
+-- Takes the oldest pointer event of the USB devices.
+proc input_pointer_in(out: @InputPointer) -> bool in usb
+    if input_tail == input_head then return false end
+    e = &input_events[input_tail & INPUT_EVENTS_MASK]
+    out.absolute <- e.absolute
+    out.dx <- e.dx
+    out.dy <- e.dy
+    out.x <- e.x
+    out.y <- e.y
+    out.buttons <- e.buttons
+    out.wheel <- e.wheel
+    input_tail <- input_tail + 1
+    return true
+end
+
+proc input_pointer(out: @InputPointer) -> bool in any
+    var got = false
+    enter usb do
+        got <- input_pointer_in(out)
+    end
+    return got
+end
+
+-- Scales v of 0 .. max to 0 .. size - 1, rounded.
+proc input_scale(v: u64, max: u64, size: u64) -> u32 in any
+    if size == 0 then return 0 end
+    if max == 0 then return 0 end
+    return ((v * (size - 1) + max / 2) / max) as u32
+end
+
+-- Routes one report of USB device i by the kind of the interface that sent it, so a keyboard+mouse device feeds both paths; a mouse with a parsed layout is read with it, else as a boot mouse.
+proc input_report(i: u64, kind: u64, report: @u8, bytes: u64) in usb
+    var p: HidPointer
+    if kind == USB_KIND_KEYBOARD then
+        hid_keyboard_report(i, report, bytes)
+    elif kind == USB_KIND_MOUSE then
+        l = usb_pointer_layout(i)
+        if l != 0 and l.valid then
+            if hid_pointer_report(l, report, bytes, &p) and not p.absolute then input_push(false, p.dx, p.dy, 0, 0, p.buttons, p.wheel) end
+        elif hid_mouse_report(report, bytes, &p) then
+            input_push(false, p.dx, p.dy, 0, 0, p.buttons, p.wheel)
+        end
+    elif kind == USB_KIND_TABLET and i < USB_MAX_DEVICES then
+        l = usb_pointer_layout(i)
+        if hid_pointer_report(l, report, bytes, &p) and p.absolute then
+            input_push(true, 0, 0, input_scale(p.x, l.x_max, input_screen_w), input_scale(p.y, l.y_max, input_screen_h), p.buttons, 0)
+        end
+    end
+end
+
+-- A removed keyboard releases its held keys, so none stays stuck.
+proc input_removed(i: u64) in usb
+    hid_forget(i)
+end
+
+-- Starts the USB controllers and their devices; runs after ps2_init.
+proc input_init() -> u64 in boot
+    var fbi: FbInfo
+    fb_info(&fbi)
+    w = fbi.width as u64
+    h = fbi.height as u64
+    enter usb do
+        hid_reset()
+        input_head <- 0
+        input_tail <- 0
+        input_screen_w <- w
+        input_screen_h <- h
+        usb_report <- input_report
+        usb_removed <- input_removed
+    end
+    return usb_init()
+end
+
+-- Polls the USB controllers and repeats a held USB key.
+proc input_poll() in any
+    enter usb do
+        usb_poll()
+        hid_tick(input_clock())
+    end
+end
+
+-- The next key byte, PS/2 first, in scan code set 1.
+proc input_key_byte(out: @u8) -> bool in any
+    if ps2_key_byte(out) then return true end
+    var got = false
+    enter usb do
+        got <- hid_key_byte(out)
+    end
+    return got
+end
+
+-- True when a keyboard can type: a PS/2 keyboard or a USB keyboard set up now.
+proc input_keyboard_present() -> bool in any
+    if ps2_keyboard_ok() then return true end
+    var got = false
+    enter usb do
+        got <- usb_has_keyboard()
+    end
+    return got
+end
+
+-- True when local input can arrive at all: a PS/2 controller or an xHCI controller, whose keyboard may be plugged in later.
+proc input_present() -> bool in any
+    if ps2_ready() then return true end
+    return usb_controllers() > 0
+end
+

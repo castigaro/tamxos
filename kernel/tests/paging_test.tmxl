@@ -1,0 +1,258 @@
+-- Host test of paging.tmxl: builds the tables in a stub arena and checks walks, splits, unmaps, the identity map above 4 GiB in 2 MiB and 1 GiB pages and failure paths.
+
+use "pmm_stub.tmxl"
+use "../paging.tmxl"
+
+const HIGH_VIRT: u64 = 0x100005000
+const HIGH_PHYS: u64 = 0x712345000
+const SPLIT_VIRT: u64 = 0x305000
+const SPLIT_PHYS: u64 = 0x9ABCD000
+
+static alloc_budget: u64
+static test_info: BootInfo
+static giant_info: BootInfo
+-- The frame table of the fake map up to 64 GiB.
+static test_table: [u8; 2228224] in mem
+-- Fake frame above 4 GiB that the stubbed paging_high_alloc hands out; it is never touched in dry runs.
+static fake_high: u64
+static fake_high_out: u64
+
+-- Hands out stub frames until the budget is used up.
+proc limited_alloc() -> u64 in any
+    if alloc_budget == 0 then return 0 end
+    alloc_budget <- alloc_budget - 1
+    return stub_frame_alloc()
+end
+
+-- Hands out fake_high as the frame above 4 GiB.
+proc fake_high_alloc() -> u64 in any
+    if fake_high != 0 then fake_high_out <- fake_high_out + 1 end
+    return fake_high
+end
+
+proc fake_high_free(addr: u64) in any
+    if addr == fake_high then fake_high_out <- fake_high_out - 1 end
+end
+
+proc test_entry(i: u64, base: u64, length: u64, kind: u32) in any
+    test_info.e820[i].base <- base
+    test_info.e820[i].length <- length
+    test_info.e820[i].kind <- kind
+    test_info.e820_count <- (i + 1) as u32
+end
+
+-- Leaf entry for virt in the kernel tables, or the first entry that is not present.
+proc leaf_entry(virt: u64) -> u64 in any
+    var table = paging_root
+    var shift: u64 = 39
+    loop
+        entry = (trust @u64 table)[(virt >> shift) & 0x1FF]
+        if entry & PAGE_PRESENT == 0 or entry & PAGE_HUGE != 0 or shift == 12 then return entry end
+        table <- entry & PAGE_ADDR_MASK
+        shift <- shift - 9
+    end
+    return 0
+end
+
+-- Bitwise AND of every entry on the walk for virt, so a flag survives only if all levels grant it.
+proc path_flags(virt: u64) -> u64 in any
+    var table = paging_root
+    var shift: u64 = 39
+    var flags: u64 = ~0
+    loop
+        entry = (trust @u64 table)[(virt >> shift) & 0x1FF]
+        flags <- flags & entry
+        if entry & PAGE_PRESENT == 0 or entry & PAGE_HUGE != 0 or shift == 12 then return flags end
+        table <- entry & PAGE_ADDR_MASK
+        shift <- shift - 9
+    end
+    return 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    paging_dry_run <- true
+    paging_frame_free <- stub_frame_free
+
+    if virt_to_phys(0x1000) != 0 or map_page(0x1000, 0x1000, PAGE_WRITE) then return 1 end
+    if paging_selftest() then return 2 end
+
+    alloc_budget <- 3
+    paging_frame_alloc <- limited_alloc
+    paging_init(&test_info)
+    if paging_root != 0 or stub_frames_used() != 0 then return 3 end
+
+    paging_frame_alloc <- stub_frame_alloc
+    paging_init(&test_info)
+    if paging_root == 0 or stub_frames_used() != 6 then return 4 end
+    if virt_to_phys(0x200000 + 0x1234) != 0x200000 + 0x1234 then return 5 end
+    if virt_to_phys(0) != 0 or virt_to_phys(0xFFFFFFFF) != 0xFFFFFFFF then return 6 end
+    if virt_to_phys(0x100000000) != 0 then return 7 end
+    if leaf_entry(0xC0200000) != 0xC0200000 | PAGE_PRESENT | PAGE_WRITE | PAGE_HUGE | PAGE_GLOBAL then return 8 end
+
+    if not map_page(HIGH_VIRT, HIGH_PHYS, PAGE_WRITE | PAGE_NO_EXEC) then return 9 end
+    if stub_frames_used() != 8 then return 10 end
+    if virt_to_phys(HIGH_VIRT + 0x123) != HIGH_PHYS + 0x123 then return 11 end
+    if leaf_entry(HIGH_VIRT) != HIGH_PHYS | PAGE_PRESENT | PAGE_WRITE | PAGE_NO_EXEC then return 12 end
+    if virt_to_phys(HIGH_VIRT + 0x1000) != 0 or virt_to_phys(HIGH_VIRT - 0x1000) != 0 then return 13 end
+    if path_flags(HIGH_VIRT) & PAGE_USER != 0 then return 14 end
+
+    if not map_page(SPLIT_VIRT, SPLIT_PHYS, PAGE_WRITE) then return 15 end
+    if stub_frames_used() != 9 then return 16 end
+    if virt_to_phys(SPLIT_VIRT + 0x678) != SPLIT_PHYS + 0x678 then return 17 end
+    if virt_to_phys(SPLIT_VIRT - 1) != SPLIT_VIRT - 1 then return 18 end
+    if virt_to_phys(SPLIT_VIRT + 0x1000) != SPLIT_VIRT + 0x1000 then return 19 end
+    if virt_to_phys(0x200000) != 0x200000 or virt_to_phys(0x3FFFFF) != 0x3FFFFF then return 20 end
+    if leaf_entry(SPLIT_VIRT + 0x1000) != (SPLIT_VIRT + 0x1000) | PAGE_PRESENT | PAGE_WRITE | PAGE_GLOBAL then return 21 end
+    if leaf_entry(0x400000) != 0x400000 | PAGE_PRESENT | PAGE_WRITE | PAGE_HUGE | PAGE_GLOBAL then return 22 end
+
+    unmap_page(SPLIT_VIRT)
+    if virt_to_phys(SPLIT_VIRT) != 0 then return 23 end
+    if virt_to_phys(SPLIT_VIRT + 0x1000) != SPLIT_VIRT + 0x1000 then return 24 end
+    unmap_page(HIGH_VIRT)
+    if virt_to_phys(HIGH_VIRT) != 0 or stub_frames_used() != 9 then return 25 end
+    if not map_page(HIGH_VIRT, HIGH_PHYS, PAGE_WRITE) or stub_frames_used() != 9 then return 26 end
+    unmap_page(HIGH_VIRT)
+
+    unmap_page(0x800000)
+    if virt_to_phys(0x800000) != 0 or virt_to_phys(0x801000) != 0x801000 then return 27 end
+    if stub_frames_used() != 10 then return 28 end
+    unmap_page(0x200000000)
+    if stub_frames_used() != 10 then return 29 end
+
+    if not map_page(HIGH_VIRT + 0x2123, 0x50000456, PAGE_WRITE | PAGE_HUGE) then return 30 end
+    if leaf_entry(HIGH_VIRT + 0x2000) != 0x50000000 | PAGE_PRESENT | PAGE_WRITE then return 31 end
+    if virt_to_phys(HIGH_VIRT + 0x2123) != 0x50000123 then return 32 end
+    if map_page(0x800000000000, 0x1000, PAGE_WRITE) then return 33 end
+    if virt_to_phys(0xFFFF800000000000) != 0 or virt_to_phys(0x800000000000) != 0 then return 34 end
+
+    if not paging_map_range(HIGH_VIRT + 0x10800, 0x60000800, 0x2001, PAGE_WRITE) then return 35 end
+    if virt_to_phys(HIGH_VIRT + 0x10800) != 0x60000800 then return 36 end
+    if virt_to_phys(HIGH_VIRT + 0x12FFF) != 0x60002FFF then return 37 end
+    if virt_to_phys(HIGH_VIRT + 0x13000) != 0 or virt_to_phys(HIGH_VIRT + 0xFFFF) != 0 then return 38 end
+    if not paging_map_range(HIGH_VIRT + 0x20000, 0x1000, 0, PAGE_WRITE) then return 39 end
+    if virt_to_phys(HIGH_VIRT + 0x20000) != 0 then return 40 end
+
+    if not map_page(0x300000000, 0x1000, PAGE_USER | PAGE_WRITE) then return 41 end
+    if path_flags(0x300000000) & PAGE_USER == 0 then return 42 end
+    if path_flags(HIGH_VIRT + 0x2000) & PAGE_USER != 0 then return 43 end
+
+    paging_frame_alloc <- stub_no_frame
+    used = stub_frames_used()
+    if map_page(0x400000000, 0x1000, PAGE_WRITE) then return 44 end
+    if virt_to_phys(0x400000000) != 0 then return 45 end
+    if map_page(0xA00000, 0x1000, PAGE_WRITE) then return 46 end
+    if virt_to_phys(0xA01000) != 0xA01000 or leaf_entry(0xA00000) & PAGE_HUGE == 0 then return 47 end
+    if paging_selftest() then return 48 end
+    if stub_frames_used() != used then return 49 end
+
+    paging_frame_alloc <- stub_frame_alloc
+    if not paging_selftest() then return 50 end
+    if stub_frames_used() != used + 3 then return 51 end
+    if virt_to_phys(PAGING_SELFTEST_VIRT) != 0 then return 52 end
+    if not paging_selftest() or stub_frames_used() != used + 3 then return 53 end
+
+    -- A fake memory map with RAM above 4 GiB; pmm_init only fills the bitmap, so no real memory is touched.
+    paging_high_alloc <- fake_high_alloc
+    paging_high_free <- fake_high_free
+    test_entry(0, 0, 0x9FC00, E820_USABLE)
+    test_entry(1, 0x100000, 0x7FF00000, E820_USABLE)
+    test_entry(2, 0x100000000, 0x40000000, E820_USABLE)
+    test_entry(3, 0x240100000, 0x300000, E820_USABLE)
+    test_entry(4, 0xFFFE00000, 0x400000, E820_USABLE)
+    test_entry(5, 0x1000000000, 0x1000, E820_USABLE)
+    enter mem do
+        pmm_table_given <- trust u64 &test_table[0]
+    end
+    enter mem do
+        pmm_table_given_size <- 2228224
+    end
+    if not pmm_init(&test_info, 0x200000) or pmm_high_frames() != 0x40000 + 0x300 + 0x400 then return 54 end
+    used2 = stub_frames_used()
+    paging_init(&test_info)
+    if paging_root == 0 or stub_frames_used() != used2 + 6 + 4 then return 55 end
+    if virt_to_phys(0x100000000) != 0x100000000 or virt_to_phys(0x13FFFFFFF) != 0x13FFFFFFF then return 56 end
+    if virt_to_phys(0x140000000) != 0 or virt_to_phys(0x200000000) != 0 then return 57 end
+    if leaf_entry(0x120000000) != 0x120000000 | PAGE_PRESENT | PAGE_WRITE | PAGE_HUGE | PAGE_GLOBAL then return 58 end
+    if virt_to_phys(0x240000000) != 0x240000000 or virt_to_phys(0x2403FFFFF) != 0x2403FFFFF then return 59 end
+    if virt_to_phys(0x23FFFFFFF) != 0 or virt_to_phys(0x240400000) != 0 then return 60 end
+    if virt_to_phys(0xFFFE00000) != 0xFFFE00000 or virt_to_phys(0xFFFFFFFFF) != 0xFFFFFFFFF then return 61 end
+    if virt_to_phys(0x1000000000) != 0x1000000000 or virt_to_phys(0x1000200000) != 0 or virt_to_phys(0xFFFDFFFFF) != 0 then return 62 end
+    if virt_to_phys(0xFFFFFFFF) != 0xFFFFFFFF then return 63 end
+
+    fake_high <- 0x100200000
+    used3 = stub_frames_used()
+    if not paging_selftest() or fake_high_out != 0 then return 64 end
+    if stub_frames_used() != used3 + 3 then return 65 end
+    fake_high <- 0x200000000
+    if paging_selftest() or fake_high_out != 0 then return 66 end
+    fake_high <- 0
+    if paging_selftest() then return 67 end
+
+    -- Out of tables after the first high directory: the RAM above 4 GiB is withdrawn, the rest stays.
+    alloc_budget <- 7
+    paging_frame_alloc <- limited_alloc
+    used4 = stub_frames_used()
+    paging_init(&test_info)
+    if paging_root == 0 or stub_frames_used() != used4 + 7 then return 68 end
+    if pmm_high_frames() != 0 then return 69 end
+    if pmm_alloc_high() != 0 then return 70 end
+    if virt_to_phys(0x80000000) != 0x80000000 then return 71 end
+    paging_frame_alloc <- stub_frame_alloc
+    if not paging_selftest() then return 72 end
+
+    -- Hardening: RAM not executable, the kernel up to its code end executable, wholly covered pages read-only, the run area executable again.
+    paging_init(&test_info)
+    if not paging_harden(&test_info, 0x183456, 0x190000) or not paging_nx_on then return 73 end
+    if paging_flags_of(0x10000) & PAGE_NO_EXEC == 0 or paging_flags_of(0x7FE00000) & PAGE_NO_EXEC == 0 then return 74 end
+    if paging_flags_of(0x100000) & (PAGE_NO_EXEC | PAGE_WRITE) != 0 or paging_flags_of(0x182FFF) & (PAGE_NO_EXEC | PAGE_WRITE) != 0 then return 75 end
+    if paging_flags_of(0x183000) & (PAGE_NO_EXEC | PAGE_WRITE) != PAGE_WRITE then return 76 end
+    if paging_flags_of(0x184000) & (PAGE_NO_EXEC | PAGE_WRITE) != PAGE_NO_EXEC | PAGE_WRITE then return 77 end
+    if paging_flags_of(0xA0000) & PAGE_NO_EXEC != 0 or paging_flags_of(0x80000000) & PAGE_NO_EXEC != 0 then return 78 end
+    if paging_flags_of(0x40000000) & (PAGE_NO_EXEC | PAGE_HUGE) != PAGE_NO_EXEC | PAGE_HUGE then return 79 end
+    if not paging_allow_exec(0x10000000, 0x10400000) then return 80 end
+    if paging_flags_of(0x10000000) & PAGE_NO_EXEC != 0 or paging_flags_of(0x103FF000) & PAGE_NO_EXEC != 0 or paging_flags_of(0x10400000) & PAGE_NO_EXEC == 0 then return 81 end
+
+    -- 1 GiB pages for a terabyte above 4 GiB: three PDPTs beside the low tables, whole GiBs only.
+    paging_giant <- true
+    giant_info.e820[0].base <- 0
+    giant_info.e820[0].length <- 0x80000000
+    giant_info.e820[0].kind <- E820_USABLE
+    giant_info.e820[1].base <- 0x100000000
+    giant_info.e820[1].length <- 0x10000000000
+    giant_info.e820[1].kind <- E820_USABLE
+    giant_info.e820[2].base <- 0x10100000000
+    giant_info.e820[2].length <- 0x300000
+    giant_info.e820[2].kind <- E820_USABLE
+    giant_info.e820_count <- 3
+    used5 = stub_frames_used()
+    paging_init(&giant_info)
+    if paging_root == 0 or stub_frames_used() != used5 + 6 + 2 + 1 then return 82 end
+    if leaf_entry(0x140000000) != 0x140000000 | PAGE_PRESENT | PAGE_WRITE | PAGE_HUGE | PAGE_GLOBAL then return 83 end
+    if virt_to_phys(0x8000001234) != 0x8000001234 or virt_to_phys(0x100FFFFFFFF) != 0x100FFFFFFFF then return 84 end
+    if leaf_entry(0x10100000000) != 0x10100000000 | PAGE_PRESENT | PAGE_WRITE | PAGE_HUGE | PAGE_GLOBAL or virt_to_phys(0x101003FFFFF) != 0x101003FFFFF then return 85 end
+    if virt_to_phys(0x10100400000) != 0 or virt_to_phys(0x10140000000) != 0 then return 86 end
+    -- A whole GiB changes in place, a part of one splits it into 2 MiB pages and then 4 KiB pages.
+    used6 = stub_frames_used()
+    if not paging_flags(0x200000000, 0x240000000, PAGE_NO_EXEC, 0) or stub_frames_used() != used6 then return 87 end
+    if paging_flags_of(0x23FFFF000) & (PAGE_NO_EXEC | PAGE_HUGE) != PAGE_NO_EXEC | PAGE_HUGE then return 88 end
+    if not paging_flags(0x140001000, 0x140003000, PAGE_NO_EXEC, 0) or stub_frames_used() != used6 + 2 then return 89 end
+    if paging_flags_of(0x140001000) & PAGE_NO_EXEC == 0 or paging_flags_of(0x140000000) & PAGE_NO_EXEC != 0 then return 90 end
+    if paging_flags_of(0x140200000) & (PAGE_NO_EXEC | PAGE_HUGE) != PAGE_HUGE or virt_to_phys(0x17FFFFFFF) != 0x17FFFFFFF then return 91 end
+    if paging_flags_of(0x180000000) & (PAGE_NO_EXEC | PAGE_HUGE) != PAGE_HUGE then return 92 end
+    -- A 4 KiB mapping inside a 1 GiB page splits it on the way down.
+    if not map_page(0x300005000, 0x1000, PAGE_WRITE) or stub_frames_used() != used6 + 4 then return 93 end
+    if virt_to_phys(0x300005123) != 0x1123 or virt_to_phys(0x300006000) != 0x300006000 or virt_to_phys(0x33FFFFFFF) != 0x33FFFFFFF then return 94 end
+    -- 95: a window of the upper half gives its directory and tables back once unmapped, and maps again afterwards.
+    used7 = stub_frames_used()
+    if not map_page(0xFFFF800000001000, 0x2000, PAGE_WRITE) then return 95 end
+    if not map_page(0xFFFF800000400000, 0x3000, PAGE_WRITE) then return 95 end
+    if stub_frames_used() != used7 + 4 then return 95 end
+    unmap_page(0xFFFF800000001000)
+    unmap_page(0xFFFF800000400000)
+    if paging_release(0xFFFF800000000000, 0xFFFF800040000000) != 3 or stub_frames_used() != used7 + 1 then return 96 end
+    if virt_to_phys(0xFFFF800000001000) != 0 or paging_pd_of(0xFFFF800000001000) != 0 then return 96 end
+    if paging_release(0xFFFF800000000000, 0xFFFF800040000000) != 0 then return 96 end
+    if not map_page(0xFFFF800000001000, 0x2000, PAGE_WRITE) or virt_to_phys(0xFFFF800000001234) != 0x2234 or stub_frames_used() != used7 + 3 then return 97 end
+    paging_giant <- false
+    return 0
+end

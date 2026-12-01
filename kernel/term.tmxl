@@ -1,0 +1,502 @@
+-- The terminal component: a grid of cells with a cursor and an escape parser, the history of the lines that left its top with a view into it, and a flush that draws what changed within a clipping rectangle.
+
+use "draw.tmxl"
+use "utf8.tmxl"
+
+-- Grid rows are 10 px apart: the 8 px glyph at the top of the cell, 2 px of background below it.
+const TERM_ROW_H: u64 = 10
+const TERM_GLYPH_H: u64 = 8
+const TERM_MAX_COLS: u64 = 256
+const TERM_MAX_ROWS: u64 = 128
+const TERM_CELLS: u64 = 32768
+const TERM_NO_CELL: u64 = 0xFFFFFFFFFFFFFFFF
+const TERM_HIST_LINES: u64 = 1000
+-- Lines one wheel notch scrolls.
+const TERM_WHEEL_LINES: u64 = 3
+
+-- Escape parser states: none, after ESC, inside a CSI sequence.
+const TERM_ESC_NONE: u64 = 0
+const TERM_ESC_START: u64 = 1
+const TERM_ESC_CSI: u64 = 2
+const TERM_ESC_PARAM_MAX: u64 = 9999
+
+const TERM_COLOR_BG: u32 = 0x000000
+const TERM_COLOR_FG: u32 = 0xE0E0E0
+const TERM_COLOR_MARKER: u32 = 0xFF8800
+
+-- One terminal: the grid origin on the screen, the cells (Latin-1 bytes) row by row with cols per row, the shadow of what is on screen (also scratch while the grid changes), the cursor, the escape parser, and the history ring of TERM_HIST_LINES rows of TERM_MAX_COLS bytes with the view into it, 0 for the live view, and the UTF-8 character being gathered.
+record Term
+    cols         : u64
+    rows         : u64
+    x            : u32
+    y            : u32
+    chars        : [u8; 32768]
+    shadow       : [u8; 32768]
+    col          : u64
+    row          : u64
+    wrap         : bool
+    cursor_drawn : u64
+    esc          : u64
+    esc_params   : [u64; 2]
+    esc_count    : u64
+    esc_private  : bool
+    hist         : [u8; 256000]
+    hist_n       : u64
+    hist_head    : u64
+    view         : u64
+    marker_shown : bool
+    utf_buf      : [u8; 4]
+    utf_n        : u64
+    -- The selection (M65): the first and the last cell of the view selected with the mouse, TERM_NO_CELL for none, and what the screen shows of it.
+    sel_a        : u64
+    sel_b        : u64
+    sel_drawn_a  : u64
+    sel_drawn_b  : u64
+end
+
+-- Sets the terminal up empty with its grid size and origin.
+proc term_init(t: @Term, cols: u64, rows: u64, x: u32, y: u32) in any
+    t.cols <- cols
+    t.rows <- rows
+    t.x <- x
+    t.y <- y
+    mem.set(&t.chars[0], ' ', TERM_CELLS)
+    mem.set(&t.shadow[0], ' ', TERM_CELLS)
+    t.col <- 0
+    t.row <- 0
+    t.wrap <- false
+    t.cursor_drawn <- TERM_NO_CELL
+    t.esc <- TERM_ESC_NONE
+    t.esc_count <- 0
+    t.esc_private <- false
+    t.hist_n <- 0
+    t.hist_head <- 0
+    t.view <- 0
+    t.marker_shown <- false
+    t.utf_n <- 0
+    t.sel_a <- TERM_NO_CELL
+    t.sel_b <- TERM_NO_CELL
+    t.sel_drawn_a <- TERM_NO_CELL
+    t.sel_drawn_b <- TERM_NO_CELL
+end
+
+-- Selection (M65)
+
+-- Selects the cells of the view from a to b in either order; the caller flushes.
+proc term_select(t: @Term, a: u64, b: u64) in any
+    if a <= b then
+        t.sel_a <- a
+        t.sel_b <- b
+    else
+        t.sel_a <- b
+        t.sel_b <- a
+    end
+end
+
+proc term_select_none(t: @Term) in any
+    t.sel_a <- TERM_NO_CELL
+    t.sel_b <- TERM_NO_CELL
+end
+
+proc term_selected(t: @Term) -> bool in any
+    return t.sel_a != TERM_NO_CELL
+end
+
+proc term_sel_has(t: @Term, i: u64) -> bool in any
+    return t.sel_a != TERM_NO_CELL and i >= t.sel_a and i <= t.sel_b
+end
+
+proc term_sel_drawn_has(t: @Term, i: u64) -> bool in any
+    return t.sel_drawn_a != TERM_NO_CELL and i >= t.sel_drawn_a and i <= t.sel_drawn_b
+end
+
+-- The cell of the view under the screen point, clamped to the grid.
+proc term_cell_at(t: @Term, px: u32, py: u32) -> u64 in any
+    var col: u64 = 0
+    if px > t.x then col <- (px - t.x) as u64 / 8 end
+    if col >= t.cols then col <- t.cols - 1 end
+    var row: u64 = 0
+    if py > t.y then row <- (py - t.y) as u64 / TERM_ROW_H end
+    if row >= t.rows then row <- t.rows - 1 end
+    return row * t.cols + col
+end
+
+-- The selected text as UTF-8 into out: the rows one after another with a line feed between them, each without its trailing spaces; the bytes written, at most cap.
+proc term_sel_text(t: @Term, out: @u8, cap: u64) -> u64 in any
+    if t.sel_a == TERM_NO_CELL or cap < 2 then return 0 end
+    var n: u64 = 0
+    row_a = t.sel_a / t.cols
+    row_b = t.sel_b / t.cols
+    for row in row_a .. row_b + 1 do
+        var from: u64 = 0
+        if row == row_a then from <- t.sel_a - row_a * t.cols end
+        var to = t.cols
+        if row == row_b then to <- t.sel_b - row_b * t.cols + 1 end
+        while to > from and term_view_char(t, row * t.cols + to - 1) == ' ' do to <- to - 1 end
+        if row > row_a then
+            if n + 1 > cap then return n end
+            out[n] <- 10
+            n <- n + 1
+        end
+        for col in from .. to do
+            if n + 2 > cap then return n end
+            n <- n + utf8_put(&out[n], term_view_char(t, row * t.cols + col))
+        end
+    end
+    return n
+end
+
+proc term_place(t: @Term, x: u32, y: u32) in any
+    t.x <- x
+    t.y <- y
+end
+
+proc term_width(t: @Term) -> u32 in any
+    return (t.cols * 8) as u32
+end
+
+proc term_height(t: @Term) -> u32 in any
+    return (t.rows * TERM_ROW_H) as u32
+end
+
+-- The grid and the one-pixel marker column right of it.
+proc term_rect(t: @Term, r: @Rect) in any
+    rect_set(r, t.x, t.y, term_width(t) + 1, term_height(t))
+end
+
+proc term_cell_x(t: @Term, col: u64) -> u32 in any
+    return t.x + (col * 8) as u32
+end
+
+proc term_cell_y(t: @Term, row: u64) -> u32 in any
+    return t.y + (row * TERM_ROW_H) as u32
+end
+
+proc term_cursor_cell(t: @Term) -> u64 in any
+    return t.row * t.cols + t.col
+end
+
+proc term_clear(t: @Term) in any
+    mem.set(&t.chars[0], ' ', TERM_CELLS)
+end
+
+-- Scrolls the grid up by one row; the top row joins the history.
+proc term_scroll(t: @Term) in any
+    slot = t.hist_head * TERM_MAX_COLS
+    mem.set(&t.hist[slot], ' ', TERM_MAX_COLS)
+    mem.copy(&t.hist[slot], &t.chars[0], t.cols)
+    t.hist_head <- (t.hist_head + 1) % TERM_HIST_LINES
+    if t.hist_n < TERM_HIST_LINES then t.hist_n <- t.hist_n + 1 end
+    keep = (t.rows - 1) * t.cols
+    if keep > 0 then
+        mem.copy(&t.chars[0], &t.chars[t.cols], keep)
+    end
+    mem.set(&t.chars[keep], ' ', t.cols)
+end
+
+proc term_hist_forget(t: @Term) in any
+    t.hist_n <- 0
+    t.hist_head <- 0
+    t.view <- 0
+end
+
+-- The character at cell i of the view: a history line while the view is scrolled up, else the grid's.
+proc term_view_char(t: @Term, i: u64) -> u8 in any
+    if t.view == 0 then return t.chars[i] end
+    row = i / t.cols
+    col = i - row * t.cols
+    if row >= t.view then return t.chars[(row - t.view) * t.cols + col] end
+    back = t.view - row
+    slot = (t.hist_head + TERM_HIST_LINES - back) % TERM_HIST_LINES
+    return t.hist[slot * TERM_MAX_COLS + col]
+end
+
+-- Moves the view up or down by lines within the history; true when it changed, so the caller flushes.
+proc term_scroll_view(t: @Term, up: bool, lines: u64) -> bool in any
+    var v = t.view
+    if up then
+        v <- v + lines
+        if v > t.hist_n then v <- t.hist_n end
+    elif lines >= v then
+        v <- 0
+    else
+        v <- v - lines
+    end
+    if v == t.view then return false end
+    t.view <- v
+    term_select_none(t)
+    return true
+end
+
+proc term_newline(t: @Term) in any
+    if t.row + 1 < t.rows then
+        t.row <- t.row + 1
+    else
+        term_scroll(t)
+    end
+end
+
+-- Writing into the last column leaves the cursor there with a pending wrap that the next printable byte resolves.
+proc term_put(t: @Term, c: u8) in any
+    if t.wrap then
+        t.wrap <- false
+        t.col <- 0
+        term_newline(t)
+    end
+    t.chars[term_cursor_cell(t)] <- c
+    if t.col + 1 < t.cols then
+        t.col <- t.col + 1
+    else
+        t.wrap <- true
+    end
+end
+
+-- Moves left (back across a wrapped line end) and clears the cell.
+proc term_backspace(t: @Term) in any
+    if t.wrap then
+        t.wrap <- false
+    elif t.col > 0 then
+        t.col <- t.col - 1
+    elif t.row > 0 then
+        t.row <- t.row - 1
+        t.col <- t.cols - 1
+    else
+        return
+    end
+    t.chars[term_cursor_cell(t)] <- ' '
+end
+
+-- Lays the cells out for a grid of cols by rows: the text stays at the top left and lines are cut, and when rows shrink the top rows go so the cursor row stays visible; the view returns to the end.
+proc term_resize(t: @Term, cols: u64, rows: u64) in any
+    var drop: u64 = 0
+    if t.row >= rows then drop <- t.row + 1 - rows end
+    var keep_cols = t.cols
+    if keep_cols > cols then keep_cols <- cols end
+    var keep_rows = t.rows - drop
+    if keep_rows > rows then keep_rows <- rows end
+    mem.copy(&t.shadow[0], &t.chars[0], t.rows * t.cols)
+    term_clear(t)
+    for r in 0 .. keep_rows do
+        mem.copy(&t.chars[r * cols], &t.shadow[(r + drop) * t.cols], keep_cols)
+    end
+    t.row <- t.row - drop
+    if t.wrap and t.col + 1 < cols then
+        t.col <- t.col + 1
+        t.wrap <- false
+    end
+    if t.col >= cols then
+        t.col <- cols - 1
+        t.wrap <- true
+    end
+    t.cols <- cols
+    t.rows <- rows
+    t.cursor_drawn <- TERM_NO_CELL
+    t.view <- 0
+    term_select_none(t)
+    t.sel_drawn_a <- TERM_NO_CELL
+    t.sel_drawn_b <- TERM_NO_CELL
+end
+
+proc term_csi_dispatch(t: @Term, final: u8) in any
+    if t.esc_private then return end
+    p0 = t.esc_params[0]
+    p1 = t.esc_params[1]
+    if final == 'J' then
+        if p0 == 2 or p0 == 3 then term_clear(t) end
+    elif final == 'H' or final == 'f' then
+        var row = p0
+        if row > 0 then row <- row - 1 end
+        if row >= t.rows then row <- t.rows - 1 end
+        var col = p1
+        if col > 0 then col <- col - 1 end
+        if col >= t.cols then col <- t.cols - 1 end
+        t.row <- row
+        t.col <- col
+        t.wrap <- false
+    elif final == 'C' or final == 'D' then
+        -- The cursor moves along its row, by one when no count is given.
+        var n = p0
+        if n == 0 then n <- 1 end
+        if final == 'D' then
+            if t.wrap then
+                t.wrap <- false
+                n <- n - 1
+            end
+            if n > t.col then n <- t.col end
+            t.col <- t.col - n
+        else
+            t.col <- t.col + n
+            if t.col >= t.cols then t.col <- t.cols - 1 end
+        end
+    elif final == 'K' then
+        -- The row is cleared from the cursor to its end.
+        if not t.wrap then
+            for c in t.col .. t.cols do t.chars[t.row * t.cols + c] <- ' ' end
+        end
+    end
+end
+
+-- Feeds one byte to an open escape sequence; false hands it back as an ordinary byte.
+proc term_esc_feed(t: @Term, c: u8) -> bool in any
+    if c == 27 then
+        t.esc <- TERM_ESC_START
+        return true
+    end
+    if c < 32 then
+        t.esc <- TERM_ESC_NONE
+        return false
+    end
+    if t.esc == TERM_ESC_START then
+        if c == '[' then
+            t.esc <- TERM_ESC_CSI
+            t.esc_params[0] <- 0
+            t.esc_params[1] <- 0
+            t.esc_count <- 0
+            t.esc_private <- false
+        else
+            t.esc <- TERM_ESC_NONE
+        end
+        return true
+    end
+    if c >= '0' and c <= '9' then
+        if t.esc_count < 2 then
+            p = t.esc_params[t.esc_count] * 10 + (c - '0') as u64
+            if p <= TERM_ESC_PARAM_MAX then
+                t.esc_params[t.esc_count] <- p
+            end
+        end
+    elif c == ';' then
+        t.esc_count <- t.esc_count + 1
+    elif c >= 0x3C and c <= 0x3F then
+        t.esc_private <- true
+    elif c >= 0x40 and c <= 0x7E then
+        t.esc <- TERM_ESC_NONE
+        term_csi_dispatch(t, c)
+    end
+    return true
+end
+
+proc term_byte(t: @Term, c: u8) in any
+    if t.esc != TERM_ESC_NONE then
+        if term_esc_feed(t, c) then return end
+    end
+    -- Bytes from 0x80 on are UTF-8, gathered into one cell per character.
+    if c >= 0x80 then
+        n = utf8_feed(&t.utf_buf[0], &t.utf_n, c)
+        if n > 0 then term_put(t, utf8_cell(&t.utf_buf[0], n)) end
+        return
+    end
+    t.utf_n <- 0
+    if c == 27 then
+        t.esc <- TERM_ESC_START
+    elif c == 13 then
+        t.col <- 0
+        t.wrap <- false
+    elif c == 10 then
+        t.wrap <- false
+        term_newline(t)
+    elif c == 8 then
+        term_backspace(t)
+    elif c >= 32 and c != 127 then
+        term_put(t, c)
+    end
+end
+
+-- Takes output: new output brings a scrolled view back to the end and ends a selection; the caller flushes.
+proc term_write(t: @Term, data: @u8, len: u64) in any
+    t.view <- 0
+    if len > 0 then term_select_none(t) end
+    for i in 0 .. len do
+        term_byte(t, data[i])
+    end
+end
+
+-- Forgets what is on screen, so that the next flush draws every cell.
+proc term_invalidate(t: @Term) in any
+    mem.set(&t.shadow[0], ' ', t.rows * t.cols)
+    t.cursor_drawn <- TERM_NO_CELL
+    t.sel_drawn_a <- TERM_NO_CELL
+    t.sel_drawn_b <- TERM_NO_CELL
+    t.marker_shown <- false
+end
+
+-- Draws a glyph at the top of the cell and fills the gap below it with the cell background.
+proc term_draw_cell(x: u32, y: u32, c: u8, fg: u32, bg: u32, clip: @Rect) in any
+    draw_glyph(x, y, c, fg, bg, clip)
+    draw_fill(x, y + TERM_GLYPH_H as u32, 8, (TERM_ROW_H - TERM_GLYPH_H) as u32, bg, clip)
+end
+
+-- Draws the marker in the gap right of the grid: where the view stands in history plus grid, nothing in the live view.
+proc term_draw_marker(t: @Term, clip: @Rect, force: bool) in any
+    x = t.x + term_width(t)
+    h = term_height(t)
+    if t.view == 0 and not t.marker_shown and not force then return end
+    draw_fill(x, t.y, 1, h, TERM_COLOR_BG, clip)
+    t.marker_shown <- false
+    if t.view > 0 then
+        total = t.hist_n + t.rows
+        var thumb = (h as u64 * t.rows / total) as u32
+        if thumb < TERM_ROW_H as u32 then thumb <- TERM_ROW_H as u32 end
+        var top = (h as u64 * (t.hist_n - t.view) / total) as u32
+        if top + thumb > h then top <- h - thumb end
+        draw_fill(x, t.y + top, 1, thumb, TERM_COLOR_MARKER, clip)
+        t.marker_shown <- true
+    end
+end
+
+-- The rectangle of the cells the next flush would draw, the marker column included while it shows; false when nothing changed.
+proc term_changed_rect(t: @Term, out: @Rect) -> bool in any
+    rect_set(out, 0, 0, 0, 0)
+    var cursor = TERM_NO_CELL
+    if t.view == 0 then cursor <- term_cursor_cell(t) end
+    var cell: Rect
+    for i in 0 .. t.rows * t.cols do
+        inverted = i == cursor or term_sel_has(t, i)
+        was_inverted = i == t.cursor_drawn or term_sel_drawn_has(t, i)
+        if term_view_char(t, i) != t.shadow[i] or inverted != was_inverted then
+            rect_set(&cell, term_cell_x(t, i % t.cols), term_cell_y(t, i / t.cols), 8, TERM_ROW_H as u32)
+            rect_union(out, &cell)
+        end
+    end
+    if t.view != 0 or t.marker_shown then
+        rect_set(&cell, t.x + term_width(t), t.y, 1, term_height(t))
+        rect_union(out, &cell)
+    end
+    return out.w != 0
+end
+
+-- Draws every cell of the view whose character, cursor or selection state differs from the screen, or with force every cell that touches the clip; the cursor shows in the live view only, selected cells inverted like it.
+proc term_flush(t: @Term, clip: @Rect, force: bool) in any
+    var cursor = TERM_NO_CELL
+    if t.view == 0 then cursor <- term_cursor_cell(t) end
+    var cursor_done = false
+    whole = not force or (clip.x <= t.x and clip.y <= t.y and clip.x + clip.w >= t.x + term_width(t) and clip.y + clip.h >= t.y + term_height(t))
+    for i in 0 .. t.rows * t.cols do
+        c = term_view_char(t, i)
+        inverted = i == cursor or term_sel_has(t, i)
+        was_inverted = i == t.cursor_drawn or term_sel_drawn_has(t, i)
+        x = term_cell_x(t, i % t.cols)
+        y = term_cell_y(t, i / t.cols)
+        var draw = false
+        if force then
+            draw <- x < clip.x + clip.w and x + 8 > clip.x and y < clip.y + clip.h and y + (TERM_ROW_H as u32) > clip.y
+        else
+            draw <- c != t.shadow[i] or inverted != was_inverted
+        end
+        if draw then
+            if inverted then
+                term_draw_cell(x, y, c, TERM_COLOR_BG, TERM_COLOR_FG, clip)
+                cursor_done <- true
+            else
+                term_draw_cell(x, y, c, TERM_COLOR_FG, TERM_COLOR_BG, clip)
+            end
+            t.shadow[i] <- c
+        end
+    end
+    if not force or cursor_done or cursor == TERM_NO_CELL then t.cursor_drawn <- cursor end
+    if whole then
+        t.sel_drawn_a <- t.sel_a
+        t.sel_drawn_b <- t.sel_b
+    end
+    term_draw_marker(t, clip, force)
+end

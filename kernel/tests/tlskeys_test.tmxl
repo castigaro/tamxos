@@ -1,0 +1,100 @@
+-- Host test of tlskeys.tmxl: a pair kept only in memory without a file system, a new pair written to a RAM disk with its owner and bits, the same pair read back, a mismatched or zeroed file replaced, and the fingerprint line.
+
+use "../tlskeys.tmxl"
+use "fs_outside.tmxl"
+use "../ssh/wire.tmxl"
+
+const HEX_UPPER: str = "0123456789ABCDEF"
+
+static saved : [u8; 1024]
+static saved_len : u64
+static buf : [u8; 1024]
+
+
+
+-- True when the certificate in memory equals the saved copy.
+proc same_as_saved() -> bool in any
+    if tls_keys_cert_len != saved_len then return false end
+    for i in 0 .. saved_len do
+        if tls_keys_cert[i] != saved[i] then return false end
+    end
+    return true
+end
+
+proc save() in any
+    mem.copy(&saved[0], &tls_keys_cert[0], tls_keys_cert_len)
+    saved_len <- tls_keys_cert_len
+end
+
+-- True when the fingerprint line names the SHA-256 of the certificate in memory as uppercase hex pairs with colons.
+proc line_ok() -> bool in any
+    var digest: [u8; 32]
+    sha256(&tls_keys_cert[0], tls_keys_cert_len, &digest[0])
+    n = tls_keys_describe()
+    prefix = "tls: sha256 fingerprint "
+    if n != prefix.len + 95 or not str_equal_bytes(prefix, &tls_keys_line[0], prefix.len) then return false end
+    for i in 0 .. 32 do
+        at = prefix.len + 3 * i
+        if tls_keys_line[at] != HEX_UPPER.bytes[(digest[i] >> 4) as u64] or tls_keys_line[at + 1] != HEX_UPPER.bytes[(digest[i] & 15) as u64] then return false end
+        if i < 31 and tls_keys_line[at + 2] != ':' then return false end
+    end
+    return true
+end
+
+proc stat_is(path: str, size: u64, mode: u64) -> bool in any
+    var st: FsStat
+    if not ram_stat(path, &st) then return false end
+    return st.size == size and st.owner == FS_UID_SYSTEM and st.mode == mode and st.kind == FS_KIND_FILE
+end
+
+proc kmain(u: u64) -> u64 in boot
+    -- 1: without a file system the pair stays in memory and its certificate carries the public key.
+    if tls_keys_ready() then return 1 end
+    if tls_keys_choose() != TLS_KEYS_MEMORY or not tls_keys_ready() or not tls_keys_match() then return 1 end
+    if keys_all_zero(&tls_keys_key[0], TLS_KEYS_LEN) or tls_keys_pub[0] != 4 then return 1 end
+    if not line_ok() then return 1 end
+    save()
+
+    -- 2: on a fresh disk a new pair is written: the key with bits 60 and the certificate with bits 64, both owned by the system.
+    if not ram_format() then return 2 end
+    if tls_keys_choose() != TLS_KEYS_NEW or same_as_saved() then return 2 end
+    if not stat_is(TLS_KEYS_KEY_PATH, 32, KEYS_MODE_60) or not stat_is(TLS_KEYS_CERT_PATH, tls_keys_cert_len, TLS_KEYS_MODE_64) then return 2 end
+    var st: FsStat
+    if not ram_stat("/etc/tls", &st) or st.kind != FS_KIND_DIR or st.owner != FS_UID_SYSTEM or st.mode != KEYS_MODE_75 then return 2 end
+    save()
+
+    -- 3: the next boot reads the same pair back.
+    tls_keys_wipe()
+    if tls_keys_ready() or tls_keys_choose() != TLS_KEYS_DISK or not same_as_saved() or not line_ok() then return 3 end
+
+    -- 4: another user may read the certificate but not the key.
+    var err: u64 = 0
+    if ram_read_as(1000, false, TLS_KEYS_CERT_PATH, &buf[0], 1024, &err) != saved_len then return 4 end
+    if ram_read_as(1000, false, TLS_KEYS_KEY_PATH, &buf[0], 32, &err) != 0 or err != FS_E_DENIED then return 4 end
+
+    -- 5: a certificate that does not carry the key's public key is replaced by a new pair.
+    mem.copy(&buf[0], &saved[0], saved_len)
+    var at: u64 = 0
+    while at + 65 <= saved_len and not (buf[at] == 4 and buf[at + 1] == tls_keys_pub[1] and buf[at + 2] == tls_keys_pub[2]) do
+        at <- at + 1
+    end
+    if at + 65 > saved_len then return 5 end
+    buf[at + 10] <- buf[at + 10] xor 1
+    if not ram_put(TLS_KEYS_CERT_PATH, &buf[0], saved_len) then return 5 end
+    tls_keys_wipe()
+    if tls_keys_choose() != TLS_KEYS_NEW or same_as_saved() then return 5 end
+    save()
+    tls_keys_wipe()
+    if tls_keys_choose() != TLS_KEYS_DISK or not same_as_saved() then return 5 end
+
+    -- 6: a zeroed key file or a missing certificate also give a new pair.
+    mem.set(&buf[0], 0, 32)
+    if not ram_put(TLS_KEYS_KEY_PATH, &buf[0], 32) then return 6 end
+    tls_keys_wipe()
+    if tls_keys_choose() != TLS_KEYS_NEW or same_as_saved() then return 6 end
+    save()
+    if not ram_truncate(TLS_KEYS_CERT_PATH, 0) then return 6 end
+    tls_keys_wipe()
+    if tls_keys_choose() != TLS_KEYS_NEW or same_as_saved() or not stat_is(TLS_KEYS_CERT_PATH, tls_keys_cert_len, TLS_KEYS_MODE_64) then return 6 end
+    return 0
+end

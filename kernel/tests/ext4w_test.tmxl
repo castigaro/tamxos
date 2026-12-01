@@ -1,0 +1,526 @@
+-- Host test of ext4w.tmxl through /mnt in vfs.tmxl on the ext4 fixture of docker/dualboot/make-fixture.sh: directories, whole and streamed files, entries that split the leaves of an htree directory, replacing and removing, each followed by the full check of ext4.tmxl, and a power loss at every write of one change with the replay at the next mount.
+
+use "../vfs.tmxl"
+use "../parts.tmxl"
+
+-- sd0 holds the fixture as p1 from sector 2048, 32 MiB long; sector 0 holds the MBR.
+const P1_FIRST: u64 = 2048
+const P1_SECTORS: u64 = 65536
+const SD_SECTORS: u64 = 69632
+const WORK_FRAMES: u64 = 3072
+const BIG: u64 = 3145728
+const PIECE: u64 = 65536
+const NEW_NAMES: u64 = 250
+
+static fx_idx : str in fs = embed "data/ext4.idx"
+static fx_dat : str in fs = embed "data/ext4.dat"
+
+static disk : [u8; 35651584] in fs
+static saved : [u8; 35651584] in fs
+static work : [u8; 12582912] in fs
+static work_used : u64 in fs
+static work_out : u64 in fs
+static writes : u64 in fs
+static writes_left : u64 in fs
+static writes_limited : bool in fs
+static buf : [u8; 65536] in fs
+static got : [u8; 65536] in fs
+static path : [u8; 256] in fs
+static path_len : u64 in fs
+
+proc fa_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(b, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+-- Writes stop for good once writes_left runs out, as at a power loss.
+proc fa_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    if writes_limited then
+        if writes_left == 0 then return false end
+        writes_left <- writes_left - 1
+    end
+    mem.copy(&disk[sector * BLK_SECTOR], b, count * BLK_SECTOR)
+    writes <- writes + 1
+    return true
+end
+
+proc fa_flush(i: u64) -> bool in fs
+    return not writes_limited or writes_left != 0
+end
+
+proc fa_sectors(i: u64) -> u64 in fs
+    return SD_SECTORS
+end
+
+proc no_virtio() -> bool in fs
+    return false
+end
+
+proc no_count() -> u64 in fs
+    return 0
+end
+
+proc one() -> u64 in fs
+    return 1
+end
+
+proc no_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return 0
+end
+
+proc no_log(p: @u8, n: u64) in fs
+end
+
+proc clock() -> u64 in fs
+    return 1792000000
+end
+
+proc take_frames(n: u64) -> u64 in fs
+    if work_used + n > WORK_FRAMES then return 0 end
+    a = trust u64 &work[work_used * FRAME_SIZE]
+    work_used <- work_used + n
+    work_out <- work_out + n
+    return a
+end
+
+proc give_frame(a: u64) in fs
+    if work_out > 0 then work_out <- work_out - 1 end
+    if work_out == 0 then work_used <- 0 end
+end
+
+proc setup() in fs
+    blkdev_virtio_ready <- no_virtio
+    blkdev_nvme_count <- no_count
+    blkdev_usb_count <- no_count
+    blkdev_ahci_count <- one
+    blkdev_ahci_sectors <- fa_sectors
+    blkdev_ahci_read <- fa_read
+    blkdev_ahci_write <- fa_write
+    blkdev_ahci_flush <- fa_flush
+    blkdev_ahci_model <- no_model
+    blkdev_log <- no_log
+    mounts_log <- no_log
+    e4_alloc <- take_frames
+    e4_free <- give_frame
+    e4w_clock <- clock
+end
+
+proc number(s: str, at: u64) -> u64 in fs
+    var v: u64 = 0
+    var i = at
+    while i < s.len and s.bytes[i] >= '0' and s.bytes[i] <= '9' do
+        v <- v * 10 + (s.bytes[i] - '0') as u64
+        i <- i + 1
+    end
+    return v
+end
+
+-- Lays out sd0: an MBR with p1, then the fixture's nonzero sectors as the idx file lists them.
+proc load() in fs
+    mem.set(&disk[0], 0, SD_SECTORS * BLK_SECTOR)
+    p = &disk[0]
+    mbr_put32(p, MBR_SIGNATURE, 0x1A2B3C4D)
+    p[MBR_TABLE + 4] <- 0x83
+    mbr_put32(p, MBR_TABLE + 8, P1_FIRST)
+    mbr_put32(p, MBR_TABLE + 12, P1_SECTORS)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    var at: u64 = 0
+    var data: u64 = 0
+    while at < fx_idx.len do
+        start = number(fx_idx, at)
+        while fx_idx.bytes[at] != ' ' do at <- at + 1 end
+        at <- at + 1
+        count = number(fx_idx, at)
+        while at < fx_idx.len and fx_idx.bytes[at] != 10 do at <- at + 1 end
+        at <- at + 1
+        mem.copy(&disk[(P1_FIRST + start) * BLK_SECTOR], &fx_dat.bytes[data], count * BLK_SECTOR)
+        data <- data + count * BLK_SECTOR
+    end
+    writes_limited <- false
+end
+
+-- Paths
+
+proc set_path(s: str) in fs
+    mem.copy(&path[0], &s.bytes[0], s.len)
+    path_len <- s.len
+end
+
+proc add_path(s: str) in fs
+    mem.copy(&path[path_len], &s.bytes[0], s.len)
+    path_len <- path_len + s.len
+end
+
+proc add_dec(v: u64) in fs
+    path_len <- blkdev_put_dec(&path[0], 256, path_len, v)
+end
+
+proc kind_of(s: str) -> u64 in fs
+    return boot_kind(&s.bytes[0], s.len)
+end
+
+-- Mounting
+
+proc attach() -> bool in fs
+    if mounts_scan() != 1 then return false end
+    c = mounts_cand_find(&"sd0p1".bytes[0], 5)
+    if c == MOUNTS_NONE then return false end
+    return mounts_attach(mounts_cand_at(c), &"x".bytes[0], 1) == MOUNTS_OK
+end
+
+proc detach() -> bool in fs
+    k = mounts_find(&"x".bytes[0], 1)
+    if k == MOUNTS_NONE then return false end
+    return mounts_detach(k)
+end
+
+proc writable() -> bool in fs
+    k = mounts_find(&"x".bytes[0], 1)
+    return k != MOUNTS_NONE and mounts_slot(k).ro_code == E4W_OK
+end
+
+-- The full check of ext4.tmxl on the partition, which also wants an empty journal.
+proc check() -> bool in fs
+    if not ext4_check(0, P1_FIRST, P1_SECTORS, 0) then return false end
+    return e4_refusal_size() == 0
+end
+
+-- Contents
+
+proc pattern(at: u64, salt: u64) -> u8 in fs
+    return ((at * 2654435761 + salt) >> 13 & 0xFF) as u8
+end
+
+-- Writes a file of n bytes in pieces of PIECE.
+proc stream(s: str, n: u64, salt: u64) -> bool in fs
+    if not boot_stream_begin(&s.bytes[0], s.len, n) then return false end
+    var at: u64 = 0
+    while at < n do
+        var part = n - at
+        if part > PIECE then part <- PIECE end
+        for k in 0 .. part do buf[k] <- pattern(at + k, salt) end
+        if not boot_stream_put(&buf[0], part) then
+            boot_stream_end(false)
+            return false
+        end
+        at <- at + part
+    end
+    return boot_stream_end(true)
+end
+
+-- True when the file holds the n bytes stream wrote with salt.
+proc same(s: str, n: u64, salt: u64) -> bool in fs
+    if boot_size(&s.bytes[0], s.len) != n then return false end
+    var at: u64 = 0
+    while at < n do
+        var part = n - at
+        if part > PIECE then part <- PIECE end
+        if boot_read(&s.bytes[0], s.len, at, &got[0], part) != part then return false end
+        for k in 0 .. part do
+            if got[k] != pattern(at + k, salt) then return false end
+        end
+        at <- at + part
+    end
+    return true
+end
+
+-- The htree directory t/big: the leaf its index gives for a name holds it.
+
+proc big_name(i: u64, fresh: bool) in fs
+    if fresh then set_path("n-") else set_path("a-rather-long-file-name-for-the-htree-") end
+    add_dec(i)
+    if fresh then add_path("-a-name-of-some-length") end
+end
+
+-- Looks up t/big in the open change and leaves its inode in e4w_dir.
+proc big_open() -> bool in fs
+    if not mnt_lookup(&"/t/big".bytes[0], 6) then return false end
+    ino = mnt_ino_num
+    if not e4w_begin() then return false end
+    if not e4w_inode_get(ino, &e4w_dir[0]) then return false end
+    return e4_r32(&e4w_dir[0], 0x20) & E4_F_INDEX != 0
+end
+
+proc leaf_has(lblk: u64) -> bool in fs
+    pb = e4w_map(&e4w_dir[0], lblk)
+    if pb == 0 or pb == E4_NONE or not e4w_get(pb, &e4w_blk[0]) then return false end
+    b = &e4w_blk[0]
+    var o: u64 = 0
+    while o < E4_BLOCK - 12 do
+        rl = e4_r16(b, o + 4)
+        if rl < 8 then return false end
+        if e4_r32(b, o) != 0 and b[o + 6] as u64 == path_len and e4w_same(&b[o + 8], &path[0], path_len) then return true end
+        o <- o + rl
+    end
+    return false
+end
+
+-- Every name of the directory is in the leaf its hash leads to, for the old names and as many new ones.
+proc big_names_found(fresh_count: u64) -> u64 in fs
+    if not big_open() then
+        e4w_end()
+        return 1
+    end
+    for i in 0 .. 120 do
+        big_name(i, false)
+        lb = e4w_dx_find(&e4w_dir[0], &path[0], path_len)
+        if lb == E4_NONE or not leaf_has(lb) then
+            e4w_end()
+            return 2
+        end
+    end
+    for i in 0 .. fresh_count do
+        big_name(i, true)
+        lb = e4w_dx_find(&e4w_dir[0], &path[0], path_len)
+        if lb == E4_NONE or not leaf_has(lb) then
+            e4w_end()
+            return 3
+        end
+    end
+    e4w_end()
+    return 0
+end
+
+-- The steps
+
+proc check_mount() -> u64 in fs
+    load()
+    blkdev_scan()
+    if blkdev_count() != 1 then return 100 end
+    if not attach() then return 101 end
+    mnt_allowed <- true
+    if not writable() then return 102 end
+    if not check() then return 103 end
+    -- The hash of e2fsprogs put every name where this module looks for it.
+    r = big_names_found(0)
+    if r != 0 then return 104 + r end
+    return 0
+end
+
+proc check_files() -> u64 in fs
+    if not boot_mkdir(&"/mnt/x/new".bytes[0], 10) then return 110 end
+    if kind_of("/mnt/x/new") != FAT_KIND_DIR then return 111 end
+    if boot_mkdir(&"/mnt/x/new".bytes[0], 10) or fat_error() != FAT_E_EXISTS then return 112 end
+    for k in 0 .. 5000 do buf[k] <- (k * 7) as u8 end
+    if not boot_write_file(&"/mnt/x/new/hello".bytes[0], 16, &buf[0], 5000) then return 113 end
+    if boot_size(&"/mnt/x/new/hello".bytes[0], 16) != 5000 then return 114 end
+    if boot_read(&"/mnt/x/new/hello".bytes[0], 16, 0, &got[0], 5000) != 5000 then return 115 end
+    for k in 0 .. 5000 do
+        if got[k] != (k * 7) as u8 then return 116 end
+    end
+    -- Directories on the way come into being.
+    if not boot_write_file(&"/mnt/x/new/a/b/deep".bytes[0], 19, &buf[0], 0) then return 117 end
+    if kind_of("/mnt/x/new/a/b") != FAT_KIND_DIR or boot_size(&"/mnt/x/new/a/b/deep".bytes[0], 19) != 0 then return 118 end
+    if not stream("/mnt/x/new/big", BIG, 5) then return 119 end
+    if not same("/mnt/x/new/big", BIG, 5) then return 120 end
+    if not check() then return 121 end
+    return 0
+end
+
+proc check_htree() -> u64 in fs
+    for k in 0 .. 10 do buf[k] <- 'h' end
+    for i in 0 .. NEW_NAMES do
+        big_name(i, true)
+        mem.copy(&got[0], &"/mnt/x/t/big/".bytes[0], 13)
+        mem.copy(&got[13], &path[0], path_len)
+        if not boot_write_file(&got[0], 13 + path_len, &buf[0], 10) then return 130 end
+    end
+    r = big_names_found(NEW_NAMES)
+    if r != 0 then return 130 + r end
+    if not check() then return 134 end
+    return 0
+end
+
+proc check_replace() -> u64 in fs
+    if not stream("/mnt/x/t/a/f0", 9000, 9) then return 140 end
+    if not same("/mnt/x/t/a/f0", 9000, 9) then return 141 end
+    -- A file of many blocks becomes a short one.
+    if not stream("/mnt/x/new/big", 3000, 11) then return 142 end
+    if not same("/mnt/x/new/big", 3000, 11) then return 143 end
+    if boot_mkdir(&"/mnt/x/new/hello/x".bytes[0], 18) or fat_error() != FAT_E_NOT_DIR then return 144 end
+    if boot_write_file(&"/mnt/x/new".bytes[0], 10, &buf[0], 1) or fat_error() != FAT_E_IS_DIR then return 145 end
+    if not check() then return 146 end
+    return 0
+end
+
+proc check_remove() -> u64 in fs
+    if boot_remove(&"/mnt/x/new".bytes[0], 10) or fat_error() != FAT_E_NOT_EMPTY then return 150 end
+    if not boot_remove(&"/mnt/x/new/a/b/deep".bytes[0], 19) then return 151 end
+    if not boot_remove(&"/mnt/x/new/a/b".bytes[0], 14) or not boot_remove(&"/mnt/x/new/a".bytes[0], 12) then return 152 end
+    if not boot_remove(&"/mnt/x/new/hello".bytes[0], 16) or not boot_remove(&"/mnt/x/new/big".bytes[0], 14) then return 153 end
+    if not boot_remove(&"/mnt/x/new".bytes[0], 10) then return 154 end
+    if kind_of("/mnt/x/new") != FAT_KIND_NONE then return 155 end
+    -- A file with a second name keeps its inode, and a file with an attribute block gives it back.
+    if not boot_remove(&"/mnt/x/t/hard/link".bytes[0], 18) then return 156 end
+    if not same("/mnt/x/t/a/f0", 9000, 9) or kind_of("/mnt/x/t/a/f1") != FAT_KIND_FILE then return 157 end
+    if not boot_remove(&"/mnt/x/t/a/f1".bytes[0], 13) or not boot_remove(&"/mnt/x/t/a/f2".bytes[0], 13) then return 158 end
+    if not boot_remove(&"/mnt/x/t/a/short".bytes[0], 16) then return 159 end
+    for i in 0 .. 40 do
+        big_name(i, true)
+        mem.copy(&got[0], &"/mnt/x/t/big/".bytes[0], 13)
+        mem.copy(&got[13], &path[0], path_len)
+        if not boot_remove(&got[0], 13 + path_len) then return 160 end
+    end
+    if boot_remove(&"/mnt/x".bytes[0], 6) or fat_error() != FAT_E_DENIED then return 161 end
+    if not check() then return 162 end
+    return 0
+end
+
+proc rename(a: str, b: str) -> bool in fs
+    return boot_rename(&a.bytes[0], a.len, &b.bytes[0], b.len)
+end
+
+-- Renaming in a directory, moving a file and a directory to another one, replacing a file, in an indexed directory, and the refusals.
+proc check_rename() -> u64 in fs
+    if not stream("/mnt/x/t/r1", 5000, 21) or not boot_mkdir(&"/mnt/x/t/rd".bytes[0], 11) then return 200 end
+    if not stream("/mnt/x/t/rd/inner", 100, 22) then return 200 end
+    if not rename("/mnt/x/t/r1", "/mnt/x/t/r2") or kind_of("/mnt/x/t/r1") != FAT_KIND_NONE or not same("/mnt/x/t/r2", 5000, 21) then return 201 end
+    if not rename("/mnt/x/t/r2", "/mnt/x/t/a/r3") or not same("/mnt/x/t/a/r3", 5000, 21) then return 202 end
+    -- A directory moves with what it holds; its .. and both parents' links change.
+    if not rename("/mnt/x/t/rd", "/mnt/x/t/a/sub/rd") or not same("/mnt/x/t/a/sub/rd/inner", 100, 22) then return 203 end
+    if kind_of("/mnt/x/t/rd") != FAT_KIND_NONE then return 203 end
+    if not check() then return 204 end
+    -- A file of the new name is replaced, a directory is not.
+    if not stream("/mnt/x/t/r4", 300, 23) then return 205 end
+    if not rename("/mnt/x/t/r4", "/mnt/x/t/a/r3") or not same("/mnt/x/t/a/r3", 300, 23) then return 205 end
+    if rename("/mnt/x/t/a/r3", "/mnt/x/t/a/sub") or fat_error() != FAT_E_EXISTS then return 206 end
+    if rename("/mnt/x/t/a", "/mnt/x/t/a/sub/rd/below") or fat_error() != FAT_E_DENIED then return 207 end
+    if rename("/mnt/x/t/missing", "/mnt/x/t/m2") or fat_error() != FAT_E_NOT_FOUND then return 208 end
+    -- In and out of the indexed directory.
+    big_name(3, false)
+    mem.copy(&got[0], &"/mnt/x/t/big/".bytes[0], 13)
+    mem.copy(&got[13], &path[0], path_len)
+    if not boot_rename(&got[0], 13 + path_len, &"/mnt/x/t/big-moved".bytes[0], 18) then return 209 end
+    if not boot_rename(&"/mnt/x/t/big-moved".bytes[0], 18, &"/mnt/x/t/big/back-again".bytes[0], 23) then return 209 end
+    if kind_of("/mnt/x/t/big/back-again") != FAT_KIND_FILE then return 209 end
+    -- The indexed directory itself moves, its .. lying in the root of its index.
+    if not rename("/mnt/x/t/big", "/mnt/x/kdir/big") or kind_of("/mnt/x/kdir/big/back-again") != FAT_KIND_FILE then return 210 end
+    if not rename("/mnt/x/kdir/big", "/mnt/x/t/big") then return 210 end
+    if not check() then return 211 end
+    return 0
+end
+
+-- A change cut off after each of its writes: the next mount replays what was committed, and the file is there whole or not at all.
+proc check_crashes() -> u64 in fs
+    mem.copy(&saved[0], &disk[0], SD_SECTORS * BLK_SECTOR)
+    writes <- 0
+    if not stream("/mnt/x/t/crash", 20000, 3) then return 170 end
+    total = writes
+    if total < 8 then return 171 end
+    var whole: u64 = 0
+    for stop in 0 .. total do
+        if not detach() then return 172 end
+        mem.copy(&disk[0], &saved[0], SD_SECTORS * BLK_SECTOR)
+        if not attach() then return 173 end
+        writes_limited <- true
+        writes_left <- stop
+        if stream("/mnt/x/t/crash", 20000, 3) then return 174 end
+        writes_limited <- false
+        if not detach() or not attach() then return 175 end
+        if not writable() then return 176 end
+        k = kind_of("/mnt/x/t/crash")
+        if k == FAT_KIND_FILE then
+            if not same("/mnt/x/t/crash", 20000, 3) then return 177 end
+            whole <- whole + 1
+        elif k != FAT_KIND_NONE then
+            return 178
+        end
+        if not check() then return 179 end
+    end
+    if whole == 0 or whole == total then return 180 end
+    -- The crash test's own stop: the change is in the journal only, and the next mount puts it into place.
+    if not detach() then return 181 end
+    mem.copy(&disk[0], &saved[0], SD_SECTORS * BLK_SECTOR)
+    if not attach() then return 182 end
+    e4w_crash_next <- true
+    if not stream("/mnt/x/t/crash", 20000, 3) then return 183 end
+    if writable() and e4w_probe() != E4W_RO_CRASHED then return 184 end
+    if kind_of("/mnt/x/t/crash") != FAT_KIND_NONE then return 185 end
+    if not detach() or not attach() or not writable() then return 186 end
+    if not same("/mnt/x/t/crash", 20000, 3) then return 187 end
+    if not check() then return 188 end
+    return 0
+end
+
+proc check_refusals() -> u64 in fs
+    -- A file system Linux has in use is left alone.
+    if not detach() then return 190 end
+    s = &disk[(P1_FIRST + 2) * BLK_SECTOR]
+    e4_w16(s, 0x3A, e4_r16(s, 0x3A) & ~1)
+    e4_w32(s, 0x3FC, e4_sb_csum(s))
+    if not attach() or writable() then return 191 end
+    k = mounts_find(&"x".bytes[0], 1)
+    if mounts_slot(k).ro_code != E4W_RO_INUSE then return 192 end
+    if boot_mkdir(&"/mnt/x/no".bytes[0], 9) or fat_error() != FAT_E_READ_ONLY then return 193 end
+    t = fat_error_text(FAT_E_READ_ONLY)
+    if t.len < 20 or t.bytes[0] != 'r' then return 194 end
+    return 0
+end
+
+proc check_hash() -> u64 in fs
+    -- Names that cross the 32-byte blocks of half MD4 and the 16-byte blocks of TEA hash apart, and the result is never odd.
+    a = "a-name-of-exactly-forty-bytes-long-xxxx"
+    for v in 0 .. 6 do
+        h = e4w_dirhash(&a.bytes[0], a.len, v)
+        if h == E4_NONE or h & 1 != 0 then return 60 + v end
+    end
+    if e4w_dirhash(&a.bytes[0], a.len, 1) == e4w_dirhash(&a.bytes[0], a.len - 1, 1) then return 66 end
+    if e4w_dirhash(&a.bytes[0], a.len, 6) != E4_NONE then return 67 end
+    return 0
+end
+
+proc run() -> u64 in fs
+    setup()
+    r1 = check_mount()
+    if r1 != 0 then return r1 end
+    r0 = check_hash()
+    if r0 != 0 then return r0 end
+    r2 = check_files()
+    if r2 != 0 then return r2 end
+    r3 = check_htree()
+    if r3 != 0 then return r3 end
+    r4 = check_replace()
+    if r4 != 0 then return r4 end
+    r5 = check_remove()
+    if r5 != 0 then return r5 end
+    r7 = check_rename()
+    if r7 != 0 then return r7 end
+    r6 = check_crashes()
+    if r6 != 0 then return r6 end
+    return check_refusals()
+end
+
+proc t_main(u: u64) -> u64 in fs
+    r = run()
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_virtio_sectors <- virtio_blk_sectors
+    blkdev_virtio_read <- virtio_blk_read
+    blkdev_virtio_write <- virtio_blk_write
+    blkdev_virtio_flush <- virtio_blk_flush
+    blkdev_nvme_count <- nvme_count
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_usb_count <- msc_count
+    blkdev_log <- fs_klog
+    mounts_log <- fs_klog
+    e4w_clock <- fs_unix
+    e4_alloc <- fs_frames
+    e4_free <- fs_frame_free
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

@@ -1,0 +1,441 @@
+-- virtio-net driver over the legacy PCI I/O interface: two virtqueues, polled, no offloads, MSI-X in APIC mode.
+
+use "config.tmxl"
+use "link.tmxl"
+use "../virtio.tmxl"
+use "../pci.tmxl"
+use "../irq.tmxl"
+use "../intr.tmxl"
+
+const VIRTIO_NET_DEVICE: u16 = 0x1000
+-- The legacy device configuration starts at 0x14, or at 0x18 while MSI-X is enabled.
+const VIO_NET_CONFIG: u64 = 0x14
+const VIO_NET_CONFIG_MSIX: u64 = 0x18
+-- Byte offsets of the MAC and the link status inside the device configuration.
+const VIO_NET_MAC: u64 = 0
+const VIO_NET_STATUS: u64 = 6
+-- 16-bit MSI-X vector registers of the legacy interface at 0x14 and 0x16, indexed in words.
+const VIO16_MSIX_CONFIG_VECTOR: u64 = 10
+const VIO16_MSIX_QUEUE_VECTOR: u64 = 11
+const VIRTIO_MSIX_NONE: u16 = 0xFFFF
+const VIRTIO_MSIX_VECTOR: u64 = 48
+
+const VIRTIO_NET_F_MAC: u32 = 0x20
+const VIRTIO_NET_F_STATUS: u32 = 0x10000
+-- The control queue and its receive-mode class (M60b): queue 2 takes commands such as promiscuous mode.
+const VIRTIO_NET_F_CTRL_VQ: u32 = 0x20000
+const VIRTIO_NET_F_CTRL_RX: u32 = 0x40000
+const VIRTIO_NET_CTRL_QUEUE: u64 = 2
+const VIRTIO_NET_CTRL_RX: u8 = 0
+const VIRTIO_NET_CTRL_RX_PROMISC: u8 = 0
+const VIRTIO_NET_OK: u8 = 0
+-- Polls of the used ring before a control command counts as unanswered; QEMU answers during the notify itself.
+const VIRTIO_CTRL_POLLS: u64 = 4096
+const VIRTIO_NET_HDR_LEN: u64 = 10
+
+-- Up to 256 receive buffers (M52) and 256 transmit buffers (M53c), as many as the device's queues hold.
+const VIRTIO_RX_COUNT: u64 = 256
+const VIRTIO_TX_COUNT: u64 = 256
+const VIRTIO_BUF_LEN: u64 = 2048
+const VIRTIO_IRQ_VECTOR: u64 = 43
+
+static vio8 : port@u8 in net
+static vio16 : port@u16 in net
+static vio32 : port@u32 in net
+
+static virtio_present : bool in net
+static virtio_irq_line : u8 in net
+static virtio_rx_queue_arena : [u8; 36864] in net
+static virtio_tx_queue_arena : [u8; 36864] in net
+static virtio_rx_buffers : [u8; 524288] in net
+-- The receive buffers given to the device: VIRTIO_RX_COUNT or the queue's size when that is smaller.
+static virtio_rx_posted : u64 in net
+static virtio_tx_buffers : [u8; 524288] in net
+-- The transmit buffers in use: VIRTIO_TX_COUNT or the queue's size when that is smaller.
+static virtio_tx_posted : u64 in net
+static virtio_rx : Virtq in net
+static virtio_tx : Virtq in net
+static virtio_tx_in_flight : u64 in net
+static virtio_rx_count : u64 in net
+static virtio_tx_count : u64 in net
+static virtio_tx_dropped : u64 in net
+static virtio_irq_count : u64 shared
+static virtio_fail_reason : u64 in net
+static virtio_bar0 : u32 in net
+static virtio_rx_size_seen : u64 in net
+static virtio_tx_size_seen : u64 in net
+static virtio_msix_on : bool in net
+static virtio_cfg_offset : u64 in net = 0x14
+-- The status port and its use for the INTx handler on the first core, which reads it to lower the line.
+static virtio_isr_port : port@u8
+static virtio_isr_on : bool
+-- The control queue: its ring, the command's header, data and ack bytes, whether it works, and what it did.
+static virtio_ctrl_arena : [u8; 36864] in net
+static virtio_ctrl : Virtq in net
+static virtio_ctrl_buf : [u8; 16] in net
+static virtio_ctrl_on : bool in net
+static virtio_ctrl_size_seen : u64 in net
+static virtio_ctrl_sent : u64 in net
+static virtio_ctrl_failed : u64 in net
+static virtio_promisc_said : bool in net
+static virtio_log : proc(@u8, u64) in net in net = net_klog
+
+-- Reads width bytes (1, 2 or 4) at offset of the legacy I/O window.
+proc virtio_port_read(off: u64, width: u64) -> u32 in net
+    if width == 1 then return vio8[off] as u32 end
+    if width == 2 then return vio16[off / 2] as u32 end
+    return vio32[off / 4]
+end
+
+-- Writes width bytes (1, 2 or 4) at offset of the legacy I/O window.
+proc virtio_port_write(off: u64, width: u64, v: u32) in net
+    if width == 1 then
+        vio8[off] <- v as u8
+    elif width == 2 then
+        vio16[off / 2] <- v as u16
+    else
+        vio32[off / 4] <- v
+    end
+end
+
+-- The device's registers; host tests point them at a model of the device.
+static virtio_io_read : proc(u64, u64) -> u32 in net in net = virtio_port_read
+static virtio_io_write : proc(u64, u64, u32) in net in net = virtio_port_write
+
+proc vio_r8(off: u64) -> u8 in net
+    return virtio_io_read(off, 1) as u8
+end
+
+proc vio_w8(off: u64, v: u8) in net
+    virtio_io_write(off, 1, v as u32)
+end
+
+-- Word and double-word registers keep the index of the port pointers they replace: offset = index × width.
+proc vio_r16(idx: u64) -> u16 in net
+    return virtio_io_read(idx * 2, 2) as u16
+end
+
+proc vio_w16(idx: u64, v: u16) in net
+    virtio_io_write(idx * 2, 2, v as u32)
+end
+
+proc vio_r32(idx: u64) -> u32 in net
+    return virtio_io_read(idx * 4, 4)
+end
+
+proc vio_w32(idx: u64, v: u32) in net
+    virtio_io_write(idx * 4, 4, v)
+end
+
+-- Logs a fixed line through the driver's log hook.
+proc virtio_say(s: str) in net
+    virtio_log(&s.bytes[0], s.len)
+end
+
+proc virtio_net_present() -> bool in net
+    return virtio_present
+end
+
+proc virtio_rx_buffer(i: u64) -> @u8 in net
+    return &virtio_rx_buffers[i * VIRTIO_BUF_LEN]
+end
+
+proc virtio_tx_buffer(i: u64) -> @u8 in net
+    return &virtio_tx_buffers[i * VIRTIO_BUF_LEN]
+end
+
+-- The PCI part and the interrupts on the first core, the device and its queues in the domain.
+proc virtio_net_init() -> bool in boot
+    dev = pci_find(VIRTIO_VENDOR, VIRTIO_NET_DEVICE)
+    var reason: u64 = 0
+    if dev == 0 then
+        reason <- 1
+    elif dev.bar[0] & 1 == 0 then
+        reason <- 2
+    else
+        command = pci_read32(dev.bus, dev.dev, dev.func, 4)
+        pci_write32(dev.bus, dev.dev, dev.func, 4, command | 0x5)
+    end
+    var ok = false
+    enter net do
+        ok <- virtio_net_start(dev, reason)
+    end
+    if not ok then return false end
+    pci_claim(dev)
+    msix = intr_mode == INTR_APIC and pci_msix_enable(dev, 0, VIRTIO_MSIX_VECTOR as u8)
+    -- The configuration moves with the enable bit, whether or not the attempt above succeeded.
+    enabled = pci_msix_enabled(dev)
+    enter net do
+        virtio_net_finish(msix, enabled)
+    end
+    virtio_isr_port <- trust port@u8 ((dev.bar[0] & 0xFFFFFFFC) as u64)
+    virtio_isr_on <- true
+    -- INTx serves only the PIC; in APIC mode without MSI-X the timer tick wakes the main loop instead.
+    if intr_mode == INTR_PIC and dev.irq_line as u64 + IRQ_BASE as u64 == VIRTIO_IRQ_VECTOR then
+        intr_enable_isa(dev.irq_line)
+    end
+    return true
+end
+
+-- Resets the device and sets up both queues with the receive buffers posted; reason is why the PCI part found no device, 0 when it did.
+proc virtio_net_start(dev: @PciDevice, reason: u64) -> bool in net
+    if reason != 0 then
+        virtio_fail_reason <- reason
+        return false
+    end
+    bar0 = dev.bar[0]
+    virtio_bar0 <- bar0
+    base = (bar0 & 0xFFFFFFFC) as u64
+    vio8 <- trust port@u8 base
+    vio16 <- trust port@u16 base
+    vio32 <- trust port@u32 base
+    virtio_irq_line <- dev.irq_line
+
+    vio_w8(VIO8_STATUS, 0)
+    vio_w8(VIO8_STATUS, VIRTIO_STATUS_ACK)
+    vio_w8(VIO8_STATUS, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER)
+    features = vio_r32(VIO32_DEVICE_FEATURES)
+    var want = features & (VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS)
+    ctrl = VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_CTRL_RX
+    if features & ctrl == ctrl then want <- want | ctrl end
+    vio_w32(VIO32_GUEST_FEATURES, want)
+    virtio_ctrl_on <- false
+
+    vio_w16(VIO16_QUEUE_SELECT, 0)
+    rx_size = vio_r16(VIO16_QUEUE_SIZE) as u64
+    virtio_rx_size_seen <- rx_size
+    if rx_size == 0 or rx_size > VIRTIO_QUEUE_MAX then
+        virtio_fail_reason <- 3
+        return false
+    end
+    virtq_setup(&virtio_rx, &virtio_rx_queue_arena[0], rx_size)
+    vio_w32(VIO32_QUEUE_ADDRESS, (virtq_physical(&virtio_rx) >> 12) as u32)
+
+    vio_w16(VIO16_QUEUE_SELECT, 1)
+    tx_size = vio_r16(VIO16_QUEUE_SIZE) as u64
+    virtio_tx_size_seen <- tx_size
+    if tx_size == 0 or tx_size > VIRTIO_QUEUE_MAX then
+        virtio_fail_reason <- 4
+        return false
+    end
+    virtq_setup(&virtio_tx, &virtio_tx_queue_arena[0], tx_size)
+    vio_w32(VIO32_QUEUE_ADDRESS, (virtq_physical(&virtio_tx) >> 12) as u32)
+    virtio_tx_posted <- VIRTIO_TX_COUNT
+    if tx_size < virtio_tx_posted then virtio_tx_posted <- tx_size end
+    if want & ctrl == ctrl then virtio_net_ctrl_setup() end
+
+    virtio_rx_posted <- VIRTIO_RX_COUNT
+    if rx_size < virtio_rx_posted then virtio_rx_posted <- rx_size end
+    for i in 0 .. virtio_rx_posted do
+        d = &virtio_rx.desc[i]
+        d.addr <- trust u64 virtio_rx_buffer(i)
+        d.len <- VIRTIO_BUF_LEN as u32
+        d.flags <- VIRTQ_DESC_F_WRITE
+        d.next <- 0
+        virtq_push(&virtio_rx, i)
+    end
+    return true
+end
+
+-- Sets queue 2 up as the control queue; a size the arena cannot hold leaves it off.
+proc virtio_net_ctrl_setup() in net
+    vio_w16(VIO16_QUEUE_SELECT, VIRTIO_NET_CTRL_QUEUE as u16)
+    size = vio_r16(VIO16_QUEUE_SIZE) as u64
+    virtio_ctrl_size_seen <- size
+    if size < 3 or size > VIRTIO_QUEUE_MAX then return end
+    virtq_setup(&virtio_ctrl, &virtio_ctrl_arena[0], size)
+    vio_w32(VIO32_QUEUE_ADDRESS, (virtq_physical(&virtio_ctrl) >> 12) as u32)
+    virtio_ctrl_on <- true
+end
+
+-- Posts one command with one data byte on the control queue and polls for its ack; true when the device answered OK, and an unanswered command turns the queue off.
+proc virtio_net_ctrl(class: u8, cmd: u8, data: u8) -> bool in net
+    if not virtio_ctrl_on then return false end
+    buf = &virtio_ctrl_buf[0]
+    buf[0] <- class
+    buf[1] <- cmd
+    buf[2] <- data
+    buf[3] <- 0xFF
+    base = trust u64 buf
+    d0 = &virtio_ctrl.desc[0]
+    d0.addr <- base
+    d0.len <- 2
+    d0.flags <- VIRTQ_DESC_F_NEXT
+    d0.next <- 1
+    d1 = &virtio_ctrl.desc[1]
+    d1.addr <- base + 2
+    d1.len <- 1
+    d1.flags <- VIRTQ_DESC_F_NEXT
+    d1.next <- 2
+    d2 = &virtio_ctrl.desc[2]
+    d2.addr <- base + 3
+    d2.len <- 1
+    d2.flags <- VIRTQ_DESC_F_WRITE
+    d2.next <- 0
+    virtio_ctrl_sent <- virtio_ctrl_sent + 1
+    virtq_push(&virtio_ctrl, 0)
+    vio_w16(VIO16_QUEUE_NOTIFY, VIRTIO_NET_CTRL_QUEUE as u16)
+    var polls: u64 = 0
+    while not virtq_has_used(&virtio_ctrl) do
+        polls <- polls + 1
+        if polls >= VIRTIO_CTRL_POLLS then
+            virtio_ctrl_on <- false
+            virtio_ctrl_failed <- virtio_ctrl_failed + 1
+            virtio_say("virtio-net: control command not answered, control queue off")
+            return false
+        end
+        cpu.pause()
+    end
+    virtio_ctrl.last_used <- virtio_ctrl.last_used + 1
+    if buf[3] != VIRTIO_NET_OK then
+        virtio_ctrl_failed <- virtio_ctrl_failed + 1
+        return false
+    end
+    return true
+end
+
+-- Turns the card's promiscuous mode on or off through the control queue; a card without one says so once.
+proc virtio_net_promisc(on: bool) in net
+    if not virtio_present then return end
+    if not virtio_ctrl_on then
+        if not virtio_promisc_said then
+            virtio_promisc_said <- true
+            virtio_say("virtio-net: no control queue, the card cannot be made promiscuous")
+        end
+        return
+    end
+    var v: u8 = 0
+    if on then v <- 1 end
+    if not virtio_net_ctrl(VIRTIO_NET_CTRL_RX, VIRTIO_NET_CTRL_RX_PROMISC, v) and virtio_ctrl_on then
+        virtio_say("virtio-net: promiscuous mode refused")
+    end
+end
+
+-- After the first core's MSI-X attempt: the vectors, the MAC from the configuration and DRIVER_OK.
+proc virtio_net_finish(msix: bool, enabled: bool) in net
+    virtio_msix_on <- false
+    if msix then virtio_msix_on <- virtio_net_msix_vectors() end
+    virtio_cfg_offset <- virtio_net_config_offset(enabled)
+    for i in 0 .. 6 do
+        net_mac[i] <- vio_r8(virtio_cfg_offset + VIO_NET_MAC + i)
+    end
+    vio_w8(VIO8_STATUS, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK)
+    vio_w16(VIO16_QUEUE_NOTIFY, 0)
+    virtio_present <- true
+    link_send <- virtio_send
+end
+
+handler virtio_irq at 43 (f: @IrqFrame)
+    net_irq()
+    atomic.add(&virtio_irq_count, 1)
+    if virtio_isr_on then
+        isr = virtio_isr_port[VIO8_ISR]
+    end
+    intr_eoi(11)
+end
+
+handler virtio_msix at 48 (f: @IrqFrame)
+    net_irq()
+    atomic.add(&virtio_irq_count, 1)
+    intr_eoi_vector()
+end
+
+-- Returns the start of the legacy device configuration for the state of the MSI-X enable bit.
+proc virtio_net_config_offset(msix: bool) -> u64 in any
+    if msix then return VIO_NET_CONFIG_MSIX end
+    return VIO_NET_CONFIG
+end
+
+-- Routes no config interrupt and both queues to MSI-X entry 0; false, with every vector cleared, when the device refuses one.
+proc virtio_net_msix_vectors() -> bool in net
+    vio_w16(VIO16_MSIX_CONFIG_VECTOR, VIRTIO_MSIX_NONE)
+    for q in 0 .. 2 do
+        vio_w16(VIO16_QUEUE_SELECT, q as u16)
+        vio_w16(VIO16_MSIX_QUEUE_VECTOR, 0)
+        if vio_r16(VIO16_MSIX_QUEUE_VECTOR) == VIRTIO_MSIX_NONE then
+            for r in 0 .. 2 do
+                vio_w16(VIO16_QUEUE_SELECT, r as u16)
+                vio_w16(VIO16_MSIX_QUEUE_VECTOR, VIRTIO_MSIX_NONE)
+            end
+            return false
+        end
+    end
+    return true
+end
+
+-- Reclaims transmit descriptors the device has consumed.
+proc virtio_tx_reclaim() in net
+    while virtq_has_used(&virtio_tx) do
+        virtio_tx.last_used <- virtio_tx.last_used + 1
+        if virtio_tx_in_flight > 0 then
+            virtio_tx_in_flight <- virtio_tx_in_flight - 1
+        end
+    end
+end
+
+proc virtio_send(frame: @u8, len: u64) in net
+    if not virtio_present or len > ETH_FRAME_MAX then
+        virtio_tx_dropped <- virtio_tx_dropped + 1
+        return
+    end
+    virtio_tx_reclaim()
+    if virtio_tx_in_flight >= virtio_tx_posted then
+        virtio_tx_dropped <- virtio_tx_dropped + 1
+        return
+    end
+    slot = virtio_tx.next_avail % virtio_tx_posted
+    buf = virtio_tx_buffer(slot)
+    mem.set(buf, 0, VIRTIO_NET_HDR_LEN)
+    mem.copy(&buf[VIRTIO_NET_HDR_LEN], frame, len)
+    d = &virtio_tx.desc[slot]
+    d.addr <- trust u64 buf
+    d.len <- (VIRTIO_NET_HDR_LEN + len) as u32
+    d.flags <- 0
+    d.next <- 0
+    virtio_tx_in_flight <- virtio_tx_in_flight + 1
+    virtio_tx_count <- virtio_tx_count + 1
+    virtq_push(&virtio_tx, slot)
+    vio_w16(VIO16_QUEUE_NOTIFY, 1)
+end
+
+-- Copies the next received frame into `buf` and returns its length, 0 when none is pending.
+proc virtio_recv(buf: @u8, max: u64) -> u64 in net
+    if not virtio_present or not virtq_has_used(&virtio_rx) then
+        return 0
+    end
+    elem = &virtio_rx.used_ring[virtio_rx.last_used % virtio_rx.size]
+    id = elem.id as u64
+    total = elem.len as u64
+    var len: u64 = 0
+    if total > VIRTIO_NET_HDR_LEN then
+        len <- total - VIRTIO_NET_HDR_LEN
+    end
+    if len > max then
+        len <- max
+    end
+    if len > 0 and id < virtio_rx_posted then
+        src = virtio_rx_buffer(id)
+        mem.copy(buf, &src[VIRTIO_NET_HDR_LEN], len)
+    end
+    virtio_rx.last_used <- virtio_rx.last_used + 1
+    virtio_rx_count <- virtio_rx_count + 1
+    if id < virtio_rx_posted then
+        virtq_push(&virtio_rx, id)
+        vio_w16(VIO16_QUEUE_NOTIFY, 0)
+    end
+    return len
+end
+
+proc virtio_link_up() -> bool in net
+    if not virtio_present then return false end
+    return vio_r16((virtio_cfg_offset + VIO_NET_STATUS) / 2) & 1 != 0
+end
+
+proc virtio_net_selftest() -> bool in net
+    if not virtio_present then return false end
+    var nonzero = false
+    for i in 0 .. 6 do
+        if net_mac[i] != 0 then nonzero <- true end
+    end
+    return nonzero and virtio_rx.size != 0 and virtio_tx.size != 0
+end

@@ -1,0 +1,418 @@
+-- Boot-time unlocking and setup of the encrypted volume: the passphrase from the .env, or a plain framebuffer prompt typed on the PS/2 keyboard.
+
+use "serial.tmxl"
+use "fb.tmxl"
+use "font.tmxl"
+use "ps2.tmxl"
+use "input.tmxl"
+use "keymap.tmxl"
+use "keys.tmxl"
+use "fs.tmxl"
+use "crypt.tmxl"
+
+const UNLOCK_PASS_MIN: u64 = 8
+const UNLOCK_PASS_MAX: u64 = 128
+const UNLOCK_TRIES: u64 = 3
+
+-- What unlock_boot did: no volume and a used area, unlocked from fw_cfg or the keyboard, left locked, created from fw_cfg or the keyboard, or a blank area left plain.
+const UNLOCK_NONE: u64 = 0
+const UNLOCK_FWCFG: u64 = 1
+const UNLOCK_KEYBOARD: u64 = 2
+const UNLOCK_LEFT_LOCKED: u64 = 3
+const UNLOCK_NO_PASS: u64 = 4
+const UNLOCK_CREATED_FWCFG: u64 = 5
+const UNLOCK_CREATED_KEYBOARD: u64 = 6
+const UNLOCK_PLAIN: u64 = 7
+const UNLOCK_OPEN: u64 = 8
+-- Locked, with tam's keys from the .env: the boot goes on and a shell unlocks the disk over SSH (ADR 0058).
+const UNLOCK_REMOTE: u64 = 9
+
+-- What one typed byte did to the line: nothing to report, Enter, Esc.
+const UNLOCK_KEY_MORE: u64 = 0
+const UNLOCK_KEY_DONE: u64 = 1
+const UNLOCK_KEY_CANCEL: u64 = 2
+
+-- The 8x8 font is drawn twice as large from this screen width on.
+const UNLOCK_SCALE_WIDTH: u32 = 1024
+const UNLOCK_BG: u32 = 0x00101418
+const UNLOCK_FG: u32 = 0x00E0E4E8
+const UNLOCK_DIM: u32 = 0x008C98A4
+
+const UNLOCK_TITLE_PASS: str = "TamXOs - disk passphrase:"
+const UNLOCK_TITLE_BUSY: str = "TamXOs - unlocking the disk ..."
+const UNLOCK_TITLE_ENCRYPT: str = "Encrypt the disk? [y/N]"
+const UNLOCK_TITLE_NEW: str = "New disk passphrase:"
+const UNLOCK_TITLE_REPEAT: str = "Repeat the disk passphrase:"
+const UNLOCK_TITLE_CREATE: str = "TamXOs - encrypting the new disk ..."
+const UNLOCK_HINT_PASS: str = "Enter unlocks, Esc boots without the disk"
+const UNLOCK_HINT_WRONG_2: str = "wrong passphrase, 2 tries left"
+const UNLOCK_HINT_WRONG_1: str = "wrong passphrase, 1 try left"
+const UNLOCK_HINT_ENCRYPT: str = "y encrypts the new disk, any other key keeps it plain"
+const UNLOCK_HINT_NEW: str = "8 to 128 characters, Esc keeps the disk plain"
+const UNLOCK_HINT_SHORT: str = "too short, at least 8 characters"
+const UNLOCK_HINT_MISMATCH: str = "the passphrases do not match"
+const UNLOCK_HINT_REPEAT: str = "Esc keeps the disk plain"
+
+-- The typed line and the first entry of a new passphrase; both are wiped after use.
+static unlock_line : [u8; 128]
+static unlock_line_len : u64
+static unlock_first : [u8; 128]
+static unlock_first_len : u64
+static unlock_result : u64
+-- Whether a blank disk is offered encryption (M52b): asked at the console, never (a stick, or an install that chose plain), or wanted (an install that chose it, so only the passphrase is asked).
+const UNLOCK_CHOICE_ASK: u64 = 0
+const UNLOCK_CHOICE_NEVER: u64 = 1
+const UNLOCK_CHOICE_WANTED: u64 = 2
+static unlock_choice : u64
+
+-- The volume, the file system, the keys, the screen, the keyboard and the serial console as the prompt sees them; host tests replace these with stand-ins.
+static unlock_detect : proc() -> u64 = unlock_detect_fs
+
+-- crypt_detect inside the domain fs.
+proc unlock_detect_fs() -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- crypt_detect()
+    end
+    return r
+end
+static unlock_open : proc(@u8, u64) -> bool = unlock_open_fs
+
+-- crypt_unlock inside the domain fs.
+proc unlock_open_fs(a0: @u8, a1: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- crypt_unlock(a0, a1)
+    end
+    return r
+end
+static unlock_create : proc(@u8, u64) -> bool = unlock_create_fs
+
+-- crypt_create inside the domain fs.
+proc unlock_create_fs(a0: @u8, a1: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- crypt_create(a0, a1)
+    end
+    return r
+end
+static unlock_blank : proc() -> bool = unlock_blank_fs
+
+-- fs_area_blank inside the domain fs.
+proc unlock_blank_fs() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_area_blank()
+    end
+    return r
+end
+static unlock_passphrase : proc(@u8, u64) -> u64 = keys_disk_passphrase
+static unlock_keys_file : proc() -> bool = keys_from_fwcfg
+static unlock_ssh_keys : proc() -> bool = unlock_ssh_keys_present
+static unlock_console : proc() -> bool = unlock_console_present
+static unlock_char : proc(@u8) -> bool = unlock_key_char
+static unlock_wait : proc() = unlock_halt
+static unlock_show : proc(str, str) = unlock_draw
+static unlock_log : proc(@u8, u64) = serial_line_bytes
+
+-- Hardware
+
+-- True with a framebuffer and a PS/2 or USB keyboard, the two the prompt needs.
+proc unlock_console_present() -> bool in any
+    var screen = false
+    enter desk do
+        screen <- fb_ready()
+    end
+    return screen and input_keyboard_present()
+end
+
+-- Polls USB and takes one decoded byte from the keyboards; keys that yield an escape sequence (arrows, Home, Delete) are dropped whole.
+proc unlock_key_char(out: @u8) -> bool in any
+    var b: u8 = 0
+    var bytes: [u8; 4]
+    input_poll()
+    while input_key_byte(&b) do
+        var k: u64 = 0
+        enter desk do
+            k <- keymap_feed(b, &bytes[0], 4)
+        end
+        if k == 1 then
+            out^ <- bytes[0]
+            return true
+        end
+    end
+    return false
+end
+
+-- True when the .env gave at least one key that may log in as tam, so SSH works before the disk is open.
+proc unlock_ssh_keys_present() -> bool in any
+    return keys_from_fwcfg() and keys_authorized_active() > 0
+end
+
+-- Sleeps until the next interrupt, which the keyboard or the timer raises.
+proc unlock_halt() in any
+    cpu.hlt()
+end
+
+-- Draws one 8x8 glyph scale times as large.
+proc unlock_glyph(x: u32, y: u32, c: u8, scale: u32, fg: u32) in any
+    glyph = font_glyph(c)
+    for row in 0 .. 8 do
+        bits = font8x8[glyph + row] as u64
+        for col in 0 .. 8 do
+            if bits & (0x80 >> col) != 0 then
+                fb_rect(x + col as u32 * scale, y + row as u32 * scale, scale, scale, fg)
+            end
+        end
+    end
+end
+
+-- Draws s centered horizontally with its top at y.
+proc unlock_center(s: str, y: u32, scale: u32, fg: u32) in any
+    w = s.len as u32 * 8 * scale
+    var x: u32 = 0
+    if w < fb_width then x <- (fb_width - w) / 2 end
+    for i in 0 .. s.len do
+        unlock_glyph(x + i as u32 * 8 * scale, y, s.bytes[i], scale, fg)
+    end
+end
+
+-- Clears the screen to the dark background and shows the title line in the middle with the hint below it; typed bytes are never drawn.
+proc unlock_draw(title: str, hint: str) in any
+    enter desk do
+        unlock_draw_in(title, hint)
+    end
+end
+
+proc unlock_draw_in(title: str, hint: str) in desk
+    if not fb_ready() then return end
+    var scale: u32 = 1
+    if fb_width >= UNLOCK_SCALE_WIDTH then scale <- 2 end
+    fb_fill(UNLOCK_BG)
+    var y: u32 = 0
+    if fb_height > 8 * scale then y <- (fb_height - 8 * scale) / 2 end
+    unlock_center(title, y, scale, UNLOCK_FG)
+    unlock_center(hint, y + 16 * scale, scale, UNLOCK_DIM)
+end
+
+-- Line input
+
+-- Wipes the typed line and the first entry.
+proc unlock_wipe() in any
+    mem.set(&unlock_line[0], 0, UNLOCK_PASS_MAX)
+    unlock_line_len <- 0
+    mem.set(&unlock_first[0], 0, UNLOCK_PASS_MAX)
+    unlock_first_len <- 0
+end
+
+-- Takes one byte of the hidden line: Enter ends it, Esc cancels, Backspace and Ctrl-U edit, printable bytes up to 128 are kept.
+proc unlock_line_key(c: u8) -> u64 in any
+    if c == 13 or c == 10 then return UNLOCK_KEY_DONE end
+    if c == 27 then return UNLOCK_KEY_CANCEL end
+    if c == 8 or c == 127 then
+        if unlock_line_len > 0 then
+            unlock_line_len <- unlock_line_len - 1
+            unlock_line[unlock_line_len] <- 0
+        end
+    elif c == 21 then
+        mem.set(&unlock_line[0], 0, UNLOCK_PASS_MAX)
+        unlock_line_len <- 0
+    elif c >= 32 and c <= 126 and unlock_line_len < UNLOCK_PASS_MAX then
+        unlock_line[unlock_line_len] <- c
+        unlock_line_len <- unlock_line_len + 1
+    end
+    return UNLOCK_KEY_MORE
+end
+
+-- Waits for the next typed byte.
+proc unlock_getc() -> u8 in any
+    var c: u8 = 0
+    loop
+        if unlock_char(&c) then return c end
+        unlock_wait()
+    end
+    return 0
+end
+
+-- Shows the prompt and reads a hidden line into unlock_line; false when Esc cancelled it.
+proc unlock_read_line(title: str, hint: str) -> bool in any
+    mem.set(&unlock_line[0], 0, UNLOCK_PASS_MAX)
+    unlock_line_len <- 0
+    unlock_show(title, hint)
+    loop
+        r = unlock_line_key(unlock_getc())
+        if r == UNLOCK_KEY_DONE then return true end
+        if r == UNLOCK_KEY_CANCEL then
+            mem.set(&unlock_line[0], 0, UNLOCK_PASS_MAX)
+            unlock_line_len <- 0
+            return false
+        end
+    end
+    return false
+end
+
+-- Asks whether to encrypt a blank disk; only y or Y says yes.
+proc unlock_ask_encrypt() -> bool in any
+    unlock_show(UNLOCK_TITLE_ENCRYPT, UNLOCK_HINT_ENCRYPT)
+    c = unlock_getc()
+    return c == 'y' or c == 'Y'
+end
+
+-- Prompts
+
+-- Asks for the passphrase up to three times; true once the volume is unlocked.
+proc unlock_prompt_unlock() -> bool in any
+    var hint = UNLOCK_HINT_PASS
+    for attempt in 0 .. UNLOCK_TRIES do
+        if not unlock_read_line(UNLOCK_TITLE_PASS, hint) then
+            unlock_wipe()
+            return false
+        end
+        unlock_show(UNLOCK_TITLE_BUSY, "")
+        ok = unlock_open(&unlock_line[0], unlock_line_len)
+        unlock_wipe()
+        if ok then return true end
+        if attempt == 0 then
+            hint <- UNLOCK_HINT_WRONG_2
+        else
+            hint <- UNLOCK_HINT_WRONG_1
+        end
+    end
+    return false
+end
+
+-- Asks for a new passphrase of at least 8 bytes twice until both match, and leaves it in unlock_first; false when Esc keeps the disk plain.
+proc unlock_prompt_new() -> bool in any
+    var hint = UNLOCK_HINT_NEW
+    loop
+        if not unlock_read_line(UNLOCK_TITLE_NEW, hint) then
+            unlock_wipe()
+            return false
+        end
+        if unlock_line_len < UNLOCK_PASS_MIN then
+            hint <- UNLOCK_HINT_SHORT
+        else
+            mem.copy(&unlock_first[0], &unlock_line[0], unlock_line_len)
+            unlock_first_len <- unlock_line_len
+            if not unlock_read_line(UNLOCK_TITLE_REPEAT, UNLOCK_HINT_REPEAT) then
+                unlock_wipe()
+                return false
+            end
+            var same = unlock_line_len == unlock_first_len
+            if same then
+                for i in 0 .. unlock_line_len do
+                    if unlock_line[i] != unlock_first[i] then same <- false end
+                end
+            end
+            mem.set(&unlock_line[0], 0, UNLOCK_PASS_MAX)
+            unlock_line_len <- 0
+            if same then return true end
+            mem.set(&unlock_first[0], 0, UNLOCK_PASS_MAX)
+            unlock_first_len <- 0
+            hint <- UNLOCK_HINT_MISMATCH
+        end
+    end
+    return false
+end
+
+-- Clears the screen after a prompt, so no passphrase dialog stays behind the desktop.
+proc unlock_close() in any
+    enter desk do
+        if fb_ready() then fb_fill(0) end
+    end
+end
+
+proc unlock_report(s: str) in any
+    unlock_log(&s.bytes[0], s.len)
+end
+
+-- Decision tree
+
+-- A locked volume: the .env passphrase, else with tam's keys from the .env the unlock over SSH, else the keyboard prompt, else it stays locked.
+proc unlock_locked() -> u64 in any
+    n = unlock_passphrase(&unlock_first[0], UNLOCK_PASS_MAX)
+    if n != 0 then
+        ok = unlock_open(&unlock_first[0], n)
+        unlock_wipe()
+        if ok then
+            unlock_report("disk: unlocked from fw_cfg")
+            return UNLOCK_FWCFG
+        end
+        unlock_report("disk: TAMXOS_DISK_PASSPHRASE rejected")
+    end
+    if n == 0 and unlock_ssh_keys() then
+        unlock_report("disk: locked, unlock it over SSH with unlock")
+        return UNLOCK_REMOTE
+    end
+    if unlock_console() then
+        unlock_report("disk: waiting for the passphrase on the local keyboard")
+        ok = unlock_prompt_unlock()
+        unlock_close()
+        if ok then
+            unlock_report("disk: unlocked from the keyboard")
+            return UNLOCK_KEYBOARD
+        end
+        unlock_report("disk: left locked")
+        return UNLOCK_LEFT_LOCKED
+    end
+    if n != 0 then
+        unlock_report("disk: left locked")
+        return UNLOCK_LEFT_LOCKED
+    end
+    unlock_report("disk: locked, no passphrase")
+    return UNLOCK_NO_PASS
+end
+
+-- A blank area: encrypted with the .env passphrase, or on a real PC as the keyboard answers, else left plain for the format.
+proc unlock_setup() -> u64 in any
+    -- A stick, or an install that chose a plain disk, stays plain even with a passphrase in fw_cfg.
+    if unlock_choice == UNLOCK_CHOICE_NEVER then return UNLOCK_PLAIN end
+    n = unlock_passphrase(&unlock_first[0], UNLOCK_PASS_MAX)
+    if n != 0 then
+        ok = unlock_create(&unlock_first[0], n)
+        unlock_wipe()
+        if ok then
+            unlock_report("disk: encrypted volume created from fw_cfg")
+            return UNLOCK_CREATED_FWCFG
+        end
+        unlock_report("disk: cannot create the encrypted volume, the disk stays plain")
+        return UNLOCK_PLAIN
+    end
+    if unlock_keys_file() or not unlock_console() then return UNLOCK_PLAIN end
+    if (unlock_choice != UNLOCK_CHOICE_WANTED and not unlock_ask_encrypt()) or not unlock_prompt_new() then
+        unlock_close()
+        unlock_report("disk: left plain")
+        return UNLOCK_PLAIN
+    end
+    unlock_show(UNLOCK_TITLE_CREATE, "")
+    ok = unlock_create(&unlock_first[0], unlock_first_len)
+    unlock_wipe()
+    unlock_close()
+    if ok then
+        unlock_report("disk: encrypted volume created from the keyboard")
+        return UNLOCK_CREATED_KEYBOARD
+    end
+    unlock_report("disk: cannot create the encrypted volume, the disk stays plain")
+    return UNLOCK_PLAIN
+end
+
+-- Runs before the mount: unlocks a locked volume or sets one up on a blank area; returns and keeps an UNLOCK_ code, and leaves no passphrase behind.
+proc unlock_boot() -> u64 in boot
+    state = unlock_detect()
+    var r = UNLOCK_NONE
+    if state == CRYPT_LOCKED then
+        r <- unlock_locked()
+    elif state == CRYPT_OPEN then
+        r <- UNLOCK_OPEN
+    elif unlock_blank() then
+        r <- unlock_setup()
+    end
+    unlock_wipe()
+    keys_disk_wipe()
+    unlock_result <- r
+    return r
+end
+
+proc unlock_last() -> u64 in any
+    return unlock_result
+end

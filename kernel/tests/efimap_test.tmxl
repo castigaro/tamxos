@@ -1,0 +1,163 @@
+-- Host test of efimap.tmxl: an OVMF-like memory map is clipped around the kernel and the loader's pages, merged and sorted, at any length.
+
+use "../efimap.tmxl"
+
+const MAP_BYTES: u64 = 16384
+const WORK_CAP: u64 = 1024
+const KERNEL_END: u64 = 0x3D00000
+const BLOCK: u64 = 0x7E00000
+const BLOCK_END: u64 = 0x7E0B000
+
+static map : [u8; 16384]
+static map_size : u64
+static desc_size : u64
+static work : [E820Entry; 1024]
+static info : BootInfo
+
+proc reset(size: u64) in any
+    mem.set(&map[0], 0xAA, MAP_BYTES)
+    map_size <- 0
+    desc_size <- size
+end
+
+-- Appends a descriptor; the bytes past the 40 of the record keep the fill pattern, as a firmware's larger descriptors may.
+proc add(kind: u32, phys: u64, pages: u64) in any
+    d = efimap_desc(&map[0], desc_size, map_size / desc_size)
+    d.kind <- kind
+    d.pad <- 0
+    d.phys <- phys
+    d.virt <- 0
+    d.pages <- pages
+    d.attr <- 0xF
+    map_size <- map_size + desc_size
+end
+
+proc entry_is(i: u64, base: u64, stop: u64, kind: u32) -> bool in any
+    e = boot_map_at(&info, i)
+    return e.base == base and e.length == stop - base and e.kind == kind and e.attrs == 1
+end
+
+proc convert(r0: u64, r1: u64, s0: u64, s1: u64) in any
+    mem.set(trust @u8 &info, 0, sizeof(BootInfo))
+    efimap_convert(&map[0], map_size, desc_size, r0, r1, s0, s1, &work[0], WORK_CAP, &info)
+end
+
+-- The layout OVMF reports in QEMU, with the loader's pages and image high in RAM.
+proc ovmf_map(size: u64) in any
+    reset(size)
+    add(EFI_BOOT_SERVICES_CODE, 0, 1)
+    add(EFI_CONVENTIONAL_MEMORY, 0x1000, 0x9F)
+    add(EFI_CONVENTIONAL_MEMORY, 0x100000, 0x700)
+    add(EFI_ACPI_MEMORY_NVS, 0x800000, 8)
+    add(EFI_CONVENTIONAL_MEMORY, 0x808000, 3)
+    add(EFI_ACPI_MEMORY_NVS, 0x80B000, 1)
+    add(EFI_CONVENTIONAL_MEMORY, 0x80C000, 4)
+    add(EFI_ACPI_MEMORY_NVS, 0x810000, 0xF0)
+    add(EFI_BOOT_SERVICES_DATA, 0x900000, 0x1000)
+    add(EFI_CONVENTIONAL_MEMORY, 0x1900000, 0x6500)
+    add(EFI_LOADER_DATA, BLOCK, 0x10)
+    add(EFI_LOADER_CODE, 0x7E10000, 0x100)
+    add(6, 0x7F10000, 0x20)
+    add(EFI_ACPI_RECLAIM_MEMORY, 0x7F30000, 0x10)
+    add(EFI_ACPI_MEMORY_NVS, 0x7F40000, 0xC0)
+    add(11, 0xFFC00000, 0x400)
+end
+
+proc ovmf_ok() -> bool in any
+    if boot_map_count(&info) != 9 then return false end
+    if not entry_is(0, 0, 0xA0000, E820_USABLE) then return false end
+    if not entry_is(1, KERNEL_LOAD, KERNEL_END, E820_RESERVED) then return false end
+    if not entry_is(2, KERNEL_END, BLOCK, E820_USABLE) then return false end
+    if not entry_is(3, BLOCK, BLOCK_END, E820_RESERVED) then return false end
+    if not entry_is(4, BLOCK_END, 0x7F10000, E820_USABLE) then return false end
+    if not entry_is(5, 0x7F10000, 0x7F30000, E820_RESERVED) then return false end
+    if not entry_is(6, 0x7F30000, 0x7F40000, E820_ACPI) then return false end
+    if not entry_is(7, 0x7F40000, 0x8000000, E820_NVS) then return false end
+    return entry_is(8, 0xFFC00000, 0x100000000, E820_RESERVED)
+end
+
+proc kmain(u: u64) -> u64 in boot
+    -- 1: the UEFI types map to their E820 kinds.
+    if efimap_kind(0) != E820_RESERVED or efimap_kind(1) != E820_USABLE or efimap_kind(2) != E820_USABLE then return 1 end
+    if efimap_kind(3) != E820_USABLE or efimap_kind(4) != E820_USABLE or efimap_kind(5) != E820_RESERVED then return 1 end
+    if efimap_kind(6) != E820_RESERVED or efimap_kind(7) != E820_USABLE or efimap_kind(8) != E820_RESERVED then return 1 end
+    if efimap_kind(9) != E820_ACPI or efimap_kind(10) != E820_NVS or efimap_kind(11) != E820_RESERVED then return 1 end
+    if efimap_kind(14) != E820_RESERVED or efimap_kind(15) != E820_RESERVED then return 1 end
+
+    -- 2-3: the OVMF map with 48-byte descriptors and with 40-byte ones, the reserved ranges given in either order.
+    ovmf_map(48)
+    convert(KERNEL_LOAD, KERNEL_END, BLOCK, BLOCK_END)
+    if not ovmf_ok() then return 2 end
+    convert(BLOCK, BLOCK_END, KERNEL_LOAD, KERNEL_END)
+    if not ovmf_ok() then return 2 end
+    ovmf_map(40)
+    convert(KERNEL_LOAD, KERNEL_END, BLOCK, BLOCK_END)
+    if not ovmf_ok() then return 3 end
+
+    -- 4: the descriptors in reverse order give the same entries.
+    reset(48)
+    add(11, 0xFFC00000, 0x400)
+    add(EFI_ACPI_MEMORY_NVS, 0x7F40000, 0xC0)
+    add(EFI_ACPI_RECLAIM_MEMORY, 0x7F30000, 0x10)
+    add(6, 0x7F10000, 0x20)
+    add(EFI_LOADER_CODE, 0x7E10000, 0x100)
+    add(EFI_LOADER_DATA, BLOCK, 0x10)
+    add(EFI_CONVENTIONAL_MEMORY, 0x1900000, 0x6500)
+    add(EFI_BOOT_SERVICES_DATA, 0x900000, 0x1000)
+    add(EFI_ACPI_MEMORY_NVS, 0x810000, 0xF0)
+    add(EFI_CONVENTIONAL_MEMORY, 0x80C000, 4)
+    add(EFI_ACPI_MEMORY_NVS, 0x80B000, 1)
+    add(EFI_CONVENTIONAL_MEMORY, 0x808000, 3)
+    add(EFI_ACPI_MEMORY_NVS, 0x800000, 8)
+    add(EFI_CONVENTIONAL_MEMORY, 0x100000, 0x700)
+    add(EFI_CONVENTIONAL_MEMORY, 0x1000, 0x9F)
+    add(EFI_BOOT_SERVICES_CODE, 0, 1)
+    convert(KERNEL_LOAD, KERNEL_END, BLOCK, BLOCK_END)
+    if not ovmf_ok() then return 4 end
+
+    -- 5: one descriptor holding both reserved ranges splits into three usable pieces, and empty descriptors vanish.
+    reset(48)
+    add(EFI_CONVENTIONAL_MEMORY, 0, 0x10000)
+    add(EFI_CONVENTIONAL_MEMORY, 0x20000000, 0)
+    convert(0x5000000, 0x5001000, KERNEL_LOAD, KERNEL_END)
+    if boot_map_count(&info) != 5 then return 5 end
+    if not entry_is(0, 0, KERNEL_LOAD, E820_USABLE) or not entry_is(1, KERNEL_LOAD, KERNEL_END, E820_RESERVED) then return 5 end
+    if not entry_is(2, KERNEL_END, 0x5000000, E820_USABLE) or not entry_is(3, 0x5000000, 0x5001000, E820_RESERVED) then return 5 end
+    if not entry_is(4, 0x5001000, 0x10000000, E820_USABLE) then return 5 end
+
+    -- 6: forty entries with gaps all stay, in the order of their bases.
+    reset(40)
+    for i in 0 .. 40 do
+        var kind = EFI_CONVENTIONAL_MEMORY
+        if i % 2 == 1 then kind <- EFI_RESERVED_MEMORY end
+        add(kind, (39 - i) * 0x1000000, 40 - i)
+    end
+    convert(0, 0, 0, 0)
+    if boot_map_count(&info) != 40 or info.map_addr != trust u64 &work[0] then return 6 end
+    for i in 0 .. 40 do
+        e = boot_map_at(&info, i)
+        if e.base != i * 0x1000000 or e.length != (i + 1) * 4096 then return 6 end
+    end
+
+    -- 7: three hundred entries with gaps, as on a large server, all stay.
+    reset(48)
+    for i in 0 .. 300 do
+        var kind = EFI_CONVENTIONAL_MEMORY
+        if i % 3 == 2 then kind <- EFI_ACPI_MEMORY_NVS end
+        add(kind, i * 0x40000000, 0x100)
+    end
+    convert(0, 0, 0, 0)
+    if boot_map_count(&info) != 300 then return 7 end
+    if not entry_is(298, 298 * 0x40000000, 298 * 0x40000000 + 0x100000, E820_USABLE) then return 7 end
+    if not entry_is(5, 5 * 0x40000000, 5 * 0x40000000 + 0x100000, E820_NVS) then return 7 end
+
+    -- 8-10: the kernel's range is covered by usable memory and ACPI NVS, but not across runtime data or a gap.
+    ovmf_map(48)
+    if not efimap_covers(&map[0], map_size, desc_size, KERNEL_LOAD, KERNEL_END) then return 8 end
+    if not efimap_covers(&map[0], map_size, desc_size, KERNEL_LOAD, KERNEL_LOAD + 1) then return 8 end
+    if efimap_covers(&map[0], map_size, desc_size, 0x7E00000, 0x7F20000) then return 9 end
+    if efimap_covers(&map[0], map_size, desc_size, 0x90000, 0x200000) then return 10 end
+    if efimap_covers(&map[0], map_size, desc_size, 0x7F30000, 0x7F31000) then return 10 end
+    if not efimap_covers(&map[0], map_size, desc_size, 0x7F40000, 0x8000000) then return 10 end
+    return 0
+end

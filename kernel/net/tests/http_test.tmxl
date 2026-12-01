@@ -1,0 +1,171 @@
+-- Host test of http.tmxl: request parsing, header lookup, token lists and response formatting.
+
+use "../http.tmxl"
+
+const UPGRADE: str = "GET /ws HTTP/1.1\r\nHost: 10.0.2.15\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+const KEY: str = "dGhlIHNhbXBsZSBub25jZQ=="
+const ACCEPT: str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+static req_buf : [u8; 1024]
+static out_buf : [u8; 512]
+static body_buf : [u8; 300]
+
+-- Copies s to the start of req_buf and returns its length.
+proc load(s: str) -> u64 in any
+    mem.copy(&req_buf[0], &s.bytes[0], s.len)
+    return s.len
+end
+
+-- Appends s to req_buf at offset at and returns the new length.
+proc append(at: u64, s: str) -> u64 in any
+    mem.copy(&req_buf[at], &s.bytes[0], s.len)
+    return at + s.len
+end
+
+proc slice_is(buf: @u8, start: u64, len: u64, s: str) -> bool in any
+    return str_equal_bytes(s, &buf[start], len)
+end
+
+proc has_str(buf: @u8, n: u64, s: str) -> bool in any
+    if s.len > n then return false end
+    for i in 0 .. n - s.len + 1 do
+        if str_equal_bytes(s, &buf[i], s.len) then return true end
+    end
+    return false
+end
+
+proc ends_with(buf: @u8, n: u64, s: str) -> bool in any
+    if s.len > n then return false end
+    return str_equal_bytes(s, &buf[n - s.len], s.len)
+end
+
+proc poison(req: @HttpRequest) in any
+    req.method_start <- 77
+    req.method_len <- 77
+    req.path_start <- 77
+    req.path_len <- 77
+    req.header_start <- 77
+    req.header_len <- 77
+    req.total_len <- 77
+end
+
+proc untouched(req: @HttpRequest) -> bool in any
+    return req.method_start == 77 and req.method_len == 77 and req.path_start == 77 and req.path_len == 77 and req.header_start == 77 and req.header_len == 77 and req.total_len == 77
+end
+
+proc kmain(u: u64) -> u64 in boot
+    buf = &req_buf[0]
+    out = &out_buf[0]
+    var req: HttpRequest
+    var start: u64 = 0
+
+    -- 1: a request without the empty line is incomplete and leaves the record alone.
+    poison(&req)
+    if http_parse_request(buf, load("GET / HTTP/1.1\r\nHost: x\r\n"), &req) or not untouched(&req) then return 1 end
+    if http_parse_request(buf, load("GET / HTTP/1.1\r\nHost: x\r\n\r"), &req) or not untouched(&req) then return 1 end
+    if http_parse_request(buf, load("GET / HTTP/1.1\n"), &req) or not untouched(&req) then return 1 end
+    if http_parse_request(buf, 0, &req) or not untouched(&req) then return 1 end
+
+    -- 2: the upgrade request yields method, path, header block and total length.
+    n = load(UPGRADE)
+    if not http_parse_request(buf, n, &req) then return 2 end
+    if not slice_is(buf, req.method_start, req.method_len, "GET") then return 2 end
+    if not slice_is(buf, req.path_start, req.path_len, "/ws") then return 2 end
+    if req.total_len != n or req.header_start != 18 or req.header_len != n - 18 - 2 then return 2 end
+    if buf[req.header_start] != 'H' or buf[req.header_start + req.header_len - 1] != '\n' then return 2 end
+
+    -- 3: the key header value is exactly the 24 key bytes, whatever the name's case.
+    if http_header(buf, &req, "sec-websocket-key", &start) != 24 or not slice_is(buf, start, 24, KEY) then return 3 end
+    start <- 0
+    if http_header(buf, &req, "SEC-WEBSOCKET-KEY", &start) != 24 or not slice_is(buf, start, 24, KEY) then return 3 end
+
+    -- 4: token lists split at commas and compare without case.
+    if not http_header_contains(buf, &req, "connection", "upgrade") then return 4 end
+    if not http_header_contains(buf, &req, "connection", "KEEP-ALIVE") then return 4 end
+    if not http_header_contains(buf, &req, "upgrade", "websocket") then return 4 end
+    if http_header_contains(buf, &req, "connection", "close") then return 4 end
+    if http_header_contains(buf, &req, "connection", "keep") then return 4 end
+    if http_header_contains(buf, &req, "connection", "") then return 4 end
+    if http_header_contains(buf, &req, "x-missing", "upgrade") then return 4 end
+
+    -- 5: the version header gives 13 and the host header its address.
+    if http_header(buf, &req, "sec-websocket-version", &start) != 2 or not slice_is(buf, start, 2, "13") then return 5 end
+    if http_header(buf, &req, "host", &start) != 9 or not slice_is(buf, start, 9, "10.0.2.15") then return 5 end
+
+    -- 6: a missing header and a name that is only a prefix give 0 and leave start alone.
+    start <- 99
+    if http_header(buf, &req, "content-length", &start) != 0 or start != 99 then return 6 end
+    if http_header(buf, &req, "sec-websocket", &start) != 0 or start != 99 then return 6 end
+    if http_header(buf, &req, "host:", &start) != 0 or start != 99 then return 6 end
+
+    -- 7: bytes after the empty line are not part of the request.
+    var m = load("GET /a HTTP/1.1\r\nHost: b\r\n\r\n")
+    first = m
+    m <- append(m, "GET /next HTTP/1.1\r\nX-After: 1\r\n\r\n")
+    if not http_parse_request(buf, m, &req) or req.total_len != first then return 7 end
+    if not slice_is(buf, req.path_start, req.path_len, "/a") or http_header(buf, &req, "host", &start) != 1 then return 7 end
+    if http_header(buf, &req, "x-after", &start) != 0 then return 7 end
+
+    -- 8: bare LF line endings parse and values carry no line ending.
+    m <- load("POST /form HTTP/1.0\nContent-Length: 42\nConnection: Close\n\n")
+    if not http_parse_request(buf, m, &req) or req.total_len != m then return 8 end
+    if not slice_is(buf, req.method_start, req.method_len, "POST") or not slice_is(buf, req.path_start, req.path_len, "/form") then return 8 end
+    if req.header_start != 20 or req.header_len != m - 20 - 1 then return 8 end
+    if http_header(buf, &req, "content-length", &start) != 2 or not slice_is(buf, start, 2, "42") then return 8 end
+    if not http_header_contains(buf, &req, "connection", "close") then return 8 end
+
+    -- 9: malformed request lines are rejected without touching the record.
+    poison(&req)
+    if http_parse_request(buf, load("GARBAGE\r\n\r\n"), &req) or not untouched(&req) then return 9 end
+    if http_parse_request(buf, load("GET /only-one-space\r\n\r\n"), &req) or not untouched(&req) then return 9 end
+    if http_parse_request(buf, load(" / HTTP/1.1\r\n\r\n"), &req) or not untouched(&req) then return 9 end
+    if http_parse_request(buf, load("GET  HTTP/1.1\r\n\r\n"), &req) or not untouched(&req) then return 9 end
+    if http_parse_request(buf, load("ABCDEFGHIJKLMNOPQ / HTTP/1.1\r\n\r\n"), &req) or not untouched(&req) then return 9 end
+    if http_parse_request(buf, load("\r\n\r\n"), &req) or not untouched(&req) then return 9 end
+    if not http_parse_request(buf, load("ABCDEFGHIJKLMNOP / HTTP/1.1\r\n\r\n"), &req) or req.method_len != 16 then return 9 end
+
+    -- 10: no headers, trimmed values, empty values and repeated headers.
+    m <- load("GET / HTTP/1.1\r\n\r\n")
+    if not http_parse_request(buf, m, &req) or req.header_len != 0 or req.total_len != m then return 10 end
+    if http_header(buf, &req, "host", &start) != 0 or http_header_contains(buf, &req, "connection", "upgrade") then return 10 end
+    m <- load("GET / HTTP/1.1\r\nX-Pad: \t spaced value \t\r\nX-Empty:\r\nX-Blank:   \r\nConnection: keep-alive\r\nConnection: , Upgrade ,\r\n\r\n")
+    if not http_parse_request(buf, m, &req) then return 10 end
+    if http_header(buf, &req, "x-pad", &start) != 12 or not slice_is(buf, start, 12, "spaced value") then return 10 end
+    if http_header(buf, &req, "x-empty", &start) != 0 or http_header(buf, &req, "x-blank", &start) != 0 then return 10 end
+    if http_header(buf, &req, "connection", &start) != 10 or not slice_is(buf, start, 10, "keep-alive") then return 10 end
+    if not http_header_contains(buf, &req, "connection", "upgrade") then return 10 end
+    if http_header_contains(buf, &req, "x-empty", "x") then return 10 end
+
+    -- 11: a normal response has the fixed header lines, the decimal length and the body.
+    hello = "hello"
+    r = http_response(out, 512, "200 OK", "text/plain", &hello.bytes[0], hello.len)
+    if r == 0 or not slice_is(out, 0, 17, "HTTP/1.1 200 OK\r\n") then return 11 end
+    if not has_str(out, r, "\r\nContent-Length: 5\r\n") or not ends_with(out, r, "\r\n\r\nhello") then return 11 end
+    full = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nhello"
+    if r != full.len or not slice_is(out, 0, r, full) then return 11 end
+
+    -- 12: an empty body gives length 0 and a longer one a multi-digit length.
+    r0 = http_response(out, 512, "404 Not Found", "text/plain", &hello.bytes[0], 0)
+    if not slice_is(out, 0, 24, "HTTP/1.1 404 Not Found\r\n") or not has_str(out, r0, "\r\nContent-Length: 0\r\n") or not ends_with(out, r0, "close\r\n\r\n") then return 12 end
+    for i in 0 .. 300 do
+        body_buf[i] <- (i % 251) as u8
+    end
+    r300 = http_response(out, 512, "200 OK", "application/octet-stream", &body_buf[0], 300)
+    if r300 == 0 or not has_str(out, r300 - 300, "\r\nContent-Length: 300\r\n") then return 12 end
+    if not bytes_equal(&out_buf[r300 - 300], &body_buf[0], 300) then return 12 end
+
+    -- 13: the switching response carries the accept value and ends with the empty line.
+    rs = http_response_switching(out, 512, &ACCEPT.bytes[0], ACCEPT.len)
+    sw = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    if rs != sw.len or not slice_is(out, 0, rs, sw) then return 13 end
+    if not has_str(out, rs, ACCEPT) or not ends_with(out, rs, "\r\n\r\n") then return 13 end
+
+    -- 14: a buffer one byte short gives 0, an exact one the full length.
+    if http_response(out, full.len - 1, "200 OK", "text/plain", &hello.bytes[0], hello.len) != 0 then return 14 end
+    if http_response(out, full.len, "200 OK", "text/plain", &hello.bytes[0], hello.len) != full.len then return 14 end
+    if http_response(out, 10, "200 OK", "text/plain", &hello.bytes[0], 0) != 0 then return 14 end
+    if http_response_switching(out, sw.len - 1, &ACCEPT.bytes[0], ACCEPT.len) != 0 then return 14 end
+    if http_response_switching(out, sw.len, &ACCEPT.bytes[0], ACCEPT.len) != sw.len then return 14 end
+    if http_response_switching(out, 0, &ACCEPT.bytes[0], ACCEPT.len) != 0 then return 14 end
+    return 0
+end

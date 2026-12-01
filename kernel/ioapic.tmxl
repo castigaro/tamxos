@@ -1,0 +1,130 @@
+-- I/O APICs from the MADT: every pin masked at start, then routed one global system interrupt at a time to the local APIC.
+
+use "acpi.tmxl"
+use "lapic.tmxl"
+
+const IOAPIC_MAX: u64 = 128
+-- Byte offsets of the index register IOREGSEL and the data window IOWIN.
+const IOAPIC_REGSEL: u64 = 0x00
+const IOAPIC_WINDOW: u64 = 0x10
+const IOAPIC_REG_VERSION: u32 = 0x01
+const IOAPIC_REG_REDIR: u32 = 0x10
+-- The redirection table has at most 120 entries, since its registers end at index 0xFF.
+const IOAPIC_PINS_MAX: u32 = 120
+
+const IOAPIC_ACTIVE_LOW: u32 = 0x2000
+const IOAPIC_LEVEL: u32 = 0x8000
+const IOAPIC_MASKED: u32 = 0x10000
+
+-- MADT interrupt flags: polarity in bits 0-1 and trigger mode in bits 2-3, where 0 means the bus default.
+const MPS_POLARITY_MASK: u16 = 0x3
+const MPS_POLARITY_LOW: u16 = 0x3
+const MPS_TRIGGER_MASK: u16 = 0xC
+const MPS_TRIGGER_LEVEL: u16 = 0xC
+
+static ioapic_count : u64
+static ioapic_addr : [u64; 128]
+static ioapic_gsi_base : [u32; 128]
+static ioapic_pins : [u32; 128]
+
+proc ioapic_mmio_read32(addr: u64) -> u32 in any
+    p = trust mmio@u32 addr
+    return p^
+end
+
+proc ioapic_mmio_write32(addr: u64, value: u32) in any
+    p = trust mmio@u32 addr
+    p^ <- value
+end
+
+-- Access to IOREGSEL and IOWIN and the mapping of a register page; tests stub them.
+static ioapic_mmio_read : proc(u64) -> u32 = ioapic_mmio_read32
+static ioapic_mmio_write : proc(u64, u32) = ioapic_mmio_write32
+static ioapic_map : proc(u64) -> bool = apic_map_uncached
+
+-- Selects a register through IOREGSEL and reads it through IOWIN.
+proc ioapic_read(base: u64, reg: u32) -> u32 in any
+    ioapic_mmio_write(base + IOAPIC_REGSEL, reg)
+    return ioapic_mmio_read(base + IOAPIC_WINDOW)
+end
+
+-- Selects a register through IOREGSEL and writes it through IOWIN.
+proc ioapic_write(base: u64, reg: u32, value: u32) in any
+    ioapic_mmio_write(base + IOAPIC_REGSEL, reg)
+    ioapic_mmio_write(base + IOAPIC_WINDOW, value)
+end
+
+-- Low word of a redirection entry: fixed delivery, physical destination, polarity and trigger from the MADT flags, unmasked.
+proc ioapic_entry_low(vector: u8, flags: u16) -> u32 in any
+    var low = vector as u32
+    if flags & MPS_POLARITY_MASK == MPS_POLARITY_LOW then
+        low <- low | IOAPIC_ACTIVE_LOW
+    end
+    if flags & MPS_TRIGGER_MASK == MPS_TRIGGER_LEVEL then
+        low <- low | IOAPIC_LEVEL
+    end
+    return low
+end
+
+-- Maps every I/O APIC the MADT lists, reads its pin count and masks all its pins.
+proc ioapic_init() in boot
+    ioapic_count <- 0
+    var n = acpi_ioapic_count
+    if n > IOAPIC_MAX then n <- IOAPIC_MAX end
+    for i in 0 .. n do
+        base = acpi_ioapics[i].addr
+        if base != 0 and ioapic_map(base) then
+            pins = ((ioapic_read(base, IOAPIC_REG_VERSION) >> 16) & 0xFF) + 1
+            k = ioapic_count
+            ioapic_addr[k] <- base
+            ioapic_gsi_base[k] <- acpi_ioapics[i].gsi_base
+            if pins > IOAPIC_PINS_MAX then
+                ioapic_pins[k] <- IOAPIC_PINS_MAX
+            else
+                ioapic_pins[k] <- pins
+            end
+            for p in 0 .. ioapic_pins[k] as u64 do
+                pin = p as u32
+                ioapic_write(base, IOAPIC_REG_REDIR + pin * 2, IOAPIC_MASKED)
+                ioapic_write(base, IOAPIC_REG_REDIR + pin * 2 + 1, 0)
+            end
+            ioapic_count <- k + 1
+        end
+    end
+end
+
+-- Index of the I/O APIC that serves gsi, or ioapic_count when none does.
+proc ioapic_find(gsi: u32) -> u64 in any
+    for i in 0 .. ioapic_count do
+        if gsi >= ioapic_gsi_base[i] and gsi - ioapic_gsi_base[i] < ioapic_pins[i] then return i end
+    end
+    return ioapic_count
+end
+
+-- Sends gsi to vector on this CPU's local APIC with the MADT flags and unmasks it; an unknown gsi is ignored.
+proc ioapic_route(gsi: u32, vector: u8, flags: u16) in any
+    i = ioapic_find(gsi)
+    if i >= ioapic_count then return end
+    reg = IOAPIC_REG_REDIR + (gsi - ioapic_gsi_base[i]) * 2
+    base = ioapic_addr[i]
+    ioapic_write(base, reg, IOAPIC_MASKED)
+    ioapic_write(base, reg + 1, (lapic_id() as u32) << 24)
+    ioapic_write(base, reg, ioapic_entry_low(vector, flags))
+end
+
+proc ioapic_mask(gsi: u32) in any
+    i = ioapic_find(gsi)
+    if i >= ioapic_count then return end
+    reg = IOAPIC_REG_REDIR + (gsi - ioapic_gsi_base[i]) * 2
+    base = ioapic_addr[i]
+    ioapic_write(base, reg, ioapic_read(base, reg) | IOAPIC_MASKED)
+end
+
+-- Pins of all I/O APICs in use.
+proc ioapic_total_pins() -> u64 in any
+    var total: u64 = 0
+    for i in 0 .. ioapic_count do
+        total <- total + ioapic_pins[i] as u64
+    end
+    return total
+end

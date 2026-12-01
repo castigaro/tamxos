@@ -1,0 +1,371 @@
+-- An FM synthesizer in the manner of the OPL2 chip for programs (M78): nine channels of two operators driven through the chip's registers and rendered at 48 kHz into a mixer's sums; the program owns the Opl record.
+
+const OPL_CHANNELS: u64 = 9
+-- The states of an operator's envelope.
+const OPL_OFF: u64 = 0
+const OPL_ATTACK: u64 = 1
+const OPL_DECAY: u64 = 2
+const OPL_SUSTAIN: u64 = 3
+const OPL_RELEASE: u64 = 4
+-- The chip's own sample rate, in which its frequencies are given, and the output rate.
+const OPL_CHIP_RATE: u64 = 49716
+const OPL_RATE: u64 = 48000
+-- The quietest envelope level in steps of 0.1875 dB, and the envelope's fixed-point fraction.
+const OPL_ENV_MAX: u64 = 511
+const OPL_ENV_ONE: u64 = 65536
+-- One decay step of rate 4 per output sample in 1/65536 steps, 256 times: the data sheet's 39.3 s from 0 to 96 dB at the chip's rate.
+const OPL_EG_BASE: u64 = 4562
+-- Output samples per period of the tremolo (3.7 Hz) and the vibrato (6.1 Hz), and their depths in envelope steps.
+const OPL_AM_PERIOD: u64 = 12973
+const OPL_VIB_PERIOD: u64 = 7869
+const OPL_AM_DEEP: u64 = 26
+const OPL_AM_SHALLOW: u64 = 5
+-- A phase holds the 10-bit index of the wave above 22 bits of fraction.
+const OPL_PHASE_SHIFT: u64 = 22
+const OPL_PHASE_MASK: u64 = 0xFFFFFFFF
+
+record OplOp
+    phase   : u64
+    inc     : u64
+    env     : u64
+    stage   : u64
+    out0    : i32
+    out1    : i32
+    am      : bool
+    vib     : bool
+    egt     : bool
+    ksr     : bool
+    mult    : u64
+    ksl     : u64
+    tl      : u64
+    ar      : u64
+    dr      : u64
+    sl      : u64
+    rr      : u64
+    ws      : u64
+    ksl_att : u64
+    rof     : u64
+end
+
+record OplChan
+    op    : [OplOp; 2]
+    fnum  : u64
+    block : u64
+    key   : bool
+    fb    : u64
+    cnt   : u64
+end
+
+-- The chip: its channels, the wave select switch, the depths of tremolo and vibrato and their positions.
+record Opl
+    ch       : [OplChan; OPL_CHANNELS]
+    wse      : bool
+    am_deep  : bool
+    vib_deep : bool
+    am_pos   : u64
+    vib_pos  : u64
+end
+
+-- -log2(sin) of the first quarter of the wave in 1/256 steps.
+static opl_logsin : [u32; 256] = [
+    2137, 1731, 1543, 1419, 1326, 1252, 1190, 1137, 1091, 1050, 1013, 979, 949, 920, 894, 869,
+    846, 825, 804, 785, 767, 749, 732, 717, 701, 687, 672, 659, 646, 633, 621, 609,
+    598, 587, 576, 566, 556, 546, 536, 527, 518, 509, 501, 492, 484, 476, 468, 461,
+    453, 446, 439, 432, 425, 418, 411, 405, 399, 392, 386, 380, 375, 369, 363, 358,
+    352, 347, 341, 336, 331, 326, 321, 316, 311, 307, 302, 297, 293, 289, 284, 280,
+    276, 271, 267, 263, 259, 255, 251, 248, 244, 240, 236, 233, 229, 226, 222, 219,
+    215, 212, 209, 205, 202, 199, 196, 193, 190, 187, 184, 181, 178, 175, 172, 169,
+    167, 164, 161, 159, 156, 153, 151, 148, 146, 143, 141, 138, 136, 134, 131, 129,
+    127, 125, 122, 120, 118, 116, 114, 112, 110, 108, 106, 104, 102, 100, 98, 96,
+    94, 92, 91, 89, 87, 85, 83, 82, 80, 78, 77, 75, 74, 72, 70, 69,
+    67, 66, 64, 63, 62, 60, 59, 57, 56, 55, 53, 52, 51, 49, 48, 47,
+    46, 45, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30,
+    29, 28, 27, 26, 25, 24, 23, 23, 22, 21, 20, 20, 19, 18, 17, 17,
+    16, 15, 15, 14, 13, 13, 12, 12, 11, 10, 10, 9, 9, 8, 8, 7,
+    7, 7, 6, 6, 5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2,
+    2, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+-- 4096 * 2 ** (-i / 256), which turns a logarithmic level back into a sample.
+static opl_exp : [u32; 256] = [
+    4096, 4085, 4074, 4063, 4052, 4041, 4030, 4019, 4008, 3997, 3987, 3976, 3965, 3954, 3944, 3933,
+    3922, 3912, 3901, 3891, 3880, 3870, 3859, 3849, 3838, 3828, 3818, 3807, 3797, 3787, 3776, 3766,
+    3756, 3746, 3736, 3726, 3716, 3706, 3696, 3686, 3676, 3666, 3656, 3646, 3636, 3626, 3616, 3607,
+    3597, 3587, 3577, 3568, 3558, 3548, 3539, 3529, 3520, 3510, 3501, 3491, 3482, 3472, 3463, 3454,
+    3444, 3435, 3426, 3416, 3407, 3398, 3389, 3380, 3371, 3361, 3352, 3343, 3334, 3325, 3316, 3307,
+    3298, 3289, 3280, 3272, 3263, 3254, 3245, 3236, 3228, 3219, 3210, 3201, 3193, 3184, 3176, 3167,
+    3158, 3150, 3141, 3133, 3124, 3116, 3108, 3099, 3091, 3082, 3074, 3066, 3057, 3049, 3041, 3033,
+    3025, 3016, 3008, 3000, 2992, 2984, 2976, 2968, 2960, 2952, 2944, 2936, 2928, 2920, 2912, 2904,
+    2896, 2888, 2881, 2873, 2865, 2857, 2850, 2842, 2834, 2827, 2819, 2811, 2804, 2796, 2789, 2781,
+    2774, 2766, 2759, 2751, 2744, 2736, 2729, 2721, 2714, 2707, 2699, 2692, 2685, 2678, 2670, 2663,
+    2656, 2649, 2642, 2634, 2627, 2620, 2613, 2606, 2599, 2592, 2585, 2578, 2571, 2564, 2557, 2550,
+    2543, 2536, 2530, 2523, 2516, 2509, 2502, 2496, 2489, 2482, 2475, 2469, 2462, 2455, 2449, 2442,
+    2435, 2429, 2422, 2416, 2409, 2403, 2396, 2390, 2383, 2377, 2370, 2364, 2358, 2351, 2345, 2339,
+    2332, 2326, 2320, 2313, 2307, 2301, 2295, 2288, 2282, 2276, 2270, 2264, 2258, 2252, 2245, 2239,
+    2233, 2227, 2221, 2215, 2209, 2203, 2197, 2191, 2186, 2180, 2174, 2168, 2162, 2156, 2150, 2144,
+    2139, 2133, 2127, 2121, 2116, 2110, 2104, 2099, 2093, 2087, 2082, 2076, 2070, 2065, 2059, 2054
+]
+
+-- Twice the frequency multiplier of each MULT setting.
+static opl_mult2 : [u64; 16] = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30]
+-- The key scale levels by the top four bits of the frequency number, and the shift of each KSL setting (0, 3, 1.5 and 6 dB per octave).
+static opl_kslrom : [u64; 16] = [0, 32, 40, 45, 48, 51, 53, 55, 56, 58, 59, 60, 61, 62, 63, 64]
+static opl_kslshift : [u64; 4] = [8, 1, 2, 0]
+
+-- Silences every channel and clears every register.
+proc opl_reset(p: @Opl) in any
+    for c in 0 .. OPL_CHANNELS do
+        ch = &p.ch[c]
+        ch.fnum <- 0
+        ch.block <- 0
+        ch.key <- false
+        ch.fb <- 0
+        ch.cnt <- 0
+        for k in 0 .. 2 do
+            o = &ch.op[k]
+            o.phase <- 0
+            o.inc <- 0
+            o.env <- OPL_ENV_MAX * OPL_ENV_ONE
+            o.stage <- OPL_OFF
+            o.out0 <- 0
+            o.out1 <- 0
+            o.am <- false
+            o.vib <- false
+            o.egt <- false
+            o.ksr <- false
+            o.mult <- 0
+            o.ksl <- 0
+            o.tl <- 0
+            o.ar <- 0
+            o.dr <- 0
+            o.sl <- 0
+            o.rr <- 0
+            o.ws <- 0
+            o.ksl_att <- 0
+            o.rof <- 0
+        end
+    end
+    p.wse <- false
+    p.am_deep <- false
+    p.vib_deep <- false
+    p.am_pos <- 0
+    p.vib_pos <- 0
+end
+
+-- The envelope's change per output sample in 1/65536 steps for an effective rate of 4 to 63.
+proc opl_rate_inc(r: u64) -> u64 in any
+    var e = r
+    if e > 63 then e <- 63 end
+    return ((OPL_EG_BASE << (e >> 2)) * (4 + (e & 3))) >> 11
+end
+
+-- Works out an operator's phase step, key scale level and rate offset from its channel's frequency.
+proc opl_update(c: @OplChan, o: @OplOp) in any
+    o.inc <- (((c.fnum << c.block) * opl_mult2[o.mult & 15]) << 11) * OPL_CHIP_RATE / OPL_RATE
+    var k = (opl_kslrom[(c.fnum >> 6) & 15] << 2) as i64 - ((8 - c.block) << 5) as i64
+    if k < 0 then k <- 0 end
+    o.ksl_att <- (k as u64) >> opl_kslshift[o.ksl & 3]
+    ksn = c.block * 2 + ((c.fnum >> 9) & 1)
+    if o.ksr then o.rof <- ksn else o.rof <- ksn >> 2 end
+end
+
+proc opl_key_on(o: @OplOp) in any
+    o.phase <- 0
+    o.stage <- OPL_ATTACK
+end
+
+proc opl_key_off(o: @OplOp) in any
+    if o.stage != OPL_OFF then o.stage <- OPL_RELEASE end
+end
+
+-- Writes val into the chip's register reg: 0x01 wave select, 0x20 to 0x95 and 0xE0 to 0xF5 the operators, 0xA0 to 0xC8 the channels, 0xBD the depths.
+proc opl_write(p: @Opl, reg: u64, val: u64) in any
+    r = reg & 0xFF
+    v = val & 0xFF
+    if r == 0x01 then
+        p.wse <- v & 0x20 != 0
+        return
+    end
+    if r == 0xBD then
+        p.am_deep <- v & 0x80 != 0
+        p.vib_deep <- v & 0x40 != 0
+        return
+    end
+    if (r >= 0x20 and r < 0xA0) or r >= 0xE0 then
+        off = r & 0x1F
+        group = off >> 3
+        within = off & 7
+        if within > 5 or group > 2 then return end
+        c = &p.ch[group * 3 + within % 3]
+        o = &c.op[within / 3]
+        top = r & 0xE0
+        if top == 0x20 then
+            o.am <- v & 0x80 != 0
+            o.vib <- v & 0x40 != 0
+            o.egt <- v & 0x20 != 0
+            o.ksr <- v & 0x10 != 0
+            o.mult <- v & 15
+            opl_update(c, o)
+        elif top == 0x40 then
+            o.ksl <- v >> 6
+            o.tl <- v & 63
+            opl_update(c, o)
+        elif top == 0x60 then
+            o.ar <- v >> 4
+            o.dr <- v & 15
+        elif top == 0x80 then
+            o.sl <- v >> 4
+            o.rr <- v & 15
+        elif top == 0xE0 then
+            o.ws <- v & 3
+        end
+        return
+    end
+    if r >= 0xA0 and r <= 0xA8 then
+        c = &p.ch[r - 0xA0]
+        c.fnum <- (c.fnum & 0x300) | v
+        opl_update(c, &c.op[0])
+        opl_update(c, &c.op[1])
+    elif r >= 0xB0 and r <= 0xB8 then
+        c = &p.ch[r - 0xB0]
+        c.fnum <- (c.fnum & 0xFF) | (v & 3) << 8
+        c.block <- (v >> 2) & 7
+        opl_update(c, &c.op[0])
+        opl_update(c, &c.op[1])
+        key = v & 0x20 != 0
+        if key and not c.key then
+            opl_key_on(&c.op[0])
+            opl_key_on(&c.op[1])
+        elif c.key and not key then
+            opl_key_off(&c.op[0])
+            opl_key_off(&c.op[1])
+        end
+        c.key <- key
+    elif r >= 0xC0 and r <= 0xC8 then
+        c = &p.ch[r - 0xC0]
+        c.fb <- (v >> 1) & 7
+        c.cnt <- v & 1
+    end
+end
+
+-- Moves an operator's envelope on by one output sample.
+proc opl_env(o: @OplOp) in any
+    if o.stage == OPL_ATTACK then
+        if o.ar == 0 then return end
+        r = o.ar * 4 + o.rof
+        if r >= 60 then
+            o.env <- 0
+            o.stage <- OPL_DECAY
+            return
+        end
+        d = ((o.env >> 16) + 1) * opl_rate_inc(r) / 6
+        if d >= o.env then
+            o.env <- 0
+            o.stage <- OPL_DECAY
+        else
+            o.env <- o.env - d
+        end
+    elif o.stage == OPL_DECAY then
+        var level = o.sl * 16
+        if o.sl == 15 then level <- 496 end
+        level <- level * OPL_ENV_ONE
+        if o.dr != 0 then o.env <- o.env + opl_rate_inc(o.dr * 4 + o.rof) end
+        if o.env >= level then
+            o.env <- level
+            o.stage <- OPL_SUSTAIN
+        end
+    elif o.stage == OPL_RELEASE or (o.stage == OPL_SUSTAIN and not o.egt) then
+        if o.rr != 0 then o.env <- o.env + opl_rate_inc(o.rr * 4 + o.rof) end
+        if o.env >= OPL_ENV_MAX * OPL_ENV_ONE then
+            o.env <- OPL_ENV_MAX * OPL_ENV_ONE
+            o.stage <- OPL_OFF
+        end
+    end
+end
+
+-- The operator's sample for the wave index idx (10 bits) at an attenuation of att envelope steps, -4095 to 4095.
+proc opl_wave(o: @OplOp, wse: bool, idx: u64, att: u64) -> i32 in any
+    var ws: u64 = 0
+    if wse then ws <- o.ws end
+    var q = idx & 255
+    if idx & 256 != 0 then q <- 255 - q end
+    var neg = idx & 512 != 0
+    if ws == 1 then
+        if neg then return 0 end
+    elif ws == 2 then
+        neg <- false
+    elif ws == 3 then
+        if idx & 256 != 0 then return 0 end
+        q <- idx & 255
+        neg <- false
+    end
+    total = opl_logsin[q] as u64 + (att << 3)
+    var s = (opl_exp[total & 255] as u64 >> (total >> 8)) as i32
+    if s > 4095 then s <- 4095 end
+    if neg then return -s end
+    return s
+end
+
+-- An operator's attenuation in envelope steps: envelope, total level, key scale and tremolo.
+proc opl_att(o: @OplOp, trem: u64) -> u64 in any
+    var a = (o.env >> 16) + o.tl * 4 + o.ksl_att
+    if o.am then a <- a + trem end
+    if a > OPL_ENV_MAX then a <- OPL_ENV_MAX end
+    return a
+end
+
+-- Moves an operator's phase on by one output sample, bent by the vibrato v of -256 to 256.
+proc opl_advance(o: @OplOp, v: i64, deep: bool) in any
+    var inc = o.inc as i64
+    if o.vib then
+        if deep then inc <- inc + ((inc * v) >> 15) else inc <- inc + ((inc * v) >> 16) end
+    end
+    o.phase <- (o.phase + inc as u64) & OPL_PHASE_MASK
+end
+
+-- Adds n frames of the chip to acc as equal left and right sums, each channel's sample times gain / 256; a single operator at full level is 4095.
+proc opl_render(p: @Opl, acc: @i32, n: u64, gain: i32) in any
+    for f in 0 .. n do
+        p.am_pos <- (p.am_pos + 1) % OPL_AM_PERIOD
+        p.vib_pos <- (p.vib_pos + 1) % OPL_VIB_PERIOD
+        var tri = p.am_pos
+        if tri > OPL_AM_PERIOD / 2 then tri <- OPL_AM_PERIOD - tri end
+        var depth = OPL_AM_SHALLOW
+        if p.am_deep then depth <- OPL_AM_DEEP end
+        trem = tri * depth * 2 / OPL_AM_PERIOD
+        x = (p.vib_pos * 1024 / OPL_VIB_PERIOD) as i64
+        var vib: i64 = x
+        if x >= 256 and x < 768 then
+            vib <- 512 - x
+        elif x >= 768 then
+            vib <- x - 1024
+        end
+        var sum: i32 = 0
+        for c in 0 .. OPL_CHANNELS do
+            ch = &p.ch[c]
+            m = &ch.op[0]
+            k = &ch.op[1]
+            if m.stage != OPL_OFF or k.stage != OPL_OFF then
+                opl_env(m)
+                opl_env(k)
+                var fb: i64 = 0
+                if ch.fb != 0 then fb <- (m.out0 + m.out1) as i64 >> (9 - ch.fb) end
+                mi = ((m.phase >> OPL_PHASE_SHIFT) as i64 + fb) as u64 & 1023
+                mo = opl_wave(m, p.wse, mi, opl_att(m, trem))
+                m.out1 <- m.out0
+                m.out0 <- mo
+                if ch.cnt == 0 then
+                    ki = ((k.phase >> OPL_PHASE_SHIFT) as i64 + mo as i64) as u64 & 1023
+                    sum <- sum + opl_wave(k, p.wse, ki, opl_att(k, trem))
+                else
+                    sum <- sum + mo + opl_wave(k, p.wse, (k.phase >> OPL_PHASE_SHIFT) & 1023, opl_att(k, trem))
+                end
+                opl_advance(m, vib, p.vib_deep)
+                opl_advance(k, vib, p.vib_deep)
+            end
+        end
+        s = (sum * gain) >> 8
+        acc[f * 2] <- acc[f * 2] + s
+        acc[f * 2 + 1] <- acc[f * 2 + 1] + s
+    end
+end

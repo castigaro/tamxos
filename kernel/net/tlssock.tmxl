@@ -1,0 +1,305 @@
+-- TLS sockets (ADR 0071): a TLS 1.3 session over a TCP connection inside the domain net, so whoever pumps the domain shakes hands, decrypts and seals, and the web desktop reads and writes plaintext as on port 80.
+
+use "tcp.tmxl"
+use "tls.tmxl"
+use "link.tmxl"
+
+const TLSSOCK_MAX: u64 = 6
+-- A handle with this bit names a TLS socket: the slot in the low byte, its generation above it.
+const TLSSOCK_FLAG: u64 = 0x4000000000000000
+-- Ciphertext from TCP: one record of the largest size and room for the next one's start.
+const TLSSOCK_IN_CAP: u64 = 17408
+const TLSSOCK_OUT_CAP: u64 = 17408
+const TLSSOCK_PLAIN_CAP: u64 = 16384
+const TLSSOCK_SEND_CAP: u64 = 16384
+-- Room kept free beyond the plaintext of a sealed record: its header, inner content type and tag with a margin.
+const TLSSOCK_SLACK: u64 = 64
+
+-- One session: its TCP connection, the ciphertext in tin and tout, the decrypted bytes the owner has not read in plain, the plaintext the owner sent but the pump has not sealed in send; closing once the owner is done with it, done once close_notify or the alert is queued.
+record TlsSock
+    used      : bool
+    gen       : u64
+    conn      : u64
+    closing   : bool
+    failed    : bool
+    done      : bool
+    tin_len   : u64
+    tout_len  : u64
+    plain_pos : u64
+    plain_len : u64
+    send_len  : u64
+    tin       : [u8; TLSSOCK_IN_CAP]
+    tout      : [u8; TLSSOCK_OUT_CAP]
+    plain     : [u8; TLSSOCK_PLAIN_CAP]
+    send      : [u8; TLSSOCK_SEND_CAP]
+    session   : TlsConn
+end
+
+static tlssock_slots : [TlsSock; TLSSOCK_MAX] in net
+-- The certificate and its key, copied in once the first core has them.
+static tlssock_cert : [u8; 1024] in net
+static tlssock_cert_len : u64 in net
+static tlssock_key : [secret u8; 32] in net
+static tlssock_have_keys : bool in net
+-- Sessions begun, sessions that ended with a failed handshake, a bad record or an overflowing input, and connections refused with every slot taken.
+static tlssock_sessions : u64 in net
+static tlssock_failures : u64 in net
+static tlssock_refused : u64 in net
+
+-- The TCP calls of the sessions; host tests put a client in memory behind them.
+static tlssock_tcp_recv : proc(u64, @u8, u64) -> u64 in net in net = tcp_recv
+static tlssock_tcp_send : proc(u64, @u8, u64) -> u64 in net in net = tcp_send
+static tlssock_tcp_state : proc(u64) -> u64 in net in net = tcp_state
+static tlssock_tcp_peer_closed : proc(u64) -> bool in net in net = tcp_peer_closed
+static tlssock_tcp_close : proc(u64) in net in net = tcp_close
+
+-- Takes the certificate and the key the first core made or loaded.
+proc tlssock_keys(cert: @u8, len: u64, key: secret@u8) in net
+    if len > 1024 then return end
+    mem.copy(&tlssock_cert[0], cert, len)
+    tlssock_cert_len <- len
+    for i in 0 .. 32 do tlssock_key[i] <- key[i] end
+    tlssock_have_keys <- true
+end
+
+proc tlssock_ready() -> bool in net
+    return tlssock_have_keys
+end
+
+-- The slot behind a handle, TLSSOCK_MAX when the handle is stale or not a TLS socket's.
+proc tlssock_slot(h: u64) -> u64 in net
+    if h & TLSSOCK_FLAG == 0 or h == TCP_NONE then return TLSSOCK_MAX end
+    slot = h & 0xFF
+    if slot >= TLSSOCK_MAX then return TLSSOCK_MAX end
+    s = &tlssock_slots[slot]
+    if not s.used or s.gen != (h & ~TLSSOCK_FLAG) >> 8 then return TLSSOCK_MAX end
+    return slot
+end
+
+-- Forgets a session with its keys and buffers and frees the slot.
+proc tlssock_free(s: @TlsSock) in net
+    mem.set(trust @u8 &s.session, 0, sizeof(TlsConn))
+    mem.set(&s.tin[0], 0, TLSSOCK_IN_CAP)
+    mem.set(&s.plain[0], 0, TLSSOCK_PLAIN_CAP)
+    mem.set(&s.send[0], 0, TLSSOCK_SEND_CAP)
+    s.used <- false
+    s.closing <- false
+    s.failed <- false
+    s.done <- false
+    s.tin_len <- 0
+    s.tout_len <- 0
+    s.plain_pos <- 0
+    s.plain_len <- 0
+    s.send_len <- 0
+end
+
+-- Takes the next pending connection on port behind a session that has not shaken hands yet; TCP_NONE when none waits, the keys are missing or every slot is taken, in which case the connection is closed.
+proc tlssock_accept(port: u16) -> u64 in net
+    if not tlssock_have_keys then return TCP_NONE end
+    conn = tcp_accept(port)
+    if conn == TCP_NONE then return TCP_NONE end
+    return tlssock_open(conn)
+end
+
+-- A session on the TCP connection conn; TCP_NONE, with conn closed, when every slot is taken.
+proc tlssock_open(conn: u64) -> u64 in net
+    for i in 0 .. TLSSOCK_MAX do
+        s = &tlssock_slots[i]
+        if not s.used then
+            tlssock_free(s)
+            s.used <- true
+            s.gen <- s.gen + 1
+            s.conn <- conn
+            tls_init(&s.session, &tlssock_cert[0], tlssock_cert_len, &tlssock_key[0])
+            tlssock_sessions <- tlssock_sessions + 1
+            return TLSSOCK_FLAG | (s.gen << 8) | i
+        end
+    end
+    tlssock_tcp_close(conn)
+    tlssock_refused <- tlssock_refused + 1
+    return TCP_NONE
+end
+
+-- Copies up to max bytes of decrypted data into buf.
+proc tlssock_recv(h: u64, buf: @u8, max: u64) -> u64 in net
+    slot = tlssock_slot(h)
+    if slot >= TLSSOCK_MAX then return 0 end
+    s = &tlssock_slots[slot]
+    var n = s.plain_len - s.plain_pos
+    if n > max then n <- max end
+    if n == 0 then return 0 end
+    mem.copy(buf, &s.plain[s.plain_pos], n)
+    s.plain_pos <- s.plain_pos + n
+    if s.plain_pos == s.plain_len then
+        s.plain_pos <- 0
+        s.plain_len <- 0
+    end
+    atomic.store(&net_kick, 1)
+    return n
+end
+
+-- The plaintext a TLS socket holds unsealed plus what its connection has not had acknowledged (M67).
+proc tlssock_queued(h: u64) -> u64 in net
+    slot = tlssock_slot(h)
+    if slot >= TLSSOCK_MAX then return 0 end
+    s = &tlssock_slots[slot]
+    return s.send_len + tcp_queued(s.conn)
+end
+
+-- Queues as much of the plaintext as fits for the pump to seal and returns how much it took.
+proc tlssock_send(h: u64, data: @u8, len: u64) -> u64 in net
+    slot = tlssock_slot(h)
+    if slot >= TLSSOCK_MAX then return 0 end
+    s = &tlssock_slots[slot]
+    if s.closing or s.failed then return 0 end
+    var n = TLSSOCK_SEND_CAP - s.send_len
+    if n > len then n <- len end
+    if n == 0 then return 0 end
+    mem.copy(&s.send[s.send_len], data, n)
+    s.send_len <- s.send_len + n
+    atomic.store(&net_kick, 1)
+    return n
+end
+
+-- The owner is done: what it sent is still sealed, then close_notify goes out and the connection closes; a session that never finished its handshake closes at once.
+proc tlssock_close(h: u64) in net
+    slot = tlssock_slot(h)
+    if slot >= TLSSOCK_MAX then return end
+    s = &tlssock_slots[slot]
+    s.closing <- true
+    if not tls_ready(&s.session) and not s.failed then
+        tlssock_tcp_close(s.conn)
+        tlssock_free(s)
+        return
+    end
+    atomic.store(&net_kick, 1)
+end
+
+-- TCP_ESTABLISHED while the owner may use the session, TCP_CLOSED once the connection is gone or the session failed.
+proc tlssock_state(h: u64) -> u64 in net
+    slot = tlssock_slot(h)
+    if slot >= TLSSOCK_MAX then return TCP_CLOSED end
+    s = &tlssock_slots[slot]
+    if s.failed or tlssock_tcp_state(s.conn) == TCP_CLOSED then return TCP_CLOSED end
+    return TCP_ESTABLISHED
+end
+
+-- True once the client sent close_notify or closed its side and every byte it sent before was read.
+proc tlssock_peer_closed(h: u64) -> bool in net
+    slot = tlssock_slot(h)
+    if slot >= TLSSOCK_MAX then return true end
+    s = &tlssock_slots[slot]
+    if s.plain_len != 0 then return false end
+    if tls_peer_closed(&s.session) then return true end
+    return tlssock_tcp_peer_closed(s.conn) and s.tin_len == 0
+end
+
+proc tlssock_consume(s: @TlsSock, n: u64) in net
+    if n >= s.tin_len then
+        s.tin_len <- 0
+        return
+    end
+    mem.copy(&s.tin[0], &s.tin[n], s.tin_len - n)
+    s.tin_len <- s.tin_len - n
+end
+
+-- Ends a failed session: the plaintext both ways is dropped, the alert that tls_output holds still goes out, then the connection closes.
+proc tlssock_fail(s: @TlsSock) in net
+    if s.failed then return end
+    s.failed <- true
+    s.done <- true
+    tlssock_failures <- tlssock_failures + 1
+    s.plain_pos <- 0
+    s.plain_len <- 0
+    s.send_len <- 0
+end
+
+-- Decrypts records from tin into plain while plain is empty; tls_input also runs with tin empty, because it may still hold plaintext of a record it has taken whole.
+proc tlssock_pull(s: @TlsSock) -> u64 in net
+    var moved: u64 = 0
+    for guard in 0 .. 16 do
+        if s.plain_len != 0 or tls_failed(&s.session) then return moved end
+        var got: u64 = 0
+        used = tls_input(&s.session, &s.tin[0], s.tin_len, &s.plain[0], TLSSOCK_PLAIN_CAP, &got)
+        if got > TLSSOCK_PLAIN_CAP then got <- 0 end
+        s.plain_pos <- 0
+        s.plain_len <- got
+        tlssock_consume(s, used)
+        if used == 0 and got == 0 then return moved end
+        moved <- moved + 1
+    end
+    return moved
+end
+
+-- Queues the handshake output, seals the plaintext of send into records, adds close_notify once a closing session has sealed everything, and hands the ciphertext to TCP.
+proc tlssock_push(s: @TlsSock) -> u64 in net
+    c = &s.session
+    var moved: u64 = 0
+    if s.tout_len < TLSSOCK_OUT_CAP then
+        s.tout_len <- s.tout_len + tls_output(c, &s.tout[s.tout_len], TLSSOCK_OUT_CAP - s.tout_len)
+    end
+    if tls_ready(c) and not s.done then
+        var guard: u64 = 0
+        while s.send_len > 0 and guard < 4 and s.tout_len + TLSSOCK_SLACK < TLSSOCK_OUT_CAP do
+            free = TLSSOCK_OUT_CAP - s.tout_len
+            var n = s.send_len
+            if n > TLS_MAX_PLAIN then n <- TLS_MAX_PLAIN end
+            if n > free - TLSSOCK_SLACK then n <- free - TLSSOCK_SLACK end
+            sealed = tls_send(c, &s.send[0], n, &s.tout[s.tout_len], free)
+            if sealed == 0 or sealed > free then break end
+            s.tout_len <- s.tout_len + sealed
+            if n >= s.send_len then
+                s.send_len <- 0
+            else
+                mem.copy(&s.send[0], &s.send[n], s.send_len - n)
+                s.send_len <- s.send_len - n
+            end
+            moved <- moved + 1
+            guard <- guard + 1
+        end
+        if s.closing and s.send_len == 0 and s.tout_len + TLSSOCK_SLACK < TLSSOCK_OUT_CAP then
+            n = tls_close(c, &s.tout[s.tout_len], TLSSOCK_OUT_CAP - s.tout_len)
+            if n <= TLSSOCK_OUT_CAP - s.tout_len then s.tout_len <- s.tout_len + n end
+            s.done <- true
+        end
+    end
+    if s.tout_len == 0 then return moved end
+    sent = tlssock_tcp_send(s.conn, &s.tout[0], s.tout_len)
+    if sent >= s.tout_len then
+        s.tout_len <- 0
+    elif sent > 0 then
+        mem.copy(&s.tout[0], &s.tout[sent], s.tout_len - sent)
+        s.tout_len <- s.tout_len - sent
+    end
+    return moved
+end
+
+-- One step of a session: ciphertext in, records to plaintext, plaintext to records, ciphertext out, and the close once close_notify or the alert is out.
+proc tlssock_step(s: @TlsSock) -> u64 in net
+    -- A connection that is gone frees the slot; the owner's handle is stale from then on.
+    if tlssock_tcp_state(s.conn) == TCP_CLOSED then
+        tlssock_free(s)
+        return 0
+    end
+    if s.tin_len < TLSSOCK_IN_CAP then
+        s.tin_len <- s.tin_len + tlssock_tcp_recv(s.conn, &s.tin[s.tin_len], TLSSOCK_IN_CAP - s.tin_len)
+    end
+    var moved = tlssock_pull(s)
+    if tls_failed(&s.session) or (s.tin_len >= TLSSOCK_IN_CAP and s.plain_len == 0) then tlssock_fail(s) end
+    moved <- moved + tlssock_push(s)
+    if s.done and s.tout_len == 0 and (s.closing or s.failed) then
+        tlssock_tcp_close(s.conn)
+        tlssock_free(s)
+    end
+    return moved
+end
+
+-- Steps every session; returns the records moved.
+proc tlssock_pump() -> u64 in net
+    var moved: u64 = 0
+    for i in 0 .. TLSSOCK_MAX do
+        s = &tlssock_slots[i]
+        if s.used then moved <- moved + tlssock_step(s) end
+    end
+    return moved
+end

@@ -1,0 +1,930 @@
+-- The partition tool: parts lists every disk with its partition table, partitions, file systems and free gaps; install-part puts TamXOs into a gap of an MBR or a GPT disk.
+
+use "blkdev.tmxl"
+use "mbr.tmxl"
+use "gpt.tmxl"
+use "vfs.tmxl"
+use "install.tmxl"
+use "efirt.tmxl"
+use "live.tmxl"
+use "setupblock.tmxl"
+
+const PARTS_OUT_CAP: u64 = 16384
+const PARTS_LABEL_CAP: u64 = 16
+-- A TamXOs partition holds the 4 MiB boot area and at least 60 MiB of TamFS.
+static parts_min_sectors : u64 in fs = 131072
+const PARTS_BOOT_SECTORS: u64 = 8192
+const PARTS_STAGE2_SECTOR: u64 = 34
+const PARTS_CHUNK: u64 = 128
+const PARTS_TAG_AT: u64 = 0x1A4
+const PARTS_BASE_AT: u64 = 0x1A8
+const PARTS_TAG: str = "TXPB"
+-- The first and the last 4 KiB of the TamFS part are zeroed, so the first boot formats it.
+const PARTS_BLANK_SECTORS: u64 = 8
+
+-- Why install-part refuses.
+const PARTS_OK: u64 = 0
+const PARTS_E_USAGE: u64 = 1
+const PARTS_E_DEVICE: u64 = 2
+const PARTS_E_ROOT: u64 = 3
+const PARTS_E_NOT_STICK: u64 = 4
+const PARTS_E_TABLE: u64 = 5
+const PARTS_E_SLOT: u64 = 6
+const PARTS_E_SPACE: u64 = 7
+const PARTS_E_SMALL: u64 = 8
+const PARTS_E_BOOT: u64 = 9
+const PARTS_E_WRITE: u64 = 10
+const PARTS_E_VERIFY: u64 = 11
+const PARTS_E_CONFIRM: u64 = 12
+
+-- GPT type GUIDs in their on-disk byte order.
+static parts_guid_linux : [u8; 16] in fs = [0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4]
+static parts_guid_swap : [u8; 16] in fs = [0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F]
+static parts_guid_basic : [u8; 16] in fs = [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7]
+static parts_guid_msr : [u8; 16] in fs = [0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE]
+static parts_guid_lvm : [u8; 16] in fs = [0x79, 0xD3, 0xD6, 0xE6, 0x07, 0xF5, 0xC2, 0x44, 0xA2, 0x3C, 0x23, 0x8F, 0x2A, 0x3D, 0xF9, 0x28]
+
+static parts_out : [u8; 16384] in fs
+static parts_len : u64 in fs
+static parts_buf : [u8; 4096] in fs
+static parts_probe : [u8; 512] in fs
+static parts_chunk : [u8; 65536] in fs
+static parts_back : [u8; 65536] in fs
+static parts_name : [u8; 16] in fs
+static parts_range_first : [u64; 128] in fs
+static parts_range_sectors : [u64; 128] in fs
+static parts_ranges : u64 in fs
+
+-- The plan of install-part, filled by partinst_plan.
+static partinst_dev : u64 in fs
+static partinst_slot : u64 in fs
+static partinst_first : u64 in fs
+static partinst_sectors : u64 in fs
+static partinst_error : u64 in fs
+
+-- Text
+
+proc parts_s(s: str) in fs
+    parts_len <- blkdev_put_str(&parts_out[0], PARTS_OUT_CAP, parts_len, s)
+end
+
+proc parts_d(v: u64) in fs
+    parts_len <- blkdev_put_dec(&parts_out[0], PARTS_OUT_CAP, parts_len, v)
+end
+
+proc parts_b(p: @u8, n: u64) in fs
+    parts_len <- blkdev_put_bytes(&parts_out[0], PARTS_OUT_CAP, parts_len, p, n)
+end
+
+proc parts_c(c: u8) in fs
+    if parts_len < PARTS_OUT_CAP then
+        parts_out[parts_len] <- c
+        parts_len <- parts_len + 1
+    end
+end
+
+proc parts_nl() in fs
+    parts_c('\n')
+end
+
+proc parts_h(v: u64, digits: u64) in fs
+    for i in 0 .. digits do
+        d = (v >> (4 * (digits - 1 - i)) as u32) & 0xF
+        if d < 10 then
+            parts_c(d as u8 + '0')
+        else
+            parts_c(d as u8 - 10 + 'a')
+        end
+    end
+end
+
+proc parts_hex_bytes(p: @u8, n: u64) in fs
+    for i in 0 .. n do parts_h(p[i] as u64, 2) end
+end
+
+-- A GUID in its text form; the first three fields are stored little-endian.
+proc parts_guid(g: @u8) in fs
+    for i in 0 .. 4 do parts_h(g[3 - i] as u64, 2) end
+    parts_c('-')
+    parts_h(g[5] as u64, 2)
+    parts_h(g[4] as u64, 2)
+    parts_c('-')
+    parts_h(g[7] as u64, 2)
+    parts_h(g[6] as u64, 2)
+    parts_c('-')
+    parts_hex_bytes(&g[8], 2)
+    parts_c('-')
+    parts_hex_bytes(&g[10], 6)
+end
+
+-- A UUID kept in byte order, as ext4 stores it.
+proc parts_uuid(u: @u8) in fs
+    parts_hex_bytes(u, 4)
+    parts_c('-')
+    parts_hex_bytes(&u[4], 2)
+    parts_c('-')
+    parts_hex_bytes(&u[6], 2)
+    parts_c('-')
+    parts_hex_bytes(&u[8], 2)
+    parts_c('-')
+    parts_hex_bytes(&u[10], 6)
+end
+
+proc parts_mib(sectors: u64) in fs
+    parts_d(sectors / 2048)
+    parts_s(" MiB")
+end
+
+proc parts_same(p: @u8, s: str) -> bool in any
+    for i in 0 .. s.len do
+        if p[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- The device's name with "p" and the number, as parts and install-part name partitions.
+proc parts_part_name(i: u64, number: u64, out: @u8, cap: u64) -> u64 in fs
+    var n = blkdev_name(i, out, cap)
+    n <- blkdev_put_str(out, cap, n, "p")
+    return blkdev_put_dec(out, cap, n, number)
+end
+
+-- File systems
+
+-- Names what the partition's first sectors hold, with its label, UUID or serial, and hibernated for a swap that holds a hibernation image.
+proc parts_fs(i: u64, first: u64, sectors: u64) in fs
+    if sectors < 8 or not blkdev_read(i, first, 8, &parts_buf[0]) then
+        parts_s(" unreadable")
+        return
+    end
+    p = &parts_buf[0]
+    if gpt_stage1(p) then
+        parts_s(" tamxos")
+        return
+    end
+    if p[1080] == 0x53 and p[1081] == 0xEF then
+        incompat = mbr_u32(p, 1024 + 0x60)
+        compat = mbr_u32(p, 1024 + 0x5C)
+        if incompat & 0x40 != 0 then
+            parts_s(" ext4")
+        elif compat & 0x4 != 0 then
+            parts_s(" ext3")
+        else
+            parts_s(" ext2")
+        end
+        parts_s(" label \"")
+        for k in 0 .. PARTS_LABEL_CAP do
+            c = p[1024 + 0x78 + k]
+            if c == 0 then break end
+            if c >= 32 and c < 127 then parts_c(c) else parts_c('?') end
+        end
+        parts_s("\" uuid ")
+        parts_uuid(&p[1024 + 0x68])
+        return
+    end
+    if parts_same(&p[4086], "SWAPSPACE2") then
+        parts_s(" swap")
+        return
+    end
+    if parts_same(&p[4086], "S1SUSPEND") then
+        parts_s(" swap hibernated")
+        return
+    end
+    if parts_same(p, "LUKS") and p[4] == 0xBA and p[5] == 0xBE then
+        parts_s(" luks")
+        return
+    end
+    if parts_same(&p[512], "LABELONE") then
+        parts_s(" lvm")
+        return
+    end
+    if parts_same(p, "XFSB") then
+        parts_s(" xfs")
+        return
+    end
+    if parts_same(&p[3], "NTFS    ") then
+        parts_s(" ntfs")
+        return
+    end
+    if parts_same(&p[3], "EXFAT   ") then
+        parts_s(" exfat")
+        return
+    end
+    if parts_same(&p[3], "-FVE-FS-") then
+        parts_s(" bitlocker")
+        return
+    end
+    if p[510] == 0x55 and p[511] == 0xAA and (parts_same(&p[82], "FAT32   ") or parts_same(&p[54], "FAT16   ") or parts_same(&p[54], "FAT12   ")) then
+        parts_s(" vfat serial ")
+        var at: u64 = 39
+        if parts_same(&p[82], "FAT32   ") then at <- 67 end
+        parts_h(p[at + 3] as u64, 2)
+        parts_h(p[at + 2] as u64, 2)
+        parts_c('-')
+        parts_h(p[at + 1] as u64, 2)
+        parts_h(p[at] as u64, 2)
+        return
+    end
+    if sectors > 129 and blkdev_read(i, first + 128, 1, &parts_probe[0]) and parts_same(&parts_probe[64], "_BHRfS_M") then
+        parts_s(" btrfs")
+        return
+    end
+    if gpt_zero(p, 4096) then
+        parts_s(" empty")
+        return
+    end
+    parts_s(" unknown")
+end
+
+-- Gaps
+
+-- Lists the free stretches of [lo, hi) that the ranges leave, each aligned to whole MiB and at least one MiB long.
+proc parts_gaps(lo: u64, hi: u64) in fs
+    var pos = lo
+    while pos < hi do
+        var next = hi
+        var covered = false
+        for k in 0 .. parts_ranges do
+            f = parts_range_first[k]
+            fin = f + parts_range_sectors[k]
+            if f <= pos and pos < fin then
+                pos <- fin
+                covered <- true
+                break
+            end
+            if f > pos and f < next then next <- f end
+        end
+        if not covered then
+            a = (pos + MBR_ALIGN - 1) / MBR_ALIGN * MBR_ALIGN
+            b = next / MBR_ALIGN * MBR_ALIGN
+            if b > a and b - a >= MBR_ALIGN then
+                parts_s("  free ")
+                parts_d(a)
+                parts_c('-')
+                parts_d(b - 1)
+                parts_c(' ')
+                parts_mib(b - a)
+                parts_nl()
+            end
+            pos <- next
+        end
+    end
+end
+
+proc parts_range(first: u64, sectors: u64) in fs
+    if parts_ranges == 128 then return end
+    parts_range_first[parts_ranges] <- first
+    parts_range_sectors[parts_ranges] <- sectors
+    parts_ranges <- parts_ranges + 1
+end
+
+-- One partition's line: name, sectors, size, type, flags and file system.
+proc parts_line(i: u64, number: u64, first: u64, sectors: u64, kind: str, active: bool, probe: bool) in fs
+    n = parts_part_name(i, number, &parts_name[0], 16)
+    parts_s("  ")
+    parts_b(&parts_name[0], n)
+    parts_c(' ')
+    parts_d(first)
+    parts_c('-')
+    parts_d(first + sectors - 1)
+    parts_c(' ')
+    parts_mib(sectors)
+    parts_c(' ')
+    parts_s(kind)
+    if active then parts_s(" active") end
+    if blkdev_root() == i and blkdev_root_partition() and blkdev_root_first() == first then parts_s(" root") end
+    if probe then parts_fs(i, first, sectors) end
+    parts_nl()
+end
+
+-- Disks
+
+proc parts_gpt_kind(e: @GptEntry) -> str in fs
+    k = gpt_kind(e)
+    if k == GPT_KIND_BIOS then return "bios-boot" end
+    if k == GPT_KIND_TAMFS then return "tamfs" end
+    if k == GPT_KIND_ESP then return "esp" end
+    t = &e.type_guid[0]
+    if gpt_same16(t, &parts_guid_linux[0]) then return "linux" end
+    if gpt_same16(t, &parts_guid_swap[0]) then return "swap" end
+    if gpt_same16(t, &parts_guid_basic[0]) then return "basic-data" end
+    if gpt_same16(t, &parts_guid_msr[0]) then return "msr" end
+    if gpt_same16(t, &parts_guid_lvm[0]) then return "lvm" end
+    return ""
+end
+
+-- The GPT that blkdev_gpt left in blkdev_hdr and blkdev_array.
+proc parts_list_gpt(i: u64) in fs
+    h = trust @GptHeader &blkdev_hdr[0]
+    parts_s(" gpt disk ")
+    parts_guid(&h.disk_guid[0])
+    if blkdev_read(i, 0, 1, &parts_probe[0]) then
+        var others = false
+        for k in 0 .. 4 do
+            t = parts_probe[MBR_TABLE + k * 16 + 4] as u64
+            if t != 0 and t != MBR_TYPE_PROTECTIVE then others <- true end
+        end
+        if others then parts_s(" hybrid") end
+    end
+    parts_nl()
+    parts_ranges <- 0
+    count = h.entry_count as u64
+    for k in 0 .. count do
+        e = trust @GptEntry &blkdev_array[k * GPT_ENTRY_SIZE]
+        if gpt_kind(e) != GPT_KIND_NONE and e.last >= e.first then
+            sectors = e.last - e.first + 1
+            parts_range(e.first, sectors)
+            name = parts_gpt_kind(e)
+            n = parts_part_name(i, k + 1, &parts_name[0], 16)
+            parts_s("  ")
+            parts_b(&parts_name[0], n)
+            parts_c(' ')
+            parts_d(e.first)
+            parts_c('-')
+            parts_d(e.last)
+            parts_c(' ')
+            parts_mib(sectors)
+            parts_c(' ')
+            if name.len == 0 then parts_guid(&e.type_guid[0]) else parts_s(name) end
+            parts_fs(i, e.first, sectors)
+            parts_nl()
+        end
+    end
+    parts_gaps(h.first_usable, h.last_usable + 1)
+end
+
+proc parts_list_mbr(i: u64) in fs
+    parts_s(" mbr signature ")
+    parts_h(mbr_disk_signature, 8)
+    parts_nl()
+    parts_ranges <- 0
+    for k in 0 .. mbr_count do
+        e = &mbr_parts[k]
+        if e.number <= MBR_SLOTS then parts_range(e.first, e.sectors) end
+    end
+    for k in 0 .. mbr_count do
+        e = &mbr_parts[k]
+        name = mbr_kind_name(e.kind)
+        var label = name
+        if name.len == 0 then label <- "type" end
+        n = parts_part_name(i, e.number, &parts_name[0], 16)
+        parts_s("  ")
+        parts_b(&parts_name[0], n)
+        parts_c(' ')
+        parts_d(e.first)
+        parts_c('-')
+        parts_d(e.first + e.sectors - 1)
+        parts_c(' ')
+        parts_mib(e.sectors)
+        parts_c(' ')
+        parts_s(label)
+        if name.len == 0 then
+            parts_s(" 0x")
+            parts_h(e.kind, 2)
+        end
+        if e.active != 0 then parts_s(" active") end
+        if blkdev_root() == i and blkdev_root_partition() and blkdev_root_first() == e.first then parts_s(" root") end
+        if not mbr_is_extended(e.kind) then parts_fs(i, e.first, e.sectors) end
+        parts_nl()
+    end
+    parts_gaps(MBR_ALIGN, blkdev_sectors(i))
+    slot = mbr_free_slot()
+    if slot == 0 then
+        parts_s("  no free primary slot")
+    else
+        parts_s("  free primary slots:")
+        for s in 1 .. MBR_SLOTS + 1 do
+            var used = false
+            for k in 0 .. mbr_count do
+                if mbr_parts[k].number == s then used <- true end
+            end
+            if not used then
+                parts_c(' ')
+                parts_d(s)
+            end
+        end
+    end
+    parts_nl()
+end
+
+-- Builds the whole report in parts_out and returns its length; lines end in \n.
+proc parts_report() -> u64 in fs
+    parts_len <- 0
+    if blkdev_count() == 0 then
+        parts_s("parts: no disks")
+        parts_nl()
+        return parts_len
+    end
+    for i in 0 .. blkdev_count() do
+        n = blkdev_name(i, &parts_name[0], 16)
+        parts_b(&parts_name[0], n)
+        parts_c(' ')
+        parts_s(blkdev_kind_name(i))
+        parts_c(' ')
+        parts_mib(blkdev_sectors(i))
+        if blkdev_root() == i and not blkdev_root_partition() then parts_s(" root") end
+        if blkdev_gpt(i) != BLKDEV_GPT_NONE then
+            parts_list_gpt(i)
+        else
+            r = mbr_scan(blkdev_read, i, blkdev_sectors(i))
+            if r == MBR_OK then
+                parts_list_mbr(i)
+            elif r == MBR_BAD then
+                parts_s(" mbr damaged, left alone")
+                parts_nl()
+            elif r == MBR_READ then
+                parts_s(" unreadable")
+                parts_nl()
+            elif blkdev_read(i, 0, 1, &parts_probe[0]) and gpt_mbr_protective(&parts_probe[0]) then
+                parts_s(" gpt unreadable, left alone")
+                parts_nl()
+            else
+                parts_s(" no partition table")
+                parts_fs(i, 0, blkdev_sectors(i))
+                parts_nl()
+            end
+        end
+    end
+    return parts_len
+end
+
+proc parts_text() -> @u8 in fs
+    return &parts_out[0]
+end
+
+-- install-part
+
+-- Parses <n>M, <n>G or rest into sectors; 0 for rest, BLKDEV_NONE when the text is no size.
+proc parts_size(p: @u8, n: u64) -> u64 in any
+    if n == 4 and parts_same(p, "rest") then return 0 end
+    if n < 2 then return BLKDEV_NONE end
+    var v: u64 = 0
+    for k in 0 .. n - 1 do
+        c = p[k]
+        if c < '0' or c > '9' then return BLKDEV_NONE end
+        if v > 1000000000 then return BLKDEV_NONE end
+        v <- v * 10 + (c - '0') as u64
+    end
+    unit = p[n - 1]
+    if unit == 'M' then return v * 2048 end
+    if unit == 'G' then return v * 2048 * 1024 end
+    return BLKDEV_NONE
+end
+
+-- Checks the request and fills the plan: the disk, its free slot and the partition at the start of the first gap that fits.
+proc partinst_plan(disk: @u8, disk_len: u64, size: @u8, size_len: u64) -> u64 in fs
+    partinst_error <- PARTS_OK
+    i = blkdev_find(disk, disk_len)
+    if i == BLKDEV_NONE then return PARTS_E_DEVICE end
+    root = blkdev_root()
+    if i == root then return PARTS_E_ROOT end
+    if root == BLKDEV_NONE or blkdev_kind(root) != BLKDEV_USB or blkdev_root_partition() then return PARTS_E_NOT_STICK end
+    want = parts_size(size, size_len)
+    if want == BLKDEV_NONE then return PARTS_E_USAGE end
+    partinst_gpt <- false
+    if blkdev_gpt(i) != BLKDEV_GPT_NONE then return partinst_plan_gpt(i, want) end
+    if mbr_scan(blkdev_read, i, blkdev_sectors(i)) != MBR_OK then return PARTS_E_TABLE end
+    slot = mbr_free_slot()
+    if slot == 0 then return PARTS_E_SLOT end
+    var best = MBR_GAPS
+    for g in 0 .. mbr_gaps do
+        if best == MBR_GAPS and mbr_gap_sectors[g] >= want and mbr_gap_sectors[g] >= parts_min_sectors then best <- g end
+    end
+    if best == MBR_GAPS then
+        if want != 0 and want < parts_min_sectors then return PARTS_E_SMALL end
+        return PARTS_E_SPACE
+    end
+    var sectors = want
+    if sectors == 0 then sectors <- mbr_gap_sectors[best] end
+    sectors <- sectors / MBR_ALIGN * MBR_ALIGN
+    if sectors < parts_min_sectors then return PARTS_E_SMALL end
+    -- MBR entries count sectors in 32 bits.
+    if mbr_gap_first[best] + sectors > 0xFFFFFFFF then return PARTS_E_SPACE end
+    partinst_dev <- i
+    partinst_slot <- slot
+    partinst_first <- mbr_gap_first[best]
+    partinst_sectors <- sectors
+    return PARTS_OK
+end
+
+proc partinst_name(out: @u8, cap: u64) -> u64 in fs
+    return parts_part_name(partinst_dev, partinst_slot, out, cap)
+end
+
+proc partinst_first_sector() -> u64 in fs
+    return partinst_first
+end
+
+proc partinst_size() -> u64 in fs
+    return partinst_sectors
+end
+
+proc partinst_number() -> u64 in fs
+    return partinst_slot
+end
+
+-- Writes count sectors at to from the source buffer and reads them back.
+-- Writes the setup block of install-user into the TamFS area that starts at sector area; nothing without one.
+proc partinst_setup(area: u64) -> bool in fs
+    if setupblock_build() == 0 then return true end
+    return partinst_put(area + SETUPBLOCK_OFFSET, SETUPBLOCK_SECTORS, &setupblock_buf[0])
+end
+
+proc partinst_put(at: u64, count: u64, src: @u8) -> bool in fs
+    if not blkdev_write(partinst_dev, at, count, src) then return false end
+    if not blkdev_read(partinst_dev, at, count, &parts_back[0]) then return false end
+    for k in 0 .. count * BLK_SECTOR do
+        if parts_back[k] != src[k] then return false end
+    end
+    return true
+end
+
+-- Carries out the plan: the boot area from the stick with the partition's first sector in stage 1, the TamFS part's ends zeroed, then the entry in sector 0.
+proc partinst_run() -> u64 in fs
+    if partinst_gpt then return partinst_run_gpt() end
+    root = blkdev_root()
+    d = partinst_dev
+    base = partinst_first
+    if not blkdev_read(root, 0, 1, &parts_chunk[0]) or not gpt_stage1(&parts_chunk[0]) then return PARTS_E_BOOT end
+    if not parts_same(&parts_chunk[PARTS_TAG_AT], PARTS_TAG) then return PARTS_E_BOOT end
+    mem.set(&parts_chunk[GPT_MBR_SIGNATURE], 0, 0x1FE - GPT_MBR_SIGNATURE)
+    for k in 0 .. 8 do
+        parts_chunk[PARTS_BASE_AT + k] <- (base >> (8 * k) as u32 & 0xFF) as u8
+    end
+    mem.set(&parts_chunk[BLK_SECTOR], 0, (PARTS_STAGE2_SECTOR - 1) * BLK_SECTOR)
+    if not partinst_put(base, PARTS_STAGE2_SECTOR, &parts_chunk[0]) then return PARTS_E_WRITE end
+    var at = PARTS_STAGE2_SECTOR
+    while at < PARTS_BOOT_SECTORS do
+        var n = PARTS_BOOT_SECTORS - at
+        if n > PARTS_CHUNK then n <- PARTS_CHUNK end
+        if not blkdev_read(root, at, n, &parts_chunk[0]) then return PARTS_E_BOOT end
+        if not partinst_put(base + at, n, &parts_chunk[0]) then return PARTS_E_WRITE end
+        at <- at + n
+    end
+    mem.set(&parts_chunk[0], 0, PARTS_BLANK_SECTORS * BLK_SECTOR)
+    if not partinst_put(base + PARTS_BOOT_SECTORS, PARTS_BLANK_SECTORS, &parts_chunk[0]) then return PARTS_E_WRITE end
+    if not partinst_put(base + partinst_sectors - PARTS_BLANK_SECTORS, PARTS_BLANK_SECTORS, &parts_chunk[0]) then return PARTS_E_WRITE end
+    -- The stick's mode came along with its boot area; an installed system has none.
+    if not partinst_put(base + LIVE_MODE_SECTOR, 1, &parts_chunk[0]) then return PARTS_E_WRITE end
+    if not partinst_setup(base + PARTS_BOOT_SECTORS) then return PARTS_E_WRITE end
+    if not blkdev_flush(d) then return PARTS_E_WRITE end
+    -- Sector 0 changes only in the free entry; GRUB's code and the other entries stay as they are.
+    if not blkdev_read(d, 0, 1, &parts_chunk[0]) then return PARTS_E_WRITE end
+    e = MBR_TABLE + (partinst_slot - 1) * 16
+    for k in 0 .. 16 do
+        if parts_chunk[e + k] != 0 then return PARTS_E_SLOT end
+    end
+    parts_chunk[e + 1] <- 0xFE
+    parts_chunk[e + 2] <- 0xFF
+    parts_chunk[e + 3] <- 0xFF
+    parts_chunk[e + 4] <- MBR_TYPE_TAMXOS as u8
+    parts_chunk[e + 5] <- 0xFE
+    parts_chunk[e + 6] <- 0xFF
+    parts_chunk[e + 7] <- 0xFF
+    mbr_put32(&parts_chunk[0], e + 8, base)
+    mbr_put32(&parts_chunk[0], e + 12, partinst_sectors)
+    if not partinst_put(0, 1, &parts_chunk[0]) then return PARTS_E_WRITE end
+    if not blkdev_flush(d) then return PARTS_E_WRITE end
+    if mbr_scan(blkdev_read, d, blkdev_sectors(d)) != MBR_OK or mbr_tamxos_at(base) == MBR_MAX then return PARTS_E_VERIFY end
+    return PARTS_OK
+end
+
+-- install-part on a GPT disk
+
+const PARTS_E_PART: u64 = 13
+const PARTS_E_ESP: u64 = 14
+const PARTS_E_FAT: u64 = 15
+const PARTS_E_HAS: u64 = 16
+const PARTS_E_LOADER: u64 = 17
+const PARTS_E_FULL: u64 = 18
+const PARTS_E_ESP_WRITE: u64 = 19
+const PARTS_E_ESP_MOUNTED: u64 = 20
+
+const PARTS_LOADER: str = "/boot/EFI/BOOT/BOOTX64.EFI"
+-- The loader on the disk's ESP, as a path on that FAT volume.
+const PARTS_ESP_LOADER: str = "EFI/TamXOs/TAMXOS.EFI"
+-- The firmware's path of the loader on the shared ESP, which install copies to as INSTALL_EFI_SHARED.
+const PARTS_FW_PATH: str = "\\EFI\\TamXOs\\TAMXOS.EFI"
+const PARTS_GPT_NAME: str = "TamXOs"
+const PARTS_FAT32: str = "FAT32   "
+-- Room beyond the loader's size that the ESP must have free, for the directories.
+const PARTS_ESP_SLACK: u64 = 65536
+
+-- The GPT plan: the ESP that takes the loader, its volume serial, the loader's size on the stick, and the firmware boot entry written.
+static partinst_gpt : bool in fs
+static partinst_esp_number : u64 in fs
+static partinst_esp_first : u64 in fs
+static partinst_esp_sectors : u64 in fs
+static partinst_esp_guid : [u8; 16] in fs
+static partinst_serial : u64 in fs
+static partinst_loader_size : u64 in fs
+static partinst_boot : u64 in fs
+
+-- Both copies of the GPT of the disk install-part works on: headers and entry arrays.
+static parts_gh : [u8; 512] in fs
+static parts_gb : [u8; 512] in fs
+static parts_ga : [u8; 16384] in fs
+static parts_gc : [u8; 16384] in fs
+
+proc parts_gpt_entry(k: u64) -> @GptEntry in fs
+    return trust @GptEntry &parts_ga[k * GPT_ENTRY_SIZE]
+end
+
+-- Reads the entry array the header names into out, zero-padded, and checks its CRC.
+proc parts_gpt_array(i: u64, h: @GptHeader, out: @u8) -> bool in fs
+    bytes = h.entry_count as u64 * GPT_ENTRY_SIZE
+    sectors = (bytes + BLK_SECTOR - 1) / BLK_SECTOR
+    mem.set(out, 0, GPT_ARRAY_BYTES)
+    if h.entries_lba < 2 or not blkdev_read(i, h.entries_lba, sectors, out) then return false end
+    return crc32(out, bytes) == h.entries_crc
+end
+
+-- Reads both GPT copies of the device; true when each is valid, they describe the same table and their arrays lie outside the usable area.
+proc parts_gpt_both(i: u64) -> bool in fs
+    if not blkdev_read(i, 1, 1, &parts_gh[0]) or not gpt_header_ok(&parts_gh[0], 1) then return false end
+    h = trust @GptHeader &parts_gh[0]
+    if not parts_gpt_array(i, h, &parts_ga[0]) then return false end
+    alt = h.alternate
+    if alt <= h.last_usable or alt >= blkdev_sectors(i) then return false end
+    if not blkdev_read(i, alt, 1, &parts_gb[0]) or not gpt_header_ok(&parts_gb[0], alt) then return false end
+    b = trust @GptHeader &parts_gb[0]
+    if b.alternate != 1 or b.entry_count != h.entry_count or b.entries_crc != h.entries_crc then return false end
+    if b.first_usable != h.first_usable or b.last_usable != h.last_usable then return false end
+    if not parts_gpt_array(i, b, &parts_gc[0]) then return false end
+    bytes = h.entry_count as u64 * GPT_ENTRY_SIZE
+    for k in 0 .. bytes do
+        if parts_ga[k] != parts_gc[k] then return false end
+    end
+    sectors = (bytes + BLK_SECTOR - 1) / BLK_SECTOR
+    if h.entries_lba + sectors > h.first_usable then return false end
+    return b.entries_lba > h.last_usable and b.entries_lba + sectors <= alt
+end
+
+-- Seals the header with the CRC over its own size.
+proc parts_gpt_seal(p: @u8) in fs
+    h = trust @GptHeader p
+    h.header_crc <- 0
+    h.header_crc <- crc32(p, h.header_size as u64)
+end
+
+-- Picks the first free stretch of [lo, hi) between parts_range's ranges, 1 MiB aligned, that holds want sectors (all of it for 0) and the minimum.
+proc parts_gap_find(lo: u64, hi: u64, want: u64) -> bool in fs
+    var pos = lo
+    while pos < hi do
+        var next = hi
+        var covered = false
+        for k in 0 .. parts_ranges do
+            f = parts_range_first[k]
+            fin = f + parts_range_sectors[k]
+            if f <= pos and pos < fin then
+                pos <- fin
+                covered <- true
+                break
+            end
+            if f > pos and f < next then next <- f end
+        end
+        if not covered then
+            a = (pos + MBR_ALIGN - 1) / MBR_ALIGN * MBR_ALIGN
+            b = next / MBR_ALIGN * MBR_ALIGN
+            if b > a and b - a >= parts_min_sectors and (want == 0 or b - a >= want) then
+                partinst_first <- a
+                if want == 0 then
+                    partinst_sectors <- b - a
+                else
+                    partinst_sectors <- want / MBR_ALIGN * MBR_ALIGN
+                end
+                return true
+            end
+            pos <- next
+        end
+    end
+    return false
+end
+
+-- Checks a GPT disk for install-part: both table copies sound, no TamFS partition yet, exactly one ESP with FAT32, a free entry, the stick's loader and a gap; fills the plan.
+proc partinst_plan_gpt(i: u64, want: u64) -> u64 in fs
+    partinst_gpt <- true
+    if not parts_gpt_both(i) then return PARTS_E_TABLE end
+    h = trust @GptHeader &parts_gh[0]
+    var esp = BLKDEV_NONE
+    var esps: u64 = 0
+    var slot = BLKDEV_NONE
+    parts_ranges <- 0
+    for k in 0 .. h.entry_count as u64 do
+        e = parts_gpt_entry(k)
+        kind = gpt_kind(e)
+        if kind == GPT_KIND_NONE then
+            if slot == BLKDEV_NONE then slot <- k end
+        else
+            if kind == GPT_KIND_TAMFS then return PARTS_E_HAS end
+            if kind == GPT_KIND_ESP then
+                esp <- k
+                esps <- esps + 1
+            end
+            if e.last >= e.first then parts_range(e.first, e.last - e.first + 1) end
+        end
+    end
+    if esps != 1 then return PARTS_E_ESP end
+    if slot == BLKDEV_NONE then return PARTS_E_SLOT end
+    s = parts_gpt_entry(esp)
+    if s.last < s.first + 8 or not blkdev_read(i, s.first, 1, &parts_probe[0]) then return PARTS_E_FAT end
+    if parts_probe[510] != 0x55 or parts_probe[511] != 0xAA or not parts_same(&parts_probe[82], PARTS_FAT32) then return PARTS_E_FAT end
+    l = PARTS_LOADER
+    size = boot_size(&l.bytes[0], l.len)
+    if size == FAT_NONE or size == 0 or size > INSTALL_EFI_CAP then return PARTS_E_LOADER end
+    if not parts_gap_find(h.first_usable, h.last_usable + 1, want) then
+        if want != 0 and want < parts_min_sectors then return PARTS_E_SMALL end
+        return PARTS_E_SPACE
+    end
+    if partinst_sectors < parts_min_sectors then return PARTS_E_SMALL end
+    partinst_dev <- i
+    partinst_slot <- slot + 1
+    partinst_esp_number <- esp + 1
+    partinst_esp_first <- s.first
+    partinst_esp_sectors <- s.last - s.first + 1
+    mem.copy(&partinst_esp_guid[0], &s.part_guid[0], 16)
+    partinst_serial <- mbr_u32(&parts_probe[0], 67)
+    partinst_loader_size <- size
+    return PARTS_OK
+end
+
+proc partinst_esp_rd(lba: u64, count: u64, buf: @u8) -> bool in fs
+    return blkdev_read(partinst_dev, lba, count, buf)
+end
+
+proc partinst_esp_wr(lba: u64, count: u64, buf: @u8) -> bool in fs
+    return blkdev_write(partinst_dev, lba, count, buf)
+end
+
+-- True when the loader on the mounted ESP reads back as the size bytes in install_buf.
+proc partinst_esp_same(size: u64) -> bool in fs
+    p = PARTS_ESP_LOADER
+    var at: u64 = 0
+    while at < size do
+        var n = size - at
+        if n > 65536 then n <- 65536 end
+        if fat_read(&p.bytes[0], p.len, at, &parts_back[0], n) != n then return false end
+        for k in 0 .. n do
+            if parts_back[k] != install_buf[at + k] then return false end
+        end
+        at <- at + n
+    end
+    return true
+end
+
+-- Writes the loader in install_buf as \EFI\TamXOs\TAMXOS.EFI onto the disk's ESP and reads it back; the stick's ESP comes back at the next access to /boot.
+proc partinst_esp_copy(size: u64) -> u64 in fs
+    if mounts_on_partition(partinst_dev, partinst_esp_first) != MOUNTS_NONE then return PARTS_E_ESP_MOUNTED end
+    mounts_fat_release()
+    fat_dev_read <- partinst_esp_rd
+    fat_dev_write <- partinst_esp_wr
+    var r = PARTS_OK
+    p = PARTS_ESP_LOADER
+    if not fat_mount(partinst_esp_first, partinst_esp_sectors) then
+        r <- PARTS_E_FAT
+    elif fat_free_kib() * 1024 < size + PARTS_ESP_SLACK then
+        r <- PARTS_E_FULL
+    elif not vfs_fat_write_tree(&p.bytes[0], p.len, &install_buf[0], size) or not partinst_esp_same(size) then
+        r <- PARTS_E_ESP_WRITE
+    end
+    if fat_mounted() and not fat_sync() and r == PARTS_OK then r <- PARTS_E_ESP_WRITE end
+    fat_unmount()
+    fat_dev_read <- blk_read_raw
+    fat_dev_write <- blk_write_raw
+    if not blkdev_flush(partinst_dev) and r == PARTS_OK then r <- PARTS_E_ESP_WRITE end
+    return r
+end
+
+-- Carries out the GPT plan: the loader onto the ESP, the new partition's ends zeroed, its entry into the backup and then the primary table, then the firmware boot entry under UEFI.
+proc partinst_run_gpt() -> u64 in fs
+    d = partinst_dev
+    size = partinst_loader_size
+    l = PARTS_LOADER
+    if boot_read(&l.bytes[0], l.len, 0, &install_buf[0], INSTALL_EFI_CAP) != size then return PARTS_E_LOADER end
+    r = partinst_esp_copy(size)
+    if r != PARTS_OK then return r end
+    mem.set(&parts_chunk[0], 0, PARTS_BLANK_SECTORS * BLK_SECTOR)
+    if not partinst_put(partinst_first, PARTS_BLANK_SECTORS, &parts_chunk[0]) then return PARTS_E_WRITE end
+    if not partinst_put(partinst_first + partinst_sectors - PARTS_BLANK_SECTORS, PARTS_BLANK_SECTORS, &parts_chunk[0]) then return PARTS_E_WRITE end
+    if not partinst_setup(partinst_first) then return PARTS_E_WRITE end
+    -- The table is read again, so the entry goes into exactly what is on the disk now.
+    if not parts_gpt_both(d) then return PARTS_E_TABLE end
+    h = trust @GptHeader &parts_gh[0]
+    b = trust @GptHeader &parts_gb[0]
+    e = parts_gpt_entry(partinst_slot - 1)
+    if partinst_slot > h.entry_count as u64 or gpt_kind(e) != GPT_KIND_NONE then return PARTS_E_SLOT end
+    mem.set(trust @u8 e, 0, GPT_ENTRY_SIZE)
+    mem.copy(&e.type_guid[0], &TAMXOS_GUID_TAMFS[0], 16)
+    gpt_guid(&e.part_guid[0])
+    e.first <- partinst_first
+    e.last <- partinst_first + partinst_sectors - 1
+    n = PARTS_GPT_NAME
+    for k in 0 .. n.len do e.name[k * 2] <- n.bytes[k] end
+    bytes = h.entry_count as u64 * GPT_ENTRY_SIZE
+    sectors = (bytes + BLK_SECTOR - 1) / BLK_SECTOR
+    c = crc32(&parts_ga[0], bytes)
+    h.entries_crc <- c
+    b.entries_crc <- c
+    parts_gpt_seal(&parts_gh[0])
+    parts_gpt_seal(&parts_gb[0])
+    -- The backup first: until the primary is written, the primary still describes the disk as it was.
+    if not partinst_put(b.entries_lba, sectors, &parts_ga[0]) or not partinst_put(b.my_lba, 1, &parts_gb[0]) then return PARTS_E_WRITE end
+    if not blkdev_flush(d) then return PARTS_E_WRITE end
+    if not partinst_put(h.entries_lba, sectors, &parts_ga[0]) or not partinst_put(1, 1, &parts_gh[0]) then return PARTS_E_WRITE end
+    if not blkdev_flush(d) then return PARTS_E_WRITE end
+    if not parts_gpt_both(d) or gpt_kind(parts_gpt_entry(partinst_slot - 1)) != GPT_KIND_TAMFS then return PARTS_E_VERIFY end
+    partinst_boot <- EFIRT_NONE
+    if efirt_ready() then
+        partinst_boot <- efirt_boot_add(PARTS_GPT_NAME, partinst_esp_number, partinst_esp_first, partinst_esp_sectors, &partinst_esp_guid[0], PARTS_FW_PATH)
+    end
+    return PARTS_OK
+end
+
+-- The signature that names the disk in shrink's undo logs: the MBR's disk signature, or the CRC of the GPT's disk GUID; BLKDEV_NONE without a table.
+proc parts_signature(i: u64) -> u64 in fs
+    if blkdev_gpt(i) != BLKDEV_GPT_NONE then
+        h = trust @GptHeader &blkdev_hdr[0]
+        return crc32(&h.disk_guid[0], 16) as u64
+    end
+    if mbr_scan(blkdev_read, i, blkdev_sectors(i)) == MBR_OK then return mbr_disk_signature end
+    return BLKDEV_NONE
+end
+
+-- Partitions by name
+
+-- The partition parts_resolve found: its disk, number, sectors, whether it is a primary MBR entry, and the disk's MBR signature.
+static partsel_dev : u64 in fs
+static partsel_number : u64 in fs
+static partsel_first : u64 in fs
+static partsel_sectors : u64 in fs
+static partsel_primary : bool in fs
+static partsel_signature : u64 in fs
+static partsel_gpt : bool in fs
+
+-- Finds a partition by its name as parts prints it, sd0p1 or sd0p5; PARTS_OK or why not.
+proc parts_resolve(name: @u8, n: u64) -> u64 in fs
+    var at = n
+    while at > 0 and name[at - 1] >= '0' and name[at - 1] <= '9' do at <- at - 1 end
+    if at == n or at < 2 or name[at - 1] != 'p' or n - at > 3 then return PARTS_E_USAGE end
+    var number: u64 = 0
+    for k in at .. n do number <- number * 10 + (name[k] - '0') as u64 end
+    i = blkdev_find(name, at - 1)
+    if i == BLKDEV_NONE then return PARTS_E_DEVICE end
+    partsel_dev <- i
+    partsel_number <- number
+    partsel_primary <- false
+    partsel_signature <- 0
+    partsel_gpt <- false
+    if blkdev_gpt(i) != BLKDEV_GPT_NONE then
+        h = trust @GptHeader &blkdev_hdr[0]
+        partsel_gpt <- true
+        partsel_primary <- true
+        partsel_signature <- crc32(&h.disk_guid[0], 16) as u64
+        if number == 0 or number > h.entry_count as u64 then return PARTS_E_PART end
+        e = trust @GptEntry &blkdev_array[(number - 1) * GPT_ENTRY_SIZE]
+        if gpt_kind(e) == GPT_KIND_NONE or e.last < e.first then return PARTS_E_PART end
+        partsel_first <- e.first
+        partsel_sectors <- e.last - e.first + 1
+        return PARTS_OK
+    end
+    if mbr_scan(blkdev_read, i, blkdev_sectors(i)) != MBR_OK then return PARTS_E_TABLE end
+    partsel_signature <- mbr_disk_signature
+    for k in 0 .. mbr_count do
+        e = &mbr_parts[k]
+        if e.number == number and not mbr_is_extended(e.kind) then
+            partsel_first <- e.first
+            partsel_sectors <- e.sectors
+            partsel_primary <- number <= MBR_SLOTS
+            return PARTS_OK
+        end
+    end
+    return PARTS_E_PART
+end
+
+-- True when the partition at sector first of device i holds a BitLocker volume, whose first sector names -FVE-FS-.
+proc parts_bitlocker(i: u64, first: u64) -> bool in fs
+    if not blkdev_read(i, first, 1, &parts_buf[0]) then return false end
+    return parts_same(&parts_buf[3], "-FVE-FS-")
+end
+
+-- True when a partition of the disk holds a swap with a hibernation image, which a shrink must not change under it.
+proc parts_hibernated(i: u64) -> bool in fs
+    if blkdev_gpt(i) != BLKDEV_GPT_NONE then
+        h = trust @GptHeader &blkdev_hdr[0]
+        for k in 0 .. h.entry_count as u64 do
+            e = trust @GptEntry &blkdev_array[k * GPT_ENTRY_SIZE]
+            if gpt_kind(e) != GPT_KIND_NONE and e.last >= e.first + 7 and blkdev_read(i, e.first, 8, &parts_buf[0]) then
+                if parts_same(&parts_buf[4086], "S1SUSPEND") then return true end
+            end
+        end
+        return false
+    end
+    if mbr_scan(blkdev_read, i, blkdev_sectors(i)) != MBR_OK then return false end
+    for k in 0 .. mbr_count do
+        e = &mbr_parts[k]
+        if not mbr_is_extended(e.kind) and e.sectors >= 8 and blkdev_read(i, e.first, 8, &parts_buf[0]) then
+            if parts_same(&parts_buf[4086], "S1SUSPEND") then return true end
+        end
+    end
+    return false
+end

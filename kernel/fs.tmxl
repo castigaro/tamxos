@@ -1,0 +1,2831 @@
+-- TamFS 3: directories, an inode table stored as a growing file, extents with one indirect extent block, an owner and six permission bits per inode, and a journal that makes every change atomic; TamFS 1 and TamFS 2 disks are upgraded in place when they are mounted.
+
+use "blk.tmxl"
+use "fsjournal.tmxl"
+use "pmm.tmxl"
+use "memlevel.tmxl"
+
+const FS_BLOCK: u64 = 4096
+const FS_BLOCK_SECTORS: u64 = FS_BLOCK / BLK_SECTOR
+const FS_BITS_PER_BLOCK: u64 = FS_BLOCK * 8
+const FS_INODE_SIZE: u64 = 128
+const FS_INODES_PER_BLOCK: u64 = FS_BLOCK / FS_INODE_SIZE
+const FS_EXTENT_SIZE: u64 = 12
+const FS_EXT_INODE: u64 = 8
+const FS_EXT_PER_BLOCK: u64 = FS_BLOCK / FS_EXTENT_SIZE
+const FS_EXT_MAX: u64 = FS_EXT_INODE + FS_EXT_PER_BLOCK
+const FS_DIRENT_SIZE: u64 = 64
+const FS_DIRENTS_PER_BLOCK: u64 = FS_BLOCK / FS_DIRENT_SIZE
+const FS_NAME_MAX: u64 = 58
+const FS_PATH_MAX: u64 = 255
+const FS_PATH_CAP: u64 = 256
+const FS_DEPTH_SLOTS: u64 = 129
+-- Largest file: 64 GiB, 2^24 blocks; extents store file block numbers as u32.
+const FS_MAX_BLOCKS: u64 = 0x1000000
+const FS_MAX_SIZE: u64 = FS_MAX_BLOCKS * FS_BLOCK
+const FS_MAGIC_LEN: u64 = 8
+-- Device block numbers are stored as u32, so a file system spans at most this many blocks.
+const FS_MAX_DEVICE_BLOCKS: u64 = 0xFFFFFFFF
+const FS_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const FS_FAIL: u64 = 0xFFFFFFFFFFFFFFFE
+const FS_MAGIC: str = "TAMFS003"
+const FS2_MAGIC: str = "TAMFS002"
+const FS1_MAGIC: str = "TAMFS001"
+const FS_ROOT: u64 = 1
+const FS_TABLE_GROW_MAX: u64 = 64
+-- Longest free run the allocator looks for when a block cannot follow the previous one of its file.
+const FS_RUN_MAX: u64 = 256
+-- The largest admins' share in blocks, 1 GiB.
+const FS_ADMIN_SHARE_MAX: u64 = 262144
+-- Blocks the allocator scans for such a run before it settles for the first free block.
+const FS_RUN_SCAN: u64 = 65536
+-- Blocks one step of a large write covers, and blocks and extents one step of a large release frees, before the transaction may be committed.
+const FS_STEP_BLOCKS: u64 = 16
+const FS_STEP_FREE: u64 = 32768
+const FS_STEP_EXTENTS: u64 = 8
+const FS_TEST_NAME: str = "fs-selftest.tmp"
+const FS_TEST_DIR: str = "fs-selftest.dir"
+const FS_TEST_INNER: str = "fs-selftest.dir/inner"
+const FS_TEST_LEN: u64 = 6000
+-- The cache's base of 256 entries is static; beyond it entries take a frame each, up to 262144 (1 GiB), and their records sit in pages of 256.
+const FS_CACHE_ENTRIES: u64 = 256
+const FS_CACHE_MAX: u64 = 262144
+const FS_CACHE_PER_PAGE: u64 = 256
+const FS_CACHE_PAGES: u64 = 1024
+-- Frames the cache takes per poll while it grows.
+const FS_CACHE_STEP: u64 = 1024
+const FS_MSG_CAP: u64 = 160
+const FS_KIND_FREE: u64 = 0
+const FS_KIND_FILE: u64 = 1
+const FS_KIND_DIR: u64 = 2
+-- Permission bits: owner read, write and search in bits 5 to 3, others in bits 2 to 0.
+const FS_MODE_FILE: u64 = 0b110100
+const FS_MODE_DIR: u64 = 0b111101
+const FS_MODE_MAX: u64 = 0b111111
+const FS_P_READ: u64 = 4
+const FS_P_WRITE: u64 = 2
+const FS_P_SEARCH: u64 = 1
+const FS_E_NONE: u64 = 0
+const FS_E_NOT_FOUND: u64 = 1
+const FS_E_DENIED: u64 = 2
+const FS_E_EXISTS: u64 = 3
+const FS_E_NOT_EMPTY: u64 = 4
+const FS_E_NO_SPACE: u64 = 5
+const FS_E_NOT_DIR: u64 = 6
+const FS_E_IS_DIR: u64 = 7
+const FS_E_NAME: u64 = 8
+const FS_E_IO: u64 = 9
+const FS_UID_SYSTEM: u32 = 0
+const FS_UID_FIRST: u32 = 1
+-- The TamFS 1 layout, read only by the upgrade.
+const FS1_INODES: u64 = 256
+const FS1_INODE_BLOCKS: u64 = 8
+const FS1_DIRECT: u64 = 12
+const FS1_PER_INDIRECT: u64 = 1024
+const FS1_MAX_BLOCKS: u64 = FS1_DIRECT + FS1_PER_INDIRECT
+const FS1_NAME_SLOT: u64 = 56
+
+-- A run of count device blocks from start holding the file blocks from logical on.
+record TamExtent
+    logical : u32
+    start   : u32
+    count   : u32
+end
+
+-- One file or directory; kind 0 marks a free inode, extents are sorted by logical block and gaps read as zeros.
+record TamInode
+    kind     : u8
+    mode     : u8
+    extents  : u16
+    owner    : u32
+    size     : u64
+    stamp    : u64
+    parent   : u32
+    indirect : u32
+    ext      : [TamExtent; 8]
+end
+
+-- Superblock at the start of block 0 with the journal's place and head and the inode of the inode table; the rest of the block is zero, and TamFS 2 has zeros for the journal fields.
+record TamSuper
+    magic          : [u8; 8]
+    block_count    : u64
+    bitmap_block   : u64
+    bitmap_blocks  : u64
+    data_block     : u64
+    root           : u64
+    generation     : u64
+    journal_start  : u64
+    journal_blocks : u64
+    journal_head   : u64
+    journal_seq    : u64
+    reserved       : [u8; 40]
+    table          : TamInode
+end
+
+-- One slot of a directory; inode 0 marks a free slot, which is all zero.
+record TamDirEntry
+    inode : u32
+    kind  : u8
+    len   : u8
+    name  : [u8; 58]
+end
+
+-- TamFS 1 superblock, read by the upgrade.
+record TamSuper1
+    magic         : [u8; 8]
+    block_count   : u64
+    inode_count   : u64
+    bitmap_block  : u64
+    bitmap_blocks : u64
+    inode_block   : u64
+    inode_blocks  : u64
+    data_block    : u64
+    generation    : u64
+end
+
+-- TamFS 1 inode: an empty name marks a free inode and a block number 0 a hole.
+record TamInode1
+    name     : [u8; 56]
+    size     : u64
+    blocks   : [u32; 12]
+    indirect : u32
+    flags    : u32
+    mtime    : u64
+end
+
+-- What fs_stat reports about a file or directory.
+record FsStat
+    kind  : u64
+    size  : u64
+    owner : u32
+    mode  : u64
+    stamp : u64
+end
+
+-- One entry of a directory as fs_list reports it; the name has name_len bytes.
+record FsEntry
+    name_len : u64
+    kind     : u64
+    size     : u64
+    owner    : u32
+    mode     : u64
+    stamp    : u64
+    name     : [u8; 64]
+end
+
+proc fs_clock_zero() -> u64 in fs
+    return 0
+end
+
+proc fs_log_unset(p: @u8, n: u64) in fs
+    return
+end
+
+-- Time source for the stamps; main.tmxl points it at pit_ticks.
+static fs_clock : proc() -> u64 in fs in fs = fs_clock_zero
+-- Line output for the mount messages such as the upgrade report; main.tmxl points it at the serial console.
+static fs_log : proc(@u8, u64) in fs in fs = fs_klog
+-- First sector of the file system on the device; the sectors before it hold the boot image.
+static fs_base : u64 in fs
+-- The inode the swap holds (ADR 0076), which nothing may write, cut, rename or remove; 0 for none.
+static fs_held_ino : u64 in fs
+
+static fs_is_mounted : bool in fs
+static fs_block_count : u64 in fs
+static fs_bitmap_block : u64 in fs
+static fs_bitmap_blocks : u64 in fs
+static fs_data_block : u64 in fs
+-- Next-fit start of the block allocator.
+static fs_alloc_next : u64 in fs
+-- Free data blocks according to the bitmap.
+static fs_free_count : u64 in fs
+-- Slots of the inode table and how many of them are free; slot 0 is reserved.
+static fs_inode_count : u64 in fs
+static fs_ifree_count : u64 in fs
+-- Lowest inode slot that may be free.
+static fs_ihint : u64 in fs
+-- Blocks the current call still needs after a growth of the inode table, which the growth leaves free.
+static fs_reserve : u64 in fs
+-- True when the last fs_bmap_alloc allocated a new block whose old contents must be treated as zeros.
+static fs_fresh : bool in fs
+-- True when a device access failed during the current call.
+static fs_io_bad : bool in fs
+-- Counts changes and credential switches, so cached listing positions can tell that they are stale.
+static fs_change : u64 in fs
+-- True when the last mount found a TamFS 1 disk that it could not upgrade; fs_format then refuses to overwrite it.
+static fs_upgrade_blocked : bool in fs
+static fs_up_files : u64 in fs
+static fs_up_dirs : u64 in fs
+-- Inode table and data area of the TamFS 1 disk being upgraded.
+static fs1_inode_block : u64 in fs
+static fs1_data_block : u64 in fs
+
+-- Identity for the permission checks of every following call.
+static fs_cred_uid : u32 in fs
+static fs_cred_admin : bool in fs
+-- Error code of the last call.
+static fs_err : u64 in fs
+
+static fs_super_buf : [u8; FS_BLOCK] in fs
+static fs_super_dirty : bool in fs
+static fs_data_buf : [u8; FS_BLOCK] in fs
+-- Cached bitmap block, by index within the bitmap area, FS_NONE when empty.
+static fs_bmp_buf : [u8; FS_BLOCK] in fs
+static fs_bmp_index : u64 in fs = FS_NONE
+static fs_bmp_dirty : bool in fs
+-- Cached block of the inode table, by block index within the table, FS_NONE when empty.
+static fs_ino_buf : [u8; FS_BLOCK] in fs
+static fs_ino_index : u64 in fs = FS_NONE
+static fs_ino_dirty : bool in fs
+-- Cached indirect extent block, by device block number, 0 when empty.
+static fs_ind_buf : [u8; FS_BLOCK] in fs
+static fs_ind_block : u64 in fs
+static fs_ind_dirty : bool in fs
+
+-- Block cache: direct mapped by the block's first sector, tagged with that absolute sector, one valid flag per entry.
+static fs_cache_data : [u8; 1048576] in fs
+static fs_cache_tag : [u64; FS_CACHE_ENTRIES] in fs
+static fs_cache_valid : [bool; FS_CACHE_ENTRIES] in fs
+static fs_cache_hit_count : u64 in fs
+static fs_cache_miss_count : u64 in fs
+-- Entries in use (a power of two), the goal kmain set from the RAM, and the entries that have a frame, counting the base (M56a).
+static fs_cache_n : u64 in fs = FS_CACHE_ENTRIES
+static fs_cache_goal : u64 in fs = FS_CACHE_ENTRIES
+static fs_cache_built : u64 in fs = FS_CACHE_ENTRIES
+-- The pages of records of the entries beyond the base, 0 for none.
+static fs_cache_dir : [u64; FS_CACHE_PAGES] in fs
+static fs_cache_drops : u64 in fs
+
+-- An entry beyond the base: the absolute sector it holds, FS_NONE when invalid, and its frame.
+record FsCacheEntry
+    tag   : u64
+    frame : u64
+end
+
+-- Normalized paths of the current call: the first and the second argument and a scratch path.
+static fs_path_a : [u8; FS_PATH_CAP] in fs
+static fs_path_b : [u8; FS_PATH_CAP] in fs
+static fs_path_c : [u8; FS_PATH_CAP] in fs
+-- Copy of the directory entry last read by fs_dir_entry.
+static fs_ent : [u8; 64] in fs
+
+-- Result of fs_walk: the directory of the last component reached, its inode (0 when absent), its slot, the component's offset and length and a free slot in that directory.
+static fs_w_parent : u64 in fs
+static fs_w_inode : u64 in fs
+static fs_w_slot : u64 in fs
+static fs_w_name : u64 in fs
+static fs_w_nlen : u64 in fs
+static fs_w_free : u64 in fs
+-- Result of fs_dir_find: the slot of the entry found and, after a miss, the slot a new entry goes to.
+static fs_found_slot : u64 in fs
+static fs_free_slot : u64 in fs
+
+-- Depth-first position of fs_name: directory and next slot per level, the path length before each level and the path of the file last reported.
+static fs_dfs_change : u64 in fs = FS_NONE
+static fs_dfs_index : u64 in fs
+static fs_dfs_depth : u64 in fs
+static fs_dfs_done : bool in fs
+static fs_dfs_dir : [u32; FS_DEPTH_SLOTS] in fs
+static fs_dfs_slot : [u32; FS_DEPTH_SLOTS] in fs
+static fs_dfs_plen : [u64; FS_DEPTH_SLOTS] in fs
+static fs_dfs_len : u64 in fs
+static fs_dfs_flen : u64 in fs
+static fs_dfs_path : [u8; FS_PATH_CAP] in fs
+-- Cached result of fs_count, valid while fs_count_change equals fs_change.
+static fs_count_change : u64 in fs = FS_NONE
+static fs_count_value : u64 in fs
+-- Position of the last fs_list result, valid while fs_lst_change equals fs_change.
+static fs_lst_change : u64 in fs = FS_NONE
+static fs_lst_dir : u64 in fs
+static fs_lst_index : u64 in fs
+static fs_lst_slot : u64 in fs
+
+static fs_msg : [u8; FS_MSG_CAP] in fs
+static fs_msg_len : u64 in fs
+
+static fs_test_src : [u8; FS_TEST_LEN] in fs
+static fs_test_dst : [u8; FS_TEST_LEN] in fs
+
+-- The record of entry idx beyond the base.
+proc fs_cache_ext(idx: u64) -> @FsCacheEntry in fs
+    i = idx - FS_CACHE_ENTRIES
+    return trust @FsCacheEntry (fs_cache_dir[i / FS_CACHE_PER_PAGE] + (i % FS_CACHE_PER_PAGE) * sizeof(FsCacheEntry))
+end
+
+-- The entry an absolute sector maps to.
+proc fs_cache_index(sector: u64) -> u64 in fs
+    return (sector / FS_BLOCK_SECTORS) & (fs_cache_n - 1)
+end
+
+-- Whether entry idx holds the block at sector.
+proc fs_cache_holds(idx: u64, sector: u64) -> bool in fs
+    if idx < FS_CACHE_ENTRIES then return fs_cache_valid[idx] and fs_cache_tag[idx] == sector end
+    return fs_cache_ext(idx).tag == sector
+end
+
+-- Marks entry idx as holding the block at sector, or as invalid with FS_NONE.
+proc fs_cache_mark(idx: u64, sector: u64) in fs
+    if idx < FS_CACHE_ENTRIES then
+        fs_cache_tag[idx] <- sector
+        fs_cache_valid[idx] <- sector != FS_NONE
+    else
+        fs_cache_ext(idx).tag <- sector
+    end
+end
+
+-- The bytes of entry idx.
+proc fs_cache_bytes_of(idx: u64) -> @u8 in fs
+    if idx < FS_CACHE_ENTRIES then return &fs_cache_data[idx * FS_BLOCK] end
+    return trust @u8 fs_cache_ext(idx).frame
+end
+
+-- Drops every cached block so the device is the reference again.
+proc fs_cache_clear() in fs
+    for i in 0 .. FS_CACHE_ENTRIES do
+        fs_cache_valid[i] <- false
+    end
+    var i = FS_CACHE_ENTRIES
+    while i < fs_cache_built do
+        fs_cache_ext(i).tag <- FS_NONE
+        i <- i + 1
+    end
+end
+
+-- Forgets the cached copy of a block that was written past the cache.
+proc fs_cache_drop(block: u64) in fs
+    sector = fs_base + block * FS_BLOCK_SECTORS
+    idx = fs_cache_index(sector)
+    if fs_cache_holds(idx, sector) then fs_cache_mark(idx, FS_NONE) end
+end
+
+-- Sets how large the cache may grow, in bytes; it grows in powers of two of entries once the memory has been green for a while.
+proc fs_cache_size(bytes: u64) in fs
+    var n = FS_CACHE_ENTRIES
+    while n * 2 <= bytes / FS_BLOCK and n * 2 <= FS_CACHE_MAX do n <- n * 2 end
+    fs_cache_goal <- n
+end
+
+-- Gives every frame beyond the base back; the base is cleared too, since it may hold copies that a larger cache had passed by.
+proc fs_cache_shrink() in fs
+    var i = FS_CACHE_ENTRIES
+    while i < fs_cache_built do
+        pmm_free_as(fs_cache_ext(i).frame, PMM_OWN_CACHE)
+        i <- i + 1
+    end
+    for p in 0 .. FS_CACHE_PAGES do
+        if fs_cache_dir[p] != 0 then
+            pmm_free_as(fs_cache_dir[p], PMM_OWN_CACHE)
+            fs_cache_dir[p] <- 0
+        end
+    end
+    fs_cache_built <- FS_CACHE_ENTRIES
+    fs_cache_n <- FS_CACHE_ENTRIES
+    fs_cache_drops <- fs_cache_drops + 1
+    fs_cache_clear()
+end
+
+-- Grows the cache by up to FS_CACHE_STEP frames while the memory allows, doubling its entries once a step is complete, and gives it back at yellow; a larger cache leaves copies at entries it no longer looks at, which only a shrink must clear.
+proc fs_cache_poll() in fs
+    if mem_caches_drop() then
+        if fs_cache_built > FS_CACHE_ENTRIES then fs_cache_shrink() end
+        return
+    end
+    if not mem_caches_grow() or fs_cache_n >= fs_cache_goal then return end
+    want = 2 * fs_cache_n
+    var k: u64 = 0
+    while fs_cache_built < want and k < FS_CACHE_STEP do
+        i = fs_cache_built - FS_CACHE_ENTRIES
+        if i % FS_CACHE_PER_PAGE == 0 then
+            pg = pmm_alloc_as(PMM_OWN_CACHE)
+            if pg == 0 then return end
+            fs_cache_dir[i / FS_CACHE_PER_PAGE] <- pg
+        end
+        f = pmm_alloc_as(PMM_OWN_CACHE)
+        if f == 0 then return end
+        e = fs_cache_ext(fs_cache_built)
+        e.tag <- FS_NONE
+        e.frame <- f
+        fs_cache_built <- fs_cache_built + 1
+        k <- k + 1
+    end
+    if fs_cache_built == want then fs_cache_n <- want end
+end
+
+-- The cache's size in bytes now, and how often it gave its frames back.
+proc fs_cache_bytes() -> u64 in fs
+    return fs_cache_n * FS_BLOCK
+end
+
+proc fs_cache_dropped() -> u64 in fs
+    return fs_cache_drops
+end
+
+-- Returns a block as the current transaction has it, else its cached copy at home; it stays valid until the next block access, 0 on a device error.
+proc fs_dev_peek(block: u64) -> @u8 in fs
+    if fs_tx_count > 0 then
+        i = fs_tx_find(block)
+        if i != FS_NONE then return fs_tx_slot(i) end
+    end
+    return fs_home_peek(block)
+end
+
+-- Returns the cached copy of a block at home, loading it on a miss; it stays valid until the next block access, 0 on a device error.
+proc fs_home_peek(block: u64) -> @u8 in fs
+    sector = fs_base + block * FS_BLOCK_SECTORS
+    idx = fs_cache_index(sector)
+    data = fs_cache_bytes_of(idx)
+    if fs_cache_holds(idx, sector) then
+        fs_cache_hit_count <- fs_cache_hit_count + 1
+        return data
+    end
+    fs_cache_miss_count <- fs_cache_miss_count + 1
+    fs_cache_mark(idx, FS_NONE)
+    if not blk_read_sectors(sector, FS_BLOCK_SECTORS, data) then
+        fs_io_bad <- true
+        return 0
+    end
+    fs_cache_mark(idx, sector)
+    return data
+end
+
+-- Reads a block through the cache; a miss fills the entry and a failed read leaves it invalid.
+proc fs_dev_read(block: u64, buf: @u8) -> bool in fs
+    p = fs_dev_peek(block)
+    if p == 0 then return false end
+    mem.copy(buf, p, FS_BLOCK)
+    return true
+end
+
+-- Writes a data block in place, or into the current transaction where a crash could otherwise clobber a block that committed metadata still names.
+proc fs_dev_write(block: u64, buf: @u8) -> bool in fs
+    if fs_tx_guarded(block) then return fs_tx_put(block, buf) end
+    return fs_home_write(block, buf)
+end
+
+-- Writes a block home, to the device first and then into the cache; a failed write invalidates the entry.
+proc fs_home_write(block: u64, buf: @u8) -> bool in fs
+    sector = fs_base + block * FS_BLOCK_SECTORS
+    idx = fs_cache_index(sector)
+    if not blk_write_sectors(sector, FS_BLOCK_SECTORS, buf) then
+        fs_cache_mark(idx, FS_NONE)
+        fs_io_bad <- true
+        return false
+    end
+    mem.copy(fs_cache_bytes_of(idx), buf, FS_BLOCK)
+    fs_cache_mark(idx, sector)
+    return true
+end
+
+proc fs_cache_hits() -> u64 in fs
+    return fs_cache_hit_count
+end
+
+proc fs_cache_misses() -> u64 in fs
+    return fs_cache_miss_count
+end
+
+proc fs_super() -> @TamSuper in fs
+    return trust @TamSuper &fs_super_buf[0]
+end
+
+proc fs_super1() -> @TamSuper1 in fs
+    return trust @TamSuper1 &fs_super_buf[0]
+end
+
+-- The inode of the inode table, kept in the superblock.
+proc fs_table() -> @TamInode in fs
+    s = fs_super()
+    return &s.table
+end
+
+proc fs_bytes(p: @TamInode) -> @u8 in fs
+    return trust @u8 p
+end
+
+proc fs1_bytes(p: @TamInode1) -> @u8 in fs
+    return trust @u8 p
+end
+
+-- Slot s of a directory block at p.
+proc fs_dirent(p: @u8, s: u64) -> @TamDirEntry in fs
+    return trust @TamDirEntry &p[(s % FS_DIRENTS_PER_BLOCK) * FS_DIRENT_SIZE]
+end
+
+proc fs_extent_in(p: @u8, i: u64) -> @TamExtent in fs
+    return trust @TamExtent &p[i * FS_EXTENT_SIZE]
+end
+
+proc fs_fail(code: u64) -> bool in fs
+    fs_err <- code
+    return false
+end
+
+-- Like fs_fail for procedures that return an inode number.
+proc fs_fail0(code: u64) -> u64 in fs
+    fs_err <- code
+    return 0
+end
+
+proc fs_same(a: @u8, b: @u8, n: u64) -> bool in fs
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+proc fs_magic_is(magic: str) -> bool in fs
+    for i in 0 .. FS_MAGIC_LEN do
+        if fs_super_buf[i] != magic.bytes[i] then return false end
+    end
+    return true
+end
+
+-- Drops the mount and every cached block without writing anything.
+proc fs_forget() in fs
+    fs_cache_clear()
+    fs_is_mounted <- false
+    fs_block_count <- 0
+    fs_bitmap_block <- 0
+    fs_bitmap_blocks <- 0
+    fs_data_block <- 0
+    fs_alloc_next <- 0
+    fs_free_count <- 0
+    fs_inode_count <- 0
+    fs_ifree_count <- 0
+    fs_ihint <- 0
+    fs_reserve <- 0
+    fs_fresh <- false
+    fs_super_dirty <- false
+    fs_bmp_index <- FS_NONE
+    fs_bmp_dirty <- false
+    fs_ino_index <- FS_NONE
+    fs_ino_dirty <- false
+    fs_ind_block <- 0
+    fs_ind_dirty <- false
+    fs_tx_reset()
+    fs_j_start <- 0
+    fs_j_len <- 0
+    fs_j_head <- 0
+    fs_j_hseq <- 0
+    fs_j_pos <- 0
+    fs_j_seq <- 0
+    fs_j_last_n <- 0
+    fs_change <- fs_change + 1
+end
+
+-- Writes the cached bitmap block when dirty; a failed write drops the cache so the device stays the reference.
+proc fs_bmp_flush() -> bool in fs
+    if not fs_bmp_dirty then return true end
+    fs_bmp_dirty <- false
+    if fs_meta_write(fs_bitmap_block + fs_bmp_index, &fs_bmp_buf[0]) then return true end
+    fs_bmp_index <- FS_NONE
+    return false
+end
+
+-- Brings the bitmap block holding the bit of block b into the cache.
+proc fs_bmp_at(b: u64) -> bool in fs
+    index = b / FS_BITS_PER_BLOCK
+    if index == fs_bmp_index then return true end
+    if not fs_bmp_flush() then return false end
+    fs_bmp_index <- FS_NONE
+    if not fs_dev_read(fs_bitmap_block + index, &fs_bmp_buf[0]) then return false end
+    fs_bmp_index <- index
+    return true
+end
+
+proc fs_ind_flush() -> bool in fs
+    if not fs_ind_dirty then return true end
+    fs_ind_dirty <- false
+    if fs_meta_write(fs_ind_block, &fs_ind_buf[0]) then return true end
+    fs_ind_block <- 0
+    return false
+end
+
+proc fs_ind_load(block: u64) -> bool in fs
+    if block == fs_ind_block then return true end
+    if not fs_ind_flush() then return false end
+    fs_ind_block <- 0
+    if not fs_dev_read(block, &fs_ind_buf[0]) then return false end
+    fs_ind_block <- block
+    return true
+end
+
+-- Forgets the cached indirect block when it is the given block, which is about to be freed.
+proc fs_ind_drop(block: u64) in fs
+    if fs_ind_block == block then
+        fs_ind_block <- 0
+        fs_ind_dirty <- false
+    end
+end
+
+-- Returns b when it is a data block of the mounted file system, otherwise 0.
+proc fs_valid(b: u64) -> u64 in fs
+    if b < fs_data_block or b >= fs_block_count then return 0 end
+    return b
+end
+
+proc fs_ones(v: u64) -> u64 in fs
+    var n: u64 = 0
+    for i in 0 .. 8 do
+        n <- n + ((v >> i) & 1)
+    end
+    return n
+end
+
+-- Counts the free data blocks in the bitmap; FS_NONE on a device error.
+proc fs_count_free() -> u64 in fs
+    var free: u64 = 0
+    var b = fs_data_block
+    while b < fs_block_count do
+        if not fs_bmp_at(b) then return FS_NONE end
+        off = b % FS_BITS_PER_BLOCK
+        byte = fs_bmp_buf[off / 8] as u64
+        if off % 8 == 0 and b + 8 <= fs_block_count then
+            free <- free + 8 - fs_ones(byte)
+            b <- b + 8
+        else
+            if (byte >> (off % 8)) & 1 == 0 then free <- free + 1 end
+            b <- b + 1
+        end
+    end
+    return free
+end
+
+-- Marks data block b used when it is free and the credential may take it; true when it was taken.
+proc fs_take(b: u64) -> bool in fs
+    if fs_valid(b) == 0 then return false end
+    if not fs_privileged() and fs_free_count <= fs_admin_share() then return false end
+    if not fs_bmp_at(b) then return false end
+    off = b % FS_BITS_PER_BLOCK
+    byte = fs_bmp_buf[off / 8] as u64
+    if (byte >> (off % 8)) & 1 != 0 then return false end
+    fs_bmp_buf[off / 8] <- (byte | (1 << (off % 8))) as u8
+    fs_bmp_dirty <- true
+    fs_free_count <- fs_free_count - 1
+    fs_alloc_next <- b + 1
+    return true
+end
+
+-- Allocates a data block: goal when it is free, else the start of the first free run of want blocks (at most FS_RUN_MAX) within FS_RUN_SCAN blocks of the next-fit position, else the first free block; 0 when the device is full.
+proc fs_alloc(goal: u64, want: u64) -> u64 in fs
+    if not fs_privileged() and fs_free_count <= fs_admin_share() then return 0 end
+    if goal != 0 and fs_take(goal) then return goal end
+    if fs_io_bad or fs_free_count == 0 then return 0 end
+    var w = want
+    if w < 1 then w <- 1 end
+    if w > FS_RUN_MAX then w <- FS_RUN_MAX end
+    var first: u64 = 0
+    var run_start: u64 = 0
+    var run_len: u64 = 0
+    var scanned: u64 = 0
+    var left = fs_block_count - fs_data_block
+    var b = fs_alloc_next
+    while left > 0 do
+        if b < fs_data_block or b >= fs_block_count then
+            b <- fs_data_block
+            run_len <- 0
+        end
+        if first != 0 and scanned >= FS_RUN_SCAN then break end
+        if not fs_bmp_at(b) then return 0 end
+        off = b % FS_BITS_PER_BLOCK
+        byte = fs_bmp_buf[off / 8] as u64
+        if off % 8 == 0 and byte == 0xFF and left >= 8 and b + 8 <= fs_block_count then
+            b <- b + 8
+            left <- left - 8
+            scanned <- scanned + 8
+            run_len <- 0
+        else
+            if (byte >> (off % 8)) & 1 == 0 then
+                if first == 0 then first <- b end
+                if run_len == 0 then run_start <- b end
+                run_len <- run_len + 1
+                if run_len >= w then
+                    if fs_take(run_start) then return run_start end
+                    return 0
+                end
+            else
+                run_len <- 0
+            end
+            b <- b + 1
+            left <- left - 1
+            scanned <- scanned + 1
+        end
+    end
+    if first != 0 and fs_take(first) then return first end
+    return 0
+end
+
+-- Marks a data block free; block numbers outside the data area and free blocks are ignored.
+proc fs_free(b: u64) -> bool in fs
+    if fs_valid(b) == 0 then return false end
+    if not fs_bmp_at(b) then return false end
+    off = b % FS_BITS_PER_BLOCK
+    byte = fs_bmp_buf[off / 8] as u64
+    if (byte >> (off % 8)) & 1 == 0 then return false end
+    fs_bmp_buf[off / 8] <- (byte & ~(1 << (off % 8))) as u8
+    fs_bmp_dirty <- true
+    fs_free_count <- fs_free_count + 1
+    fs_tx_note_free(b)
+    return true
+end
+
+proc fs_free_run(start: u64, count: u64) in fs
+    for k in 0 .. count do
+        fs_free(start + k)
+    end
+end
+
+-- Extent i of d, in the inode or in its indirect block; valid until another indirect block is loaded, 0 on a device error.
+proc fs_ext(d: @TamInode, i: u64) -> @TamExtent in fs
+    if i < FS_EXT_INODE then return &d.ext[i] end
+    ind = fs_valid(d.indirect as u64)
+    if ind == 0 then return 0 end
+    if not fs_ind_load(ind) then return 0 end
+    return fs_extent_in(&fs_ind_buf[0], i - FS_EXT_INODE)
+end
+
+proc fs_ext_put(d: @TamInode, i: u64, logical: u64, start: u64, count: u64) -> bool in fs
+    e = fs_ext(d, i)
+    if e == 0 then return false end
+    e.logical <- logical as u32
+    e.start <- start as u32
+    e.count <- count as u32
+    if i >= FS_EXT_INODE then fs_ind_dirty <- true end
+    return true
+end
+
+proc fs_ext_copy(d: @TamInode, from: u64, to: u64) -> bool in fs
+    e = fs_ext(d, from)
+    if e == 0 then return false end
+    return fs_ext_put(d, to, e.logical as u64, e.start as u64, e.count as u64)
+end
+
+-- Index of the last extent of d that starts at or before file block b, FS_NONE when there is none or on a device error.
+proc fs_ext_find(d: @TamInode, b: u64) -> u64 in fs
+    var lo: u64 = 0
+    var hi = d.extents as u64
+    while lo < hi do
+        mid = (lo + hi) / 2
+        e = fs_ext(d, mid)
+        if e == 0 then return FS_NONE end
+        if e.logical as u64 <= b then lo <- mid + 1 else hi <- mid end
+    end
+    if lo == 0 then return FS_NONE end
+    return lo - 1
+end
+
+-- Device block holding file block b of d, 0 for a hole or a device error.
+proc fs_bmap(d: @TamInode, b: u64) -> u64 in fs
+    i = fs_ext_find(d, b)
+    if i == FS_NONE then return 0 end
+    e = fs_ext(d, i)
+    if e == 0 then return 0 end
+    el = e.logical as u64
+    if b >= el + e.count as u64 then return 0 end
+    return fs_valid(e.start as u64 + b - el)
+end
+
+-- Frees the indirect extent block of d once all its extents fit in the inode.
+proc fs_drop_indirect(d: @TamInode) in fs
+    ind = d.indirect as u64
+    if ind == 0 or d.extents as u64 > FS_EXT_INODE then return end
+    fs_ind_drop(ind)
+    fs_free(ind)
+    d.indirect <- 0
+end
+
+-- Joins extent i with the next one when they continue each other on the device.
+proc fs_merge_next(d: @TamInode, i: u64) in fs
+    n = d.extents as u64
+    if i + 1 >= n then return end
+    e = fs_ext(d, i)
+    if e == 0 then return end
+    el = e.logical as u64
+    es = e.start as u64
+    ec = e.count as u64
+    f = fs_ext(d, i + 1)
+    if f == 0 then return end
+    fc = f.count as u64
+    if el + ec != f.logical as u64 or es + ec != f.start as u64 or ec + fc > FS_MAX_BLOCKS then return end
+    if not fs_ext_put(d, i, el, es, ec + fc) then return end
+    for k in i + 2 .. n do
+        if not fs_ext_copy(d, k, k - 1) then return end
+    end
+    fs_ext_put(d, n - 1, 0, 0, 0)
+    d.extents <- (n - 1) as u16
+    fs_drop_indirect(d)
+end
+
+-- Device block for file block b of d, allocated when missing (want is how many blocks the caller still needs); 0 when the device is full, the extents are used up or a device access failed.
+proc fs_bmap_alloc(d: @TamInode, b: u64, want: u64) -> u64 in fs
+    fs_fresh <- false
+    if b >= FS_MAX_BLOCKS then return fs_fail0(FS_E_NO_SPACE) end
+    n = d.extents as u64
+    i = fs_ext_find(d, b)
+    if fs_io_bad then return 0 end
+    var goal: u64 = 0
+    if i != FS_NONE then
+        e = fs_ext(d, i)
+        if e == 0 then return 0 end
+        el = e.logical as u64
+        es = e.start as u64
+        ec = e.count as u64
+        if b < el + ec then return fs_valid(es + b - el) end
+        if b == el + ec and ec < FS_MAX_BLOCKS then
+            if fs_take(es + ec) then
+                if not fs_ext_put(d, i, el, es, ec + 1) then return 0 end
+                fs_merge_next(d, i)
+                fs_fresh <- true
+                return es + ec
+            end
+            if fs_io_bad then return 0 end
+        end
+        goal <- es + (b - el)
+    elif n > 0 then
+        f = fs_ext(d, 0)
+        if f == 0 then return 0 end
+        dist = f.logical as u64 - b
+        if f.start as u64 > dist then goal <- f.start as u64 - dist end
+    end
+    if n >= FS_EXT_MAX then return fs_fail0(FS_E_NO_SPACE) end
+    var new_ind: u64 = 0
+    if n == FS_EXT_INODE and fs_valid(d.indirect as u64) == 0 then
+        new_ind <- fs_alloc(0, 1)
+        if new_ind == 0 then return fs_fail0(FS_E_NO_SPACE) end
+        if not fs_ind_flush() then return 0 end
+        mem.set(&fs_ind_buf[0], 0, FS_BLOCK)
+        fs_ind_block <- new_ind
+        fs_ind_dirty <- true
+        d.indirect <- new_ind as u32
+    end
+    nb = fs_alloc(goal, want)
+    if nb == 0 then
+        if new_ind != 0 then
+            fs_ind_drop(new_ind)
+            fs_free(new_ind)
+            d.indirect <- 0
+        end
+        if fs_io_bad then return 0 end
+        return fs_fail0(FS_E_NO_SPACE)
+    end
+    var pos: u64 = 0
+    if i != FS_NONE then pos <- i + 1 end
+    var k = n
+    while k > pos do
+        if not fs_ext_copy(d, k - 1, k) then return 0 end
+        k <- k - 1
+    end
+    d.extents <- (n + 1) as u16
+    if not fs_ext_put(d, pos, b, nb, 1) then return 0 end
+    fs_merge_next(d, pos)
+    fs_fresh <- true
+    return nb
+end
+
+-- Frees every block of d from file block keep on, and the indirect extent block when the rest fits in the inode.
+proc fs_release(d: @TamInode, keep: u64) -> bool in fs
+    var n = d.extents as u64
+    while n > 0 do
+        e = fs_ext(d, n - 1)
+        if e == 0 then return false end
+        el = e.logical as u64
+        es = e.start as u64
+        ec = e.count as u64
+        if el >= keep then
+            fs_ext_put(d, n - 1, 0, 0, 0)
+            fs_free_run(es, ec)
+            n <- n - 1
+        elif el + ec > keep then
+            fs_ext_put(d, n - 1, el, es, keep - el)
+            fs_free_run(es + keep - el, ec - (keep - el))
+            break
+        else
+            break
+        end
+    end
+    d.extents <- n as u16
+    fs_drop_indirect(d)
+    return true
+end
+
+-- File block down to which one step of releasing d's blocks from keep on goes: at most FS_STEP_FREE blocks and FS_STEP_EXTENTS extents, keep itself when the rest fits in one step.
+proc fs_release_cut(d: @TamInode, keep: u64) -> u64 in fs
+    var freed: u64 = 0
+    var exts: u64 = 0
+    var i = d.extents as u64
+    while i > 0 do
+        e = fs_ext(d, i - 1)
+        if e == 0 then return keep end
+        el = e.logical as u64
+        hi = el + e.count as u64
+        if hi <= keep then return keep end
+        var lo = el
+        if lo < keep then lo <- keep end
+        if exts >= FS_STEP_EXTENTS then return hi end
+        if freed + hi - lo > FS_STEP_FREE then return hi - (FS_STEP_FREE - freed) end
+        freed <- freed + hi - lo
+        exts <- exts + 1
+        if lo == keep then return keep end
+        i <- i - 1
+    end
+    return keep
+end
+
+-- Releases the blocks of inode n (copied in d) from file block keep on in steps that each end in a consistent state; the size follows each step down but not below keep blocks.
+proc fs_release_steps(n: u64, d: @TamInode, keep: u64) -> bool in fs
+    loop
+        cut = fs_release_cut(d, keep)
+        if cut <= keep then return not fs_io_bad end
+        if not fs_release(d, cut) then return false end
+        if d.size > cut * FS_BLOCK then d.size <- cut * FS_BLOCK end
+        if not fs_iput(n, d) or not fs_tx_point() then return false end
+    end
+    return false
+end
+
+-- Data blocks a write of n bytes at offset into d needs, plus the indirect extent block when the new runs may not fit in the inode.
+proc fs_need_data(d: @TamInode, offset: u64, n: u64) -> u64 in fs
+    if n == 0 then return 0 end
+    first = offset / FS_BLOCK
+    last = (offset + n - 1) / FS_BLOCK
+    var mapped: u64 = 0
+    var runs: u64 = 0
+    var cur = first
+    count = d.extents as u64
+    for i in 0 .. count do
+        e = fs_ext(d, i)
+        if e == 0 then return 0 end
+        var lo = e.logical as u64
+        var hi = lo + e.count as u64
+        if lo < first then lo <- first end
+        if hi > last + 1 then hi <- last + 1 end
+        if lo < hi then
+            if lo > cur then runs <- runs + 1 end
+            mapped <- mapped + hi - lo
+            cur <- hi
+        end
+    end
+    if cur <= last then runs <- runs + 1 end
+    var need = last - first + 1 - mapped
+    if d.indirect == 0 and count + runs > FS_EXT_INODE then need <- need + 1 end
+    return need
+end
+
+-- Copies up to max bytes of d's data from offset into buf and returns how many; holes read as zeros.
+proc fs_ino_read(d: @TamInode, offset: u64, buf: @u8, max: u64) -> u64 in fs
+    size = d.size
+    if offset >= size then return 0 end
+    var n = size - offset
+    if n > max then n <- max end
+    var done: u64 = 0
+    while done < n do
+        pos = offset + done
+        within = pos % FS_BLOCK
+        var chunk = FS_BLOCK - within
+        if chunk > n - done then chunk <- n - done end
+        blk = fs_bmap(d, pos / FS_BLOCK)
+        if blk == 0 then
+            if fs_io_bad then return done end
+            mem.set(&buf[done], 0, chunk)
+        else
+            p = fs_dev_peek(blk)
+            if p == 0 then return done end
+            mem.copy(&buf[done], &p[within], chunk)
+        end
+        done <- done + chunk
+    end
+    return n
+end
+
+-- Writes n bytes at offset into d's blocks, allocating missing ones, and grows the size over what was written; false when a block cannot be allocated or written.
+proc fs_ino_write(d: @TamInode, offset: u64, data: @u8, n: u64) -> bool in fs
+    return fs_ino_write_more(d, offset, data, n, 0)
+end
+
+-- Like fs_ino_write for one piece of a write that has more bytes after it, which the allocator takes into account; a directory's blocks go through the journal, a file's in place.
+proc fs_ino_write_more(d: @TamInode, offset: u64, data: @u8, n: u64, more: u64) -> bool in fs
+    meta = d.kind as u64 == FS_KIND_DIR
+    var ok = true
+    var done: u64 = 0
+    while done < n do
+        pos = offset + done
+        within = pos % FS_BLOCK
+        var chunk = FS_BLOCK - within
+        if chunk > n - done then chunk <- n - done end
+        want = (within + n - done + more + FS_BLOCK - 1) / FS_BLOCK
+        blk = fs_bmap_alloc(d, pos / FS_BLOCK, want)
+        if blk == 0 then
+            ok <- false
+            break
+        end
+        if chunk == FS_BLOCK then
+            if not fs_block_write(blk, &data[done], meta) then
+                ok <- false
+                break
+            end
+        else
+            if fs_fresh then
+                mem.set(&fs_data_buf[0], 0, FS_BLOCK)
+            elif not fs_dev_read(blk, &fs_data_buf[0]) then
+                ok <- false
+                break
+            end
+            mem.copy(&fs_data_buf[within], &data[done], chunk)
+            if not fs_block_write(blk, &fs_data_buf[0], meta) then
+                ok <- false
+                break
+            end
+        end
+        done <- done + chunk
+    end
+    if done > 0 and offset + done > d.size then d.size <- offset + done end
+    return ok
+end
+
+-- Writes a block as metadata through the journal or as data in place.
+proc fs_block_write(block: u64, buf: @u8, meta: bool) -> bool in fs
+    if meta then return fs_meta_write(block, buf) end
+    return fs_dev_write(block, buf)
+end
+
+-- Writes the cached block of the inode table when dirty.
+proc fs_ino_flush() -> bool in fs
+    if not fs_ino_dirty then return true end
+    fs_ino_dirty <- false
+    dev = fs_bmap(fs_table(), fs_ino_index)
+    if dev != 0 and fs_meta_write(dev, &fs_ino_buf[0]) then return true end
+    fs_ino_index <- FS_NONE
+    fs_io_bad <- true
+    return false
+end
+
+proc fs_super_flush() -> bool in fs
+    if not fs_super_dirty then return true end
+    fs_super_dirty <- false
+    return fs_meta_write(0, &fs_super_buf[0])
+end
+
+-- Hands every dirty cached block to the current transaction, or to the device without a journal.
+proc fs_flush() -> bool in fs
+    a = fs_bmp_flush()
+    b = fs_ind_flush()
+    c = fs_ino_flush()
+    d = fs_super_flush()
+    return a and b and c and d
+end
+
+-- Writes every dirty cached block to the device: into the current transaction, which it then commits.
+proc fs_sync() -> bool in fs
+    if not fs_flush() then return false end
+    return fs_tx_commit()
+end
+
+-- Loads block t of the inode table into the cache.
+proc fs_ino_load(t: u64) -> bool in fs
+    if t == fs_ino_index then return true end
+    if not fs_ino_flush() then return false end
+    fs_ino_index <- FS_NONE
+    dev = fs_bmap(fs_table(), t)
+    if dev == 0 then
+        fs_io_bad <- true
+        return false
+    end
+    if not fs_dev_read(dev, &fs_ino_buf[0]) then return false end
+    fs_ino_index <- t
+    return true
+end
+
+-- Inode n in the cached table block; valid until another table block is loaded, 0 for a number outside the table or on a device error.
+proc fs_ino_ptr(n: u64) -> @TamInode in fs
+    if n == 0 or n >= fs_inode_count then return 0 end
+    if not fs_ino_load(n / FS_INODES_PER_BLOCK) then return 0 end
+    return trust @TamInode &fs_ino_buf[(n % FS_INODES_PER_BLOCK) * FS_INODE_SIZE]
+end
+
+proc fs_iget(n: u64, out: @TamInode) -> bool in fs
+    p = fs_ino_ptr(n)
+    if p == 0 then return false end
+    mem.copy(fs_bytes(out), fs_bytes(p), FS_INODE_SIZE)
+    return true
+end
+
+proc fs_iput(n: u64, src: @TamInode) -> bool in fs
+    p = fs_ino_ptr(n)
+    if p == 0 then return false end
+    mem.copy(fs_bytes(p), fs_bytes(src), FS_INODE_SIZE)
+    fs_ino_dirty <- true
+    fs_change <- fs_change + 1
+    return true
+end
+
+-- Grows the inode table by blocks zeroed blocks, or when blocks is 0 by its own size up to FS_TABLE_GROW_MAX while the call's reserve stays free; false when not one block could be added.
+proc fs_table_grow(blocks: u64) -> bool in fs
+    t = fs_table()
+    cur = t.size / FS_BLOCK
+    var k = blocks
+    if k == 0 then
+        k <- cur
+        if k > FS_TABLE_GROW_MAX then k <- FS_TABLE_GROW_MAX end
+        if k == 0 then k <- 1 end
+        if fs_free_count < k + fs_reserve then k <- 1 end
+    end
+    mem.set(&fs_data_buf[0], 0, FS_BLOCK)
+    var grown: u64 = 0
+    while grown < k do
+        nb = fs_bmap_alloc(t, cur + grown, k - grown)
+        fs_super_dirty <- true
+        if nb == 0 then break end
+        if not fs_dev_write(nb, &fs_data_buf[0]) then break end
+        grown <- grown + 1
+        t.size <- (cur + grown) * FS_BLOCK
+        fs_inode_count <- fs_inode_count + FS_INODES_PER_BLOCK
+        fs_ifree_count <- fs_ifree_count + FS_INODES_PER_BLOCK
+    end
+    if grown == 0 and fs_err == FS_E_NONE then fs_err <- FS_E_NO_SPACE end
+    return grown > 0
+end
+
+-- Takes a free inode for an empty file or directory of the caller inside directory parent; returns its number, 0 when the table cannot grow.
+proc fs_ialloc(kind: u64, parent: u64) -> u64 in fs
+    if fs_ifree_count == 0 then
+        if not fs_table_grow(0) then return 0 end
+    end
+    var n = fs_ihint
+    if n <= FS_ROOT then n <- FS_ROOT + 1 end
+    while n < fs_inode_count do
+        p = fs_ino_ptr(n)
+        if p == 0 then return 0 end
+        if p.kind == 0 then
+            mem.set(fs_bytes(p), 0, FS_INODE_SIZE)
+            p.kind <- kind as u8
+            if kind == FS_KIND_DIR then p.mode <- FS_MODE_DIR as u8 else p.mode <- FS_MODE_FILE as u8 end
+            p.owner <- fs_cred_uid
+            p.stamp <- fs_clock()
+            p.parent <- parent as u32
+            fs_ino_dirty <- true
+            fs_ifree_count <- fs_ifree_count - 1
+            fs_ihint <- n + 1
+            fs_change <- fs_change + 1
+            return n
+        end
+        n <- n + 1
+    end
+    return fs_fail0(FS_E_IO)
+end
+
+proc fs_ifree(n: u64) -> bool in fs
+    p = fs_ino_ptr(n)
+    if p == 0 then return false end
+    mem.set(fs_bytes(p), 0, FS_INODE_SIZE)
+    fs_ino_dirty <- true
+    fs_ifree_count <- fs_ifree_count + 1
+    if n < fs_ihint then fs_ihint <- n end
+    fs_change <- fs_change + 1
+    return true
+end
+
+-- Blocks needed for k new inodes beyond the free slots of the table.
+proc fs_inode_need(k: u64) -> u64 in fs
+    if fs_ifree_count >= k then return 0 end
+    var b = (k - fs_ifree_count + FS_INODES_PER_BLOCK - 1) / FS_INODES_PER_BLOCK
+    t = fs_table()
+    if t.indirect == 0 and t.extents as u64 + b > FS_EXT_INODE then b <- b + 1 end
+    return b
+end
+
+-- True when the caller may access d as want asks (FS_P_READ, FS_P_WRITE, FS_P_SEARCH or a sum of them).
+proc fs_allowed(d: @TamInode, want: u64) -> bool in fs
+    if fs_cred_uid == FS_UID_SYSTEM or fs_cred_admin then return true end
+    var bits = d.mode as u64 & 7
+    if d.owner == fs_cred_uid then bits <- d.mode as u64 >> 3 & 7 end
+    return bits & want == want
+end
+
+-- Copies slot s of directory d into fs_ent and returns a view of the copy; 0 past the end or on a device error.
+proc fs_dir_entry(d: @TamInode, s: u64) -> @TamDirEntry in fs
+    if s >= d.size / FS_DIRENT_SIZE then return 0 end
+    dev = fs_bmap(d, s / FS_DIRENTS_PER_BLOCK)
+    if dev == 0 then
+        if fs_io_bad then return 0 end
+        mem.set(&fs_ent[0], 0, FS_DIRENT_SIZE)
+    else
+        p = fs_dev_peek(dev)
+        if p == 0 then return 0 end
+        mem.copy(&fs_ent[0], &p[(s % FS_DIRENTS_PER_BLOCK) * FS_DIRENT_SIZE], FS_DIRENT_SIZE)
+    end
+    return fs_dirent(&fs_ent[0], 0)
+end
+
+-- Searches directory d for a name; returns the child's inode or 0 and sets fs_found_slot, or after a miss fs_free_slot to the first free slot (the end when none is free).
+proc fs_dir_find(d: @TamInode, name: @u8, nlen: u64) -> u64 in fs
+    fs_found_slot <- FS_NONE
+    fs_free_slot <- FS_NONE
+    slots = d.size / FS_DIRENT_SIZE
+    var s: u64 = 0
+    while s < slots do
+        blk = s / FS_DIRENTS_PER_BLOCK
+        var stop = (blk + 1) * FS_DIRENTS_PER_BLOCK
+        if stop > slots then stop <- slots end
+        dev = fs_bmap(d, blk)
+        if dev == 0 then
+            if fs_io_bad then return 0 end
+            if fs_free_slot == FS_NONE then fs_free_slot <- s end
+            s <- stop
+        else
+            p = fs_dev_peek(dev)
+            if p == 0 then return 0 end
+            while s < stop do
+                e = fs_dirent(p, s)
+                if e.inode == 0 then
+                    if fs_free_slot == FS_NONE then fs_free_slot <- s end
+                elif e.len as u64 == nlen and fs_same(&e.name[0], name, nlen) then
+                    fs_found_slot <- s
+                    return e.inode as u64
+                end
+                s <- s + 1
+            end
+        end
+    end
+    if fs_free_slot == FS_NONE then fs_free_slot <- slots end
+    return 0
+end
+
+-- First free slot of directory d, the end when none is free, FS_NONE on a device error.
+proc fs_dir_free_slot(d: @TamInode) -> u64 in fs
+    slots = d.size / FS_DIRENT_SIZE
+    for s in 0 .. slots do
+        e = fs_dir_entry(d, s)
+        if e == 0 then return FS_NONE end
+        if e.inode == 0 then return s end
+    end
+    return slots
+end
+
+-- True when directory d holds no entry.
+proc fs_dir_empty(d: @TamInode) -> bool in fs
+    slots = d.size / FS_DIRENT_SIZE
+    for s in 0 .. slots do
+        e = fs_dir_entry(d, s)
+        if e == 0 then return false end
+        if e.inode != 0 then return false end
+    end
+    return true
+end
+
+-- Blocks needed to add one entry to directory d in slot free, as fs_walk or fs_dir_find found it.
+proc fs_entry_need(d: @TamInode, free: u64) -> u64 in fs
+    slots = d.size / FS_DIRENT_SIZE
+    if free < slots then return 0 end
+    if slots % FS_DIRENTS_PER_BLOCK != 0 then return 0 end
+    if d.indirect == 0 and d.extents as u64 >= FS_EXT_INODE then return 2 end
+    return 1
+end
+
+-- Writes an entry for child into slot s of directory dn (FS_NONE: the first free slot) and updates the directory's inode.
+proc fs_dir_add(dn: u64, s: u64, name: @u8, nlen: u64, child: u64, kind: u64) -> bool in fs
+    var d: TamInode
+    if not fs_iget(dn, &d) then return false end
+    var slot = s
+    if slot == FS_NONE then slot <- fs_dir_free_slot(&d) end
+    if slot == FS_NONE then return false end
+    var e: [u8; 64]
+    e[0] <- (child & 0xFF) as u8
+    e[1] <- (child >> 8 & 0xFF) as u8
+    e[2] <- (child >> 16 & 0xFF) as u8
+    e[3] <- (child >> 24 & 0xFF) as u8
+    e[4] <- kind as u8
+    e[5] <- nlen as u8
+    mem.copy(&e[6], name, nlen)
+    ok = fs_ino_write(&d, slot * FS_DIRENT_SIZE, &e[0], FS_DIRENT_SIZE)
+    d.stamp <- fs_clock()
+    put = fs_iput(dn, &d)
+    return ok and put
+end
+
+-- Clears slot s of directory dn and shrinks the directory past free slots at its end.
+proc fs_dir_remove(dn: u64, s: u64) -> bool in fs
+    var d: TamInode
+    if not fs_iget(dn, &d) then return false end
+    var zero: [u8; 64]
+    if not fs_ino_write(&d, s * FS_DIRENT_SIZE, &zero[0], FS_DIRENT_SIZE) then return false end
+    if s + 1 == d.size / FS_DIRENT_SIZE then
+        var last = s
+        while last > 0 do
+            e = fs_dir_entry(&d, last - 1)
+            if e == 0 then return false end
+            if e.inode != 0 then break end
+            last <- last - 1
+        end
+        size = last * FS_DIRENT_SIZE
+        if not fs_release(&d, (size + FS_BLOCK - 1) / FS_BLOCK) then return false end
+        d.size <- size
+    end
+    d.stamp <- fs_clock()
+    return fs_iput(dn, &d)
+end
+
+-- Creates an empty file or directory named by the nlen bytes at name in directory pn, in slot s (FS_NONE: the first free one); returns its inode, 0 on failure.
+proc fs_create(pn: u64, s: u64, name: @u8, nlen: u64, kind: u64) -> u64 in fs
+    child = fs_ialloc(kind, pn)
+    if child == 0 then return 0 end
+    if not fs_dir_add(pn, s, name, nlen, child, kind) then
+        fs_ifree(child)
+        return 0
+    end
+    return child
+end
+
+-- Normalizes a path into out (room for cap bytes): empty and "." components are dropped and ".." removes the one before; returns the length or FS_NONE for a path that climbs above the root, holds a NUL byte or a component over 58 bytes, or exceeds 255 bytes or cap.
+proc fs_normalize(path: @u8, len: u64, out: @u8, cap: u64) -> u64 in fs
+    var n: u64 = 0
+    var i: u64 = 0
+    while i < len do
+        while i < len and path[i] == '/' do i <- i + 1 end
+        start = i
+        while i < len and path[i] != '/' do
+            if path[i] == 0 then return FS_NONE end
+            i <- i + 1
+        end
+        seg = i - start
+        if seg == 0 then
+            -- trailing slashes
+        elif seg == 1 and path[start] == '.' then
+            -- the current directory
+        elif seg == 2 and path[start] == '.' and path[start + 1] == '.' then
+            if n == 0 then return FS_NONE end
+            while n > 0 and out[n - 1] != '/' do n <- n - 1 end
+            if n > 0 then n <- n - 1 end
+        else
+            if seg > FS_NAME_MAX then return FS_NONE end
+            var need = seg
+            if n > 0 then need <- need + 1 end
+            if n + need > FS_PATH_MAX or n + need > cap then return FS_NONE end
+            if n > 0 then
+                out[n] <- '/'
+                n <- n + 1
+            end
+            for k in 0 .. seg do
+                out[n + k] <- path[start + k]
+            end
+            n <- n + seg
+        end
+    end
+    return n
+end
+
+-- True when the path is valid and names something other than the root.
+proc fs_name_ok(name: @u8, len: u64) -> bool in fs
+    n = fs_normalize(name, len, &fs_path_c[0], FS_PATH_CAP)
+    return n != FS_NONE and n != 0
+end
+
+-- Walks a normalized path from the root and checks search permission on every directory it passes; true when the directory of the last component exists, with fs_w_parent, fs_w_inode (0 when absent), fs_w_slot, fs_w_name, fs_w_nlen and fs_w_free set; a missing directory on the way fails with FS_E_NOT_FOUND and leaves fs_w_parent, fs_w_name and fs_w_free at the deepest existing directory and the first missing component.
+proc fs_walk(p: @u8, n: u64) -> bool in fs
+    fs_w_parent <- FS_ROOT
+    fs_w_inode <- FS_ROOT
+    fs_w_slot <- FS_NONE
+    fs_w_name <- 0
+    fs_w_nlen <- 0
+    fs_w_free <- FS_NONE
+    if n == 0 then return true end
+    var d: TamInode
+    var dir = FS_ROOT
+    var pos: u64 = 0
+    loop
+        if not fs_iget(dir, &d) then return fs_fail(FS_E_IO) end
+        var stop = pos
+        while stop < n and p[stop] != '/' do stop <- stop + 1 end
+        fs_w_parent <- dir
+        fs_w_name <- pos
+        fs_w_nlen <- stop - pos
+        if d.kind as u64 != FS_KIND_DIR then return fs_fail(FS_E_NOT_DIR) end
+        if not fs_allowed(&d, FS_P_SEARCH) then return fs_fail(FS_E_DENIED) end
+        child = fs_dir_find(&d, &p[pos], stop - pos)
+        if fs_io_bad then return fs_fail(FS_E_IO) end
+        fs_w_free <- fs_free_slot
+        if stop == n then
+            fs_w_inode <- child
+            fs_w_slot <- fs_found_slot
+            return true
+        end
+        if child == 0 then
+            fs_w_inode <- 0
+            return fs_fail(FS_E_NOT_FOUND)
+        end
+        dir <- child
+        pos <- stop + 1
+    end
+    return false
+end
+
+-- Creates the missing components of the path just walked, from fs_w_name on, as directories and the last one as kind, after checking write permission on the deepest existing directory and that extra data blocks plus the metadata fit; returns the new inode, 0 on failure.
+proc fs_create_path(p: @u8, n: u64, kind: u64, extra: u64) -> u64 in fs
+    var dn = fs_w_parent
+    var pos = fs_w_name
+    var slot = fs_w_free
+    var d: TamInode
+    if not fs_iget(dn, &d) then return fs_fail0(FS_E_IO) end
+    if not fs_allowed(&d, FS_P_WRITE) then return fs_fail0(FS_E_DENIED) end
+    var comps: u64 = 1
+    for i in pos .. n do
+        if p[i] == '/' then comps <- comps + 1 end
+    end
+    need = fs_entry_need(&d, slot) + comps - 1 + fs_inode_need(comps) + extra
+    if need > fs_free_count then return fs_fail0(FS_E_NO_SPACE) end
+    fs_reserve <- extra + comps
+    loop
+        var stop = pos
+        while stop < n and p[stop] != '/' do stop <- stop + 1 end
+        var k = FS_KIND_DIR
+        if stop == n then k <- kind end
+        child = fs_create(dn, slot, &p[pos], stop - pos, k)
+        if child == 0 then return 0 end
+        if stop == n then return child end
+        if not fs_tx_point() then return 0 end
+        dn <- child
+        slot <- 0
+        pos <- stop + 1
+    end
+    return 0
+end
+
+-- Blocks a write of n bytes at offset spans.
+proc fs_span(offset: u64, n: u64) -> u64 in fs
+    if n == 0 then return 0 end
+    return (offset + n - 1) / FS_BLOCK - offset / FS_BLOCK + 1
+end
+
+-- Resolves a normalized path to a file that may be written, creating it with its missing parents when absent, once n bytes at offset and the new metadata are known to fit; returns the inode, 0 on failure.
+proc fs_file_for_write(p: @u8, plen: u64, offset: u64, n: u64) -> u64 in fs
+    found = fs_walk(p, plen)
+    if found and fs_w_inode != 0 then
+        if fs_w_inode == fs_held_ino then return fs_fail0(FS_E_DENIED) end
+        var d: TamInode
+        if not fs_iget(fs_w_inode, &d) then return fs_fail0(FS_E_IO) end
+        if d.kind as u64 == FS_KIND_DIR then return fs_fail0(FS_E_IS_DIR) end
+        if not fs_allowed(&d, FS_P_WRITE) then return fs_fail0(FS_E_DENIED) end
+        if fs_need_data(&d, offset, n) > fs_free_count then return fs_fail0(FS_E_NO_SPACE) end
+        return fs_w_inode
+    end
+    if not found and fs_err != FS_E_NOT_FOUND then return 0 end
+    fs_err <- FS_E_NONE
+    return fs_create_path(p, plen, FS_KIND_FILE, fs_span(offset, n))
+end
+
+-- Normalizes a path into fs_path_a; FS_NONE with FS_E_NAME when it is invalid.
+proc fs_path_in(path: @u8, len: u64) -> u64 in fs
+    n = fs_normalize(path, len, &fs_path_a[0], FS_PATH_CAP)
+    if n == FS_NONE then fs_err <- FS_E_NAME end
+    return n
+end
+
+-- Resolves a path to an existing file, checks want on it (0 for none) and copies its inode to out; returns the inode number, 0 on failure.
+proc fs_file_at(path: @u8, len: u64, want: u64, out: @TamInode) -> u64 in fs
+    plen = fs_path_in(path, len)
+    if plen == FS_NONE then return 0 end
+    if not fs_walk(&fs_path_a[0], plen) then return 0 end
+    if fs_w_inode == 0 then return fs_fail0(FS_E_NOT_FOUND) end
+    if not fs_iget(fs_w_inode, out) then return fs_fail0(FS_E_IO) end
+    if out.kind as u64 != FS_KIND_FILE then return fs_fail0(FS_E_IS_DIR) end
+    if want != 0 and not fs_allowed(out, want) then return fs_fail0(FS_E_DENIED) end
+    return fs_w_inode
+end
+
+-- Resolves a path to an existing file or directory and copies its inode to out; returns the inode number, 0 on failure.
+proc fs_node_at(path: @u8, len: u64, out: @TamInode) -> u64 in fs
+    plen = fs_path_in(path, len)
+    if plen == FS_NONE then return 0 end
+    if not fs_walk(&fs_path_a[0], plen) then return 0 end
+    if fs_w_inode == 0 then return fs_fail0(FS_E_NOT_FOUND) end
+    if not fs_iget(fs_w_inode, out) then return fs_fail0(FS_E_IO) end
+    return fs_w_inode
+end
+
+proc fs_msg_start() in fs
+    fs_msg_len <- 0
+end
+
+proc fs_msg_bytes(p: @u8, n: u64) in fs
+    for i in 0 .. n do
+        if fs_msg_len < FS_MSG_CAP then
+            fs_msg[fs_msg_len] <- p[i]
+            fs_msg_len <- fs_msg_len + 1
+        end
+    end
+end
+
+proc fs_msg_str(s: str) in fs
+    fs_msg_bytes(&s.bytes[0], s.len)
+end
+
+proc fs_msg_dec(v: u64) in fs
+    var digits: [u8; 20]
+    var n = v
+    var i: u64 = 20
+    loop
+        i <- i - 1
+        digits[i] <- (n % 10) as u8 + '0'
+        n <- n / 10
+        if n == 0 then break end
+    end
+    fs_msg_bytes(&digits[i], 20 - i)
+end
+
+proc fs_msg_end() in fs
+    fs_log(&fs_msg[0], fs_msg_len)
+end
+
+-- Starts a public call: clears the error and fails with FS_E_IO when nothing is mounted.
+proc fs_begin() -> bool in fs
+    fs_err <- FS_E_NONE
+    fs_io_bad <- false
+    fs_reserve <- 0
+    -- A transaction left over from a failed flush outside a call is dropped with the state it belongs to.
+    if fs_tx_count != 0 then fs_reload() end
+    fs_tx_reset()
+    if fs_is_mounted then return true end
+    fs_err <- FS_E_IO
+    return false
+end
+
+-- Validates the TamFS 2 or 3 superblock in fs_super_buf and sets up the mounted state with the free blocks and inodes counted; bump increments and writes the generation, which also stores the journal head.
+proc fs_load(bump: bool) -> bool in fs
+    v3 = fs_magic_is(FS_MAGIC)
+    if not v3 and not fs_magic_is(FS2_MAGIC) then return false end
+    s = fs_super()
+    count = s.block_count
+    if count > FS_MAX_DEVICE_BLOCKS or fs_base > blk_sectors or count > (blk_sectors - fs_base) / FS_BLOCK_SECTORS then return false end
+    bitmap_blocks = (count + FS_BITS_PER_BLOCK - 1) / FS_BITS_PER_BLOCK
+    -- A TamFS 3 file system shrunk by fs_tail_free may keep more bitmap blocks than it needs.
+    if s.bitmap_block != 1 or s.bitmap_blocks < bitmap_blocks or (not v3 and s.bitmap_blocks != bitmap_blocks) then return false end
+    if s.data_block != 1 + s.bitmap_blocks or s.data_block >= count or s.root != FS_ROOT then return false end
+    t = &s.table
+    if t.kind as u64 != FS_KIND_FILE or t.size < FS_BLOCK or t.size % FS_BLOCK != 0 or t.extents as u64 > FS_EXT_MAX then return false end
+    fs_block_count <- count
+    fs_bitmap_block <- 1
+    fs_bitmap_blocks <- s.bitmap_blocks
+    fs_data_block <- s.data_block
+    fs_alloc_next <- s.data_block
+    fs_inode_count <- t.size / FS_INODE_SIZE
+    free = fs_count_free()
+    if free == FS_NONE then return false end
+    fs_free_count <- free
+    var r: TamInode
+    if not fs_iget(FS_ROOT, &r) or r.kind as u64 != FS_KIND_DIR then return false end
+    fs_ifree_count <- 0
+    fs_ihint <- fs_inode_count
+    for n in FS_ROOT + 1 .. fs_inode_count do
+        p = fs_ino_ptr(n)
+        if p == 0 then return false end
+        if p.kind == 0 then
+            fs_ifree_count <- fs_ifree_count + 1
+            if n < fs_ihint then fs_ihint <- n end
+        end
+    end
+    if bump then
+        s.generation <- s.generation + 1
+        if not fs_home_write(0, &fs_super_buf[0]) then return false end
+    end
+    fs_is_mounted <- true
+    return true
+end
+
+-- Recovers the journal of the TamFS 3 superblock in fs_super_buf and loads the file system; bump also moves the head stored at home behind the records, which retires them.
+proc fs_open3(bump: bool) -> bool in fs
+    if not fs_magic_is(FS_MAGIC) or not fs_j_take(fs_super()) then return false end
+    if not fs_j_recover(fs_super().block_count) then return false end
+    if fs_j_replays > 0 then
+        fs_msg_start()
+        fs_msg_str("fs: journal replayed ")
+        fs_msg_dec(fs_j_replays)
+        fs_msg_str(" transaction")
+        fs_msg_end()
+        if not fs_dev_read(0, &fs_super_buf[0]) or not fs_magic_is(FS_MAGIC) then return false end
+        pos = fs_j_pos
+        seq = fs_j_seq
+        last_n = fs_j_last_n
+        if not fs_j_take(fs_super()) then return false end
+        fs_j_pos <- pos
+        fs_j_seq <- seq
+        fs_j_last_n <- last_n
+    end
+    if bump and fs_j_len != 0 then
+        fs_j_head_into(&fs_super_buf[0], fs_j_pos, fs_j_seq)
+        fs_j_head <- fs_j_pos
+        fs_j_hseq <- fs_j_seq
+        fs_j_last_n <- 0
+    end
+    return fs_load(bump)
+end
+
+-- Drops every cached block and reloads the mounted state from the disk after a failed device access, recovering the journal; unmounts when that fails.
+proc fs_reload() in fs
+    fs_forget()
+    fs_io_bad <- false
+    var ok = fs_dev_read(0, &fs_super_buf[0])
+    if ok then
+        if fs_magic_is(FS_MAGIC) then ok <- fs_open3(false) else ok <- fs_load(false) end
+    end
+    if not ok then fs_forget() end
+    fs_io_bad <- false
+end
+
+-- Ends a public call that may have changed something: flushes it, and after a failed device access reloads the state and fails with FS_E_IO.
+proc fs_end(ok: bool) -> bool in fs
+    synced = fs_sync()
+    if fs_io_bad or not synced then
+        full = fs_tx_full
+        fs_reload()
+        if full then fs_err <- FS_E_NO_SPACE else fs_err <- FS_E_IO end
+        return false
+    end
+    if ok then
+        fs_err <- FS_E_NONE
+        return true
+    end
+    if fs_err == FS_E_NONE then fs_err <- FS_E_IO end
+    return false
+end
+
+-- Ends a public call that changed nothing; a failed device access reloads the state and turns into FS_E_IO.
+proc fs_done() -> bool in fs
+    if not fs_io_bad then return true end
+    fs_reload()
+    fs_err <- FS_E_IO
+    return false
+end
+
+-- Writes an empty file system with a journal over the first sectors of the device and mounts it.
+proc fs_format(sectors: u64) -> bool in fs
+    if fs_upgrade_blocked then
+        fs_msg_start()
+        fs_msg_str("fs: not formatting a TamFS 1 disk that could not be upgraded")
+        fs_msg_end()
+        return false
+    end
+    fs_forget()
+    fs_io_bad <- false
+    if sectors + fs_base > blk_sectors then return false end
+    var count = sectors / FS_BLOCK_SECTORS
+    if count > FS_MAX_DEVICE_BLOCKS then count <- FS_MAX_DEVICE_BLOCKS end
+    bitmap_blocks = (count + FS_BITS_PER_BLOCK - 1) / FS_BITS_PER_BLOCK
+    data_block = 1 + bitmap_blocks
+    table_block = data_block
+    journal = fs_journal_size(count)
+    last_used = table_block + journal
+    if count < last_used + 2 then return false end
+    buf = &fs_data_buf[0]
+    mem.set(buf, 0, FS_BLOCK)
+    -- A zero block 0 keeps a half-written file system from mounting.
+    if not fs_home_write(0, buf) then return false end
+    if journal != 0 and not fs_zero_run(table_block + 1, journal) then return false end
+    root = trust @TamInode &fs_data_buf[FS_ROOT * FS_INODE_SIZE]
+    root.kind <- FS_KIND_DIR as u8
+    root.mode <- FS_MODE_DIR as u8
+    root.owner <- FS_UID_FIRST
+    root.stamp <- fs_clock()
+    root.parent <- FS_ROOT as u32
+    if not fs_home_write(table_block, buf) then return false end
+    for k in 0 .. bitmap_blocks do
+        mem.set(buf, 0, FS_BLOCK)
+        first = k * FS_BITS_PER_BLOCK
+        var b = first
+        while b <= last_used and b < first + FS_BITS_PER_BLOCK do
+            bit = b - first
+            buf[bit / 8] <- (buf[bit / 8] as u64 | (1 << (bit % 8))) as u8
+            b <- b + 1
+        end
+        if not fs_home_write(1 + k, buf) then return false end
+    end
+    mem.set(&fs_super_buf[0], 0, FS_BLOCK)
+    s = fs_super()
+    for i in 0 .. FS_MAGIC_LEN do
+        s.magic[i] <- FS_MAGIC.bytes[i]
+    end
+    s.block_count <- count
+    s.bitmap_block <- 1
+    s.bitmap_blocks <- bitmap_blocks
+    s.data_block <- data_block
+    s.root <- FS_ROOT
+    s.generation <- 0
+    if journal != 0 then
+        s.journal_start <- table_block + 1
+        s.journal_blocks <- journal
+        s.journal_seq <- 1
+    end
+    t = &s.table
+    t.kind <- FS_KIND_FILE as u8
+    t.size <- FS_BLOCK
+    t.stamp <- fs_clock()
+    t.extents <- 1
+    t.ext[0].logical <- 0
+    t.ext[0].start <- table_block as u32
+    t.ext[0].count <- 1
+    if not fs_home_write(0, &fs_super_buf[0]) then return false end
+    return fs_mount()
+end
+
+-- TamFS 1 inode i copied into out; false on a device error.
+proc fs1_inode(i: u64, out: @TamInode1) -> bool in fs
+    p = fs_dev_peek(fs1_inode_block + i / FS_INODES_PER_BLOCK)
+    if p == 0 then return false end
+    mem.copy(fs1_bytes(out), &p[(i % FS_INODES_PER_BLOCK) * FS_INODE_SIZE], FS_INODE_SIZE)
+    return true
+end
+
+proc fs1_name_len(o: @TamInode1) -> u64 in fs
+    var n: u64 = 0
+    while n < FS1_NAME_SLOT and o.name[n] != 0 do n <- n + 1 end
+    return n
+end
+
+proc fs1_valid(b: u64) -> u64 in fs
+    if b < fs1_data_block or b >= fs_block_count then return 0 end
+    return b
+end
+
+-- Device block of file block j of a TamFS 1 inode, 0 for a hole.
+proc fs1_block(o: @TamInode1, j: u64) -> u64 in fs
+    if j < FS1_DIRECT then return fs1_valid(o.blocks[j] as u64) end
+    ind = fs1_valid(o.indirect as u64)
+    if ind == 0 then return 0 end
+    p = fs_dev_peek(ind)
+    if p == 0 then return 0 end
+    k = (j - FS1_DIRECT) * 4
+    return fs1_valid(p[k] as u64 | (p[k + 1] as u64) << 8 | (p[k + 2] as u64) << 16 | (p[k + 3] as u64) << 24)
+end
+
+-- Runs of consecutive device blocks in a TamFS 1 file, the extents it will need.
+proc fs1_runs(o: @TamInode1) -> u64 in fs
+    var runs: u64 = 0
+    var prev: u64 = 0
+    for j in 0 .. FS1_MAX_BLOCKS do
+        b = fs1_block(o, j)
+        if b != 0 and (prev == 0 or b != prev + 1) then runs <- runs + 1 end
+        prev <- b
+    end
+    return runs
+end
+
+-- True when an inode before i has a name that starts with the n bytes at name followed by a slash.
+proc fs1_prefix_seen(i: u64, name: @u8, n: u64) -> bool in fs
+    for j in 0 .. i do
+        p = fs_dev_peek(fs1_inode_block + j / FS_INODES_PER_BLOCK)
+        if p == 0 then return false end
+        q = &p[(j % FS_INODES_PER_BLOCK) * FS_INODE_SIZE]
+        if q[0] != 0 and q[n] == '/' and fs_same(q, name, n) then return true end
+    end
+    return false
+end
+
+-- Appends file block j at device block b to the extents of f, which the upgrade fills in order.
+proc fs_up_extent(f: @TamInode, j: u64, b: u64) -> bool in fs
+    n = f.extents as u64
+    if n > 0 then
+        e = fs_ext(f, n - 1)
+        if e == 0 then return false end
+        el = e.logical as u64
+        es = e.start as u64
+        ec = e.count as u64
+        if el + ec == j and es + ec == b then return fs_ext_put(f, n - 1, el, es, ec + 1) end
+    end
+    if n >= FS_EXT_MAX then return false end
+    if n == FS_EXT_INODE and f.indirect == 0 then
+        ind = fs_alloc(0, 1)
+        if ind == 0 or not fs_ind_flush() then return false end
+        mem.set(&fs_ind_buf[0], 0, FS_BLOCK)
+        fs_ind_block <- ind
+        fs_ind_dirty <- true
+        f.indirect <- ind as u32
+    end
+    f.extents <- (n + 1) as u16
+    return fs_ext_put(f, n, j, b, 1)
+end
+
+-- Appends '~' to the name of nlen bytes at name until directory dn has no entry of that name; returns the new length, 0 when it would exceed 58 bytes.
+proc fs_up_free_name(dn: u64, name: @u8, nlen: u64) -> u64 in fs
+    var n = nlen
+    var d: TamInode
+    loop
+        if not fs_iget(dn, &d) then return 0 end
+        fs_dir_find(&d, name, n)
+        if fs_io_bad then return 0 end
+        if fs_found_slot == FS_NONE then return n end
+        if n >= FS_NAME_MAX then return 0 end
+        name[n] <- '~'
+        n <- n + 1
+    end
+    return 0
+end
+
+-- Adds the TamFS 1 file o to the tree being built: the name's directories are found or created, a "." or ".." component gets a leading "_", and a name taken by the other kind moves aside with '~' appended.
+proc fs_up_file(o: @TamInode1) -> bool in fs
+    nl = fs1_name_len(o)
+    var n: u64 = 0
+    var k: u64 = 0
+    while k < nl do
+        start = k
+        while k < nl and o.name[k] != '/' do k <- k + 1 end
+        seg = k - start
+        if n > 0 then
+            fs_path_a[n] <- '/'
+            n <- n + 1
+        end
+        if (seg == 1 and o.name[start] == '.') or (seg == 2 and o.name[start] == '.' and o.name[start + 1] == '.') then
+            fs_path_a[n] <- '_'
+            n <- n + 1
+        end
+        for m in 0 .. seg do
+            fs_path_a[n + m] <- o.name[start + m]
+        end
+        n <- n + seg
+        k <- k + 1
+    end
+    var dn = FS_ROOT
+    var pos: u64 = 0
+    var d: TamInode
+    var c: TamInode
+    loop
+        var stop = pos
+        while stop < n and fs_path_a[stop] != '/' do stop <- stop + 1 end
+        clen = stop - pos
+        if not fs_iget(dn, &d) then return false end
+        child = fs_dir_find(&d, &fs_path_a[pos], clen)
+        slot = fs_found_slot
+        var where = fs_free_slot
+        if fs_io_bad then return false end
+        if stop < n then
+            var is_dir = false
+            if child != 0 then
+                if not fs_iget(child, &c) then return false end
+                is_dir <- c.kind as u64 == FS_KIND_DIR
+                if not is_dir then
+                    mem.copy(&fs_path_c[0], &fs_path_a[pos], clen)
+                    moved = fs_up_free_name(dn, &fs_path_c[0], clen)
+                    where <- fs_free_slot
+                    if moved == 0 or not fs_dir_add(dn, slot, &fs_path_c[0], moved, child, FS_KIND_FILE) then return false end
+                end
+            end
+            if is_dir then
+                dn <- child
+            else
+                nd = fs_create(dn, where, &fs_path_a[pos], clen, FS_KIND_DIR)
+                if nd == 0 then return false end
+                fs_up_dirs <- fs_up_dirs + 1
+                dn <- nd
+            end
+            pos <- stop + 1
+        else
+            var flen = clen
+            if child != 0 then
+                flen <- fs_up_free_name(dn, &fs_path_a[pos], clen)
+                if flen == 0 then return false end
+                where <- fs_free_slot
+            end
+            fnum = fs_ialloc(FS_KIND_FILE, dn)
+            if fnum == 0 or not fs_iget(fnum, &c) then return false end
+            c.size <- o.size
+            c.stamp <- o.mtime
+            for j in 0 .. FS1_MAX_BLOCKS do
+                b = fs1_block(o, j)
+                if fs_io_bad then return false end
+                if b != 0 and not fs_up_extent(&c, j, b) then return false end
+            end
+            if not fs_iput(fnum, &c) then return false end
+            if not fs_dir_add(dn, where, &fs_path_a[pos], flen, fnum, FS_KIND_FILE) then return false end
+            fs_up_files <- fs_up_files + 1
+            return true
+        end
+    end
+    return false
+end
+
+proc fs_up_refuse() -> bool in fs
+    fs_upgrade_blocked <- true
+    fs_forget()
+    return false
+end
+
+-- Converts the TamFS 1 disk whose superblock is in fs_super_buf in place: the data blocks stay, the inode table, directories and extent blocks go into free blocks, the superblock is written last and the old inode table and indirect blocks are freed after it.
+proc fs_upgrade() -> bool in fs
+    old = fs_super1()
+    count = old.block_count
+    if count > FS_MAX_DEVICE_BLOCKS or fs_base > blk_sectors or count > (blk_sectors - fs_base) / FS_BLOCK_SECTORS then return false end
+    bitmap_blocks = (count + FS_BITS_PER_BLOCK - 1) / FS_BITS_PER_BLOCK
+    if old.inode_count != FS1_INODES or old.bitmap_block != 1 or old.bitmap_blocks != bitmap_blocks then return false end
+    if old.inode_block != 1 + bitmap_blocks or old.inode_blocks != FS1_INODE_BLOCKS then return false end
+    if old.data_block != old.inode_block + FS1_INODE_BLOCKS or old.data_block >= count then return false end
+    generation = old.generation
+    fs1_inode_block <- old.inode_block
+    fs1_data_block <- old.data_block
+    fs_block_count <- count
+    fs_bitmap_block <- 1
+    fs_bitmap_blocks <- bitmap_blocks
+    fs_data_block <- 1 + bitmap_blocks
+    fs_alloc_next <- fs_data_block
+    free = fs_count_free()
+    if free == FS_NONE then return fs_up_refuse() end
+    fs_free_count <- free
+    var files: u64 = 0
+    var dirs: u64 = 0
+    var ind: u64 = 0
+    var o: TamInode1
+    for i in 0 .. FS1_INODES do
+        if not fs1_inode(i, &o) then return fs_up_refuse() end
+        nl = fs1_name_len(&o)
+        if nl != 0 then
+            files <- files + 1
+            for k in 1 .. nl do
+                if o.name[k] == '/' and not fs1_prefix_seen(i, &o.name[0], k) then dirs <- dirs + 1 end
+            end
+            runs = fs1_runs(&o)
+            if fs_io_bad then return fs_up_refuse() end
+            if runs > FS_EXT_MAX then
+                fs_msg_start()
+                fs_msg_str("fs: cannot upgrade TamFS 1 to 2: ")
+                fs_msg_bytes(&o.name[0], nl)
+                fs_msg_str(" lies in ")
+                fs_msg_dec(runs)
+                fs_msg_str(" pieces, at most 349 fit")
+                fs_msg_end()
+                return fs_up_refuse()
+            end
+            if runs > FS_EXT_INODE then ind <- ind + 1 end
+        end
+    end
+    table_blocks = (2 + files + dirs + FS_INODES_PER_BLOCK - 1) / FS_INODES_PER_BLOCK
+    dir_blocks = dirs + 1 + (files + dirs + FS_DIRENTS_PER_BLOCK - 1) / FS_DIRENTS_PER_BLOCK
+    need = table_blocks + dir_blocks + ind + 1
+    if need > fs_free_count then
+        fs_msg_start()
+        fs_msg_str("fs: cannot upgrade TamFS 1 to 2: ")
+        fs_msg_dec(need)
+        fs_msg_str(" free blocks needed, ")
+        fs_msg_dec(fs_free_count)
+        fs_msg_str(" free")
+        fs_msg_end()
+        return fs_up_refuse()
+    end
+    mem.set(&fs_super_buf[0], 0, FS_BLOCK)
+    s = fs_super()
+    for i in 0 .. FS_MAGIC_LEN do
+        s.magic[i] <- FS2_MAGIC.bytes[i]
+    end
+    s.block_count <- count
+    s.bitmap_block <- 1
+    s.bitmap_blocks <- bitmap_blocks
+    s.data_block <- fs_data_block
+    s.root <- FS_ROOT
+    s.generation <- generation + 1
+    s.table.kind <- FS_KIND_FILE as u8
+    s.table.stamp <- fs_clock()
+    fs_inode_count <- 0
+    fs_ifree_count <- 0
+    fs_ihint <- FS_ROOT + 1
+    fs_is_mounted <- true
+    fs_up_files <- 0
+    fs_up_dirs <- 0
+    uid = fs_cred_uid
+    admin = fs_cred_admin
+    fs_cred_uid <- FS_UID_FIRST
+    fs_cred_admin <- true
+    var ok = fs_table_grow(table_blocks)
+    root = fs_ino_ptr(FS_ROOT)
+    if ok and root != 0 then
+        root.kind <- FS_KIND_DIR as u8
+        root.mode <- FS_MODE_DIR as u8
+        root.owner <- FS_UID_FIRST
+        root.stamp <- fs_clock()
+        root.parent <- FS_ROOT as u32
+        fs_ino_dirty <- true
+        fs_ifree_count <- fs_ifree_count - 1
+    else
+        ok <- false
+    end
+    for i in 0 .. FS1_INODES do
+        if ok then
+            ok <- fs1_inode(i, &o)
+            if ok and fs1_name_len(&o) != 0 then ok <- fs_up_file(&o) end
+        end
+    end
+    fs_cred_uid <- uid
+    fs_cred_admin <- admin
+    ok <- ok and not fs_io_bad and fs_sync()
+    ok <- ok and fs_dev_write(0, &fs_super_buf[0])
+    if not ok then
+        fs_msg_start()
+        fs_msg_str("fs: upgrade of TamFS 1 to 2 failed, the disk is unchanged")
+        fs_msg_end()
+        return fs_up_refuse()
+    end
+    for i in 0 .. FS1_INODES do
+        if fs1_inode(i, &o) and fs1_name_len(&o) != 0 then fs_free(fs1_valid(o.indirect as u64)) end
+    end
+    fs_free_run(fs1_inode_block, FS1_INODE_BLOCKS)
+    fs_sync()
+    fs_msg_start()
+    fs_msg_str("fs: upgraded TamFS 1 to 2 (")
+    fs_msg_dec(fs_up_files)
+    fs_msg_str(" files, ")
+    fs_msg_dec(fs_up_dirs)
+    fs_msg_str(" directories)")
+    fs_msg_end()
+    fs_reload()
+    return fs_is_mounted
+end
+
+-- First block of a free run of count blocks in the data area, 0 when there is none.
+proc fs_find_run(count: u64) -> u64 in fs
+    var run_start: u64 = 0
+    var run_len: u64 = 0
+    var b = fs_data_block
+    while b < fs_block_count do
+        if not fs_bmp_at(b) then return 0 end
+        off = b % FS_BITS_PER_BLOCK
+        byte = fs_bmp_buf[off / 8] as u64
+        if off % 8 == 0 and byte == 0xFF and b + 8 <= fs_block_count then
+            run_len <- 0
+            b <- b + 8
+        else
+            if (byte >> (off % 8)) & 1 == 0 then
+                if run_len == 0 then run_start <- b end
+                run_len <- run_len + 1
+                if run_len >= count then return run_start end
+            else
+                run_len <- 0
+            end
+            b <- b + 1
+        end
+    end
+    return 0
+end
+
+-- Gives the mounted TamFS 2 file system a journal in the first free run of blocks, as one transaction in the new journal whose superblock goes home first; without such a run the disk stays TamFS 2.
+proc fs_upgrade3() in fs
+    if not fs_is_mounted or not fs_magic_is(FS2_MAGIC) then return end
+    want = fs_journal_size(fs_block_count)
+    var start: u64 = 0
+    if want != 0 then start <- fs_find_run(want) end
+    fs_io_bad <- false
+    if start == 0 then
+        fs_msg_start()
+        if want == 0 then
+            fs_msg_str("fs: TamFS 2 kept without a journal, the file system is too small for one")
+        else
+            fs_msg_str("fs: TamFS 2 kept without a journal, no free run of ")
+            fs_msg_dec(want)
+            fs_msg_str(" blocks")
+        end
+        fs_msg_end()
+        return
+    end
+    var ok = fs_zero_run(start, want)
+    fs_j_start <- start
+    fs_j_len <- want
+    fs_j_head <- 0
+    fs_j_hseq <- 1
+    fs_j_pos <- 0
+    fs_j_seq <- 1
+    fs_j_last_n <- 0
+    for k in 0 .. want do
+        if ok then ok <- fs_take(start + k) end
+    end
+    s = fs_super()
+    for i in 0 .. FS_MAGIC_LEN do
+        s.magic[i] <- FS_MAGIC.bytes[i]
+    end
+    s.journal_start <- start
+    s.journal_blocks <- want
+    s.journal_head <- 0
+    s.journal_seq <- 1
+    fs_super_dirty <- true
+    ok <- ok and not fs_io_bad and fs_sync()
+    if not ok then
+        fs_msg_start()
+        fs_msg_str("fs: upgrade of TamFS 2 to 3 failed")
+        fs_msg_end()
+        fs_reload()
+        return
+    end
+    fs_change <- fs_change + 1
+    fs_msg_start()
+    fs_msg_str("fs: upgraded TamFS 2 to 3 (journal of ")
+    fs_msg_dec(want)
+    fs_msg_str(" blocks)")
+    fs_msg_end()
+end
+
+-- Reads the superblock and mounts the file system, recovering the journal and upgrading a TamFS 1 or TamFS 2 disk first; increments the generation.
+proc fs_mount() -> bool in fs
+    fs_forget()
+    fs_upgrade_blocked <- false
+    fs_io_bad <- false
+    if not fs_dev_read(0, &fs_super_buf[0]) then return false end
+    if fs_magic_is(FS1_MAGIC) then
+        if not fs_upgrade() then return false end
+        fs_upgrade3()
+        return fs_is_mounted
+    end
+    if fs_magic_is(FS2_MAGIC) then
+        if not fs_load(true) then
+            fs_forget()
+            return false
+        end
+        fs_upgrade3()
+        return fs_is_mounted
+    end
+    if fs_open3(true) then return true end
+    fs_forget()
+    return false
+end
+
+proc fs_mounted() -> bool in fs
+    return fs_is_mounted
+end
+
+proc fs_as(uid: u32, admin: bool) in fs
+    fs_cred_uid <- uid
+    fs_cred_admin <- admin
+    fs_change <- fs_change + 1
+end
+
+proc fs_as_system() in fs
+    fs_as(FS_UID_SYSTEM, false)
+end
+
+proc fs_error() -> u64 in fs
+    return fs_err
+end
+
+proc fs_error_text(code: u64) -> str in any
+    if code == FS_E_NOT_FOUND then return "no such file or directory" end
+    if code == FS_E_DENIED then return "permission denied" end
+    if code == FS_E_EXISTS then return "already exists" end
+    if code == FS_E_NOT_EMPTY then return "directory not empty" end
+    if code == FS_E_NO_SPACE then return "no space left" end
+    if code == FS_E_NOT_DIR then return "not a directory" end
+    if code == FS_E_IS_DIR then return "is a directory" end
+    if code == FS_E_NAME then return "invalid name" end
+    if code == FS_E_IO then return "input/output error" end
+    return "no error"
+end
+
+-- Starts the depth-first walk of fs_name at the root.
+proc fs_dfs_reset() in fs
+    fs_dfs_change <- fs_change
+    fs_dfs_index <- FS_NONE
+    fs_dfs_depth <- 0
+    fs_dfs_dir[0] <- FS_ROOT as u32
+    fs_dfs_slot[0] <- 0
+    fs_dfs_len <- 0
+    fs_dfs_flen <- 0
+    var r: TamInode
+    fs_dfs_done <- not fs_iget(FS_ROOT, &r) or not fs_allowed(&r, FS_P_READ | FS_P_SEARCH)
+end
+
+-- Advances to the next file in a directory the caller may list, leaving its path in fs_dfs_path; false at the end.
+proc fs_dfs_next() -> bool in fs
+    if fs_dfs_done then return false end
+    var d: TamInode
+    var c: TamInode
+    loop
+        depth = fs_dfs_depth
+        if not fs_iget(fs_dfs_dir[depth] as u64, &d) then break end
+        slot = fs_dfs_slot[depth] as u64
+        if slot >= d.size / FS_DIRENT_SIZE then
+            if depth == 0 then break end
+            fs_dfs_len <- fs_dfs_plen[depth]
+            fs_dfs_depth <- depth - 1
+            continue
+        end
+        fs_dfs_slot[depth] <- (slot + 1) as u32
+        e = fs_dir_entry(&d, slot)
+        if e == 0 then break end
+        if e.inode != 0 then
+            base = fs_dfs_len
+            nlen = e.len as u64
+            var at = base
+            if base > 0 then at <- base + 1 end
+            if at + nlen <= FS_PATH_MAX then
+                if e.kind as u64 == FS_KIND_FILE then
+                    if base > 0 then fs_dfs_path[base] <- '/' end
+                    mem.copy(&fs_dfs_path[at], &e.name[0], nlen)
+                    fs_dfs_flen <- at + nlen
+                    return true
+                end
+                child = e.inode as u64
+                if depth + 1 < FS_DEPTH_SLOTS then
+                    if base > 0 then fs_dfs_path[base] <- '/' end
+                    mem.copy(&fs_dfs_path[at], &e.name[0], nlen)
+                    if fs_iget(child, &c) and c.kind as u64 == FS_KIND_DIR and fs_allowed(&c, FS_P_READ | FS_P_SEARCH) then
+                        fs_dfs_plen[depth + 1] <- base
+                        fs_dfs_len <- at + nlen
+                        fs_dfs_dir[depth + 1] <- child as u32
+                        fs_dfs_slot[depth + 1] <- 0
+                        fs_dfs_depth <- depth + 1
+                    end
+                end
+            end
+        end
+    end
+    fs_dfs_done <- true
+    return false
+end
+
+-- Number of files in the directories the caller may list.
+proc fs_count() -> u64 in fs
+    if not fs_begin() then return 0 end
+    if fs_count_change == fs_change then return fs_count_value end
+    fs_dfs_reset()
+    var n: u64 = 0
+    while fs_dfs_next() do n <- n + 1 end
+    fs_dfs_change <- FS_NONE
+    if not fs_done() then return 0 end
+    fs_count_value <- n
+    fs_count_change <- fs_change
+    return n
+end
+
+-- Copies the full path of the index-th file, depth first, to out (room for 255 bytes) and returns its length, 0 when there is none.
+proc fs_name(index: u64, out: @u8) -> u64 in fs
+    if not fs_begin() then return 0 end
+    if fs_dfs_change != fs_change or fs_dfs_index == FS_NONE or index < fs_dfs_index then fs_dfs_reset() end
+    while fs_dfs_index == FS_NONE or fs_dfs_index < index do
+        if not fs_dfs_next() then
+            fs_dfs_change <- FS_NONE
+            fs_done()
+            return 0
+        end
+        if fs_dfs_index == FS_NONE then fs_dfs_index <- 0 else fs_dfs_index <- fs_dfs_index + 1 end
+    end
+    if not fs_done() then return 0 end
+    mem.copy(out, &fs_dfs_path[0], fs_dfs_flen)
+    return fs_dfs_flen
+end
+
+-- Size of a file the caller may read, FS_NONE otherwise; fs_stat reports sizes without the read permission.
+proc fs_size(name: @u8, len: u64) -> u64 in fs
+    if not fs_begin() then return FS_NONE end
+    var d: TamInode
+    n = fs_file_at(name, len, FS_P_READ, &d)
+    if not fs_done() or n == 0 then return FS_NONE end
+    return d.size
+end
+
+-- True when the path names a file.
+proc fs_exists(name: @u8, len: u64) -> bool in fs
+    if not fs_begin() then return false end
+    var d: TamInode
+    n = fs_file_at(name, len, 0, &d)
+    return fs_done() and n != 0
+end
+
+-- Copies up to max bytes from offset into buf and returns how many; holes read as zeros.
+proc fs_read(name: @u8, len: u64, offset: u64, buf: @u8, max: u64) -> u64 in fs
+    if not fs_begin() then return 0 end
+    var d: TamInode
+    n = fs_file_at(name, len, FS_P_READ, &d)
+    if n == 0 then
+        fs_done()
+        return 0
+    end
+    got = fs_ino_read(&d, offset, buf, max)
+    if not fs_done() then return 0 end
+    return got
+end
+
+proc fs_write_at(path: @u8, len: u64, offset: u64, data: @u8, n: u64) -> bool in fs
+    if offset > FS_MAX_SIZE or n > FS_MAX_SIZE - offset then return fs_fail(FS_E_NO_SPACE) end
+    plen = fs_path_in(path, len)
+    if plen == FS_NONE then return false end
+    if plen == 0 then return fs_fail(FS_E_IS_DIR) end
+    target = fs_file_for_write(&fs_path_a[0], plen, offset, n)
+    if target == 0 then return false end
+    var d: TamInode
+    if not fs_iget(target, &d) then return false end
+    fs_reserve <- 0
+    var ok = true
+    var done: u64 = 0
+    while ok and done < n do
+        pos = offset + done
+        var chunk = FS_STEP_BLOCKS * FS_BLOCK - pos % FS_BLOCK
+        if chunk > n - done then chunk <- n - done end
+        ok <- fs_ino_write_more(&d, pos, &data[done], chunk, n - done - chunk)
+        done <- done + chunk
+        if ok and done < n then
+            d.stamp <- fs_clock()
+            ok <- fs_iput(target, &d) and fs_tx_point()
+        end
+    end
+    if ok and offset > d.size then d.size <- offset end
+    d.stamp <- fs_clock()
+    put = fs_iput(target, &d)
+    return ok and put
+end
+
+-- Writes n bytes at offset, creating the file and its missing directories when absent; fails without changes when the device lacks the blocks.
+proc fs_write(name: @u8, len: u64, offset: u64, data: @u8, n: u64) -> bool in fs
+    if not fs_begin() then return false end
+    return fs_end(fs_write_at(name, len, offset, data, n))
+end
+
+proc fs_truncate_at(path: @u8, len: u64, size: u64) -> bool in fs
+    if size > FS_MAX_SIZE then return fs_fail(FS_E_NO_SPACE) end
+    plen = fs_path_in(path, len)
+    if plen == FS_NONE then return false end
+    if plen == 0 then return fs_fail(FS_E_IS_DIR) end
+    target = fs_file_for_write(&fs_path_a[0], plen, 0, 0)
+    if target == 0 then return false end
+    var d: TamInode
+    if not fs_iget(target, &d) then return false end
+    var ok = true
+    if size < d.size then
+        keep = (size + FS_BLOCK - 1) / FS_BLOCK
+        ok <- fs_release_steps(target, &d, keep) and fs_release(&d, keep)
+        within = size % FS_BLOCK
+        if ok and within != 0 then
+            -- The kept tail of the last block is zeroed through the journal, so a later grow reads zeros there and a crash keeps the old contents.
+            blk = fs_bmap(&d, size / FS_BLOCK)
+            if blk != 0 then
+                if fs_dev_read(blk, &fs_data_buf[0]) then
+                    mem.set(&fs_data_buf[within], 0, FS_BLOCK - within)
+                    ok <- fs_meta_write(blk, &fs_data_buf[0]) and ok
+                else
+                    ok <- false
+                end
+            end
+        end
+    end
+    d.size <- size
+    d.stamp <- fs_clock()
+    put = fs_iput(target, &d)
+    return ok and put
+end
+
+-- Sets the file size: shrinking frees the blocks past the end, growing adds a zero-filled hole, an absent file is created.
+proc fs_truncate(name: @u8, len: u64, size: u64) -> bool in fs
+    if not fs_begin() then return false end
+    return fs_end(fs_truncate_at(name, len, size))
+end
+
+proc fs_delete_at(name: @u8, len: u64) -> bool in fs
+    var d: TamInode
+    n = fs_file_at(name, len, 0, &d)
+    if n == 0 then return false end
+    if n == fs_held_ino then return fs_fail(FS_E_DENIED) end
+    pn = fs_w_parent
+    slot = fs_w_slot
+    var pd: TamInode
+    if not fs_iget(pn, &pd) then return fs_fail(FS_E_IO) end
+    if not fs_allowed(&pd, FS_P_WRITE) then return fs_fail(FS_E_DENIED) end
+    if not fs_release_steps(n, &d, 0) then return false end
+    removed = fs_dir_remove(pn, slot)
+    released = fs_release(&d, 0)
+    freed = fs_ifree(n)
+    return removed and released and freed
+end
+
+-- Deletes a file; directories go with fs_rmdir.
+proc fs_delete(name: @u8, len: u64) -> bool in fs
+    if not fs_begin() then return false end
+    return fs_end(fs_delete_at(name, len))
+end
+
+proc fs_rename_at(old: @u8, old_len: u64, new: @u8, new_len: u64) -> bool in fs
+    alen = fs_normalize(old, old_len, &fs_path_a[0], FS_PATH_CAP)
+    blen = fs_normalize(new, new_len, &fs_path_b[0], FS_PATH_CAP)
+    if alen == FS_NONE or blen == FS_NONE then return fs_fail(FS_E_NAME) end
+    if alen == 0 then return fs_fail(FS_E_DENIED) end
+    if not fs_walk(&fs_path_a[0], alen) then return false end
+    if fs_w_inode == 0 then return fs_fail(FS_E_NOT_FOUND) end
+    on = fs_w_inode
+    if on == fs_held_ino then return fs_fail(FS_E_DENIED) end
+    opn = fs_w_parent
+    oslot = fs_w_slot
+    var od: TamInode
+    var pd: TamInode
+    if not fs_iget(on, &od) or not fs_iget(opn, &pd) then return fs_fail(FS_E_IO) end
+    if not fs_allowed(&pd, FS_P_WRITE) then return fs_fail(FS_E_DENIED) end
+    if blen == 0 then return fs_fail(FS_E_EXISTS) end
+    kind = od.kind as u64
+    if kind == FS_KIND_DIR and blen > alen and fs_path_b[alen] == '/' and fs_same(&fs_path_a[0], &fs_path_b[0], alen) then return fs_fail(FS_E_NAME) end
+    found = fs_walk(&fs_path_b[0], blen)
+    if found and fs_w_inode != 0 then return fs_fail(FS_E_EXISTS) end
+    if not found and fs_err != FS_E_NOT_FOUND then return false end
+    fs_err <- FS_E_NONE
+    var last = blen
+    while last > 0 and fs_path_b[last - 1] != '/' do last <- last - 1 end
+    var npn = fs_w_parent
+    var nslot = fs_w_free
+    if found then
+        if not fs_iget(npn, &pd) then return fs_fail(FS_E_IO) end
+        if not fs_allowed(&pd, FS_P_WRITE) then return fs_fail(FS_E_DENIED) end
+        if fs_entry_need(&pd, nslot) > fs_free_count then return fs_fail(FS_E_NO_SPACE) end
+    else
+        npn <- fs_create_path(&fs_path_b[0], last - 1, FS_KIND_DIR, 1)
+        if npn == 0 then return false end
+        nslot <- 0
+    end
+    if not fs_dir_add(npn, nslot, &fs_path_b[last], blen - last, on, kind) then return false end
+    if not fs_dir_remove(opn, oslot) then return false end
+    if npn != opn then
+        od.parent <- npn as u32
+        return fs_iput(on, &od)
+    end
+    return true
+end
+
+-- Renames or moves a file or directory; fails when old is absent, new exists or a directory would move into itself, and creates missing parents of new like fs_write.
+proc fs_rename(old: @u8, old_len: u64, new: @u8, new_len: u64) -> bool in fs
+    if not fs_begin() then return false end
+    return fs_end(fs_rename_at(old, old_len, new, new_len))
+end
+
+-- Renames the file old over the file new: the old new leaves its directory and the renamed old takes its place with its owner and mode in one transaction, so that a crash leaves one of the two, then the old new's blocks go back; an absent new is a plain rename.
+proc fs_replace(old: @u8, old_len: u64, new: @u8, new_len: u64) -> bool in fs
+    if not fs_begin() then return false end
+    var od: TamInode
+    on = fs_file_at(old, old_len, 0, &od)
+    if on == 0 then return fs_end(false) end
+    var d: TamInode
+    n = fs_file_at(new, new_len, 0, &d)
+    if n != 0 and n == fs_held_ino then return fs_end(fs_fail(FS_E_DENIED)) end
+    if n == 0 then
+        if fs_err != FS_E_NOT_FOUND then return fs_end(false) end
+        fs_err <- FS_E_NONE
+        return fs_end(fs_rename_at(old, old_len, new, new_len))
+    end
+    pn = fs_w_parent
+    slot = fs_w_slot
+    var pd: TamInode
+    if not fs_iget(pn, &pd) then return fs_end(fs_fail(FS_E_IO)) end
+    if not fs_allowed(&pd, FS_P_WRITE) then return fs_end(fs_fail(FS_E_DENIED)) end
+    if not fs_dir_remove(pn, slot) or not fs_rename_at(old, old_len, new, new_len) then return fs_end(false) end
+    -- The file in the old one's place keeps its owner and mode.
+    if not fs_iget(on, &od) then return fs_end(false) end
+    od.owner <- d.owner
+    od.mode <- d.mode
+    if not fs_iput(on, &od) or not fs_tx_point() then return fs_end(false) end
+    released = fs_release_steps(n, &d, 0) and fs_release(&d, 0)
+    return fs_end(released and fs_ifree(n))
+end
+
+proc fs_mkdir_at(path: @u8, len: u64) -> bool in fs
+    plen = fs_path_in(path, len)
+    if plen == FS_NONE then return false end
+    if plen == 0 then return fs_fail(FS_E_EXISTS) end
+    if not fs_walk(&fs_path_a[0], plen) then return false end
+    if fs_w_inode != 0 then return fs_fail(FS_E_EXISTS) end
+    return fs_create_path(&fs_path_a[0], plen, FS_KIND_DIR, 0) != 0
+end
+
+-- Creates an empty directory whose parent exists.
+proc fs_mkdir(path: @u8, len: u64) -> bool in fs
+    if not fs_begin() then return false end
+    return fs_end(fs_mkdir_at(path, len))
+end
+
+proc fs_rmdir_at(path: @u8, len: u64) -> bool in fs
+    plen = fs_path_in(path, len)
+    if plen == FS_NONE then return false end
+    if plen == 0 then return fs_fail(FS_E_DENIED) end
+    var d: TamInode
+    n = fs_node_at(path, len, &d)
+    if n == 0 then return false end
+    if d.kind as u64 != FS_KIND_DIR then return fs_fail(FS_E_NOT_DIR) end
+    pn = fs_w_parent
+    slot = fs_w_slot
+    var pd: TamInode
+    if not fs_iget(pn, &pd) then return fs_fail(FS_E_IO) end
+    if not fs_allowed(&pd, FS_P_WRITE) then return fs_fail(FS_E_DENIED) end
+    if not fs_dir_empty(&d) then
+        if fs_io_bad then return false end
+        return fs_fail(FS_E_NOT_EMPTY)
+    end
+    removed = fs_dir_remove(pn, slot)
+    released = fs_release(&d, 0)
+    freed = fs_ifree(n)
+    return removed and released and freed
+end
+
+-- Removes an empty directory other than the root.
+proc fs_rmdir(path: @u8, len: u64) -> bool in fs
+    if not fs_begin() then return false end
+    return fs_end(fs_rmdir_at(path, len))
+end
+
+proc fs_chmod_at(path: @u8, len: u64, mode: u64) -> bool in fs
+    if mode > FS_MODE_MAX then return fs_fail(FS_E_NAME) end
+    var d: TamInode
+    n = fs_node_at(path, len, &d)
+    if n == 0 then return false end
+    if fs_cred_uid != FS_UID_SYSTEM and not fs_cred_admin and d.owner != fs_cred_uid then return fs_fail(FS_E_DENIED) end
+    d.mode <- mode as u8
+    return fs_iput(n, &d)
+end
+
+-- Sets the six permission bits of a file or directory; only its owner and admins may.
+proc fs_chmod(path: @u8, len: u64, mode: u64) -> bool in fs
+    if not fs_begin() then return false end
+    return fs_end(fs_chmod_at(path, len, mode))
+end
+
+proc fs_chown_at(path: @u8, len: u64, uid: u32) -> bool in fs
+    var d: TamInode
+    n = fs_node_at(path, len, &d)
+    if n == 0 then return false end
+    if fs_cred_uid != FS_UID_SYSTEM and not fs_cred_admin then return fs_fail(FS_E_DENIED) end
+    d.owner <- uid
+    return fs_iput(n, &d)
+end
+
+-- Gives a file or directory to another user; only admins may.
+proc fs_chown(path: @u8, len: u64, uid: u32) -> bool in fs
+    if not fs_begin() then return false end
+    return fs_end(fs_chown_at(path, len, uid))
+end
+
+proc fs_stat(path: @u8, len: u64, out: @FsStat) -> bool in fs
+    if not fs_begin() then return false end
+    var d: TamInode
+    n = fs_node_at(path, len, &d)
+    if not fs_done() or n == 0 then return false end
+    out.kind <- d.kind as u64
+    out.size <- d.size
+    out.owner <- d.owner
+    out.mode <- d.mode as u64
+    out.stamp <- d.stamp
+    return true
+end
+
+proc fs_list_at(path: @u8, len: u64, index: u64, out: @FsEntry) -> bool in fs
+    var d: TamInode
+    dn = fs_node_at(path, len, &d)
+    if dn == 0 then return false end
+    if d.kind as u64 != FS_KIND_DIR then return fs_fail(FS_E_NOT_DIR) end
+    if not fs_allowed(&d, FS_P_READ) then return fs_fail(FS_E_DENIED) end
+    var slot: u64 = 0
+    var seen: u64 = 0
+    if fs_lst_change == fs_change and fs_lst_dir == dn and index >= fs_lst_index then
+        slot <- fs_lst_slot
+        seen <- fs_lst_index
+    end
+    slots = d.size / FS_DIRENT_SIZE
+    var c: TamInode
+    while slot < slots do
+        e = fs_dir_entry(&d, slot)
+        if e == 0 then return fs_fail(FS_E_IO) end
+        if e.inode != 0 then
+            if seen == index then
+                nlen = e.len as u64
+                out.name_len <- nlen
+                mem.copy(&out.name[0], &e.name[0], nlen)
+                out.kind <- e.kind as u64
+                if not fs_iget(e.inode as u64, &c) then return fs_fail(FS_E_IO) end
+                out.size <- c.size
+                out.owner <- c.owner
+                out.mode <- c.mode as u64
+                out.stamp <- c.stamp
+                fs_lst_change <- fs_change
+                fs_lst_dir <- dn
+                fs_lst_index <- index
+                fs_lst_slot <- slot
+                return true
+            end
+            seen <- seen + 1
+        end
+        slot <- slot + 1
+    end
+    return false
+end
+
+-- Reports the index-th entry of a directory in slot order; false with FS_E_NONE after the last entry.
+proc fs_list(path: @u8, len: u64, index: u64, out: @FsEntry) -> bool in fs
+    if not fs_begin() then return false end
+    ok = fs_list_at(path, len, index, out)
+    return fs_done() and ok
+end
+
+proc fs_free_blocks() -> u64 in fs
+    if not fs_is_mounted then return 0 end
+    return fs_free_count
+end
+
+-- True for the system and admins, who may take the admins' share of the disk.
+proc fs_privileged() -> bool in fs
+    return fs_cred_uid == FS_UID_SYSTEM or fs_cred_admin
+end
+
+-- The blocks only the system and admins may take: 5 % of the data area, at most 1 GiB.
+proc fs_admin_share() -> u64 in fs
+    if not fs_is_mounted then return 0 end
+    share = (fs_block_count - fs_data_block) / 20
+    if share > FS_ADMIN_SHARE_MAX then return FS_ADMIN_SHARE_MAX end
+    return share
+end
+
+-- The free blocks the current credential may take.
+proc fs_free_for_me() -> u64 in fs
+    free = fs_free_blocks()
+    if fs_privileged() then return free end
+    share = fs_admin_share()
+    if free <= share then return 0 end
+    return free - share
+end
+
+-- Size of the data area in blocks, the most fs_free_blocks can report.
+proc fs_total_blocks() -> u64 in fs
+    if not fs_is_mounted then return 0 end
+    return fs_block_count - fs_data_block
+end
+
+-- Creates a file spanning two blocks, reads it back, overwrites across the block boundary, deletes it, does the same with a directory and checks the free and file counts.
+proc fs_selftest() -> bool in fs
+    if not fs_is_mounted then return false end
+    name = &FS_TEST_NAME.bytes[0]
+    len = FS_TEST_NAME.len
+    dname = &FS_TEST_DIR.bytes[0]
+    inner = &FS_TEST_INNER.bytes[0]
+    if fs_exists(name, len) then fs_delete(name, len) end
+    if fs_exists(inner, FS_TEST_INNER.len) then fs_delete(inner, FS_TEST_INNER.len) end
+    fs_rmdir(dname, FS_TEST_DIR.len)
+    free = fs_free_blocks()
+    slots = fs_inode_count
+    count = fs_count()
+    for i in 0 .. FS_TEST_LEN do
+        fs_test_src[i] <- (i * 13 + i / 256 + 7) as u8
+    end
+    src = &fs_test_src[0]
+    dst = &fs_test_dst[0]
+    var ok = fs_write(name, len, 0, src, FS_TEST_LEN)
+    ok <- ok and fs_size(name, len) == FS_TEST_LEN and fs_count() == count + 1
+    mem.set(dst, 0, FS_TEST_LEN)
+    ok <- ok and fs_read(name, len, 0, dst, FS_TEST_LEN) == FS_TEST_LEN and fs_same(src, dst, FS_TEST_LEN)
+    ok <- ok and fs_write(name, len, FS_BLOCK - 100, &fs_test_src[1000], 200)
+    mem.set(dst, 0, FS_TEST_LEN)
+    ok <- ok and fs_read(name, len, FS_BLOCK - 100, dst, 200) == 200 and fs_same(&fs_test_src[1000], dst, 200)
+    ok <- ok and fs_size(name, len) == FS_TEST_LEN
+    deleted = fs_delete(name, len)
+    ok <- ok and deleted and not fs_exists(name, len)
+    ok <- ok and fs_mkdir(dname, FS_TEST_DIR.len) and fs_write(inner, FS_TEST_INNER.len, 0, src, 100)
+    ok <- ok and not fs_rmdir(dname, FS_TEST_DIR.len) and fs_error() == FS_E_NOT_EMPTY
+    ok <- ok and fs_delete(inner, FS_TEST_INNER.len) and fs_rmdir(dname, FS_TEST_DIR.len)
+    grown = (fs_inode_count - slots) / FS_INODES_PER_BLOCK
+    return ok and fs_free_blocks() + grown == free and fs_count() == count
+end
+
+-- Places the file system behind `sectors` reserved sectors; call before fs_format or fs_mount.
+proc fs_set_base(sectors: u64) in fs
+    fs_base <- sectors
+    fs_is_mounted <- false
+    fs_upgrade_blocked <- false
+    fs_cache_clear()
+end
+
+proc fs_base_sector() -> u64 in fs
+    return fs_base
+end
+
+-- Version of the mounted file system: 3, or 2 for a TamFS 2 disk that kept no journal; 0 when nothing is mounted.
+proc fs_version() -> u64 in fs
+    if not fs_is_mounted then return 0 end
+    if fs_magic_is(FS_MAGIC) then return 3 end
+    return 2
+end
+
+-- Blocks of the mounted file system, superblock and bitmap included; fs_tail_free shrinks it.
+proc fs_blocks() -> u64 in fs
+    if not fs_is_mounted then return 0 end
+    return fs_block_count
+end
+
+-- True when the 8 sectors from sector on read as zeros.
+proc fs_raw_zero(sector: u64) -> bool in fs
+    if not blk_read_sectors(sector, FS_BLOCK_SECTORS, &fs_data_buf[0]) then return false end
+    for i in 0 .. FS_BLOCK do
+        if fs_data_buf[i] != 0 then return false end
+    end
+    return true
+end
+
+-- True when the first and the last 4 KiB block of the area behind the boot area are all zeros, read past the cache; TamXOs formats only such an area.
+proc fs_area_blank() -> bool in fs
+    if fs_base >= blk_sectors then return false end
+    blocks = (blk_sectors - fs_base) / FS_BLOCK_SECTORS
+    if blocks == 0 then return false end
+    if not fs_raw_zero(fs_base) then return false end
+    return fs_raw_zero(fs_base + (blocks - 1) * FS_BLOCK_SECTORS)
+end
+
+-- Shrinks the mounted file system by its last blocks blocks when all of them are free, in one transaction; fails with FS_E_NO_SPACE when one is used or too little would be left.
+proc fs_tail_free(blocks: u64) -> bool in fs
+    if not fs_begin() then return false end
+    if blocks == 0 then return fs_done() end
+    count = fs_block_count
+    if blocks >= count or count - blocks < fs_data_block + 2 then
+        fs_done()
+        return fs_fail(FS_E_NO_SPACE)
+    end
+    keep = count - blocks
+    for b in keep .. count do
+        if not fs_bmp_at(b) then return fs_done() and false end
+        off = b % FS_BITS_PER_BLOCK
+        if (fs_bmp_buf[off / 8] as u64 >> (off % 8)) & 1 != 0 then
+            fs_done()
+            return fs_fail(FS_E_NO_SPACE)
+        end
+    end
+    s = fs_super()
+    s.block_count <- keep
+    fs_super_dirty <- true
+    fs_block_count <- keep
+    fs_free_count <- fs_free_count - blocks
+    if fs_alloc_next >= keep then fs_alloc_next <- fs_data_block end
+    fs_change <- fs_change + 1
+    return fs_end(true)
+end
+
+-- Swap (ADR 0076)
+
+-- Holds inode n against writes, cuts, renames and removal; 0 lets go.
+proc fs_hold(n: u64) in fs
+    fs_held_ino <- n
+end
+
+-- Gives the file at path exactly blocks blocks of the device without writing them, creating it, or fewer when the device or the extents run out: missing blocks are taken after its end, blocks past it go back; the blocks it has afterwards, FS_NONE on a failure.
+proc fs_place(path: @u8, len: u64, blocks: u64) -> u64 in fs
+    if not fs_begin() then return FS_NONE end
+    plen = fs_path_in(path, len)
+    if plen == FS_NONE or plen == 0 then
+        fs_end(false)
+        return FS_NONE
+    end
+    target = fs_file_for_write(&fs_path_a[0], plen, 0, 0)
+    if target == 0 then
+        fs_end(false)
+        return FS_NONE
+    end
+    var d: TamInode
+    if not fs_iget(target, &d) then
+        fs_end(false)
+        return FS_NONE
+    end
+    var b = (d.size + FS_BLOCK - 1) / FS_BLOCK
+    var ok = true
+    if blocks < b then
+        ok <- fs_release_steps(target, &d, blocks) and fs_release(&d, blocks)
+        b <- blocks
+    else
+        var go = true
+        while ok and go and b < blocks do
+            nb = fs_bmap_alloc(&d, b, blocks - b)
+            if nb == 0 then
+                if fs_io_bad then ok <- false end
+                fs_err <- FS_E_NONE
+                go <- false
+            else
+                b <- b + 1
+                if b % 4096 == 0 then
+                    d.size <- b * FS_BLOCK
+                    ok <- fs_iput(target, &d) and fs_tx_point()
+                end
+            end
+        end
+    end
+    d.size <- b * FS_BLOCK
+    d.stamp <- fs_clock()
+    put = fs_iput(target, &d)
+    if not fs_end(ok and put) then return FS_NONE end
+    return b
+end
+
+-- Copies up to max extents of the file at path into out and its inode into ino; the extents copied, FS_NONE when the file is absent or a device access failed.
+proc fs_extents_of(path: @u8, len: u64, out: @TamExtent, max: u64, ino: @u64) -> u64 in fs
+    if not fs_begin() then return FS_NONE end
+    var d: TamInode
+    n = fs_file_at(path, len, 0, &d)
+    if n == 0 then
+        fs_done()
+        return FS_NONE
+    end
+    var k: u64 = 0
+    while k < d.extents as u64 and k < max do
+        e = fs_ext(&d, k)
+        if e == 0 then
+            fs_done()
+            return FS_NONE
+        end
+        out[k].logical <- e.logical
+        out[k].start <- e.start
+        out[k].count <- e.count
+        k <- k + 1
+    end
+    if not fs_done() then return FS_NONE end
+    ino^ <- n
+    return k
+end
+
+-- The first sector of block b of the file system on the device.
+proc fs_block_sector(b: u64) -> u64 in fs
+    return fs_base + b * FS_BLOCK_SECTORS
+end

@@ -1,0 +1,1859 @@
+-- ext4 for the shrink of M24b: reads a whole file system on a partition, checks every checksum and that every block has exactly one owner, and works out how small it can become.
+
+use "blkdev.tmxl"
+use "crc32c.tmxl"
+use "pmm.tmxl"
+
+const E4_BLOCK: u64 = 4096
+const E4_SPB: u64 = 8
+const E4_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const E4_MAGIC: u64 = 0xEF53
+const E4_EXT_MAGIC: u64 = 0xF30A
+const E4_XATTR_MAGIC: u64 = 0xEA020000
+const E4_ORPHAN_MAGIC: u64 = 0x0B10CA04
+const E4_ROOT_INO: u64 = 2
+const E4_RESIZE_INO: u64 = 7
+const E4_JOURNAL_INO: u64 = 8
+-- Entries of a block of addresses, of a tree node and of the root in the inode.
+const E4_PER_BLOCK: u64 = 1024
+const E4_NODE_MAX: u64 = 340
+const E4_ROOT_MAX: u64 = 4
+const E4_DEPTH_MAX: u64 = 5
+const E4_UNINIT_LEN: u64 = 32768
+
+-- Feature bits of the superblock; the KNOWN masks are what the checker can read.
+const E4_C_JOURNAL: u64 = 0x4
+const E4_C_RESIZE: u64 = 0x10
+const E4_C_ORPHAN: u64 = 0x1000
+const E4_C_KNOWN: u64 = 0x103C
+const E4_R_SPARSE: u64 = 0x1
+const E4_R_HUGE: u64 = 0x8
+const E4_R_CSUM: u64 = 0x400
+const E4_R_ORPHAN_PRESENT: u64 = 0x10000
+const E4_R_KNOWN: u64 = 0x46B
+const E4_I_FILETYPE: u64 = 0x2
+const E4_I_RECOVER: u64 = 0x4
+const E4_I_EXTENTS: u64 = 0x40
+const E4_I_64BIT: u64 = 0x80
+const E4_I_FLEX: u64 = 0x200
+const E4_I_SEED: u64 = 0x2000
+const E4_I_KNOWN: u64 = 0x22C2
+
+-- Flags of a group descriptor.
+const E4_G_INODE_UNINIT: u64 = 1
+const E4_G_BLOCK_UNINIT: u64 = 2
+
+-- Flags and types of an inode.
+const E4_F_INDEX: u64 = 0x1000
+const E4_F_HUGE: u64 = 0x40000
+const E4_F_EXTENTS: u64 = 0x80000
+const E4_F_EA_INODE: u64 = 0x200000
+const E4_F_INLINE: u64 = 0x10000000
+const E4_S_TYPE: u64 = 0xF000
+const E4_S_FIFO: u64 = 0x1000
+const E4_S_CHR: u64 = 0x2000
+const E4_S_DIR: u64 = 0x4000
+const E4_S_BLK: u64 = 0x6000
+const E4_S_REG: u64 = 0x8000
+const E4_S_LNK: u64 = 0xA000
+const E4_S_SOCK: u64 = 0xC000
+
+-- The phases of a check; a step does a bounded share of one.
+const E4_P_IDLE: u64 = 0
+const E4_P_META: u64 = 1
+const E4_P_INODES: u64 = 2
+const E4_P_COUNTS: u64 = 3
+const E4_P_MOVE: u64 = 4
+const E4_P_DIRS: u64 = 5
+const E4_P_FINAL: u64 = 6
+const E4_P_PLAN: u64 = 7
+const E4_P_DONE: u64 = 8
+const E4_P_FAILED: u64 = 9
+
+const E4_CHUNK_BLOCKS: u64 = 64
+const E4_STEP_GROUPS: u64 = 256
+const E4_STEP_DIRS: u64 = 64
+const E4_STEP_PLAN: u64 = 256
+const E4_RUNS_MAX: u64 = 262144
+const E4_FREES_MAX: u64 = 4096
+const E4_XA_SLOTS: u64 = 32768
+const E4_MEM_MAX: u64 = 24
+const E4_WHY_CAP: u64 = 192
+const E4_OUT_CAP: u64 = 4096
+-- The dir flag of an entry in the list of moved inodes.
+const E4_MV_DIR: u64 = 0x100000000
+
+-- Where the workspace comes from: whole frames, which tests replace with a static pool.
+static e4_alloc : proc(u64) -> u64 in fs in fs = fs_frames
+static e4_free : proc(u64) in fs in fs = fs_frame_free
+static e4_mem_at : [u64; 24] in fs
+static e4_mem_frames : [u64; 24] in fs
+static e4_mems : u64 in fs
+
+static e4_why : [u8; 192] in fs
+static e4_why_len : u64 in fs
+static e4_refusal : [u8; 192] in fs
+static e4_refusal_len : u64 in fs
+static e4_out : [u8; 4096] in fs
+static e4_out_len : u64 in fs
+
+-- The file system that is open.
+static e4_dev : u64 in fs
+static e4_base : u64 in fs
+static e4_span : u64 in fs
+static e4_sb : [u8; 1024] in fs
+static e4_blocks : u64 in fs
+static e4_bpg : u64 in fs
+static e4_ipg : u64 in fs
+static e4_groups : u64 in fs
+static e4_inodes : u64 in fs
+static e4_isize : u64 in fs
+static e4_dsize : u64 in fs
+static e4_desc_blocks : u64 in fs
+static e4_rsv : u64 in fs
+static e4_first_ino : u64 in fs
+static e4_flex : u64 in fs
+static e4_itb : u64 in fs
+static e4_seed : u32 in fs
+static e4_sparse : bool in fs
+static e4_64 : bool in fs
+static e4_huge : bool in fs
+static e4_has_resize : bool in fs
+static e4_has_journal : bool in fs
+static e4_orphan_ino : u64 in fs
+static e4_gdt : @u8 in fs
+
+-- What the check found.
+static e4_phase : u64 in fs
+static e4_g : u64 in fs
+static e4_k : u64 in fs
+static e4_i : u64 in fs
+static e4_owner : @u8 in fs
+static e4_iused : @u8 in fs
+static e4_gdirs_seen : @u64 in fs
+static e4_claimed : u64 in fs
+static e4_meta : u64 in fs
+static e4_used_inodes : u64 in fs
+static e4_claim_meta : bool in fs
+static e4_cap : u64 in fs
+static e4_dirs : @u64 in fs
+static e4_ndirs : u64 in fs
+static e4_big : @u64 in fs
+static e4_nbig : u64 in fs
+static e4_mv_old : @u64 in fs
+static e4_mv_new : @u64 in fs
+static e4_nmv : u64 in fs
+static e4_rw : @u64 in fs
+static e4_nrw : u64 in fs
+static e4_xa : @u64 in fs
+static e4_jsb : u64 in fs
+static e4_jnl_iblock : [u8; 68] in fs
+static e4_rsz_dind : u64 in fs
+static e4_min_groups : u64 in fs
+static e4_indirect : u64 in fs
+
+-- The target of a shrink, 0 for a plain check.
+static e4_end : u64 in fs
+static e4_keep_groups : u64 in fs
+static e4_keep_inodes : u64 in fs
+static e4_new_unused : @u64 in fs
+static e4_gchanged : @u8 in fs
+static e4_runs : @u64 in fs
+static e4_nruns : u64 in fs
+static e4_frees : @u64 in fs
+static e4_nfrees : u64 in fs
+static e4_rover : u64 in fs
+static e4_moved_blocks : u64 in fs
+static e4_room : u64 in fs
+static e4_got : u64 in fs
+
+-- State of the inode being walked.
+static e4_walk_ino : u64 in fs
+static e4_walk_gen : u64 in fs
+static e4_cur_count : u64 in fs
+static e4_cur_beyond : bool in fs
+static e4_dir_changes : bool in fs
+static e4_dir_indexed : bool in fs
+static e4_on_node : proc(u64, u64) -> bool in fs in fs = e4_node_nop
+static e4_on_ext : proc(u64, u64, u64) -> bool in fs in fs = e4_ext_nop
+
+static e4_nodes : [u8; 24576] in fs
+static e4_blk : [u8; 4096] in fs
+static e4_ibmp : [u8; 4096] in fs
+static e4_ino_buf : [u8; 4096] in fs
+static e4_iblk_buf : [u8; 4096] in fs
+static e4_iblk_no : u64 in fs
+static e4_chunk : [u8; 262144] in fs
+static e4_zero : [u8; 4] in fs
+
+-- Bytes
+
+proc e4_r16(p: @u8, at: u64) -> u64 in fs
+    return p[at] as u64 | (p[at + 1] as u64 << 8)
+end
+
+proc e4_r32(p: @u8, at: u64) -> u64 in fs
+    return p[at] as u64 | (p[at + 1] as u64 << 8) | (p[at + 2] as u64 << 16) | (p[at + 3] as u64 << 24)
+end
+
+proc e4_be32(p: @u8, at: u64) -> u64 in fs
+    return p[at + 3] as u64 | (p[at + 2] as u64 << 8) | (p[at + 1] as u64 << 16) | (p[at] as u64 << 24)
+end
+
+proc e4_w16(p: @u8, at: u64, v: u64) in fs
+    p[at] <- (v & 0xFF) as u8
+    p[at + 1] <- (v >> 8 & 0xFF) as u8
+end
+
+proc e4_w32(p: @u8, at: u64, v: u64) in fs
+    for k in 0 .. 4 do p[at + k] <- (v >> (8 * k) & 0xFF) as u8 end
+end
+
+proc e4_bit(m: @u8, i: u64) -> bool in fs
+    return m[i >> 3] & (1 << (i & 7)) as u8 != 0
+end
+
+proc e4_set(m: @u8, i: u64) in fs
+    m[i >> 3] <- m[i >> 3] | (1 << (i & 7)) as u8
+end
+
+proc e4_clr(m: @u8, i: u64) in fs
+    m[i >> 3] <- m[i >> 3] & ~(1 << (i & 7)) as u8
+end
+
+-- Messages
+
+proc e4_bad(s: str) -> bool in fs
+    e4_why_len <- blkdev_put_str(&e4_why[0], E4_WHY_CAP, 0, s)
+    return false
+end
+
+proc e4_bad_n(a: str, n: u64, b: str) -> bool in fs
+    var len = blkdev_put_str(&e4_why[0], E4_WHY_CAP, 0, a)
+    len <- blkdev_put_dec(&e4_why[0], E4_WHY_CAP, len, n)
+    e4_why_len <- blkdev_put_str(&e4_why[0], E4_WHY_CAP, len, b)
+    return false
+end
+
+-- Keeps the first reason why a shrink is refused; the check goes on.
+proc e4_refuse(s: str) in fs
+    if e4_refusal_len == 0 then e4_refusal_len <- blkdev_put_str(&e4_refusal[0], E4_WHY_CAP, 0, s) end
+end
+
+proc e4_why_text() -> @u8 in fs
+    return &e4_why[0]
+end
+
+proc e4_why_size() -> u64 in fs
+    return e4_why_len
+end
+
+proc e4_refusal_text() -> @u8 in fs
+    return &e4_refusal[0]
+end
+
+proc e4_refusal_size() -> u64 in fs
+    return e4_refusal_len
+end
+
+-- Workspace
+
+-- Takes zeroed memory for n bytes, 0 when there is none; e4_release gives every piece back.
+proc e4_take(n: u64) -> u64 in fs
+    if e4_mems == E4_MEM_MAX then return 0 end
+    var frames = (n + FRAME_SIZE - 1) / FRAME_SIZE
+    if frames == 0 then frames <- 1 end
+    a = e4_alloc(frames)
+    if a == 0 then return 0 end
+    mem.set(trust @u8 a, 0, frames * FRAME_SIZE)
+    e4_mem_at[e4_mems] <- a
+    e4_mem_frames[e4_mems] <- frames
+    e4_mems <- e4_mems + 1
+    return a
+end
+
+proc e4_release() in fs
+    for m in 0 .. e4_mems do
+        for f in 0 .. e4_mem_frames[m] do e4_free(e4_mem_at[m] + f * FRAME_SIZE) end
+    end
+    e4_mems <- 0
+end
+
+-- Blocks
+
+proc e4_read(b: u64, n: u64, buf: @u8) -> bool in fs
+    if b >= e4_span / E4_SPB or n > e4_span / E4_SPB - b then return false end
+    return blkdev_read(e4_dev, e4_base + b * E4_SPB, n * E4_SPB, buf)
+end
+
+proc e4_write(b: u64, n: u64, buf: @u8) -> bool in fs
+    if b >= e4_span / E4_SPB or n > e4_span / E4_SPB - b then return false end
+    return blkdev_write(e4_dev, e4_base + b * E4_SPB, n * E4_SPB, buf)
+end
+
+-- Geometry
+
+proc e4_power_of(g: u64, b: u64) -> bool in fs
+    var x = b
+    while x < g do x <- x * b end
+    return x == g
+end
+
+-- True when group g holds a copy of the superblock and the descriptors.
+proc e4_has_super(g: u64) -> bool in fs
+    if g <= 1 or not e4_sparse then return true end
+    return e4_power_of(g, 3) or e4_power_of(g, 5) or e4_power_of(g, 7)
+end
+
+proc e4_desc_blocks_for(groups: u64) -> u64 in fs
+    return (groups * e4_dsize + E4_BLOCK - 1) / E4_BLOCK
+end
+
+-- The reserved descriptor blocks after a resize to groups, as resize2fs counts them.
+proc e4_rsv_for(groups: u64) -> u64 in fs
+    if not e4_has_resize then return 0 end
+    var r = e4_rsv + e4_desc_blocks
+    nd = e4_desc_blocks_for(groups)
+    if r < nd then return 0 end
+    r <- r - nd
+    if r > E4_PER_BLOCK then r <- E4_PER_BLOCK end
+    return r
+end
+
+proc e4_backups(groups: u64) -> u64 in fs
+    var n: u64 = 0
+    for g in 1 .. groups do
+        if e4_has_super(g) then n <- n + 1 end
+    end
+    return n
+end
+
+-- Group descriptors
+
+proc e4_d(g: u64) -> @u8 in fs
+    return &e4_gdt[g * e4_dsize]
+end
+
+proc e4_d32(d: @u8, lo: u64, hi: u64) -> u64 in fs
+    var v = e4_r32(d, lo)
+    if e4_dsize >= 64 then v <- v | (e4_r32(d, hi) << 32) end
+    return v
+end
+
+proc e4_d16(d: @u8, lo: u64, hi: u64) -> u64 in fs
+    var v = e4_r16(d, lo)
+    if e4_dsize >= 64 then v <- v | (e4_r16(d, hi) << 16) end
+    return v
+end
+
+proc e4_set_d16(d: @u8, lo: u64, hi: u64, v: u64) in fs
+    e4_w16(d, lo, v & 0xFFFF)
+    if e4_dsize >= 64 then e4_w16(d, hi, v >> 16 & 0xFFFF) end
+end
+
+proc e4_bbitmap(g: u64) -> u64 in fs
+    return e4_d32(e4_d(g), 0x0, 0x20)
+end
+
+proc e4_ibitmap(g: u64) -> u64 in fs
+    return e4_d32(e4_d(g), 0x4, 0x24)
+end
+
+proc e4_itable(g: u64) -> u64 in fs
+    return e4_d32(e4_d(g), 0x8, 0x28)
+end
+
+proc e4_gfree_blocks(g: u64) -> u64 in fs
+    return e4_d16(e4_d(g), 0xC, 0x2C)
+end
+
+proc e4_gfree_inodes(g: u64) -> u64 in fs
+    return e4_d16(e4_d(g), 0xE, 0x2E)
+end
+
+proc e4_gdirs(g: u64) -> u64 in fs
+    return e4_d16(e4_d(g), 0x10, 0x30)
+end
+
+proc e4_gflags(g: u64) -> u64 in fs
+    return e4_r16(e4_d(g), 0x12)
+end
+
+proc e4_gunused(g: u64) -> u64 in fs
+    return e4_d16(e4_d(g), 0x1C, 0x32)
+end
+
+-- How many inode slots of group g have ever been set up, the ones a check reads.
+proc e4_ginit(g: u64) -> u64 in fs
+    if e4_gflags(g) & E4_G_INODE_UNINIT != 0 then return 0 end
+    u = e4_gunused(g)
+    if u > e4_ipg then return 0 end
+    return e4_ipg - u
+end
+
+-- Checksums
+
+proc e4_sb_csum(p: @u8) -> u64 in fs
+    return crc32c_add(0xFFFFFFFF, p, 0x3FC) as u64
+end
+
+proc e4_desc_csum(g: u64, d: @u8) -> u64 in fs
+    var c = crc32c_u32(e4_seed, g)
+    c <- crc32c_add(c, d, 0x1E)
+    c <- crc32c_add(c, &e4_zero[0], 2)
+    if e4_dsize > 0x20 then c <- crc32c_add(c, &d[0x20], e4_dsize - 0x20) end
+    return c as u64 & 0xFFFF
+end
+
+proc e4_map_csum(p: @u8, n: u64) -> u64 in fs
+    return crc32c_add(e4_seed, p, n) as u64
+end
+
+proc e4_ino_seed(ino: u64, gen: u64) -> u32 in fs
+    return crc32c_u32(crc32c_u32(e4_seed, ino), gen)
+end
+
+-- The checksum over the whole inode with its checksum fields counted as zero.
+proc e4_inode_csum(ino: u64, p: @u8) -> u64 in fs
+    var c = e4_ino_seed(ino, e4_r32(p, 0x64))
+    c <- crc32c_add(c, p, 0x7C)
+    c <- crc32c_add(c, &e4_zero[0], 2)
+    c <- crc32c_add(c, &p[0x7E], 2)
+    if e4_isize > 128 then
+        c <- crc32c_add(c, &p[0x80], 2)
+        if e4_r16(p, 0x80) >= 4 then
+            c <- crc32c_add(c, &e4_zero[0], 2)
+            c <- crc32c_add(c, &p[0x84], e4_isize - 0x84)
+        else
+            c <- crc32c_add(c, &p[0x82], e4_isize - 0x82)
+        end
+    end
+    return c as u64
+end
+
+proc e4_inode_has_hi(p: @u8) -> bool in fs
+    return e4_isize > 128 and e4_r16(p, 0x80) >= 4
+end
+
+-- An inode that was never written is all zero and passes, as e2fsck lets it.
+proc e4_inode_csum_ok(ino: u64, p: @u8) -> bool in fs
+    c = e4_inode_csum(ino, p)
+    var zero = true
+    for k in 0 .. 128 do
+        if p[k] != 0 then zero <- false end
+    end
+    if zero then return true end
+    if e4_inode_has_hi(p) then return e4_r16(p, 0x7C) | (e4_r16(p, 0x82) << 16) == c end
+    return e4_r16(p, 0x7C) == c & 0xFFFF
+end
+
+proc e4_inode_csum_set(ino: u64, p: @u8) in fs
+    c = e4_inode_csum(ino, p)
+    e4_w16(p, 0x7C, c & 0xFFFF)
+    if e4_inode_has_hi(p) then e4_w16(p, 0x82, c >> 16) end
+end
+
+proc e4_ext_csum(ino: u64, gen: u64, b: @u8) -> u64 in fs
+    return crc32c_add(e4_ino_seed(ino, gen), b, 12 + 12 * e4_r16(b, 4)) as u64
+end
+
+proc e4_leaf_csum(ino: u64, gen: u64, b: @u8) -> u64 in fs
+    return crc32c_add(e4_ino_seed(ino, gen), b, E4_BLOCK - 12) as u64
+end
+
+proc e4_dx_csum(ino: u64, gen: u64, b: @u8, coff: u64) -> u64 in fs
+    limit = e4_r16(b, coff)
+    count = e4_r16(b, coff + 2)
+    var c = crc32c_add(e4_ino_seed(ino, gen), b, coff + count * 8)
+    c <- crc32c_add(c, &b[coff + limit * 8], 4)
+    return crc32c_add(c, &e4_zero[0], 4) as u64
+end
+
+proc e4_xattr_csum(blk: u64, b: @u8) -> u64 in fs
+    var c = crc32c_u64(e4_seed, blk)
+    c <- crc32c_add(c, b, 0x10)
+    c <- crc32c_add(c, &e4_zero[0], 4)
+    return crc32c_add(c, &b[0x14], E4_BLOCK - 0x14) as u64
+end
+
+proc e4_orphan_csum(ino: u64, gen: u64, blk: u64, b: @u8) -> u64 in fs
+    return crc32c_add(crc32c_u64(e4_ino_seed(ino, gen), blk), b, E4_BLOCK - 8) as u64
+end
+
+-- Opening
+
+proc e4_feature_name(set: u64, bit: u64) -> str in fs
+    if set == 0 then
+        if bit == 0x4 then return "has_journal" end
+        if bit == 0x8 then return "ext_attr" end
+        if bit == 0x10 then return "resize_inode" end
+        if bit == 0x20 then return "dir_index" end
+        if bit == 0x200 then return "sparse_super2" end
+        if bit == 0x400 then return "fast_commit" end
+        if bit == 0x800 then return "stable_inodes" end
+        if bit == 0x1000 then return "orphan_file" end
+    elif set == 1 then
+        if bit == 0x1 then return "sparse_super" end
+        if bit == 0x2 then return "large_file" end
+        if bit == 0x8 then return "huge_file" end
+        if bit == 0x10 then return "uninit_bg" end
+        if bit == 0x20 then return "dir_nlink" end
+        if bit == 0x40 then return "extra_isize" end
+        if bit == 0x100 then return "quota" end
+        if bit == 0x200 then return "bigalloc" end
+        if bit == 0x400 then return "metadata_csum" end
+        if bit == 0x2000 then return "project" end
+        if bit == 0x8000 then return "verity" end
+        if bit == 0x10000 then return "orphan_present" end
+    else
+        if bit == 0x2 then return "filetype" end
+        if bit == 0x4 then return "needs_recovery" end
+        if bit == 0x8 then return "journal_dev" end
+        if bit == 0x10 then return "meta_bg" end
+        if bit == 0x40 then return "extent" end
+        if bit == 0x80 then return "64bit" end
+        if bit == 0x100 then return "mmp" end
+        if bit == 0x200 then return "flex_bg" end
+        if bit == 0x400 then return "ea_inode" end
+        if bit == 0x1000 then return "dirdata" end
+        if bit == 0x2000 then return "metadata_csum_seed" end
+        if bit == 0x4000 then return "large_dir" end
+        if bit == 0x8000 then return "inline_data" end
+        if bit == 0x10000 then return "encrypt" end
+        if bit == 0x20000 then return "casefold" end
+    end
+    return ""
+end
+
+-- Names the first feature the checker cannot read, as "feature X" or "feature bit 0xN".
+proc e4_unknown_feature(set: u64, bits: u64) -> bool in fs
+    for k in 0 .. 32 do
+        bit = 1 << k
+        if bits & bit != 0 then
+            name = e4_feature_name(set, bit)
+            var len = blkdev_put_str(&e4_why[0], E4_WHY_CAP, 0, "feature ")
+            len <- blkdev_put_str(&e4_why[0], E4_WHY_CAP, len, name)
+            if name.len == 0 then
+                len <- blkdev_put_str(&e4_why[0], E4_WHY_CAP, len, "bit ")
+                len <- blkdev_put_dec(&e4_why[0], E4_WHY_CAP, len, bit)
+            end
+            e4_why_len <- blkdev_put_str(&e4_why[0], E4_WHY_CAP, len, " is not supported")
+            return false
+        end
+    end
+    return true
+end
+
+-- Reads the superblock of the partition at first; false with the reason when it is no ext4 the checker can read.
+proc e4_open_super(dev: u64, first: u64, sectors: u64) -> bool in fs
+    e4_dev <- dev
+    e4_base <- first
+    e4_span <- sectors
+    e4_why_len <- 0
+    e4_refusal_len <- 0
+    if sectors < 16 or not blkdev_read(dev, first + 2, 2, &e4_sb[0]) then return e4_bad("cannot read the superblock") end
+    s = &e4_sb[0]
+    if e4_r16(s, 0x38) != E4_MAGIC then return e4_bad("no ext2, ext3 or ext4 file system") end
+    return true
+end
+
+-- Takes the geometry from the superblock that e4_open_super read and checks what the rest of the checker relies on.
+proc e4_open_geometry() -> bool in fs
+    s = &e4_sb[0]
+    compat = e4_r32(s, 0x5C)
+    incompat = e4_r32(s, 0x60)
+    ro = e4_r32(s, 0x64)
+    if e4_r32(s, 0x18) != 2 then return e4_bad("only a block size of 4096 is supported") end
+    if e4_r32(s, 0x4C) < 1 then return e4_bad("revision 0 is not supported") end
+    if not e4_unknown_feature(2, incompat & ~(E4_I_KNOWN | E4_I_RECOVER)) then return false end
+    if not e4_unknown_feature(1, ro & ~(E4_R_KNOWN | E4_R_ORPHAN_PRESENT)) then return false end
+    if not e4_unknown_feature(0, compat & ~E4_C_KNOWN) then return false end
+    if ro & E4_R_CSUM == 0 then return e4_bad("metadata_csum is missing; only ext4 with checksums is supported") end
+    if incompat & E4_I_EXTENTS == 0 or incompat & E4_I_FILETYPE == 0 then return e4_bad("extent and filetype are required") end
+    if e4_r32(s, 0x14) != 0 then return e4_bad("the first data block is not 0") end
+    if s[0x175] != 1 then return e4_bad("unknown checksum type") end
+    e4_64 <- incompat & E4_I_64BIT != 0
+    e4_sparse <- ro & E4_R_SPARSE != 0
+    e4_huge <- ro & E4_R_HUGE != 0
+    e4_has_resize <- compat & E4_C_RESIZE != 0
+    e4_has_journal <- compat & E4_C_JOURNAL != 0
+    e4_orphan_ino <- 0
+    if compat & E4_C_ORPHAN != 0 then e4_orphan_ino <- e4_r32(s, 0x280) end
+    e4_blocks <- e4_r32(s, 0x4)
+    if e4_64 then e4_blocks <- e4_blocks | (e4_r32(s, 0x150) << 32) end
+    e4_bpg <- e4_r32(s, 0x20)
+    e4_ipg <- e4_r32(s, 0x28)
+    if e4_bpg == 0 or e4_bpg > 32768 or e4_bpg % 8 != 0 or e4_r32(s, 0x24) != e4_bpg then return e4_bad("unusual blocks per group") end
+    if e4_ipg == 0 or e4_ipg > 32768 or e4_ipg % 8 != 0 then return e4_bad("unusual inodes per group") end
+    if e4_blocks == 0 then return e4_bad("the file system has no blocks") end
+    if e4_blocks * E4_SPB > e4_span then return e4_bad("the file system is larger than its partition") end
+    e4_groups <- (e4_blocks + e4_bpg - 1) / e4_bpg
+    e4_inodes <- e4_r32(s, 0x0)
+    if e4_inodes != e4_groups * e4_ipg then return e4_bad("the inode count does not match the groups") end
+    e4_isize <- e4_r16(s, 0x58)
+    if e4_isize < 128 or e4_isize > 1024 or e4_isize & (e4_isize - 1) != 0 then return e4_bad("unusual inode size") end
+    e4_dsize <- 32
+    if e4_64 then
+        e4_dsize <- e4_r16(s, 0xFE)
+        if e4_dsize < 64 or e4_dsize > 1024 or e4_dsize & (e4_dsize - 1) != 0 then return e4_bad("unusual descriptor size") end
+    end
+    e4_desc_blocks <- e4_desc_blocks_for(e4_groups)
+    e4_rsv <- 0
+    if e4_has_resize then e4_rsv <- e4_r16(s, 0xCE) end
+    e4_first_ino <- e4_r32(s, 0x54)
+    if e4_first_ino < 11 or e4_first_ino > e4_ipg then return e4_bad("unusual first inode") end
+    e4_flex <- 1
+    if incompat & E4_I_FLEX != 0 then
+        lg = s[0x174] as u64
+        if lg > 16 then return e4_bad("unusual flex group size") end
+        e4_flex <- 1 << lg
+    end
+    e4_itb <- (e4_ipg * e4_isize + E4_BLOCK - 1) / E4_BLOCK
+    if incompat & E4_I_SEED != 0 then
+        e4_seed <- e4_r32(s, 0x270) as u32
+    else
+        e4_seed <- crc32c_add(0xFFFFFFFF, &s[0x68], 16)
+    end
+    if e4_r32(s, 0x3FC) != e4_sb_csum(s) then return e4_bad("the superblock checksum does not match") end
+    if 1 + e4_desc_blocks + e4_rsv > e4_bpg then return e4_bad("the descriptors do not fit into a group") end
+    if e4_has_journal and (e4_r32(s, 0xE0) != E4_JOURNAL_INO or e4_r32(s, 0xE4) != 0) then return e4_bad("only an internal journal in inode 8 is supported") end
+    return true
+end
+
+-- Reasons in the superblock why the file system must first be cleaned up by Linux; empty when there is none.
+proc e4_dirty_reason() -> str in fs
+    s = &e4_sb[0]
+    state = e4_r16(s, 0x3A)
+    if e4_r32(s, 0x60) & E4_I_RECOVER != 0 then return "the journal needs recovery: it is mounted or was not shut down cleanly" end
+    if state & 1 == 0 then return "the file system was not unmounted cleanly" end
+    if state & 2 != 0 then return "the file system has recorded errors; run e2fsck in Linux" end
+    if e4_r32(s, 0xE8) != 0 or e4_r32(s, 0x64) & E4_R_ORPHAN_PRESENT != 0 then return "the file system has orphan inodes" end
+    return ""
+end
+
+-- Reads the descriptors and checks their checksums.
+proc e4_open_gdt() -> bool in fs
+    a = e4_take(e4_desc_blocks * E4_BLOCK)
+    if a == 0 then return e4_bad("out of memory") end
+    e4_gdt <- trust @u8 a
+    if not e4_read(1, e4_desc_blocks, e4_gdt) then return e4_bad("cannot read the group descriptors") end
+    for g in 0 .. e4_groups do
+        d = e4_d(g)
+        if e4_r16(d, 0x1E) != e4_desc_csum(g, d) then return e4_bad_n("group ", g, ": descriptor checksum does not match") end
+    end
+    return true
+end
+
+-- Claims
+
+-- Marks n blocks from b as owned; a block owned twice, outside the file system, or data in a group whose bitmap is not set up stops the check.
+proc e4_claim(b: u64, n: u64) -> bool in fs
+    if n == 0 then return true end
+    if b >= e4_blocks or n > e4_blocks - b then return e4_bad_n("block ", b, " lies outside the file system") end
+    for k in b .. b + n do
+        if e4_bit(e4_owner, k) then return e4_bad_n("block ", k, " has two owners") end
+        e4_set(e4_owner, k)
+    end
+    if not e4_claim_meta then
+        for g in b / e4_bpg .. (b + n - 1) / e4_bpg + 1 do
+            if e4_gflags(g) & E4_G_BLOCK_UNINIT != 0 then return e4_bad_n("block ", b, " is used in a group marked as unused") end
+        end
+    end
+    e4_claimed <- e4_claimed + n
+    if e4_end != 0 and b + n > e4_end then e4_cur_beyond <- true end
+    return true
+end
+
+-- Claims the superblock copy, the descriptors and their reserve, the bitmaps and the inode table of group g.
+proc e4_claim_group(g: u64) -> bool in fs
+    start = g * e4_bpg
+    if e4_has_super(g) then
+        if not e4_claim(start, 1 + e4_desc_blocks + e4_rsv) then return false end
+    end
+    if not e4_claim(e4_bbitmap(g), 1) or not e4_claim(e4_ibitmap(g), 1) then return false end
+    return e4_claim(e4_itable(g), e4_itb)
+end
+
+-- Extent trees
+
+proc e4_node_nop(b: u64, level: u64) -> bool in fs
+    return true
+end
+
+proc e4_ext_nop(lblk: u64, start: u64, len: u64) -> bool in fs
+    return true
+end
+
+-- Walks the extent node at p, the root in the inode or a block of the tree, and calls e4_on_node for each child block and e4_on_ext for each extent.
+proc e4_walk(p: @u8, root: bool, level: u64, want: u64) -> bool in fs
+    ino = e4_walk_ino
+    if e4_r16(p, 0) != E4_EXT_MAGIC then return e4_bad_n("inode ", ino, ": extent header damaged") end
+    entries = e4_r16(p, 2)
+    max = e4_r16(p, 4)
+    depth = e4_r16(p, 6)
+    var cap = E4_NODE_MAX
+    if root then cap <- E4_ROOT_MAX end
+    if max > cap or entries > max then return e4_bad_n("inode ", ino, ": extent header damaged") end
+    if (root and depth > E4_DEPTH_MAX) or (not root and depth != want) then return e4_bad_n("inode ", ino, ": extent tree depth damaged") end
+    if depth == 0 then e4_room <- max - entries end
+    var last: u64 = 0
+    for k in 0 .. entries do
+        e = &p[12 + k * 12]
+        lblk = e4_r32(e, 0)
+        if k > 0 and lblk <= last then return e4_bad_n("inode ", ino, ": extents out of order") end
+        last <- lblk
+        if depth == 0 then
+            var len = e4_r16(e, 4)
+            if len > E4_UNINIT_LEN then len <- len - E4_UNINIT_LEN end
+            if len == 0 then return e4_bad_n("inode ", ino, ": empty extent") end
+            start = (e4_r16(e, 6) << 32) | e4_r32(e, 8)
+            if not e4_on_ext(lblk, start, len) then return false end
+        else
+            if level >= E4_DEPTH_MAX then return e4_bad_n("inode ", ino, ": extent tree too deep") end
+            child = (e4_r16(e, 8) << 32) | e4_r32(e, 4)
+            if not e4_on_node(child, level) then return false end
+            b = &e4_nodes[level * E4_BLOCK]
+            if not e4_read(child, 1, b) then return e4_bad_n("block ", child, ": read error") end
+            m = e4_r16(b, 4)
+            if e4_r16(b, 0) != E4_EXT_MAGIC or m > E4_NODE_MAX then return e4_bad_n("inode ", ino, ": extent block damaged") end
+            if e4_r32(b, 12 + m * 12) != e4_ext_csum(ino, e4_walk_gen, b) then return e4_bad_n("inode ", ino, ": extent block checksum does not match") end
+            if not e4_walk(b, false, level + 1, depth - 1) then return false end
+        end
+    end
+    return true
+end
+
+-- Claims a block of addresses and what it points to, level 1 holding data blocks.
+proc e4_walk_ind(b: u64, level: u64) -> bool in fs
+    if not e4_claim(b, 1) then return false end
+    e4_cur_count <- e4_cur_count + 1
+    buf = &e4_nodes[(level - 1) * E4_BLOCK]
+    if not e4_read(b, 1, buf) then return e4_bad_n("block ", b, ": read error") end
+    for k in 0 .. E4_PER_BLOCK do
+        v = e4_r32(buf, k * 4)
+        if v != 0 then
+            if level == 1 then
+                if not e4_claim(v, 1) then return false end
+                e4_cur_count <- e4_cur_count + 1
+            elif not e4_walk_ind(v, level - 1) then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+-- Inodes
+
+proc e4_inode_blocks(p: @u8) -> u64 in fs
+    var n = e4_r32(p, 0x1C)
+    if e4_huge then n <- n | (e4_r16(p, 0x74) << 32) end
+    return n
+end
+
+proc e4_inode_acl(p: @u8) -> u64 in fs
+    var a = e4_r32(p, 0x68)
+    if e4_64 then a <- a | (e4_r16(p, 0x76) << 32) end
+    return a
+end
+
+proc e4_inode_size(p: @u8) -> u64 in fs
+    return e4_r32(p, 0x4) | (e4_r32(p, 0x6C) << 32)
+end
+
+-- True for a symbolic link whose target sits in the inode itself.
+proc e4_fast_link(p: @u8) -> bool in fs
+    if e4_r16(p, 0) & E4_S_TYPE != E4_S_LNK or e4_inode_size(p) >= 60 then return false end
+    return e4_r32(p, 0x20) & E4_F_EXTENTS == 0 or e4_r16(p, 0x28) != E4_EXT_MAGIC
+end
+
+-- Copies inode ino into e4_ino_buf; the last inode table block read stays cached.
+proc e4_read_inode(ino: u64) -> bool in fs
+    if ino == 0 or ino > e4_inodes then return e4_bad_n("inode ", ino, " does not exist") end
+    g = (ino - 1) / e4_ipg
+    slot = (ino - 1) % e4_ipg
+    b = e4_itable(g) + slot * e4_isize / E4_BLOCK
+    if b != e4_iblk_no then
+        e4_iblk_no <- E4_NONE
+        if not e4_read(b, 1, &e4_iblk_buf[0]) then return e4_bad_n("inode ", ino, ": read error") end
+        e4_iblk_no <- b
+    end
+    mem.copy(&e4_ino_buf[0], &e4_iblk_buf[slot * e4_isize % E4_BLOCK], e4_isize)
+    return true
+end
+
+-- The attribute block table: per slot the block, how often inodes named it, its own count and where it moves.
+proc e4_xa_slot(b: u64, add: bool) -> u64 in fs
+    var s = (b * 0x9E3779B97F4A7C15) >> 49
+    for n in 0 .. E4_XA_SLOTS do
+        x = e4_xa[s * 4]
+        if x == b then return s end
+        if x == 0 then
+            if not add then return E4_NONE end
+            e4_xa[s * 4] <- b
+            return s
+        end
+        s <- (s + 1) % E4_XA_SLOTS
+    end
+    return E4_NONE
+end
+
+proc e4_xattr_check(b: u64) -> bool in fs
+    s = e4_xa_slot(b, true)
+    if s == E4_NONE then return e4_bad("too many attribute blocks") end
+    if e4_xa[s * 4 + 1] != 0 then
+        e4_xa[s * 4 + 1] <- e4_xa[s * 4 + 1] + 1
+        return true
+    end
+    if not e4_claim(b, 1) then return false end
+    if not e4_read(b, 1, &e4_blk[0]) then return e4_bad_n("block ", b, ": read error") end
+    if e4_r32(&e4_blk[0], 0) != E4_XATTR_MAGIC or e4_r32(&e4_blk[0], 8) != 1 then return e4_bad_n("attribute block ", b, " is damaged") end
+    if e4_r32(&e4_blk[0], 0x10) != e4_xattr_csum(b, &e4_blk[0]) then return e4_bad_n("attribute block ", b, ": checksum does not match") end
+    e4_xa[s * 4 + 1] <- 1
+    e4_xa[s * 4 + 2] <- e4_r32(&e4_blk[0], 4)
+    return true
+end
+
+proc e4_orphan_check(b: u64) -> bool in fs
+    if not e4_read(b, 1, &e4_blk[0]) then return e4_bad_n("block ", b, ": read error") end
+    p = &e4_blk[0]
+    if e4_r32(p, E4_BLOCK - 8) != E4_ORPHAN_MAGIC then return e4_bad("the orphan file is damaged") end
+    if e4_r32(p, E4_BLOCK - 4) != e4_orphan_csum(e4_walk_ino, e4_walk_gen, b, p) then return e4_bad_n("orphan file block ", b, ": checksum does not match") end
+    for k in 0 .. (E4_BLOCK - 8) / 4 do
+        if e4_r32(p, k * 4) != 0 then return e4_bad("the orphan file is not empty") end
+    end
+    return true
+end
+
+proc e4_ck_node(b: u64, level: u64) -> bool in fs
+    if not e4_claim(b, 1) then return false end
+    e4_cur_count <- e4_cur_count + 1
+    return true
+end
+
+proc e4_ck_ext(lblk: u64, start: u64, len: u64) -> bool in fs
+    if not e4_claim(start, len) then return false end
+    e4_cur_count <- e4_cur_count + len
+    if e4_walk_ino == E4_JOURNAL_INO and lblk == 0 then e4_jsb <- start end
+    if e4_walk_ino == e4_orphan_ino and e4_orphan_ino != 0 then
+        for k in 0 .. len do
+            if not e4_orphan_check(start + k) then return false end
+        end
+    end
+    return true
+end
+
+-- The resize inode must point at exactly the reserved descriptor blocks of every group with a superblock copy.
+proc e4_resize_check(p: @u8) -> bool in fs
+    if not e4_has_resize then
+        if e4_inode_blocks(p) != 0 then return e4_bad("the resize inode holds blocks without resize_inode") end
+        return true
+    end
+    for k in 0 .. 15 do
+        if k != 13 and e4_r32(p, 0x28 + k * 4) != 0 then return e4_bad("the resize inode is damaged") end
+    end
+    dind = e4_r32(p, 0x28 + 13 * 4)
+    if dind == 0 then return e4_bad("the resize inode is damaged") end
+    if not e4_claim(dind, 1) then return false end
+    e4_rsz_dind <- dind
+    dp = &e4_nodes[0]
+    ip = &e4_nodes[E4_BLOCK]
+    if not e4_read(dind, 1, dp) then return e4_bad_n("block ", dind, ": read error") end
+    nb = e4_backups(e4_groups)
+    for i in 0 .. e4_rsv do
+        off = (e4_desc_blocks + i) % E4_PER_BLOCK
+        pblk = 1 + e4_desc_blocks + i
+        if e4_r32(dp, off * 4) != pblk then return e4_bad("the resize inode does not match the reserved descriptor blocks") end
+        if not e4_read(pblk, 1, ip) then return e4_bad_n("block ", pblk, ": read error") end
+        var idx: u64 = 0
+        for j in 1 .. e4_groups do
+            if e4_has_super(j) then
+                if e4_r32(ip, idx * 4) != pblk + j * e4_bpg then return e4_bad("the resize inode does not match the reserved descriptor blocks") end
+                idx <- idx + 1
+            end
+        end
+    end
+    if e4_inode_blocks(p) != (1 + e4_rsv + e4_rsv * nb) * E4_SPB then return e4_bad("the resize inode's block count does not match") end
+    return true
+end
+
+-- Appends v to a list of e4_cap entries.
+proc e4_push(list: @u64, n: u64, v: u64) -> bool in fs
+    if n >= e4_cap then return e4_bad("more inodes in use than the descriptors count") end
+    list[n] <- v
+    return true
+end
+
+-- Checks inode ino at p, which its bitmap marks as in use, and claims its blocks.
+proc e4_inode_check(ino: u64, p: @u8) -> bool in fs
+    e4_walk_ino <- ino
+    e4_walk_gen <- e4_r32(p, 0x64)
+    if not e4_inode_csum_ok(ino, p) then return e4_bad_n("inode ", ino, ": checksum does not match") end
+    mode = e4_r16(p, 0)
+    kind = mode & E4_S_TYPE
+    flags = e4_r32(p, 0x20)
+    reserved = ino < e4_first_ino
+    if not reserved then
+        if e4_r16(p, 0x1A) == 0 then return e4_bad_n("inode ", ino, " is marked as used but has no links") end
+        if e4_r32(p, 0x14) != 0 then return e4_bad_n("inode ", ino, " is marked as used but deleted") end
+    end
+    if flags & (E4_F_INLINE | E4_F_EA_INODE) != 0 then return e4_bad_n("inode ", ino, ": inline data and attribute inodes are not supported") end
+    e4_cur_count <- 0
+    e4_cur_beyond <- false
+    e4_used_inodes <- e4_used_inodes + 1
+    e4_set(e4_iused, ino - 1)
+    if ino == E4_RESIZE_INO then return e4_resize_check(p) end
+    if reserved and ino != E4_ROOT_INO and ino != E4_JOURNAL_INO then
+        if e4_inode_blocks(p) != 0 or e4_inode_acl(p) != 0 then return e4_bad_n("reserved inode ", ino, " holds blocks") end
+        return true
+    end
+    if kind == E4_S_DIR or kind == E4_S_REG or kind == E4_S_LNK then
+        if e4_fast_link(p) then
+            -- The target is the text in i_block.
+        elif flags & E4_F_EXTENTS != 0 then
+            e4_on_node <- e4_ck_node
+            e4_on_ext <- e4_ck_ext
+            if not e4_walk(&p[0x28], true, 0, 0) then return false end
+        else
+            e4_indirect <- e4_indirect + 1
+            for k in 0 .. 12 do
+                v = e4_r32(p, 0x28 + k * 4)
+                if v != 0 then
+                    if not e4_claim(v, 1) then return false end
+                    e4_cur_count <- e4_cur_count + 1
+                end
+            end
+            for k in 12 .. 15 do
+                v = e4_r32(p, 0x28 + k * 4)
+                if v != 0 and not e4_walk_ind(v, k - 11) then return false end
+            end
+            if e4_cur_beyond then return e4_bad_n("inode ", ino, " uses block maps beyond the new end, which shrink cannot move") end
+        end
+    elif kind != E4_S_CHR and kind != E4_S_BLK and kind != E4_S_FIFO and kind != E4_S_SOCK then
+        return e4_bad_n("inode ", ino, " has an unknown type")
+    end
+    acl = e4_inode_acl(p)
+    if acl != 0 then
+        if not e4_xattr_check(acl) then return false end
+        e4_cur_count <- e4_cur_count + 1
+        if e4_end != 0 and acl >= e4_end then e4_cur_beyond <- true end
+    end
+    var want = e4_cur_count * E4_SPB
+    if flags & E4_F_HUGE != 0 then want <- e4_cur_count end
+    if e4_inode_blocks(p) != want then return e4_bad_n("inode ", ino, ": block count does not match") end
+    if ino == E4_JOURNAL_INO then
+        mem.copy(&e4_jnl_iblock[0], &p[0x28], 60)
+        e4_w32(&e4_jnl_iblock[0], 60, e4_r32(p, 0x6C))
+        e4_w32(&e4_jnl_iblock[0], 64, e4_r32(p, 0x4))
+    end
+    if kind == E4_S_DIR then
+        g = (ino - 1) / e4_ipg
+        e4_gdirs_seen[g] <- e4_gdirs_seen[g] + 1
+        if not e4_push(e4_dirs, e4_ndirs, ino) then return false end
+        e4_ndirs <- e4_ndirs + 1
+    end
+    if e4_end != 0 then
+        if ino > e4_keep_inodes then
+            var v = ino
+            if kind == E4_S_DIR then v <- v | E4_MV_DIR end
+            if not e4_push(e4_mv_old, e4_nmv, v) then return false end
+            e4_nmv <- e4_nmv + 1
+        end
+        if e4_cur_beyond then
+            if not e4_push(e4_big, e4_nbig, ino) then return false end
+            e4_nbig <- e4_nbig + 1
+        end
+    end
+    return true
+end
+
+-- Checks the next share of group e4_g's inode table: the set-up slots, used or not.
+proc e4_inodes_step() -> bool in fs
+    g = e4_g
+    init = e4_ginit(g)
+    if e4_k == 0 and init > 0 then
+        if not e4_read(e4_ibitmap(g), 1, &e4_ibmp[0]) then return e4_bad_n("group ", g, ": cannot read the inode bitmap") end
+    end
+    per = E4_BLOCK / e4_isize
+    if e4_k < init then
+        first = e4_k / per
+        var n = (init - e4_k + per - 1) / per
+        if n > E4_CHUNK_BLOCKS then n <- E4_CHUNK_BLOCKS end
+        if not e4_read(e4_itable(g) + first, n, &e4_chunk[0]) then return e4_bad_n("group ", g, ": cannot read the inode table") end
+        var stop = (first + n) * per
+        if stop > init then stop <- init end
+        for slot in e4_k .. stop do
+            ino = g * e4_ipg + slot + 1
+            p = &e4_chunk[(slot - first * per) * e4_isize]
+            used = e4_bit(&e4_ibmp[0], slot)
+            if used then
+                if not e4_inode_check(ino, p) then return false end
+            elif ino >= e4_first_ino and e4_r16(p, 0x1A) != 0 and e4_r32(p, 0x14) == 0 and e4_r16(p, 0) != 0 then
+                return e4_bad_n("inode ", ino, " has links but its bitmap marks it as free")
+            end
+        end
+        e4_k <- stop
+    end
+    if e4_k >= init then
+        e4_g <- e4_g + 1
+        e4_k <- 0
+    end
+    return true
+end
+
+proc e4_popcount(b: u8) -> u64 in fs
+    var n: u64 = 0
+    var x = b as u64
+    while x != 0 do
+        n <- n + (x & 1)
+        x <- x >> 1
+    end
+    return n
+end
+
+-- Counts the owned blocks of group g; blocks past the end of the file system count as used.
+proc e4_group_used(g: u64) -> u64 in fs
+    start = g * e4_bpg
+    var n: u64 = 0
+    var k: u64 = 0
+    while k < e4_bpg do
+        b = start + k
+        if b >= e4_blocks then
+            n <- n + 1
+            k <- k + 1
+        elif b & 7 == 0 and k + 8 <= e4_bpg and b + 8 <= e4_blocks then
+            n <- n + e4_popcount(e4_owner[b >> 3])
+            k <- k + 8
+        else
+            if e4_bit(e4_owner, b) then n <- n + 1 end
+            k <- k + 1
+        end
+    end
+    return n
+end
+
+-- Compares the bitmaps and counts of group g with what the inodes claim.
+proc e4_counts_group(g: u64) -> bool in fs
+    d = e4_d(g)
+    flags = e4_gflags(g)
+    start = g * e4_bpg
+    if flags & E4_G_BLOCK_UNINIT != 0 and g == e4_groups - 1 then return e4_bad("the last group is marked as unused") end
+    if flags & E4_G_BLOCK_UNINIT == 0 then
+        if not e4_read(e4_bbitmap(g), 1, &e4_blk[0]) then return e4_bad_n("group ", g, ": cannot read the block bitmap") end
+        c = e4_map_csum(&e4_blk[0], e4_bpg / 8)
+        if e4_d16(d, 0x18, 0x38) != c & e4_csum_mask() then return e4_bad_n("group ", g, ": block bitmap checksum does not match") end
+        var k: u64 = 0
+        while k < e4_bpg do
+            b = start + k
+            if k + 8 <= e4_bpg and b + 8 <= e4_blocks and e4_blk[k >> 3] == e4_owner[b >> 3] then
+                k <- k + 8
+            else
+                var own = true
+                if b < e4_blocks then own <- e4_bit(e4_owner, b) end
+                if e4_bit(&e4_blk[0], k) != own then return e4_bad_n("block ", b, ": the bitmap does not match its owners") end
+                k <- k + 1
+            end
+        end
+    end
+    if e4_gfree_blocks(g) != e4_bpg - e4_group_used(g) then return e4_bad_n("group ", g, ": free block count does not match") end
+    init = e4_ginit(g)
+    var used: u64 = 0
+    if flags & E4_G_INODE_UNINIT == 0 then
+        if not e4_read(e4_ibitmap(g), 1, &e4_ibmp[0]) then return e4_bad_n("group ", g, ": cannot read the inode bitmap") end
+        c = e4_map_csum(&e4_ibmp[0], e4_ipg / 8)
+        if e4_d16(d, 0x1A, 0x3A) != c & e4_csum_mask() then return e4_bad_n("group ", g, ": inode bitmap checksum does not match") end
+        for k in 0 .. e4_ipg do
+            on = e4_bit(&e4_ibmp[0], k)
+            if on and k >= init then return e4_bad_n("group ", g, ": inode bitmap marks slots never set up") end
+            if on then used <- used + 1 end
+        end
+    end
+    for k in 0 .. e4_ipg do
+        if e4_bit(e4_iused, g * e4_ipg + k) and flags & E4_G_INODE_UNINIT != 0 then return e4_bad_n("group ", g, ": inodes used in a group marked as unused") end
+    end
+    if e4_gfree_inodes(g) != e4_ipg - used then return e4_bad_n("group ", g, ": free inode count does not match") end
+    if e4_gdirs(g) != e4_gdirs_seen[g] then return e4_bad_n("group ", g, ": directory count does not match") end
+    return true
+end
+
+-- The bitmap checksums are 32 bits wide with 64-byte descriptors, else 16.
+proc e4_csum_mask() -> u64 in fs
+    if e4_dsize >= 64 then return 0xFFFFFFFF end
+    return 0xFFFF
+end
+
+-- After the bitmaps: the attribute block counts, the journal and the orphan state.
+proc e4_counts_final() -> bool in fs
+    for s in 0 .. E4_XA_SLOTS do
+        b = e4_xa[s * 4]
+        if b != 0 and e4_xa[s * 4 + 1] != e4_xa[s * 4 + 2] then return e4_bad_n("attribute block ", b, ": reference count does not match") end
+    end
+    if e4_has_journal then
+        if e4_jsb == 0 then return e4_bad("the journal has no blocks") end
+        if not e4_read(e4_jsb, 1, &e4_blk[0]) then return e4_bad("cannot read the journal") end
+        if e4_be32(&e4_blk[0], 0) != 0xC03B3998 then return e4_bad("the journal superblock is damaged") end
+        if e4_be32(&e4_blk[0], 0x1C) != 0 then e4_refuse("the journal is not empty; start Linux once and shut it down cleanly") end
+        if e4_sb[0xFD] == 1 then
+            for k in 0 .. 68 do
+                if e4_sb[0x10C + k] != e4_jnl_iblock[k] then return e4_bad("the journal copy in the superblock does not match inode 8") end
+            end
+        end
+    end
+    return true
+end
+
+-- Moving inodes
+
+-- Finds the new number of a moved inode, 0 when ino stays.
+proc e4_moved(ino: u64) -> u64 in fs
+    if ino <= e4_keep_inodes or e4_nmv == 0 then return 0 end
+    var lo: u64 = 0
+    var hi = e4_nmv
+    while lo < hi do
+        mid = (lo + hi) / 2
+        v = e4_mv_old[mid] & 0xFFFFFFFF
+        if v == ino then return e4_mv_new[mid] end
+        if v < ino then lo <- mid + 1 else hi <- mid end
+    end
+    return 0
+end
+
+-- Gives each used inode of the removed groups a free slot in a kept group, first among the slots set up, then beyond.
+proc e4_plan_inodes() -> bool in fs
+    var next: u64 = 0
+    for pass in 0 .. 3 do
+        var g: u64 = 0
+        while next < e4_nmv and g < e4_keep_groups do
+            flags = e4_gflags(g)
+            init = e4_ipg - e4_new_unused[g]
+            var lo: u64 = 0
+            var hi = init
+            if pass == 1 then
+                if flags & E4_G_INODE_UNINIT != 0 then hi <- 0 else hi <- e4_ipg end
+                lo <- init
+            elif pass == 2 then
+                if flags & E4_G_INODE_UNINIT == 0 then hi <- 0 else hi <- e4_ipg end
+            end
+            var k = lo
+            while next < e4_nmv and k < hi do
+                ino = g * e4_ipg + k + 1
+                if ino >= e4_first_ino and not e4_bit(e4_iused, ino - 1) then
+                    e4_set(e4_iused, ino - 1)
+                    old = e4_mv_old[next] & 0xFFFFFFFF
+                    e4_clr(e4_iused, old - 1)
+                    e4_mv_new[next] <- ino
+                    if e4_mv_old[next] & E4_MV_DIR != 0 then e4_gdirs_seen[g] <- e4_gdirs_seen[g] + 1 end
+                    if e4_ipg - (k + 1) < e4_new_unused[g] then e4_new_unused[g] <- e4_ipg - (k + 1) end
+                    e4_gchanged[g] <- e4_gchanged[g] | 1
+                    next <- next + 1
+                end
+                k <- k + 1
+            end
+            g <- g + 1
+        end
+    end
+    if next < e4_nmv then return e4_bad("not enough free inodes in the groups that stay") end
+    return true
+end
+
+-- Directories
+
+-- True when the block ends in the 12-byte entry that holds the checksum of a directory leaf.
+proc e4_dir_tail(b: @u8) -> bool in fs
+    var o: u64 = 0
+    while o < E4_BLOCK - 12 do
+        rl = e4_r16(b, o + 4)
+        if rl < 8 or rl % 4 != 0 then return false end
+        o <- o + rl
+    end
+    t = E4_BLOCK - 12
+    return o == t and e4_r32(b, t) == 0 and e4_r16(b, t + 4) == 12 and b[t + 6] == 0 and b[t + 7] == 0xDE
+end
+
+-- The offset of the count and limit of an htree node, 0 when the block is none.
+proc e4_dx_off(b: @u8) -> u64 in fs
+    var coff: u64 = 0
+    rl0 = e4_r16(b, 4)
+    if rl0 == E4_BLOCK and b[6] == 0 and e4_r32(b, 0) == 0 then
+        coff <- 8
+    elif rl0 == 12 and e4_r16(b, 16) == E4_BLOCK - 12 and b[18] == 2 then
+        if e4_r32(b, 24) != 0 or b[29] != 8 then return 0 end
+        coff <- 32
+    else
+        return 0
+    end
+    limit = e4_r16(b, coff)
+    if e4_r16(b, coff + 2) > limit or coff + limit * 8 + 8 > E4_BLOCK then return 0 end
+    return coff
+end
+
+-- Checks the entries in [0, lim) of a directory block and notes whether one names a moved inode.
+proc e4_dir_entries(b: @u8, lim: u64) -> bool in fs
+    var o: u64 = 0
+    while o < lim do
+        ino = e4_r32(b, o)
+        rl = e4_r16(b, o + 4)
+        nl = b[o + 6] as u64
+        if rl < 8 or rl % 4 != 0 or o + rl > lim or (ino != 0 and (nl == 0 or nl + 8 > rl)) then return e4_bad_n("directory inode ", e4_walk_ino, ": entry damaged") end
+        if ino != 0 then
+            if ino > e4_inodes or not e4_bit(e4_iused, ino - 1) then
+                if e4_moved(ino) == 0 then return e4_bad_n("directory inode ", e4_walk_ino, " names an inode that is not in use") end
+            end
+            if e4_moved(ino) != 0 then e4_dir_changes <- true end
+        end
+        o <- o + rl
+    end
+    return true
+end
+
+-- Checks one directory block: a leaf with its checksum tail, or an htree node with its own.
+proc e4_dir_block(b: @u8) -> bool in fs
+    ino = e4_walk_ino
+    gen = e4_walk_gen
+    if e4_dir_tail(b) then
+        if e4_r32(b, E4_BLOCK - 4) != e4_leaf_csum(ino, gen, b) then return e4_bad_n("directory inode ", ino, ": block checksum does not match") end
+        return e4_dir_entries(b, E4_BLOCK - 12)
+    end
+    coff = e4_dx_off(b)
+    if e4_dir_indexed and coff != 0 then
+        limit = e4_r16(b, coff)
+        if e4_r32(b, coff + limit * 8 + 4) != e4_dx_csum(ino, gen, b, coff) then return e4_bad_n("directory inode ", ino, ": index checksum does not match") end
+        return e4_dir_entries(b, E4_BLOCK)
+    end
+    return e4_bad_n("directory inode ", ino, ": block without checksum")
+end
+
+proc e4_dir_ext(lblk: u64, start: u64, len: u64) -> bool in fs
+    for k in 0 .. len do
+        if not e4_read(start + k, 1, &e4_blk[0]) then return e4_bad_n("block ", start + k, ": read error") end
+        if not e4_dir_block(&e4_blk[0]) then return false end
+    end
+    return true
+end
+
+-- Checks every block of directory ino and records it when it must be rewritten.
+proc e4_dir_check(ino: u64) -> bool in fs
+    if not e4_read_inode(ino) then return false end
+    p = &e4_ino_buf[0]
+    e4_walk_ino <- ino
+    e4_walk_gen <- e4_r32(p, 0x64)
+    flags = e4_r32(p, 0x20)
+    e4_dir_indexed <- flags & E4_F_INDEX != 0
+    e4_dir_changes <- e4_moved(ino) != 0
+    if flags & E4_F_EXTENTS == 0 then return e4_bad_n("directory inode ", ino, " has no extents") end
+    e4_on_node <- e4_node_nop
+    e4_on_ext <- e4_dir_ext
+    if not e4_walk(&p[0x28], true, 0, 0) then return false end
+    if e4_end != 0 and e4_dir_changes then
+        if not e4_push(e4_rw, e4_nrw, ino) then return false end
+        e4_nrw <- e4_nrw + 1
+    end
+    return true
+end
+
+-- Sizes
+
+-- The blocks that groups would spend on superblock copies, descriptors, their reserve, bitmaps and inode tables.
+proc e4_meta_for(groups: u64) -> u64 in fs
+    var n: u64 = groups * (2 + e4_itb)
+    per = 1 + e4_desc_blocks_for(groups) + e4_rsv_for(groups)
+    for g in 0 .. groups do
+        if e4_has_super(g) then n <- n + per end
+    end
+    return n
+end
+
+-- True when the bitmaps and inode tables of the first groups lie inside them.
+proc e4_meta_inside(groups: u64) -> bool in fs
+    end_b = groups * e4_bpg
+    for g in 0 .. groups do
+        if e4_bbitmap(g) >= end_b or e4_ibitmap(g) >= end_b or e4_itable(g) + e4_itb > end_b then return false end
+    end
+    return true
+end
+
+-- The fewest whole flex groups that hold the data with a tenth to spare and the used inodes.
+proc e4_min_size() -> u64 in fs
+    data = e4_claimed - e4_meta
+    need = data + data / 10
+    inodes = e4_used_inodes + e4_used_inodes / 10
+    var g = e4_flex
+    while g < e4_groups do
+        if g * e4_ipg >= inodes and g * e4_bpg >= e4_meta_for(g) + need and e4_meta_inside(g) then return g end
+        g <- g + e4_flex
+    end
+    return e4_groups
+end
+
+-- Planning the moves
+
+-- Takes len free blocks in a row below the new end for moved data, 0 when there are none.
+proc e4_take_run(len: u64) -> u64 in fs
+    for pass in 0 .. 2 do
+        var b = e4_rover
+        var lim = e4_end
+        if pass == 1 then
+            b <- 1
+            lim <- e4_rover
+        end
+        var run: u64 = 0
+        var start: u64 = 0
+        while b < lim do
+            if b & 7 == 0 and b + 8 <= lim and e4_owner[b >> 3] == 0xFF then
+                run <- 0
+                b <- b + 8
+            elif e4_bit(e4_owner, b) then
+                run <- 0
+                b <- b + 1
+            else
+                if run == 0 then start <- b end
+                run <- run + 1
+                b <- b + 1
+                if run == len then
+                    for k in start .. start + len do e4_set(e4_owner, k) end
+                    e4_rover <- start + len
+                    return start
+                end
+            end
+        end
+    end
+    return 0
+end
+
+proc e4_add_run(old: u64, new: u64, len: u64) -> bool in fs
+    if e4_nruns == E4_RUNS_MAX then return e4_bad("too many pieces to move") end
+    r = &e4_runs[e4_nruns * 3]
+    r[0] <- old
+    r[1] <- new
+    r[2] <- len
+    e4_nruns <- e4_nruns + 1
+    e4_moved_blocks <- e4_moved_blocks + len
+    return true
+end
+
+-- Where block b lives after the shrink.
+proc e4_map(b: u64) -> u64 in fs
+    var lo: u64 = 0
+    var hi = e4_nruns
+    while lo < hi do
+        mid = (lo + hi) / 2
+        r = &e4_runs[mid * 3]
+        if b < r[0] then
+            hi <- mid
+        elif b >= r[0] + r[2] then
+            lo <- mid + 1
+        else
+            return r[1] + (b - r[0])
+        end
+    end
+    return b
+end
+
+proc e4_pl_node(b: u64, level: u64) -> bool in fs
+    if b < e4_end then return true end
+    n = e4_take_run(1)
+    if n == 0 then return e4_bad("not enough free blocks below the new end") end
+    return e4_add_run(b, n, 1)
+end
+
+-- Takes the longest row of free blocks below the new end, at most max long, into e4_got; its first block, 0 when none is free.
+proc e4_take_longest(max: u64) -> u64 in fs
+    var best: u64 = 0
+    var best_len: u64 = 0
+    var run: u64 = 0
+    var start: u64 = 0
+    var b: u64 = 1
+    while b < e4_end and best_len < max do
+        if b & 7 == 0 and b + 8 <= e4_end and e4_owner[b >> 3] == 0xFF then
+            run <- 0
+            b <- b + 8
+        elif e4_bit(e4_owner, b) then
+            run <- 0
+            b <- b + 1
+        else
+            if run == 0 then start <- b end
+            run <- run + 1
+            if run > best_len then
+                best <- start
+                best_len <- run
+            end
+            b <- b + 1
+        end
+    end
+    if best_len == 0 then return 0 end
+    for k in best .. best + best_len do e4_set(e4_owner, k) end
+    e4_got <- best_len
+    return best
+end
+
+-- Moves an extent that reaches past the new end as a whole, in one row of free blocks or in pieces while its leaf has room for more entries; its blocks below the end are freed afterwards.
+proc e4_pl_ext(lblk: u64, start: u64, len: u64) -> bool in fs
+    if start + len <= e4_end then return true end
+    if start < e4_end then
+        if e4_nfrees == E4_FREES_MAX then return e4_bad("too many extents across the new end") end
+        e4_frees[e4_nfrees * 2] <- start
+        e4_frees[e4_nfrees * 2 + 1] <- e4_end - start
+        e4_nfrees <- e4_nfrees + 1
+    end
+    n = e4_take_run(len)
+    if n != 0 then return e4_add_run(start, n, len) end
+    var off: u64 = 0
+    while off < len do
+        if off > 0 then
+            if e4_room == 0 then return e4_bad_n("inode ", e4_walk_ino, ": the free space below the new end is too scattered for its extents") end
+            e4_room <- e4_room - 1
+        end
+        s = e4_take_longest(len - off)
+        if s == 0 then return e4_bad("not enough free blocks below the new end") end
+        if not e4_add_run(start + off, s, e4_got) then return false end
+        off <- off + e4_got
+    end
+    return true
+end
+
+-- The index of the run that holds old block b, E4_NONE when b stays.
+proc e4_run_at(b: u64) -> u64 in fs
+    var lo: u64 = 0
+    var hi = e4_nruns
+    while lo < hi do
+        mid = (lo + hi) / 2
+        r = &e4_runs[mid * 3]
+        if b < r[0] then
+            hi <- mid
+        elif b >= r[0] + r[2] then
+            lo <- mid + 1
+        else
+            return mid
+        end
+    end
+    return E4_NONE
+end
+
+proc e4_plan_inode(ino: u64) -> bool in fs
+    if not e4_read_inode(ino) then return false end
+    p = &e4_ino_buf[0]
+    e4_walk_ino <- ino
+    e4_walk_gen <- e4_r32(p, 0x64)
+    if e4_r32(p, 0x20) & E4_F_EXTENTS != 0 and not e4_fast_link(p) then
+        e4_on_node <- e4_pl_node
+        e4_on_ext <- e4_pl_ext
+        if not e4_walk(&p[0x28], true, 0, 0) then return false end
+    end
+    acl = e4_inode_acl(p)
+    if acl >= e4_end then
+        s = e4_xa_slot(acl, false)
+        if s == E4_NONE then return e4_bad("attribute block lost") end
+        if e4_xa[s * 4 + 3] == 0 then
+            n = e4_take_run(1)
+            if n == 0 then return e4_bad("not enough free blocks below the new end") end
+            e4_xa[s * 4 + 3] <- n
+            if not e4_add_run(acl, n, 1) then return false end
+        end
+    end
+    return true
+end
+
+-- Sorts the runs by their old block with a heap sort, so e4_map can search them.
+proc e4_sort_runs() in fs
+    n = e4_nruns
+    if n < 2 then return end
+    var start = n / 2
+    var stop = n
+    while stop > 1 do
+        if start > 0 then
+            start <- start - 1
+        else
+            stop <- stop - 1
+            e4_swap_runs(0, stop)
+        end
+        var root = start
+        loop
+            var child = root * 2 + 1
+            if child >= stop then break end
+            if child + 1 < stop and e4_runs[(child + 1) * 3] > e4_runs[child * 3] then child <- child + 1 end
+            if e4_runs[root * 3] >= e4_runs[child * 3] then break end
+            e4_swap_runs(root, child)
+            root <- child
+        end
+    end
+end
+
+proc e4_swap_runs(a: u64, b: u64) in fs
+    for k in 0 .. 3 do
+        t = e4_runs[a * 3 + k]
+        e4_runs[a * 3 + k] <- e4_runs[b * 3 + k]
+        e4_runs[b * 3 + k] <- t
+    end
+end
+
+-- The check
+
+-- Opens the file system on the partition and sets up a check; with keep_groups not 0 also the plan of a shrink to that many groups.
+proc ext4_begin(dev: u64, first: u64, sectors: u64, keep_groups: u64) -> bool in fs
+    e4_release()
+    e4_phase <- E4_P_FAILED
+    e4_iblk_no <- E4_NONE
+    e4_end <- 0
+    e4_nruns <- 0
+    e4_nfrees <- 0
+    e4_moved_blocks <- 0
+    if not e4_open_super(dev, first, sectors) then return false end
+    if not e4_open_geometry() then return false end
+    dirty = e4_dirty_reason()
+    if dirty.len != 0 then return e4_bad(dirty) end
+    if not e4_open_gdt() then return false end
+    var used: u64 = 0
+    for g in 0 .. e4_groups do used <- used + (e4_ipg - e4_gfree_inodes(g)) end
+    e4_cap <- used + 64
+    owner = e4_take((e4_blocks + 7) / 8)
+    iused = e4_take((e4_inodes + 7) / 8)
+    seen = e4_take(e4_groups * 8)
+    dirs = e4_take(e4_cap * 8)
+    xa = e4_take(E4_XA_SLOTS * 32)
+    if owner == 0 or iused == 0 or seen == 0 or dirs == 0 or xa == 0 then return e4_bad("out of memory") end
+    e4_owner <- trust @u8 owner
+    e4_iused <- trust @u8 iused
+    e4_gdirs_seen <- trust @u64 seen
+    e4_dirs <- trust @u64 dirs
+    e4_xa <- trust @u64 xa
+    if keep_groups != 0 then
+        if keep_groups >= e4_groups then return e4_bad("the new size is not smaller") end
+        e4_keep_groups <- keep_groups
+        e4_keep_inodes <- keep_groups * e4_ipg
+        e4_end <- keep_groups * e4_bpg
+        big = e4_take(e4_cap * 8)
+        mo = e4_take(e4_cap * 8)
+        mn = e4_take(e4_cap * 8)
+        rw = e4_take(e4_cap * 8)
+        nu = e4_take(e4_groups * 8)
+        gc = e4_take(e4_groups)
+        runs = e4_take(E4_RUNS_MAX * 24)
+        frees = e4_take(E4_FREES_MAX * 16)
+        if big == 0 or mo == 0 or mn == 0 or rw == 0 or nu == 0 or gc == 0 or runs == 0 or frees == 0 then return e4_bad("out of memory") end
+        e4_big <- trust @u64 big
+        e4_mv_old <- trust @u64 mo
+        e4_mv_new <- trust @u64 mn
+        e4_rw <- trust @u64 rw
+        e4_new_unused <- trust @u64 nu
+        e4_gchanged <- trust @u8 gc
+        e4_runs <- trust @u64 runs
+        e4_frees <- trust @u64 frees
+        for g in 0 .. e4_groups do
+            e4_new_unused[g] <- e4_ipg - e4_ginit(g)
+        end
+    end
+    e4_claimed <- 0
+    e4_meta <- 0
+    e4_used_inodes <- 0
+    e4_ndirs <- 0
+    e4_nbig <- 0
+    e4_nmv <- 0
+    e4_nrw <- 0
+    e4_jsb <- 0
+    e4_rsz_dind <- 0
+    e4_indirect <- 0
+    e4_min_groups <- 0
+    e4_rover <- 1
+    e4_g <- 0
+    e4_k <- 0
+    e4_i <- 0
+    e4_phase <- E4_P_META
+    return true
+end
+
+-- Does the next share of the check; false once it is done or has failed, which e4_phase tells.
+proc ext4_step() -> bool in fs
+    ph = e4_phase
+    var ok = true
+    if ph == E4_P_META then
+        e4_claim_meta <- true
+        var n: u64 = 0
+        while ok and e4_g < e4_groups and n < E4_STEP_GROUPS do
+            ok <- e4_claim_group(e4_g)
+            e4_g <- e4_g + 1
+            n <- n + 1
+        end
+        e4_claim_meta <- false
+        if ok and e4_g == e4_groups then
+            e4_meta <- e4_claimed
+            e4_g <- 0
+            e4_k <- 0
+            e4_phase <- E4_P_INODES
+        end
+    elif ph == E4_P_INODES then
+        if e4_g < e4_groups then
+            ok <- e4_inodes_step()
+        else
+            e4_g <- 0
+            e4_phase <- E4_P_COUNTS
+        end
+    elif ph == E4_P_COUNTS then
+        var n: u64 = 0
+        while ok and e4_g < e4_groups and n < E4_STEP_GROUPS / 16 do
+            ok <- e4_counts_group(e4_g)
+            e4_g <- e4_g + 1
+            n <- n + 1
+        end
+        if ok and e4_g == e4_groups then
+            ok <- e4_counts_final()
+            e4_i <- 0
+            if e4_end != 0 then e4_phase <- E4_P_MOVE else e4_phase <- E4_P_DIRS end
+        end
+    elif ph == E4_P_MOVE then
+        if e4_rsz_dind >= e4_end then
+            ok <- e4_bad("the resize inode lies beyond the new end")
+        elif not e4_meta_inside(e4_keep_groups) then
+            ok <- e4_bad("the bitmaps or inode tables of the groups that stay lie beyond the new end")
+        else
+            ok <- e4_plan_inodes()
+        end
+        e4_phase <- E4_P_DIRS
+    elif ph == E4_P_DIRS then
+        var n: u64 = 0
+        while ok and e4_i < e4_ndirs and n < E4_STEP_DIRS do
+            ok <- e4_dir_check(e4_dirs[e4_i])
+            e4_i <- e4_i + 1
+            n <- n + 1
+        end
+        if ok and e4_i == e4_ndirs then e4_phase <- E4_P_FINAL end
+    elif ph == E4_P_FINAL then
+        e4_min_groups <- e4_min_size()
+        e4_i <- 0
+        if e4_end != 0 then e4_phase <- E4_P_PLAN else e4_phase <- E4_P_DONE end
+    elif ph == E4_P_PLAN then
+        var n: u64 = 0
+        while ok and e4_i < e4_nbig and n < E4_STEP_PLAN do
+            ok <- e4_plan_inode(e4_big[e4_i])
+            e4_i <- e4_i + 1
+            n <- n + 1
+        end
+        if ok and e4_i == e4_nbig then
+            e4_sort_runs()
+            e4_phase <- E4_P_DONE
+        end
+    else
+        return false
+    end
+    if not ok then
+        e4_phase <- E4_P_FAILED
+        return false
+    end
+    return e4_phase != E4_P_DONE
+end
+
+-- Runs a whole check without stepping, for tests and short calls.
+proc ext4_check(dev: u64, first: u64, sectors: u64, keep_groups: u64) -> bool in fs
+    if not ext4_begin(dev, first, sectors, keep_groups) then return false end
+    while ext4_step() do end
+    return e4_phase == E4_P_DONE
+end
+
+proc ext4_phase_name(ph: u64) -> str in any
+    if ph == E4_P_META then return "group layout" end
+    if ph == E4_P_INODES then return "inodes and their blocks" end
+    if ph == E4_P_COUNTS then return "bitmaps and counts" end
+    if ph == E4_P_MOVE then return "new inode numbers" end
+    if ph == E4_P_DIRS then return "directories" end
+    if ph == E4_P_FINAL or ph == E4_P_PLAN then return "new places of the blocks" end
+    return ""
+end
+
+-- The new group count for a partition of sectors: whole flex groups, at most the old count.
+proc ext4_groups_for(sectors: u64) -> u64 in fs
+    blocks = sectors / E4_SPB
+    unit = e4_bpg * e4_flex
+    return blocks / unit * e4_flex
+end
+
+-- The report of ext4 info
+
+proc e4_s(s: str) in fs
+    e4_out_len <- blkdev_put_str(&e4_out[0], E4_OUT_CAP, e4_out_len, s)
+end
+
+proc e4_d_out(v: u64) in fs
+    e4_out_len <- blkdev_put_dec(&e4_out[0], E4_OUT_CAP, e4_out_len, v)
+end
+
+proc e4_b(p: @u8, n: u64) in fs
+    e4_out_len <- blkdev_put_bytes(&e4_out[0], E4_OUT_CAP, e4_out_len, p, n)
+end
+
+proc e4_hex2(v: u64) in fs
+    digits = "0123456789abcdef"
+    e4_b(&digits.bytes[v >> 4 & 0xF], 1)
+    e4_b(&digits.bytes[v & 0xF], 1)
+end
+
+-- A text field of the superblock up to its first zero, printable bytes only.
+proc e4_text(at: u64, max: u64) in fs
+    for k in 0 .. max do
+        c = e4_sb[at + k]
+        if c == 0 then return end
+        if c >= 32 and c < 127 then e4_b(&e4_sb[at + k], 1) else e4_s("?") end
+    end
+end
+
+proc e4_two(v: u64) in fs
+    if v < 10 then e4_s("0") end
+    e4_d_out(v)
+end
+
+-- Seconds since 1970 as a UTC date and time, "never" for 0.
+proc e4_date(t: u64) in fs
+    if t == 0 then
+        e4_s("never")
+        return
+    end
+    days = t / 86400
+    secs = t % 86400
+    z = days + 719468
+    era = z / 146097
+    doe = z - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    d = doy - (153 * mp + 2) / 5 + 1
+    var m = mp + 3
+    if mp >= 10 then m <- mp - 9 end
+    var y = yoe + era * 400
+    if m <= 2 then y <- y + 1 end
+    e4_d_out(y)
+    e4_s("-")
+    e4_two(m)
+    e4_s("-")
+    e4_two(d)
+    e4_s(" ")
+    e4_two(secs / 3600)
+    e4_s(":")
+    e4_two(secs / 60 % 60)
+    e4_s(" UTC")
+end
+
+proc e4_mib(blocks: u64) in fs
+    e4_d_out(blocks / 256)
+    e4_s(" MiB")
+end
+
+proc e4_features() in fs
+    e4_s("  features:")
+    for set in 0 .. 3 do
+        var bits = e4_r32(&e4_sb[0], 0x5C)
+        if set == 1 then bits <- e4_r32(&e4_sb[0], 0x64) end
+        if set == 2 then bits <- e4_r32(&e4_sb[0], 0x60) end
+        for k in 0 .. 32 do
+            bit = 1 << k
+            if bits & bit != 0 then
+                name = e4_feature_name(set, bit)
+                e4_s(" ")
+                if name.len == 0 then
+                    e4_s("bit")
+                    e4_d_out(k)
+                else
+                    e4_s(name)
+                end
+            end
+        end
+    end
+    e4_s("\n")
+end
+
+-- Writes the report of the last check of partition name into e4_out and returns its length; lines end in \n.
+proc ext4_report(name: @u8, n: u64, superblock: bool) -> u64 in fs
+    e4_out_len <- 0
+    e4_s("ext4 ")
+    e4_b(name, n)
+    if not superblock then
+        e4_s(": ")
+        e4_b(&e4_why[0], e4_why_len)
+        e4_s("\n")
+        return e4_out_len
+    end
+    s = &e4_sb[0]
+    e4_s(": label \"")
+    e4_text(0x78, 16)
+    e4_s("\" uuid ")
+    for k in 0 .. 16 do
+        if k == 4 or k == 6 or k == 8 or k == 10 then e4_s("-") end
+        e4_hex2(s[0x68 + k] as u64)
+    end
+    e4_s("\n")
+    e4_features()
+    if e4_groups != 0 then
+        e4_s("  4096-byte blocks, ")
+        e4_d_out(e4_groups)
+        e4_s(" groups of ")
+        e4_d_out(e4_bpg)
+        e4_s(" blocks, flex groups of ")
+        e4_d_out(e4_flex)
+        e4_s(", ")
+        e4_d_out(e4_isize)
+        e4_s("-byte inodes\n")
+    end
+    state = e4_r16(s, 0x3A)
+    e4_s("  state ")
+    if state & 1 != 0 and state & 2 == 0 then e4_s("clean") else e4_s("not clean") end
+    e4_s(", last mounted at \"")
+    e4_text(0x88, 64)
+    e4_s("\" on ")
+    e4_date(e4_r32(s, 0x2C) | (s[0x275] as u64 << 32))
+    e4_s(", written ")
+    e4_date(e4_r32(s, 0x30) | (s[0x274] as u64 << 32))
+    e4_s("\n")
+    if e4_phase != E4_P_DONE then
+        e4_s("  check: ")
+        e4_b(&e4_why[0], e4_why_len)
+        e4_s("\n  shrink: refused\n")
+        return e4_out_len
+    end
+    e4_s("  size ")
+    e4_mib(e4_blocks)
+    e4_s(", used ")
+    e4_mib(e4_claimed)
+    e4_s(" (")
+    e4_mib(e4_meta)
+    e4_s(" of it group metadata), ")
+    e4_d_out(e4_used_inodes)
+    e4_s(" of ")
+    e4_d_out(e4_inodes)
+    e4_s(" inodes in use\n")
+    if e4_has_journal then
+        e4_s("  journal: inode 8, ")
+        if e4_refusal_len == 0 then e4_s("empty\n") else e4_s("not empty\n") end
+    end
+    if e4_orphan_ino != 0 then
+        e4_s("  orphan file: inode ")
+        e4_d_out(e4_orphan_ino)
+        e4_s(", empty\n")
+    end
+    e4_s("  check: every checksum matches and every block has one owner\n")
+    e4_s("  smallest size: ")
+    e4_mib(e4_min_groups * e4_bpg)
+    e4_s(", in steps of ")
+    e4_mib(e4_flex * e4_bpg)
+    e4_s("\n  shrink: ")
+    if e4_refusal_len != 0 then
+        e4_s("refused, ")
+        e4_b(&e4_refusal[0], e4_refusal_len)
+    elif e4_min_groups >= e4_groups then
+        e4_s("not possible, the file system is too full")
+    else
+        e4_s("possible")
+    end
+    e4_s("\n")
+    return e4_out_len
+end
+
+proc ext4_report_text() -> @u8 in fs
+    return &e4_out[0]
+end
+
+-- Starts a check for ext4 info; false with the reason when not even the superblock can be read.
+proc ext4_info_begin(dev: u64, first: u64, sectors: u64) -> bool in fs
+    e4_groups <- 0
+    if not e4_open_super(dev, first, sectors) then return false end
+    if not ext4_begin(dev, first, sectors, 0) then
+        e4_phase <- E4_P_FAILED
+    end
+    return true
+end

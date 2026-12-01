@@ -1,0 +1,571 @@
+-- Host test of gpt.tmxl, crc32.tmxl and install.tmxl on a sparse RAM disk: the fresh layout, the migration of a plain and an encrypted volume with its growth, the fallback to the backup, foreign disks and install on a GPT disk.
+
+use "../gpt.tmxl"
+use "../install.tmxl"
+use "../crypt.tmxl"
+
+-- The RAM disk keeps written 64 KiB chunks in a pool; unwritten chunks read as zeros.
+const CHUNK_SECTORS: u64 = 128
+const CHUNK_BYTES: u64 = 65536
+const POOL_CHUNKS: u64 = 288
+const MAP_CHUNKS: u64 = 1024
+const OLD_SECTORS: u64 = 16384
+const FULL_SECTORS: u64 = 90145
+const ESP_START: u64 = 16384
+const ALT: u64 = 90144
+const PASS: str = "correct horse battery staple"
+const TEXT: str = "a file that must survive the migration"
+const LOG_CAP: u64 = 4096
+const STAGE1_MSG: str = "TamXOs: stage 2 read failed"
+const IMG_SECTORS: u64 = 40
+
+static pool : [u8; 18874368] in fs
+static chunk_map : [u64; 1024] in fs
+static pool_used : u64 in fs
+static disk_sectors : u64 in fs
+static sec : [u8; 512] in fs
+static sec2 : [u8; 512] in fs
+static arr : [u8; 16384] in fs
+static arr2 : [u8; 16384] in fs
+static keep : [u8; 17408] in fs
+static img : [u8; 20480] in fs
+static fbuf : [u8; 4096] in fs
+static log_text : [u8; 4096] in fs
+static log_len : u64 in fs
+static rnd_seq : u64 in fs
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > disk_sectors then return false end
+    for i in 0 .. count do
+        s = sector + i
+        c = chunk_map[s / CHUNK_SECTORS]
+        if c == 0 then
+            mem.set(&buf[i * BLK_SECTOR], 0, BLK_SECTOR)
+        else
+            mem.copy(&buf[i * BLK_SECTOR], &pool[(c - 1) * CHUNK_BYTES + (s % CHUNK_SECTORS) * BLK_SECTOR], BLK_SECTOR)
+        end
+    end
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > disk_sectors then return false end
+    for i in 0 .. count do
+        s = sector + i
+        k = s / CHUNK_SECTORS
+        if chunk_map[k] == 0 then
+            if pool_used == POOL_CHUNKS then return false end
+            mem.set(&pool[pool_used * CHUNK_BYTES], 0, CHUNK_BYTES)
+            pool_used <- pool_used + 1
+            chunk_map[k] <- pool_used
+        end
+        c = chunk_map[k]
+        mem.copy(&pool[(c - 1) * CHUNK_BYTES + (s % CHUNK_SECTORS) * BLK_SECTOR], &buf[i * BLK_SECTOR], BLK_SECTOR)
+    end
+    return true
+end
+
+proc capture_log(p: @u8, n: u64) in fs
+    for i in 0 .. n do
+        if log_len < LOG_CAP then
+            log_text[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < LOG_CAP then
+        log_text[log_len] <- 10
+        log_len <- log_len + 1
+    end
+end
+
+-- True when the captured log holds the line.
+proc log_has(line: str) -> bool in fs
+    n = line.len
+    var i: u64 = 0
+    while i + n + 1 <= log_len do
+        if (i == 0 or log_text[i - 1] == 10) and log_text[i + n] == 10 then
+            var same = true
+            for k in 0 .. n do
+                if log_text[i + k] != line.bytes[k] then
+                    same <- false
+                    break
+                end
+            end
+            if same then return true end
+        end
+        i <- i + 1
+    end
+    return false
+end
+
+-- Fixed bytes in place of the random pool, never all zero.
+proc fake_random(out: @u8, len: u64) in fs
+    for i in 0 .. len do
+        rnd_seq <- rnd_seq + 1
+        out[i] <- (rnd_seq * 37 + 11) as u8
+    end
+end
+
+proc mem_eq(a: @u8, b: @u8, n: u64) -> bool in fs
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+proc all_zero(p: @u8, n: u64) -> bool in fs
+    for i in 0 .. n do
+        if p[i] != 0 then return false end
+    end
+    return true
+end
+
+proc get32(p: @u8) -> u64 in fs
+    return p[0] as u64 | (p[1] as u64 << 8) | (p[2] as u64 << 16) | (p[3] as u64 << 24)
+end
+
+proc get64(p: @u8) -> u64 in fs
+    return get32(p) | (get32(&p[4]) << 32)
+end
+
+-- Bitwise CRC-32, written apart from crc32.tmxl.
+proc ref_crc(p: @u8, n: u64) -> u64 in fs
+    var c: u64 = 0xFFFFFFFF
+    for i in 0 .. n do
+        c <- c xor p[i] as u64
+        for k in 0 .. 8 do
+            if c & 1 == 1 then
+                c <- (c >> 1) xor 0xEDB88320
+            else
+                c <- c >> 1
+            end
+        end
+    end
+    return c xor 0xFFFFFFFF
+end
+
+-- FNV-1a over the sectors, read past the block hooks.
+proc digest(first: u64, count: u64) -> u64 in fs
+    var h: u64 = 0xCBF29CE484222325
+    for s in first .. first + count do
+        if not ram_read(s, 1, &sec2[0]) then return 0 end
+        for i in 0 .. BLK_SECTOR do
+            h <- (h xor sec2[i] as u64) * 0x100000001B3
+        end
+    end
+    return h
+end
+
+-- True when no sector of [first, first + count) was ever written.
+proc untouched(first: u64, count: u64) -> bool in fs
+    for k in first / CHUNK_SECTORS .. (first + count + CHUNK_SECTORS - 1) / CHUNK_SECTORS do
+        if chunk_map[k] != 0 then return false end
+    end
+    return true
+end
+
+proc stage1_sector(out: @u8) in fs
+    mem.set(out, 0, BLK_SECTOR)
+    out[0] <- 0xFA
+    mem.copy(&out[0x40], &STAGE1_MSG.bytes[0], STAGE1_MSG.len)
+    out[0x1B0] <- 0x20
+    out[0x1B4] <- 0x08
+    out[510] <- 0x55
+    out[511] <- 0xAA
+end
+
+-- A machine with an empty disk of the given size whose sector 0 holds the new stage 1.
+proc power_on(sectors: u64) in fs
+    crypt_lock()
+    mem.set(trust @u8 &chunk_map[0], 0, MAP_CHUNKS * 8)
+    pool_used <- 0
+    disk_sectors <- sectors
+    blk_device_sectors <- sectors
+    blk_sectors <- sectors
+    fs_set_base(GPT_FS_FIRST)
+    stage1_sector(&sec[0])
+    ram_write(0, 1, &sec[0])
+    log_len <- 0
+end
+
+-- The disk grows like a file: the old bytes stay and the new sectors read as zeros.
+proc grow(sectors: u64) in fs
+    disk_sectors <- sectors
+    blk_device_sectors <- sectors
+end
+
+-- Checks the header in sector lba independently: its fields, its CRC and the CRC of its entries, which are left in arr.
+proc header_ok(lba: u64, other: u64, entries: u64, last_usable: u64) -> bool in fs
+    if not ram_read(lba, 1, &sec[0]) then return false end
+    sig = "EFI PART"
+    if not mem_eq(&sec[0], &sig.bytes[0], 8) then return false end
+    if get32(&sec[8]) != 0x00010000 or get32(&sec[12]) != 92 or get32(&sec[20]) != 0 then return false end
+    if get64(&sec[24]) != lba or get64(&sec[32]) != other or get64(&sec[40]) != 34 or get64(&sec[48]) != last_usable then return false end
+    if get64(&sec[72]) != entries or get32(&sec[80]) != 128 or get32(&sec[84]) != 128 then return false end
+    if not all_zero(&sec[92], 420) then return false end
+    want = get32(&sec[16])
+    mem.set(&sec[16], 0, 4)
+    if ref_crc(&sec[0], 92) != want then return false end
+    if not ram_read(entries, 32, &arr[0]) then return false end
+    return ref_crc(&arr[0], 16384) == get32(&sec[88])
+end
+
+-- Checks the entry i in arr against its type's first bytes, its range and its name.
+proc entry_ok(i: u64, type0: u8, type15: u8, first: u64, last: u64, name: str) -> bool in fs
+    e = &arr[i * 128]
+    if e[0] != type0 or e[15] != type15 then return false end
+    -- The partition GUID is of version 4 and variant 1.
+    if e[16 + 7] >> 4 != 4 or e[16 + 8] >> 6 != 2 then return false end
+    if get64(&e[32]) != first or get64(&e[40]) != last or get64(&e[48]) != 0 then return false end
+    for k in 0 .. 36 do
+        var want: u8 = 0
+        if k < name.len then want <- name.bytes[k] end
+        if e[56 + k * 2] != want or e[57 + k * 2] != 0 then return false end
+    end
+    return true
+end
+
+-- Checks the three entries of a TamXOs GPT in arr and that the rest are empty.
+proc entries_ok(fs_end: u64) -> bool in fs
+    if not entry_ok(0, 0x48, 0x49, 34, 8191, "BIOS boot") then return false end
+    if not entry_ok(1, 0x58, 0x01, 8192, fs_end - 1, "TamFS") then return false end
+    if not entry_ok(2, 0x28, 0x3B, ESP_START, ESP_START + 73727, "EFI system") then return false end
+    return all_zero(&arr[384], 16384 - 384)
+end
+
+-- Checks the protective MBR entry for a disk of the given size and that stage 1 kept its bytes.
+proc mbr_ok(sectors: u64) -> bool in fs
+    if not ram_read(0, 1, &sec[0]) then return false end
+    stage1_sector(&sec2[0])
+    if not mem_eq(&sec[0], &sec2[0], 0x1B8) or sec[510] != 0x55 or sec[511] != 0xAA then return false end
+    if get32(&sec[0x1B8]) == 0 or sec[0x1BC] != 0 or sec[0x1BD] != 0 then return false end
+    p = &sec[0x1BE]
+    if p[0] != 0 or p[1] != 0 or p[2] != 2 or p[3] != 0 or p[4] != 0xEE or p[5] != 0xFF or p[6] != 0xFF or p[7] != 0xFF then return false end
+    if get32(&p[8]) != 1 or get32(&p[12]) != sectors - 1 then return false end
+    return all_zero(&sec[0x1CE], 48)
+end
+
+proc results_are(present: bool, pending: bool, fs_start: u64, fs_sectors: u64, esp_sectors: u64) -> bool in fs
+    if gpt_present != present or gpt_pending != pending then return false end
+    if gpt_fs_start != fs_start or gpt_fs_sectors != fs_sectors or gpt_esp_sectors != esp_sectors then return false end
+    return esp_sectors == 0 or gpt_esp_start == ESP_START
+end
+
+proc put_file(name: str, data: @u8, n: u64) -> bool in fs
+    return fs_write(&name.bytes[0], name.len, 0, data, n)
+end
+
+proc text_ok() -> bool in fs
+    name = "keep.txt"
+    got = fs_read(&name.bytes[0], name.len, 0, &fbuf[0], 4096)
+    return got == TEXT.len and mem_eq(&fbuf[0], &TEXT.bytes[0], TEXT.len)
+end
+
+proc make_fs() -> bool in fs
+    if not fs_format(crypt_volume_sectors()) then return false end
+    return put_file("keep.txt", &TEXT.bytes[0], TEXT.len)
+end
+
+proc boot_window() -> bool in fs
+    gpt_init()
+    gpt_setup()
+    gpt_window()
+    return true
+end
+
+-- An image of the new layout: stage 1, zeros at 1 to 33 and a pattern from sector 34.
+proc make_image(old: bool) in fs
+    mem.set(&img[0], 0, IMG_SECTORS * BLK_SECTOR)
+    stage1_sector(&img[0])
+    img[0x30] <- 0x77
+    for i in 34 * BLK_SECTOR .. IMG_SECTORS * BLK_SECTOR do
+        img[i] <- (i * 7 + 3) as u8
+    end
+    if old then img[5 * BLK_SECTOR + 9] <- 1 end
+end
+
+-- 1-9: CRC-32, a fresh disk gets the full layout and reads it back without writing.
+proc test_fresh() -> u64 in fs
+    check = "123456789"
+    if crc32(&check.bytes[0], 9) != 0xCBF43926 or ref_crc(&check.bytes[0], 9) != 0xCBF43926 then return 1 end
+    if crc32_add(crc32(&check.bytes[0], 4), &check.bytes[4], 5) != 0xCBF43926 then return 1 end
+    power_on(FULL_SECTORS)
+    gpt_init()
+    if not results_are(false, false, 8192, FULL_SECTORS - 8192, 0) or not log_has("gpt: none, legacy layout") then return 2 end
+    gpt_setup()
+    if not results_are(true, false, 8192, ESP_START - 8192, 73728) or gpt_alternate != ALT then return 3 end
+    if not log_has("gpt: written") or not log_has("gpt: tamfs 8192-16383, esp 16384-90111") then return 3 end
+    if not header_ok(1, ALT, 2, ALT - 33) or not entries_ok(ESP_START) then return 4 end
+    mem.copy(&arr2[0], &arr[0], 16384)
+    disk_guid = get64(&sec[56])
+    if not header_ok(ALT, 1, ALT - 32, ALT - 33) or not mem_eq(&arr[0], &arr2[0], 16384) or get64(&sec[56]) != disk_guid then return 5 end
+    if not mbr_ok(FULL_SECTORS) then return 6 end
+    -- Only the boot area, the GPT and nothing of the TamFS partition or the ESP was written.
+    if not untouched(8192, ALT - 32 - 8192) then return 7 end
+    writes = blk_write_count
+    gpt_init()
+    if blk_write_count != writes or not results_are(true, false, 8192, 8192, 73728) or gpt_alternate != ALT then return 8 end
+    gpt_window()
+    if fs_base_sector() != 8192 or blk_sectors != ESP_START then return 9 end
+    if not fs_area_blank() or not make_fs() or not fs_mount() or not text_ok() then return 9 end
+    if not untouched(ESP_START, 73728) or not header_ok(ALT, 1, ALT - 32, ALT - 33) then return 9 end
+    if gpt_entry_count() != 128 or gpt_part_kind(1) != GPT_KIND_TAMFS or gpt_part_first(2) != ESP_START or gpt_part_last(2) != ALT - 33 or gpt_part_kind(3) != GPT_KIND_NONE then return 9 end
+    return 0
+end
+
+-- 20-25: a damaged primary header or entry array falls back to the backup; damage to both leaves the disk alone.
+proc test_fallback() -> u64 in fs
+    power_on(FULL_SECTORS)
+    boot_window()
+    ram_read(1, 1, &sec[0])
+    sec[60] <- sec[60] xor 1
+    ram_write(1, 1, &sec[0])
+    log_len <- 0
+    writes = blk_write_count
+    gpt_init()
+    if not log_has("gpt: primary damaged, using the backup") or not results_are(true, false, 8192, 8192, 73728) or gpt_alternate != ALT then return 20 end
+    if blk_write_count != writes then return 21 end
+    sec[60] <- sec[60] xor 1
+    ram_write(1, 1, &sec[0])
+    ram_read(5, 1, &sec[0])
+    sec[3] <- sec[3] xor 0x80
+    ram_write(5, 1, &sec[0])
+    log_len <- 0
+    gpt_init()
+    if not log_has("gpt: primary damaged, using the backup") or not results_are(true, false, 8192, 8192, 73728) then return 22 end
+    -- With the backup damaged too, the protective MBR keeps gpt_setup from writing a new table.
+    ram_read(ALT, 1, &sec[0])
+    sec[0] <- 'X'
+    ram_write(ALT, 1, &sec[0])
+    log_len <- 0
+    gpt_init()
+    if gpt_present or not log_has("gpt: none, legacy layout") then return 23 end
+    writes2 = blk_write_count
+    gpt_setup()
+    if blk_write_count != writes2 or gpt_present or not log_has("gpt: sector 0 holds a partition table or the old boot layout, disk left alone") then return 24 end
+    if not gpt_disk() then return 25 end
+    return 0
+end
+
+-- 30-34: a foreign MBR, an old boot area and a disk without stage 1 are left alone.
+proc test_foreign() -> u64 in fs
+    power_on(FULL_SECTORS)
+    for i in 0 .. BLK_SECTOR do
+        sec[i] <- (i * 3 + 1) as u8
+    end
+    sec[0x1C2] <- 0x83
+    sec[510] <- 0x55
+    sec[511] <- 0xAA
+    ram_write(0, 1, &sec[0])
+    before = digest(0, 64)
+    writes = blk_write_count
+    gpt_init()
+    gpt_setup()
+    if gpt_present or blk_write_count != writes or not log_has("gpt: no TamXOs boot sector, disk left alone") then return 30 end
+    if digest(0, 64) != before or gpt_disk() then return 31 end
+    -- The old layout: stage 1 with its patch fields at 0x1F8 and stage 2 at sector 1.
+    power_on(FULL_SECTORS)
+    stage1_sector(&sec[0])
+    sec[0x1B0] <- 0
+    sec[0x1F8] <- 0x20
+    sec[0x1FC] <- 0x08
+    ram_write(0, 1, &sec[0])
+    mem.set(&sec[0], 0x90, BLK_SECTOR)
+    ram_write(1, 1, &sec[0])
+    before2 = digest(0, 64)
+    writes2 = blk_write_count
+    gpt_init()
+    gpt_setup()
+    if gpt_present or blk_write_count != writes2 or digest(0, 64) != before2 then return 32 end
+    if not log_has("gpt: sector 0 holds a partition table or the old boot layout, disk left alone") then return 32 end
+    -- A disk too small for a TamFS partition keeps the legacy layout, and so does a blank one too small for an ESP.
+    power_on(9000)
+    gpt_init()
+    gpt_setup()
+    if gpt_present or not log_has("gpt: disk too small, legacy layout kept") then return 33 end
+    power_on(OLD_SECTORS)
+    gpt_init()
+    gpt_setup()
+    if gpt_present or not log_has("gpt: disk too small for an esp, legacy layout kept") then return 34 end
+    gpt_window()
+    if fs_base_sector() != 8192 or blk_sectors != OLD_SECTORS then return 34 end
+    return 0
+end
+
+-- The migration of the volume on [8192, 16384): a pending primary that keeps every TamFS sector, then the growth that writes the backup.
+proc migrate(encrypted: bool) -> u64 in fs
+    before = digest(8192, OLD_SECTORS - 8192)
+    gpt_init()
+    gpt_setup()
+    if not results_are(true, true, 8192, OLD_SECTORS - 8192, 73728) or gpt_alternate != ALT then return 1 end
+    if not log_has("gpt: written; the disk must grow to 90145 sectors for the ESP") then return 2 end
+    if digest(8192, OLD_SECTORS - 8192) != before then return 3 end
+    if not header_ok(1, ALT, 2, ALT - 33) or not entries_ok(OLD_SECTORS) or not mbr_ok(OLD_SECTORS) then return 4 end
+    if not mount_ok(encrypted) then return 5 end
+    -- Without growth the next boot finds the same pending table and writes nothing.
+    crypt_lock()
+    after_mount = digest(8192, OLD_SECTORS - 8192)
+    writes = blk_write_count
+    log_len <- 0
+    gpt_init()
+    if blk_write_count != writes or not results_are(true, true, 8192, OLD_SECTORS - 8192, 73728) or not log_has("gpt: tamfs 8192-16383, esp 16384-90111, pending") then return 6 end
+    grow(FULL_SECTORS)
+    log_len <- 0
+    gpt_init()
+    if not log_has("gpt: backup written, esp ready") or not results_are(true, false, 8192, OLD_SECTORS - 8192, 73728) or gpt_alternate != ALT then return 7 end
+    if not header_ok(ALT, 1, ALT - 32, ALT - 33) or not entries_ok(OLD_SECTORS) or not mbr_ok(FULL_SECTORS) then return 8 end
+    if digest(8192, OLD_SECTORS - 8192) != after_mount or not untouched(OLD_SECTORS, ALT - 32 - OLD_SECTORS) then return 9 end
+    if not mount_ok(encrypted) then return 10 end
+    -- A disk grown further keeps its layout: only the protective entry follows the size, the backup is not written again.
+    crypt_lock()
+    grow(FULL_SECTORS + 5000)
+    writes2 = blk_write_count
+    log_len <- 0
+    gpt_init()
+    if blk_write_count != writes2 + 1 or log_has("gpt: backup written, esp ready") or not results_are(true, false, 8192, OLD_SECTORS - 8192, 73728) or gpt_alternate != ALT then return 11 end
+    if not mbr_ok(FULL_SECTORS + 5000) or not header_ok(ALT, 1, ALT - 32, ALT - 33) or not untouched(90240, FULL_SECTORS + 5000 - 90240) then return 11 end
+    if not mount_ok(encrypted) then return 12 end
+    return 0
+end
+
+-- Mounts the volume through the window: the encrypted one is found locked first, and the raw procedures still reach the GPT around it.
+proc mount_ok(encrypted: bool) -> bool in fs
+    gpt_window()
+    if fs_base_sector() != 8192 or blk_sectors != OLD_SECTORS then return false end
+    if encrypted then
+        if crypt_detect() != CRYPT_LOCKED or not crypt_unlock(&PASS.bytes[0], PASS.len) then return false end
+        if not blk_read_raw(1, 1, &sec[0]) then return false end
+        if blk_device_sectors > ALT and not blk_read_raw(ALT, 1, &sec[0]) then return false end
+        -- The header of the volume stays behind the hooks.
+        if blk_read_raw(OLD_SECTORS - 8, 1, &sec[0]) then return false end
+    elif crypt_detect() != CRYPT_NONE then
+        return false
+    end
+    return fs_mount() and text_ok()
+end
+
+-- 40-52: a plain TamFS of the legacy layout migrates and mounts.
+proc test_plain() -> u64 in fs
+    power_on(OLD_SECTORS)
+    gpt_window()
+    if not make_fs() then return 40 end
+    r = migrate(false)
+    if r != 0 then return 40 + r end
+    return 0
+end
+
+-- 60-72: an encrypted volume of M17 migrates and unlocks.
+proc test_encrypted() -> u64 in fs
+    power_on(OLD_SECTORS)
+    gpt_window()
+    if not crypt_create(&PASS.bytes[0], PASS.len) or not make_fs() then return 60 end
+    crypt_lock()
+    r = migrate(true)
+    if r != 0 then return 60 + r end
+    return 0
+end
+
+-- 80-83: a plain TamFS converted in place after the migration keeps the volume inside its partition.
+proc test_convert() -> u64 in fs
+    power_on(OLD_SECTORS)
+    gpt_window()
+    if not make_fs() then return 80 end
+    boot_window()
+    grow(FULL_SECTORS)
+    boot_window()
+    if gpt_pending or not fs_mount() then return 80 end
+    crypt_tail_free <- fs_tail_free
+    if crypt_convert_begin(&PASS.bytes[0], PASS.len) != CRYPT_E_NONE then return 81 end
+    if crypt_convert_step(100000) != 0 then return 81 end
+    crypt_tail_free <- crypt_tail_free_unset
+    if not header_ok(ALT, 1, ALT - 32, ALT - 33) or not header_ok(1, ALT, 2, ALT - 33) then return 82 end
+    crypt_lock()
+    boot_window()
+    if not mount_ok(true) then return 83 end
+    return 0
+end
+
+-- 90-99: install on a GPT disk keeps sectors 1 to 33 and the partition table, refuses an old image and installs whole on a legacy disk.
+proc test_install() -> u64 in fs
+    power_on(FULL_SECTORS)
+    boot_window()
+    if not make_fs() then return 90 end
+    make_image(false)
+    if not put_file("tamxos.img", &img[0], IMG_SECTORS * BLK_SECTOR) then return 90 end
+    ram_read(0, 1, &keep[0])
+    ram_read(1, 33, &keep[512])
+    name = "tamxos.img"
+    if install_image(&name.bytes[0], name.len) != IMG_SECTORS or install_efi_state() != INSTALL_EFI_NONE then return 91 end
+    ram_read(0, 1, &sec[0])
+    if not mem_eq(&sec[0], &img[0], 0x1B8) or not mem_eq(&sec[0x1B8], &keep[0x1B8], 0x46) or sec[510] != 0x55 then return 92 end
+    ram_read(1, 33, &arr[0])
+    if not mem_eq(&arr[0], &keep[512], 33 * 512) then return 93 end
+    ram_read(34, IMG_SECTORS - 34, &arr[0])
+    if not mem_eq(&arr[0], &img[34 * BLK_SECTOR], (IMG_SECTORS - 34) * BLK_SECTOR) then return 94 end
+    if not install_marked() then return 95 end
+    log_len <- 0
+    gpt_init()
+    if not results_are(true, false, 8192, 8192, 73728) or log_has("gpt: primary damaged, using the backup") then return 95 end
+    -- An image with its stage 2 at sector 1 is refused without a write.
+    make_image(true)
+    if not put_file("old.img", &img[0], IMG_SECTORS * BLK_SECTOR) then return 96 end
+    old = "old.img"
+    writes = blk_write_count
+    if install_image(&old.bytes[0], old.len) != 0 or install_last_error() != INSTALL_ERR_LAYOUT or blk_write_count != writes then return 96 end
+    -- A loader next to the image is offered to /boot; without an ESP the copy fails and the boot area is still installed.
+    efi = "tamxos.efi"
+    if not put_file("tamxos.efi", &TEXT.bytes[0], TEXT.len) then return 97 end
+    if install_image(&name.bytes[0], name.len) != IMG_SECTORS or install_efi_state() == INSTALL_EFI_NONE then return 97 end
+    if install_stem(&name.bytes[0], name.len) != 6 or install_stem(&efi.bytes[0], 3) != 3 then return 98 end
+    dotted = "a.b/c"
+    if install_stem(&dotted.bytes[0], dotted.len) != 5 then return 98 end
+    -- On a legacy disk the image is written whole, sectors 1 to 33 included.
+    power_on(OLD_SECTORS)
+    gpt_init()
+    gpt_window()
+    if not make_fs() or not put_file("old.img", &img[0], IMG_SECTORS * BLK_SECTOR) then return 99 end
+    if install_image(&old.bytes[0], old.len) != IMG_SECTORS then return 99 end
+    ram_read(0, 32, &arr[0])
+    if not mem_eq(&arr[0], &img[0], 16384) then return 99 end
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in fs
+    saved_read = blk_read
+    saved_write = blk_write
+    saved_sectors = blk_sectors
+    saved_device = blk_device_sectors
+    saved_iterations = crypt_iterations
+    blk_read <- ram_read
+    blk_write <- ram_write
+    gpt_random <- fake_random
+    gpt_log <- capture_log
+    crypt_iterations <- 3
+    var r = test_fresh()
+    if r == 0 then r <- test_fallback() end
+    if r == 0 then r <- test_foreign() end
+    if r == 0 then r <- test_plain() end
+    if r == 0 then r <- test_encrypted() end
+    if r == 0 then r <- test_convert() end
+    if r == 0 then r <- test_install() end
+    crypt_lock()
+    fs_set_base(GPT_FS_FIRST)
+    gpt_reset()
+    blk_read <- saved_read
+    blk_write <- saved_write
+    blk_sectors <- saved_sectors
+    blk_device_sectors <- saved_device
+    crypt_iterations <- saved_iterations
+    gpt_random <- fs_random
+    gpt_log <- gpt_log_unset
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

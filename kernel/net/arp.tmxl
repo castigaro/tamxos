@@ -1,0 +1,135 @@
+-- ARP for IPv4 over Ethernet: an eight-entry cache with round-robin replacement, replies for net_ip and broadcast requests.
+
+use "config.tmxl"
+use "eth.tmxl"
+
+record ArpPacket
+    htype : u16be
+    ptype : u16be
+    hlen  : u8
+    plen  : u8
+    oper  : u16be
+    sha   : [u8; 6]
+    spa   : u32be
+    tha   : [u8; 6]
+    tpa   : u32be
+end
+
+record ArpEntry
+    ip    : u32
+    mac   : [u8; 6]
+    valid : bool
+end
+
+const ARP_HTYPE_ETHERNET: u16 = 1
+const ARP_OP_REQUEST: u16 = 1
+const ARP_OP_REPLY: u16 = 2
+const ARP_PACKET_LEN: u64 = 28
+const ARP_TABLE_SIZE: u64 = 8
+
+static arp_table : [ArpEntry; ARP_TABLE_SIZE] in net
+-- Slot the next new entry replaces.
+static arp_next : u64 in net
+static arp_tx_packet : [u8; ARP_PACKET_LEN] in net
+static arp_stat_rx : u64 in net
+static arp_stat_tx : u64 in net
+static arp_stat_dropped : u64 in net
+
+-- Index of the valid entry for ip, or ARP_TABLE_SIZE when there is none.
+proc arp_find(ip: u32) -> u64 in net
+    for i in 0 .. ARP_TABLE_SIZE do
+        if arp_table[i].valid and arp_table[i].ip == ip then return i end
+    end
+    return ARP_TABLE_SIZE
+end
+
+proc arp_lookup(ip: u32, mac_out: @u8) -> bool in net
+    i = arp_find(ip)
+    if i == ARP_TABLE_SIZE then return false end
+    mac_copy(mac_out, &arp_table[i].mac[0])
+    return true
+end
+
+-- Records or refreshes the mapping ip -> mac; the address 0 of ARP probes is ignored.
+proc arp_learn(ip: u32, mac: @u8) in net
+    if ip == 0 then return end
+    var i = arp_find(ip)
+    if i == ARP_TABLE_SIZE then
+        i <- arp_next
+        arp_next <- (arp_next + 1) % ARP_TABLE_SIZE
+        arp_table[i].ip <- ip
+        arp_table[i].valid <- true
+    end
+    mac_copy(&arp_table[i].mac[0], mac)
+end
+
+-- Number of valid cache entries.
+proc arp_entry_count() -> u64 in net
+    var n: u64 = 0
+    for i in 0 .. ARP_TABLE_SIZE do
+        if arp_table[i].valid then n <- n + 1 end
+    end
+    return n
+end
+
+-- Sends an ARP packet with our addresses as sender to the Ethernet address eth_dst.
+proc arp_send(oper: u16, eth_dst: @u8, target_mac: @u8, target_ip: u32) -> bool in net
+    a = trust @ArpPacket &arp_tx_packet[0]
+    a.htype <- ARP_HTYPE_ETHERNET
+    a.ptype <- ETHERTYPE_IPV4
+    a.hlen <- 6
+    a.plen <- 4
+    a.oper <- oper
+    mac_copy(&a.sha[0], &net_mac[0])
+    a.spa <- net_ip
+    mac_copy(&a.tha[0], target_mac)
+    a.tpa <- target_ip
+    ok = eth_send(eth_dst, ETHERTYPE_ARP, &arp_tx_packet[0], ARP_PACKET_LEN)
+    if ok then arp_stat_tx <- arp_stat_tx + 1 end
+    return ok
+end
+
+-- Broadcasts a request for ip with a zero target hardware address.
+proc arp_request(ip: u32) -> bool in net
+    return arp_send(ARP_OP_REQUEST, &mac_broadcast[0], &mac_zero[0], ip)
+end
+
+-- Copies the cached address of ip to mac_out, or sends a request and returns false so the caller retries later.
+proc arp_resolve(ip: u32, mac_out: @u8) -> bool in net
+    if arp_lookup(ip, mac_out) then return true end
+    arp_request(ip)
+    return false
+end
+
+-- Learns the sender of requests and replies aimed at net_ip and answers the requests.
+proc arp_input(pkt: @u8, len: u64) in net
+    arp_stat_rx <- arp_stat_rx + 1
+    if len < ARP_PACKET_LEN then
+        arp_stat_dropped <- arp_stat_dropped + 1
+        return
+    end
+    a = trust @ArpPacket pkt
+    oper = a.oper
+    valid = a.htype == ARP_HTYPE_ETHERNET and a.ptype == ETHERTYPE_IPV4 and a.hlen == 6 and a.plen == 4
+    if not valid or (oper != ARP_OP_REQUEST and oper != ARP_OP_REPLY) or a.tpa != net_ip then
+        arp_stat_dropped <- arp_stat_dropped + 1
+        return
+    end
+    sender = a.spa
+    arp_learn(sender, &a.sha[0])
+    if oper == ARP_OP_REQUEST then
+        arp_send(ARP_OP_REPLY, &a.sha[0], &a.sha[0], sender)
+    end
+end
+
+proc arp_rx_count() -> u64 in net
+    return arp_stat_rx
+end
+
+proc arp_tx_count() -> u64 in net
+    return arp_stat_tx
+end
+
+proc arp_dropped() -> u64 in net
+    return arp_stat_dropped
+end

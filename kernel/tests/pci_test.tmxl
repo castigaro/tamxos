@@ -1,0 +1,126 @@
+-- Host test of the PCI configuration address encoding, the ECAM arithmetic, the capability walk and the extended space over a fake config space.
+use "../pci.tmxl"
+
+const FAKE_DEV: u8 = 3
+
+static cfg : [u32; 1024]
+static fake : PciDevice
+-- The writable bits of the fake function's BAR registers, 0 for the plain store the other checks use.
+static bar_mask : [u32; 6]
+static bar_masked : bool
+
+proc fake_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
+    if bus != 0 or dev != FAKE_DEV or func != 0 or offset >= 4096 then return 0xFFFFFFFF end
+    return cfg[offset / 4]
+end
+
+proc fake_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
+    if bus != 0 or dev != FAKE_DEV or func != 0 or offset >= 4096 then return end
+    if bar_masked and offset >= 0x10 and offset < 0x28 then
+        m = bar_mask[(offset - 0x10) / 4 % 6]
+        cfg[offset / 4] <- (value & m) | (cfg[offset / 4] & ~m)
+        return
+    end
+    cfg[offset / 4] <- value
+end
+
+proc set8(offset: u64, v: u8) in any
+    shift = (offset & 3) as u32 * 8
+    cfg[offset / 4] <- (cfg[offset / 4] & ~(0xFF << shift)) | (v as u32) << shift
+end
+
+proc kmain(u: u64) -> u64 in boot
+    if pci_address(0, 0, 0, 0) != 0x80000000 then return 1 end
+    if pci_address(1, 2, 3, 0x3C) != 0x80011300 | 0x3C then return 2 end
+    if pci_address(0, 31, 7, 0xFF) != 0x8000FFFC then return 3 end
+
+    -- ECAM: bus << 20 | dev << 15 | func << 12 | offset above the base.
+    if pci_ecam_address(0xB0000000, 0, 0, 0, 0) != 0xB0000000 then return 4 end
+    if pci_ecam_address(0xB0000000, 1, 2, 3, 0x104) != 0xB0113104 then return 5 end
+    if pci_ecam_address(0xB0000000, 255, 31, 7, 0xFFF) != 0xBFFFFFFC then return 6 end
+    if pci_ecam_address(0x400000000, 2, 0, 1, 0x10) != 0x400201010 then return 7 end
+
+    pci_cfg_read <- fake_read
+    pci_cfg_write <- fake_write
+    fake.bus <- 0
+    fake.dev <- FAKE_DEV
+    fake.func <- 0
+    fake.header <- 0
+    d = &fake
+
+    -- Without status bit 4 there is no list to walk.
+    set8(0x34, 0x43)
+    if pci_cap_find(d, 0x11) != 0 then return 8 end
+    set8(0x06, 0x10)
+    -- 0x40 vendor-specific, 0x50 MSI-X, 0x60 PCI Express; the low pointer bits are ignored.
+    set8(0x40, 0x09)
+    set8(0x41, 0x51)
+    set8(0x50, 0x11)
+    set8(0x51, 0x60)
+    set8(0x60, 0x10)
+    set8(0x61, 0x00)
+    if pci_read16(0, FAKE_DEV, 0, 0x06) != 0x10 then return 9 end
+    if pci_read8(0, FAKE_DEV, 0, 0x51) != 0x60 then return 10 end
+    if pci_cap_find(d, 0x09) != 0x40 then return 11 end
+    if pci_cap_find(d, 0x11) != 0x50 then return 12 end
+    if pci_cap_find(d, 0x10) != 0x60 then return 13 end
+    if pci_cap_find(d, 0x05) != 0 then return 14 end
+    -- A cycle ends after the bounded number of steps.
+    set8(0x61, 0x40)
+    if pci_cap_find(d, 0x05) != 0 then return 15 end
+    if pci_cap_find(d, 0x10) != 0x60 then return 16 end
+    -- A pointer into the header ends the walk.
+    set8(0x61, 0x20)
+    if pci_cap_find(d, 0x05) != 0 then return 17 end
+
+    -- The extended space answers only in ECAM mode, and nothing beyond 4095.
+    cfg[0x100 / 4] <- 0x12345678
+    if pci_ecam_active() then return 18 end
+    if pci_read32x(0, FAKE_DEV, 0, 0x100) != 0 then return 19 end
+    if pci_read32x(0, FAKE_DEV, 0, 0x50) != cfg[0x50 / 4] then return 20 end
+    pci_write32x(0, FAKE_DEV, 0, 0x104, 7)
+    if cfg[0x104 / 4] != 0 then return 21 end
+    pci_ecam_base <- 0xB0000000
+    if pci_read32x(0, FAKE_DEV, 0, 0x100) != 0x12345678 then return 22 end
+    if pci_read32x(0, FAKE_DEV, 0, 4096) != 0 then return 23 end
+    pci_write32x(0, FAKE_DEV, 0, 0x104, 7)
+    if cfg[0x104 / 4] != 7 then return 24 end
+    pci_ecam_base <- 0
+
+    -- The display function whose BAR holds the framebuffer is claimed, another one stays free: BAR0 32-bit 16 MiB at 0xF6000000, BAR1 64-bit 256 MiB at 0xE0000000, BAR3 64-bit 32 MiB at 0xF0000000, I/O at BAR5.
+    cfg[1] <- 0x00100007
+    cfg[4] <- 0xF6000000
+    cfg[5] <- 0xE000000C
+    cfg[6] <- 0
+    cfg[7] <- 0xF000000C
+    cfg[8] <- 0
+    cfg[9] <- 0x0000E001
+    bar_mask[0] <- 0xFF000000
+    bar_mask[1] <- 0xF0000000
+    bar_mask[2] <- 0xFFFFFFFF
+    bar_mask[3] <- 0xFE000000
+    bar_mask[4] <- 0xFFFFFFFF
+    bar_mask[5] <- 0xFFFFFF80
+    bar_masked <- true
+    for i in 0 .. 2 do
+        e = &pci_devices[i]
+        e.bus <- 0
+        e.dev <- (FAKE_DEV as u64 + 1 - i) as u8
+        e.func <- 0
+        e.class <- 3
+        e.header <- 0
+        e.owner <- PCI_OWNER_FREE
+        for b in 0 .. 6 do e.bar[b] <- 0 end
+    end
+    for b in 0 .. 6 do pci_devices[1].bar[b] <- cfg[4 + b] end
+    pci_device_count <- 2
+    if pci_bar_size(&pci_devices[1], 0) != 0x1000000 or pci_bar_size(&pci_devices[1], 1) != 0x10000000 or pci_bar_size(&pci_devices[1], 3) != 0x2000000 or pci_bar_size(&pci_devices[1], 5) != 0 then return 25 end
+    if pci_claim_framebuffer(0) or pci_claim_framebuffer(0xF3000000) or pci_claim_framebuffer(0xD0000000) then return 26 end
+    if pci_devices[0].owner != PCI_OWNER_FREE or pci_devices[1].owner != PCI_OWNER_FREE then return 26 end
+    -- Entry 1 is the fake function, entry 0 a display function without BARs at device 4.
+    if not pci_claim_framebuffer(0xF1000000) or pci_devices[1].owner != PCI_OWNER_TAMXOS or pci_devices[0].owner != PCI_OWNER_FREE then return 27 end
+    if cfg[1] & 0xFFFF != 7 or cfg[4] != 0xF6000000 or cfg[5] != 0xE000000C or cfg[6] != 0 or cfg[7] != 0xF000000C or cfg[8] != 0 then return 28 end
+    pci_devices[1].owner <- PCI_OWNER_FREE
+    if not pci_claim_framebuffer(0xEFFFF000) or pci_devices[1].owner != PCI_OWNER_TAMXOS then return 29 end
+    return 0
+end

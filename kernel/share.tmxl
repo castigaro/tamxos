@@ -1,0 +1,142 @@
+-- Memory that programs share (ADR 0078): a share is a set of frames with a count of the windows that map it, kept on the first core; its pages lie in each window's share band, mapped as shared entries that no unmap gives back.
+
+use "pmm.tmxl"
+use "winmap.tmxl"
+
+const SHARE_MAX: u64 = 256
+const SHARE_PAGE: u64 = 4096
+-- Who besides its maker may map a share: nobody, others read-only, others writable too.
+const SHARE_PRIVATE: u64 = 0
+const SHARE_READ: u64 = 1
+const SHARE_WRITE: u64 = 2
+const SHARE_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- One share: its generation (0 while free), pages, the frame list (contiguous kernel frames holding one address per page) and its frames, the maker's user, the mode and the windows that map it.
+record Share
+    gen        : u64
+    pages      : u64
+    list       : u64
+    list_pages : u64
+    uid        : u32
+    mode       : u64
+    refs       : u64
+end
+
+static share_table : [Share; 256]
+static share_made : u64
+static share_freed : u64
+
+-- The id of entry i: its generation above the index, never 0.
+proc share_id_of(i: u64) -> u64 in any
+    return share_table[i % SHARE_MAX].gen << 8 | i
+end
+
+-- The entry of a live id, SHARE_NONE when it names none.
+proc share_find(id: u64) -> u64 in any
+    i = id & 0xFF
+    s = &share_table[i]
+    if s.gen == 0 or s.pages == 0 or s.gen != id >> 8 then return SHARE_NONE end
+    return i
+end
+
+proc share_frame(s: @Share, k: u64) -> u64 in any
+    return (trust @u64 s.list)[k]
+end
+
+-- Gives every frame and the list of entry i back; its generation stays, so old ids name nothing.
+proc share_free(i: u64) in any
+    s = &share_table[i]
+    for k in 0 .. s.pages do
+        f = share_frame(s, k)
+        if f != 0 then pmm_free_as(f, PMM_OWN_PROGRAM) end
+    end
+    for k in 0 .. s.list_pages do pmm_free_as(s.list + k * SHARE_PAGE, PMM_OWN_KERNEL) end
+    s.pages <- 0
+    s.list <- 0
+    s.list_pages <- 0
+    s.refs <- 0
+    share_freed <- share_freed + 1
+end
+
+-- Makes a share of pages zeroed frames for uid in mode; the entry, or SHARE_NONE when the table is full or the frames ran out.
+proc share_make(pages: u64, uid: u32, mode: u64) -> u64 in any
+    var i: u64 = 0
+    while i < SHARE_MAX and share_table[i].pages != 0 do i <- i + 1 end
+    if i == SHARE_MAX or pages == 0 then return SHARE_NONE end
+    s = &share_table[i]
+    lp = (pages * 8 + SHARE_PAGE - 1) / SHARE_PAGE
+    list = pmm_alloc_contiguous_as(lp, PMM_OWN_KERNEL)
+    if list == 0 then return SHARE_NONE end
+    mem.set(trust @u8 list, 0, lp * SHARE_PAGE)
+    s.gen <- s.gen + 1
+    if s.gen > 0xFFFFFFFFFFFF then s.gen <- 1 end
+    s.pages <- pages
+    s.list <- list
+    s.list_pages <- lp
+    s.uid <- uid
+    s.mode <- mode
+    s.refs <- 0
+    for k in 0 .. pages do
+        f = pmm_alloc_as(PMM_OWN_PROGRAM)
+        if f == 0 then
+            share_free(i)
+            return SHARE_NONE
+        end
+        mem.set(trust @u8 f, 0, SHARE_PAGE)
+        (trust @u64 list)[k] <- f
+    end
+    share_made <- share_made + 1
+    return i
+end
+
+-- Whether a program of uid, an admin or not, may map entry i, and writable if asked.
+proc share_allowed(i: u64, uid: u32, admin: bool, write: bool) -> bool in any
+    s = &share_table[i]
+    if s.uid != uid and not admin then return false end
+    if write then return s.mode == SHARE_WRITE end
+    return s.mode != SHARE_PRIVATE
+end
+
+-- Maps every page of entry i at va, and counts the window; false with nothing of it left mapped.
+proc share_map_at(i: u64, va: u64, write: bool) -> bool in any
+    s = &share_table[i]
+    for k in 0 .. s.pages do
+        if not win_share_map(va + k * SHARE_PAGE, share_frame(s, k), write) then
+            for j in 0 .. k do win_share_unmap(va + j * SHARE_PAGE) end
+            return false
+        end
+    end
+    s.refs <- s.refs + 1
+    return true
+end
+
+-- Unmaps entry i at va and frees it when no window maps it any more.
+proc share_unmap_at(i: u64, va: u64) in any
+    s = &share_table[i]
+    for k in 0 .. s.pages do win_share_unmap(va + k * SHARE_PAGE) end
+    if s.refs > 0 then s.refs <- s.refs - 1 end
+    if s.refs == 0 then share_free(i) end
+end
+
+proc share_pages(i: u64) -> u64 in any
+    return share_table[i % SHARE_MAX].pages
+end
+
+proc share_refs(i: u64) -> u64 in any
+    return share_table[i % SHARE_MAX].refs
+end
+
+-- The shares that live now and the frames they hold.
+proc share_count() -> u64 in any
+    var n: u64 = 0
+    for i in 0 .. SHARE_MAX do
+        if share_table[i].pages != 0 then n <- n + 1 end
+    end
+    return n
+end
+
+proc share_frames() -> u64 in any
+    var n: u64 = 0
+    for i in 0 .. SHARE_MAX do n <- n + share_table[i].pages end
+    return n
+end

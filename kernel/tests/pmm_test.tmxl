@@ -1,0 +1,272 @@
+-- Host test of the frame allocator over fake memory maps: usable ranges inside a static arena, count-only maps up to 129 GiB and with 300 entries, where the table goes, and a table that does not fit.
+use "../pmm.tmxl"
+
+const TEST_ARENA_SIZE: u64 = 2207744
+const TEST_USABLE: u64 = 49152
+const TEST_FRAMES: u64 = 12
+const TEST_TABLE_SIZE: u64 = 4456448
+
+static test_arena: [u8; TEST_ARENA_SIZE]
+static test_table: [u8; TEST_TABLE_SIZE]
+static test_info: BootInfo
+static test_frames: [u64; 16]
+static test_map: [E820Entry; 300]
+
+proc test_entry(i: u64, base: u64, length: u64, kind: u32) in any
+    test_info.e820[i].base <- base
+    test_info.e820[i].length <- length
+    test_info.e820[i].kind <- kind
+    test_info.e820_count <- (i + 1) as u32
+end
+
+proc test_in_arena(f: u64, start: u64) -> bool in any
+    return f != 0 and f & (FRAME_SIZE - 1) == 0 and f >= start and f < start + TEST_ARENA_SIZE - FRAME_SIZE
+end
+
+-- The frame table's figures through the domain mem.
+proc t_frames() -> u64 in any
+    var n: u64 = 0
+    enter mem do
+        n <- pmm_frames
+    end
+    return n
+end
+
+proc t_ignored() -> u64 in any
+    var n: u64 = 0
+    enter mem do
+        n <- pmm_ignored_bytes
+    end
+    return n
+end
+
+-- The kernel procedures the test calls, each through the domain mem.
+proc t_pmm_table_size(top: u64) -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_table_size(top)
+    end
+    return r
+end
+
+proc t_pmm_place(info: @BootInfo, size: u64, kernel_hi: u64) -> u64 in any
+    var r: u64 = 0
+    enter mem do
+        r <- pmm_place(info, size, kernel_hi)
+    end
+    return r
+end
+
+proc kmain(u: u64) -> u64 in boot
+    start = ((trust u64 &test_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    mem.set(&test_arena[0], 0x5A, TEST_ARENA_SIZE)
+    table = trust u64 &test_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- TEST_TABLE_SIZE
+    end
+    test_info.magic <- BOOT_MAGIC
+    test_entry(0, start, TEST_USABLE, E820_USABLE)
+    enter mem do
+        pmm_base <- start
+    end
+    if not pmm_init(&test_info, KERNEL_LOAD) then return 1 end
+    if pmm_total_frames() != TEST_FRAMES then return 1 end
+    if pmm_free_frames() != TEST_FRAMES or t_frames() != PMM_GROUP then return 2 end
+
+    a = pmm_alloc()
+    if not test_in_arena(a, start) then return 3 end
+    b = pmm_alloc()
+    if not test_in_arena(b, start) or b == a then return 4 end
+    if pmm_free_frames() != TEST_FRAMES - 2 or pmm_owned_frames(PMM_OWN_KERNEL) != 2 then return 5 end
+    pa = trust @u64 a
+    if pa[0] != 0 or pa[511] != 0 then return 6 end
+
+    pmm_free(a)
+    if pmm_free_frames() != TEST_FRAMES - 1 then return 7 end
+    if pmm_alloc() != a then return 8 end
+
+    pmm_free(a + 8)
+    pmm_free(start - FRAME_SIZE)
+    pmm_free(0)
+    if pmm_free_frames() != TEST_FRAMES - 2 then return 9 end
+    pmm_free(b)
+    pmm_free(b)
+    if pmm_free_frames() != TEST_FRAMES - 1 then return 10 end
+
+    var n: u64 = 0
+    loop
+        f = pmm_alloc()
+        if f == 0 then break end
+        if not test_in_arena(f, start) or f == a then return 11 end
+        if n == 16 then return 12 end
+        test_frames[n] <- f
+        n <- n + 1
+    end
+    if n != TEST_FRAMES - 1 then return 13 end
+    if pmm_free_frames() != 0 then return 14 end
+    if pmm_alloc() != 0 then return 15 end
+    for i in 0 .. n do
+        for j in i + 1 .. n do
+            if test_frames[i] == test_frames[j] then return 16 end
+        end
+    end
+    for i in 0 .. n do
+        pmm_free(test_frames[i])
+    end
+    pmm_free(a)
+    if pmm_free_frames() != TEST_FRAMES or pmm_owned_frames(PMM_OWN_KERNEL) != 0 then return 17 end
+    if pmm_peak_frames() != TEST_FRAMES then return 17 end
+
+    if not pmm_selftest() then return 18 end
+    if pmm_free_frames() != TEST_FRAMES then return 19 end
+    if pmm_high_frames() != 0 or pmm_alloc_high() != 0 or not pmm_high_selftest() then return 23 end
+
+    -- Eight frames below a split at frame 512 and four above it stand for memory below and above 4 GiB.
+    enter mem do
+        pmm_split <- PMM_GROUP
+    end
+    split = start + PMM_GROUP * FRAME_SIZE
+    test_entry(0, start, 8 * FRAME_SIZE, E820_USABLE)
+    test_entry(1, split, 4 * FRAME_SIZE, E820_USABLE)
+    if not pmm_init(&test_info, KERNEL_LOAD) then return 24 end
+    if pmm_total_frames() != TEST_FRAMES or pmm_high_frames() != 4 or t_frames() != 2 * PMM_GROUP then return 24 end
+    for i in 0 .. 8 do
+        f = pmm_alloc()
+        if not test_in_arena(f, start) or f >= start + 8 * FRAME_SIZE then return 25 end
+        test_frames[i] <- f
+    end
+    h = pmm_alloc_high()
+    if h < split or h >= split + 4 * FRAME_SIZE then return 26 end
+    g = pmm_alloc()
+    if g < split or g >= split + 4 * FRAME_SIZE or g == h then return 27 end
+    if pmm_free_frames() != TEST_FRAMES - 10 then return 28 end
+    pmm_free(test_frames[3])
+    if pmm_alloc() != test_frames[3] then return 29 end
+    if pmm_alloc_contiguous(3) != 0 then return 30 end
+    if pmm_alloc_dma(2) != split + 2 * FRAME_SIZE or pmm_owned_frames(PMM_OWN_DMA) != 2 then return 31 end
+    if pmm_alloc_high() != 0 or pmm_alloc() != 0 then return 32 end
+    for i in 0 .. 8 do
+        pmm_free(test_frames[i])
+    end
+    pmm_free(h)
+    pmm_free(g)
+    pmm_free_as(split + 2 * FRAME_SIZE, PMM_OWN_DMA)
+    pmm_free_as(split + 3 * FRAME_SIZE, PMM_OWN_DMA)
+    if pmm_free_frames() != TEST_FRAMES or pmm_owned_frames(PMM_OWN_DMA) != 0 then return 33 end
+    if pmm_alloc_contiguous(3) != start then return 34 end
+    if pmm_alloc_contiguous(9) != 0 then return 35 end
+    if pmm_alloc_contiguous_as(5, PMM_OWN_PROGRAM) != start + 3 * FRAME_SIZE or pmm_owned_frames(PMM_OWN_PROGRAM) != 5 then return 36 end
+    if pmm_alloc_contiguous(4) != split then return 47 end
+    for i in 0 .. 8 do
+        pmm_free(start + i * FRAME_SIZE)
+    end
+    for i in 0 .. 4 do
+        pmm_free(split + i * FRAME_SIZE)
+    end
+    if not pmm_high_selftest() or pmm_free_frames() != TEST_FRAMES then return 37 end
+    h2 = pmm_alloc_high()
+    if h2 != split then return 38 end
+    pmm_withdraw_high()
+    if pmm_high_frames() != 0 or pmm_total_frames() != TEST_FRAMES - 3 or pmm_free_frames() != TEST_FRAMES - 4 then return 39 end
+    if pmm_alloc_high() != 0 then return 40 end
+    enter mem do
+        pmm_split <- PMM_LOW_FRAMES
+    end
+
+    -- Count-only checks on a fake map with memory up to 129 GiB: nothing is allocated, so no real memory is touched.
+    enter mem do
+        pmm_base <- 0
+    end
+    test_entry(0, 0, 0x9FC00, E820_USABLE)
+    test_entry(1, 0x100000, 0x300000, E820_USABLE)
+    test_entry(2, 0x3FF000, 0x1000, 2)
+    test_entry(3, 0x500800, 0x2000, E820_USABLE)
+    test_entry(4, 0xFFFFE000, 0x10000, E820_USABLE)
+    test_entry(5, 0x200000000, 0x100000, E820_USABLE)
+    test_entry(6, 0xFFFFFFFFFFFFF000, 0x2000, E820_USABLE)
+    test_entry(7, 0x200080000, 0x1000, 2)
+    test_entry(8, 0xFFFF00000, 0x200000, E820_USABLE)
+    test_entry(9, 0x2000000000, 0x40000000, E820_USABLE)
+    if not pmm_init(&test_info, 0x180800) then return 20 end
+    -- Below 4 GiB: 159 + 767 + 1 + 2 frames; above: 14 + 256 - 1 + 512 + 262144; the entry beyond the limit counts as ignored.
+    high = 14 + 255 + 512 + 262144
+    if pmm_total_frames() != 159 + 767 + 1 + 2 + high then return 20 end
+    if pmm_free_frames() != 159 + 767 + 1 + 2 + high - 159 - 129 then return 21 end
+    if pmm_owned_frames(PMM_OWN_BOOT) != 159 + 129 then return 21 end
+    if pmm_high_frames() != high then return 41 end
+    if t_ignored() != 0xFFF or t_frames() != 0x2040000 then return 42 end
+    if pmm_table_bytes() != 4362240 then return 43 end
+    pmm_free(0x1000)
+    pmm_free(0x180000)
+    pmm_free(0x200000)
+    pmm_free(0x1000000000)
+    if pmm_free_frames() != 159 + 767 + 1 + 2 + high - 159 - 129 then return 22 end
+
+    -- 300 entries through map_addr, a MiB of RAM every 256 MiB above 4 GiB with reserved pieces between.
+    for i in 0 .. 300 do
+        test_map[i].base <- 0x100000000 + (i / 2) * 0x10000000 + (i % 2) * 0x100000
+        test_map[i].length <- 0x100000
+        test_map[i].kind <- E820_USABLE
+        if i % 2 == 1 then test_map[i].kind <- E820_RESERVED end
+        test_map[i].attrs <- 1
+    end
+    test_map[0].base <- 0x100000
+    test_map[0].length <- 0x7FF00000
+    test_info.map_addr <- trust u64 &test_map[0]
+    test_info.map_count <- 300
+    if not pmm_init(&test_info, 0x200000) then return 44 end
+    if pmm_total_frames() != 0x7FF00 + 149 * 256 or pmm_high_frames() != 149 * 256 then return 45 end
+    -- On TamXOs the map itself lies in that RAM, and its pages count as the boot's too.
+    if pmm_owned_frames(PMM_OWN_BOOT) < 256 or pmm_owned_frames(PMM_OWN_BOOT) > 256 + 3 then return 45 end
+
+    -- Placement in RAM: above the kernel and past the memory map's own pages.
+    enter mem do
+        pmm_table_given <- 0
+    end
+    test_info.map_addr <- 0
+    test_entry(0, 0, 0x9FC00, E820_USABLE)
+    test_entry(1, 0x100000, 0x7FF00000, E820_USABLE)
+    test_entry(2, 0x100000000, 0x10000000000, E820_USABLE)
+    test_info.e820_count <- 3
+    -- A terabyte above 4 GiB takes a bitmap of 32 MiB and group counts of 1 MiB.
+    if t_pmm_table_size(0x10100000000) != 0x2020000 + 0x101000 then return 46 end
+    enter mem do
+        pmm_map_lo <- 0
+    end
+    enter mem do
+        pmm_map_hi <- 0
+    end
+    if t_pmm_place(&test_info, 0x2121000, 0x3000000) != 0x3000000 then return 48 end
+    enter mem do
+        pmm_map_lo <- 0x3000000
+    end
+    enter mem do
+        pmm_map_hi <- 0x3000800
+    end
+    if t_pmm_place(&test_info, 0x2121000, 0x3000000) != 0x3001000 then return 49 end
+    enter mem do
+        pmm_map_lo <- 0x7F000000
+    end
+    enter mem do
+        pmm_map_hi <- 0x7F001000
+    end
+    if t_pmm_place(&test_info, 0x7E000000, 0x3000000) != PMM_NONE then return 50 end
+
+    -- A table that does not fit leaves the highest range out and counts it as ignored.
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- 81920
+    end
+    if not pmm_init(&test_info, 0x200000) then return 51 end
+    if t_frames() != 0x80000 or t_ignored() != 0x10000000000 or pmm_high_frames() != 0 then return 52 end
+    enter mem do
+        pmm_table_given_size <- 2048
+    end
+    if pmm_init(&test_info, 0x200000) then return 53 end
+    return 0
+end

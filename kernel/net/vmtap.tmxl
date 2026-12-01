@@ -1,0 +1,219 @@
+-- The taps of the guests' network cards (M60b, ADR 0087): a ring of frames per guest that the pump fills inside net with what arrives for the guest's MAC, broadcasts and multicasts, and that the device model drains from any context; the card is promiscuous while a tap is open.
+
+use "../domain.tmxl"
+use "link.tmxl"
+use "nic.tmxl"
+
+-- How many taps there are, the marker for none, the frames a ring holds and the longest frame.
+const VMTAP_SLOTS: u64 = 4
+const VMTAP_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const VMTAP_RING: u64 = 64
+const VMTAP_FRAME: u64 = 1536
+
+-- What a tap counted: frames received for the guest, frames dropped on a full ring or for their length, frames sent for the guest.
+record VmTapStats
+    received : u64
+    dropped  : u64
+    sent     : u64
+end
+
+-- One tap: open while used is 1; the pump appends at head inside net, the device model takes at tail, both count frames and the slot is the count modulo VMTAP_RING.
+record VmTap
+    used     : u64
+    reading  : u64
+    head     : u64
+    tail     : u64
+    received : u64
+    dropped  : u64
+    sent     : u64
+    mac      : [u8; 8]
+    lens     : [u64; 64]
+    data     : [u8; 98304]
+end
+
+-- The rings are filled inside net and drained from any context, so every field goes through atomics or is written before head moves.
+static vmtap_slots : [VmTap; 4] shared
+
+-- Tap t's record.
+proc vmtap_at(t: u64) -> @VmTap in any
+    return &vmtap_slots[t % VMTAP_SLOTS]
+end
+
+-- True while tap t is open.
+proc vmtap_is_open(t: u64) -> bool in any
+    if t >= VMTAP_SLOTS then return false end
+    tp = vmtap_at(t)
+    return atomic.load(&tp.used) != 0
+end
+
+-- The number of open taps.
+proc vmtap_open_count() -> u64 in any
+    var n: u64 = 0
+    for i in 0 .. VMTAP_SLOTS do
+        if vmtap_is_open(i) then n <- n + 1 end
+    end
+    return n
+end
+
+-- Appends a frame to tap tp's ring; a full ring or a frame too long drops it and counts.
+proc vmtap_put(tp: @VmTap, frame: @u8, len: u64) -> bool in any
+    if len == 0 or len > VMTAP_FRAME then
+        atomic.add(&tp.dropped, 1)
+        return false
+    end
+    head = atomic.load(&tp.head)
+    if head - atomic.load(&tp.tail) >= VMTAP_RING then
+        atomic.add(&tp.dropped, 1)
+        return false
+    end
+    slot = head % VMTAP_RING
+    mem.copy(&tp.data[slot * VMTAP_FRAME], frame, len)
+    tp.lens[slot] <- len
+    atomic.store(&tp.head, head + 1)
+    atomic.add(&tp.received, 1)
+    return true
+end
+
+-- Takes a free tap for the MAC and makes the card promiscuous when it is the first; the tap's index or VMTAP_NONE.
+proc vmtap_open(mac: @u8) -> u64 in thread
+    if mac[0] & 1 != 0 then return VMTAP_NONE end
+    var t = VMTAP_NONE
+    enter net do
+        t <- vmtap_open_in(mac)
+    end
+    return t
+end
+
+-- The part of vmtap_open inside net, where the pump cannot meet a half-made tap.
+proc vmtap_open_in(mac: @u8) -> u64 in net
+    var t = VMTAP_NONE
+    for i in 0 .. VMTAP_SLOTS do
+        if t == VMTAP_NONE and not vmtap_is_open(i) then t <- i end
+    end
+    if t == VMTAP_NONE then return VMTAP_NONE end
+    first = vmtap_open_count() == 0
+    tp = vmtap_at(t)
+    for i in 0 .. 6 do tp.mac[i] <- mac[i] end
+    atomic.store(&tp.tail, atomic.load(&tp.head))
+    atomic.store(&tp.received, 0)
+    atomic.store(&tp.dropped, 0)
+    atomic.store(&tp.sent, 0)
+    atomic.store(&tp.used, 1)
+    if first then nic_promisc(true) end
+    return t
+end
+
+-- Gives tap t back and ends promiscuous mode with the last tap.
+proc vmtap_close(t: u64) in any
+    if t >= VMTAP_SLOTS then return end
+    enter net do
+        vmtap_close_in(t)
+    end
+end
+
+-- The part of vmtap_close inside net.
+proc vmtap_close_in(t: u64) in net
+    if not vmtap_is_open(t) then return end
+    tp = vmtap_at(t)
+    atomic.store(&tp.used, 0)
+    atomic.store(&tp.tail, atomic.load(&tp.head))
+    if vmtap_open_count() == 0 then nic_promisc(false) end
+end
+
+-- Copies the next frame of tap t into dst (at most max bytes; a longer frame is dropped and counted); its length or 0 when none waits.
+proc vmtap_recv(t: u64, dst: @u8, max: u64) -> u64 in any
+    if not vmtap_is_open(t) or max == 0 then return 0 end
+    tp = vmtap_at(t)
+    if not atomic.cas(&tp.reading, 0, 1) then return 0 end
+    var got: u64 = 0
+    loop
+        tail = atomic.load(&tp.tail)
+        if tail == atomic.load(&tp.head) then break end
+        slot = tail % VMTAP_RING
+        len = tp.lens[slot]
+        if len > max then
+            atomic.add(&tp.dropped, 1)
+        else
+            mem.copy(dst, &tp.data[slot * VMTAP_FRAME], len)
+            got <- len
+        end
+        atomic.store(&tp.tail, tail + 1)
+        if got != 0 then break end
+    end
+    atomic.store(&tp.reading, 0)
+    return got
+end
+
+-- True while a frame waits in tap t.
+proc vmtap_pending(t: u64) -> bool in any
+    if not vmtap_is_open(t) then return false end
+    tp = vmtap_at(t)
+    return atomic.load(&tp.tail) != atomic.load(&tp.head)
+end
+
+-- Hands a frame of the guest behind tap t to the card; false when the tap is closed or the link is down.
+proc vmtap_send(t: u64, frame: @u8, len: u64) -> bool in any
+    if t >= VMTAP_SLOTS or len < 14 or len > VMTAP_FRAME then return false end
+    if not vmtap_is_open(t) then return false end
+    var ok = false
+    enter net do
+        ok <- vmtap_send_in(frame, len)
+    end
+    if ok then
+        tp = vmtap_at(t)
+        atomic.add(&tp.sent, 1)
+    end
+    return ok
+end
+
+-- The part of vmtap_send inside net: the frame goes out unchanged while the link is up.
+proc vmtap_send_in(frame: @u8, len: u64) -> bool in net
+    if not nic_link_up() then return false end
+    link_send_frame(frame, len)
+    return true
+end
+
+-- True when the first six bytes at frame are the MAC of tap tp.
+proc vmtap_for(tp: @VmTap, frame: @u8) -> bool in any
+    for i in 0 .. 6 do
+        if frame[i] != tp.mac[i] then return false end
+    end
+    return true
+end
+
+-- Copies a received frame into every tap it is addressed to and into every open tap when it is a broadcast or multicast; true when it was a unicast for a tap, which the stack does not get.
+proc vmtap_input(frame: @u8, len: u64) -> bool in net
+    if len < 14 then return false end
+    group = frame[0] & 1 != 0
+    var mine = false
+    for i in 0 .. VMTAP_SLOTS do
+        if vmtap_is_open(i) then
+            tp = vmtap_at(i)
+            if group then
+                vmtap_put(tp, frame, len)
+            elif vmtap_for(tp, frame) then
+                vmtap_put(tp, frame, len)
+                mine <- true
+            end
+        end
+    end
+    return mine
+end
+
+-- The counts of tap t.
+proc vmtap_stats(t: u64, out: @VmTapStats) in any
+    out.received <- 0
+    out.dropped <- 0
+    out.sent <- 0
+    if t >= VMTAP_SLOTS then return end
+    tp = vmtap_at(t)
+    out.received <- atomic.load(&tp.received)
+    out.dropped <- atomic.load(&tp.dropped)
+    out.sent <- atomic.load(&tp.sent)
+end
+
+-- Puts a frame into tap t's ring as the pump would, for host tests; false when the ring is full or the tap closed.
+proc vmtap_test_push(t: u64, frame: @u8, len: u64) -> bool in any
+    if not vmtap_is_open(t) then return false end
+    return vmtap_put(vmtap_at(t), frame, len)
+end

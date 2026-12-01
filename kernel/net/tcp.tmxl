@@ -1,0 +1,1227 @@
+-- TCP: passive and active open, Reno congestion control with RFC 6298 timers and window probes, receiving with reassembly of out-of-order data and the port 7 echo service.
+
+use "config.tmxl"
+use "checksum.tmxl"
+
+const TCP_FIN: u8 = 1
+const TCP_SYN: u8 = 2
+const TCP_RST: u8 = 4
+const TCP_PSH: u8 = 8
+const TCP_ACK: u8 = 16
+
+const TCP_CLOSED: u64 = 0
+const TCP_LISTEN: u64 = 1
+const TCP_SYN_SENT: u64 = 2
+const TCP_SYN_RECEIVED: u64 = 3
+const TCP_ESTABLISHED: u64 = 4
+const TCP_FIN_WAIT_1: u64 = 5
+const TCP_FIN_WAIT_2: u64 = 6
+const TCP_CLOSE_WAIT: u64 = 7
+const TCP_CLOSING: u64 = 8
+const TCP_LAST_ACK: u64 = 9
+const TCP_TIME_WAIT: u64 = 10
+
+const TCP_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const TCP_PROTO: u8 = 6
+const TCP_HEADER_LEN: u64 = 20
+const TCP_SYN_HEADER_LEN: u64 = 24
+const TCP_MSS: u64 = 1460
+const TCP_DEFAULT_MSS: u64 = 536
+const TCP_MIN_MSS: u64 = 64
+const TCP_MAX_CONNS: u64 = 16
+const TCP_MAX_LISTEN: u64 = 8
+const TCP_RX_RING_SIZE: u64 = 16384
+const TCP_TX_RING_SIZE: u64 = 65536
+const TCP_DUP_ACKS: u64 = 3
+-- Received ranges beyond rcv_nxt that a connection keeps track of; a segment that would need another one is dropped.
+const TCP_OOO_MAX: u64 = 8
+const TCP_OUT_MAX: u64 = 1500
+-- Retransmission timeouts in PIT ticks of 10 ms: the value before the first sample and the clamp of the computed one.
+const TCP_RTO_INITIAL: u64 = 100
+const TCP_RTO_MIN: u64 = 20
+const TCP_RTO_MAX: u64 = 6000
+const TCP_MAX_RETRIES: u64 = 8
+-- Initial congestion window in segments and initial slow-start threshold in bytes (RFC 5681).
+const TCP_INITIAL_WINDOW: u64 = 10
+const TCP_INITIAL_SSTHRESH: u64 = 65535
+const TCP_TIME_WAIT_TICKS: u64 = 200
+const TCP_FIN_WAIT_2_TICKS: u64 = 6000
+const TCP_ACK_AHEAD_MAX: u64 = 65536
+const TCP_ISS_STEP: u32 = 64000
+const TCP_EPHEMERAL_FIRST: u16 = 49152
+const TCP_ECHO_PORT: u16 = 7
+-- The port the selftest listens on for a moment.
+const TCP_SELFTEST_PORT: u16 = 65000
+const TCP_ECHO_CHUNK: u64 = 512
+
+record TcpHeader
+    src_port : u16be
+    dst_port : u16be
+    seq      : u32be
+    ack      : u32be
+    data_off : u8
+    flags    : u8
+    window   : u16be
+    checksum : u16be
+    urgent   : u16be
+end
+
+-- One connection; ring position tx_head holds sequence number snd_una, bytes up to snd_nxt are in flight and snd_max is the highest sequence number sent so far; srtt and rttvar are scaled by 8, rto and the deadlines count ticks, cwnd and ssthresh bytes; adv_wnd and adv_rcv_nxt are the last announcement, and the ooo ranges hold received data beyond rcv_nxt, stored in rx_buf at its offset from rx_tail.
+record TcpConn
+    state            : u64
+    snd_wnd          : u64
+    mss              : u64
+    rx_head          : u64
+    rx_tail          : u64
+    tx_head          : u64
+    tx_tail          : u64
+    retries          : u64
+    dup_acks         : u64
+    rto_deadline     : u64
+    tw_deadline      : u64
+    remote_ip        : u32
+    iss              : u32
+    snd_una          : u32
+    snd_nxt          : u32
+    snd_max          : u32
+    irs              : u32
+    rcv_nxt          : u32
+    local_port       : u16
+    remote_port      : u16
+    used             : bool
+    accepted         : bool
+    gen              : u64
+    peer_closed      : bool
+    close_req        : bool
+    fin_sent         : bool
+    timer_on         : bool
+    srtt             : u64
+    rttvar           : u64
+    rto              : u64
+    rtt_start        : u64
+    cwnd             : u64
+    ssthresh         : u64
+    persist_deadline : u64
+    backoff          : u64
+    rtt_seq          : u32
+    recover          : u32
+    rtt_on           : bool
+    rtt_sampled      : bool
+    recovering       : bool
+    persist_on       : bool
+    adv_wnd          : u64
+    adv_rcv_nxt      : u32
+    fin_seq          : u32
+    fin_pending      : bool
+    ooo_count        : u64
+    ooo_start        : [u32; TCP_OOO_MAX]
+    ooo_end          : [u32; TCP_OOO_MAX]
+    rx_buf           : [u8; TCP_RX_RING_SIZE]
+    tx_buf           : [u8; TCP_TX_RING_SIZE]
+end
+
+static tcp_conns : [TcpConn; TCP_MAX_CONNS] in net
+-- Connections nobody accepted before the peer closed them are closed by tcp_tick.
+static tcp_orphans_closed : u64 in net
+static tcp_listen_ports : [u16; TCP_MAX_LISTEN] in net
+static tcp_out_buf : [u8; TCP_OUT_MAX] in net
+static tcp_echo_buf : [u8; TCP_ECHO_CHUNK] in net
+static tcp_iss_next : u32 in net = 0x00010000
+
+proc tcp_random_unset() -> u32 in net
+    return 0
+end
+
+-- Source of initial sequence numbers; net_init points it at the random pool.
+static tcp_random : proc() -> u32 in net in net = tcp_random_unset
+static tcp_port_next : u16 in net = 49152
+-- Latest time passed to tcp_tick, in PIT ticks; deadlines set by tcp_input and tcp_send count from it.
+static tcp_now : u64 in net
+
+static tcp_rx_total : u64 in net
+static tcp_tx_total : u64 in net
+static tcp_drop_total : u64 in net
+static tcp_badsum_total : u64 in net
+static tcp_retx_total : u64 in net
+static tcp_timeout_total : u64 in net
+static tcp_fast_retx_total : u64 in net
+static tcp_probe_total : u64 in net
+-- Largest retransmission timeout armed so far, backoff included, in ticks.
+static tcp_rto_peak : u64 in net
+
+-- Output hook until net_init points it at the IP layer; it drops every segment.
+proc tcp_output_unset(dst: u32, seg: @u8, len: u64) -> bool in net
+    return false
+end
+
+static tcp_output : proc(u32, @u8, u64) -> bool in net in net = tcp_output_unset
+
+proc tcp_rx_count() -> u64 in net
+    return tcp_rx_total
+end
+
+proc tcp_tx_count() -> u64 in net
+    return tcp_tx_total
+end
+
+proc tcp_dropped() -> u64 in net
+    return tcp_drop_total
+end
+
+proc tcp_bad_checksum() -> u64 in net
+    return tcp_badsum_total
+end
+
+proc tcp_retransmits() -> u64 in net
+    return tcp_retx_total
+end
+
+proc tcp_timeouts() -> u64 in net
+    return tcp_timeout_total
+end
+
+-- Segments resent by fast retransmit and by partial ACKs in fast recovery.
+proc tcp_fast_retransmits() -> u64 in net
+    return tcp_fast_retx_total
+end
+
+proc tcp_probes() -> u64 in net
+    return tcp_probe_total
+end
+
+proc tcp_rto_largest() -> u64 in net
+    return tcp_rto_peak
+end
+
+-- True when sequence number a lies before b in wrapping 32-bit arithmetic.
+proc tcp_seq_lt(a: u32, b: u32) -> bool in net
+    return (a - b) as i32 < 0
+end
+
+proc tcp_seq_le(a: u32, b: u32) -> bool in net
+    return a == b or tcp_seq_lt(a, b)
+end
+
+proc tcp_listening(port: u16) -> bool in net
+    if port == 0 then return false end
+    for i in 0 .. TCP_MAX_LISTEN do
+        if tcp_listen_ports[i] == port then return true end
+    end
+    return false
+end
+
+-- Accepts connections on port from now on; true when the port listens, also when it already did.
+proc tcp_listen(port: u16) -> bool in net
+    if port == 0 then return false end
+    if tcp_listening(port) then return true end
+    for i in 0 .. TCP_MAX_LISTEN do
+        if tcp_listen_ports[i] == 0 then
+            tcp_listen_ports[i] <- port
+            return true
+        end
+    end
+    return false
+end
+
+-- Accepts no new connections on port; those already open stay.
+proc tcp_unlisten(port: u16) in net
+    if port == 0 then return end
+    for i in 0 .. TCP_MAX_LISTEN do
+        if tcp_listen_ports[i] == port then tcp_listen_ports[i] <- 0 end
+    end
+end
+
+-- Returns the slot to the pool and bumps its generation, so handles to the old connection go stale.
+proc tcp_free(id: u64) in net
+    g = tcp_conns[id].gen
+    mem.set(trust @u8 &tcp_conns[id], 0, sizeof(TcpConn))
+    tcp_conns[id].gen <- g + 1
+end
+
+-- A handle carries the slot and its generation: slot | gen << 8.
+proc tcp_handle(slot: u64) -> u64 in net
+    return slot | (tcp_conns[slot].gen << 8)
+end
+
+-- The slot behind a handle, TCP_NONE when the handle is stale or invalid.
+proc tcp_slot(conn: u64) -> u64 in net
+    if conn == TCP_NONE then return TCP_NONE end
+    slot = conn & 0xFF
+    if slot >= TCP_MAX_CONNS then return TCP_NONE end
+    if not tcp_conns[slot].used or tcp_conns[slot].gen != conn >> 8 then return TCP_NONE end
+    return slot
+end
+
+-- State of a slot regardless of generation, for tests and diagnostics.
+proc tcp_slot_state(slot: u64) -> u64 in net
+    if slot >= TCP_MAX_CONNS then return TCP_CLOSED end
+    return tcp_conns[slot].state
+end
+
+-- Takes the first unused slot and clears it, TCP_NONE when all are in use.
+proc tcp_alloc() -> u64 in net
+    for i in 0 .. TCP_MAX_CONNS do
+        if not tcp_conns[i].used then
+            g = tcp_conns[i].gen
+            mem.set(trust @u8 &tcp_conns[i], 0, sizeof(TcpConn))
+            tcp_conns[i].gen <- g
+            tcp_conns[i].used <- true
+            tcp_conns[i].mss <- TCP_DEFAULT_MSS
+            tcp_conns[i].rto <- TCP_RTO_INITIAL
+            tcp_conns[i].cwnd <- TCP_INITIAL_WINDOW * TCP_DEFAULT_MSS
+            tcp_conns[i].ssthresh <- TCP_INITIAL_SSTHRESH
+            return i
+        end
+    end
+    return TCP_NONE
+end
+
+proc tcp_free_slots() -> u64 in net
+    var n: u64 = 0
+    for i in 0 .. TCP_MAX_CONNS do
+        if not tcp_conns[i].used then n <- n + 1 end
+    end
+    return n
+end
+
+proc tcp_next_iss() -> u32 in net
+    iss = tcp_iss_next + tcp_random()
+    tcp_iss_next <- tcp_iss_next + TCP_ISS_STEP
+    return iss
+end
+
+proc tcp_port_in_use(port: u16) -> bool in net
+    for i in 0 .. TCP_MAX_CONNS do
+        if tcp_conns[i].used and tcp_conns[i].local_port == port then return true end
+    end
+    return false
+end
+
+-- Next local port from 49152-65535 that no connection uses.
+proc tcp_ephemeral_port() -> u16 in net
+    loop
+        port = tcp_port_next
+        if port == 65535 then tcp_port_next <- TCP_EPHEMERAL_FIRST else tcp_port_next <- port + 1 end
+        if port >= TCP_EPHEMERAL_FIRST and not tcp_port_in_use(port) then return port end
+    end
+    return 0
+end
+
+-- Copies n bytes into a ring of size bytes, a power of two, at the running position pos, wrapping at the ring end.
+proc tcp_ring_put(ring: @u8, size: u64, pos: u64, src: @u8, n: u64) in net
+    at = pos & (size - 1)
+    var first = size - at
+    if first > n then first <- n end
+    mem.copy(&ring[at], src, first)
+    if n > first then mem.copy(ring, &src[first], n - first) end
+end
+
+-- Copies n bytes out of a ring of size bytes, a power of two, from the running position pos, wrapping at the ring end.
+proc tcp_ring_get(ring: @u8, size: u64, pos: u64, dst: @u8, n: u64) in net
+    at = pos & (size - 1)
+    var first = size - at
+    if first > n then first <- n end
+    mem.copy(dst, &ring[at], first)
+    if n > first then mem.copy(&dst[first], ring, n - first) end
+end
+
+proc tcp_rx_free(c: @TcpConn) -> u64 in net
+    return TCP_RX_RING_SIZE - (c.rx_tail - c.rx_head)
+end
+
+proc tcp_tx_free(c: @TcpConn) -> u64 in net
+    return TCP_TX_RING_SIZE - (c.tx_tail - c.tx_head)
+end
+
+-- The bytes a connection took and its peer has not acknowledged yet, 0 for a connection that is gone (M67).
+proc tcp_queued(conn: u64) -> u64 in net
+    slot = tcp_slot(conn)
+    if slot == TCP_NONE then return 0 end
+    c = &tcp_conns[slot]
+    if not c.used then return 0 end
+    return c.tx_tail - c.tx_head
+end
+
+proc tcp_window(c: @TcpConn) -> u16 in net
+    return tcp_rx_free(c) as u16
+end
+
+-- Records the window announced in a segment on the connection together with rcv_nxt and returns it.
+proc tcp_announce(c: @TcpConn, w: u16) -> u16 in net
+    c.adv_wnd <- w as u64
+    c.adv_rcv_nxt <- c.rcv_nxt
+    return w
+end
+
+-- Fills the header in front of the payload already placed in tcp_out_buf, adds the checksum and hands the segment to tcp_output.
+proc tcp_emit(src_port: u16, dst_ip: u32, dst_port: u16, seq: u32, ack: u32, flags: u8, window: u16, dlen: u64, mss_opt: bool) -> bool in net
+    var hlen = TCP_HEADER_LEN
+    if mss_opt then hlen <- TCP_SYN_HEADER_LEN end
+    seg = &tcp_out_buf[0]
+    h = trust @TcpHeader seg
+    h.src_port <- src_port
+    h.dst_port <- dst_port
+    h.seq <- seq
+    h.ack <- ack
+    h.data_off <- (hlen / 4 << 4) as u8
+    h.flags <- flags
+    h.window <- window
+    h.checksum <- 0
+    h.urgent <- 0
+    if mss_opt then
+        seg[20] <- 2
+        seg[21] <- 4
+        seg[22] <- (TCP_MSS >> 8) as u8
+        seg[23] <- (TCP_MSS & 0xFF) as u8
+    end
+    len = hlen + dlen
+    sum = checksum_sum(checksum_pseudo(0, net_ip, dst_ip, TCP_PROTO, len), seg, len)
+    h.checksum <- checksum_finish(sum)
+    if not tcp_output(dst_ip, seg, len) then return false end
+    tcp_tx_total <- tcp_tx_total + 1
+    return true
+end
+
+-- Sends a segment without payload on the connection, acknowledging rcv_nxt.
+proc tcp_send_ctl(c: @TcpConn, seq: u32, flags: u8) -> bool in net
+    return tcp_emit(c.local_port, c.remote_ip, c.remote_port, seq, c.rcv_nxt, flags, tcp_announce(c, tcp_window(c)), 0, false)
+end
+
+-- Sends a pure ACK with the next unsent sequence number, also while a retransmission has moved snd_nxt back; while probing a closed window it uses snd_una, the only number such a window accepts.
+proc tcp_send_ack(c: @TcpConn) in net
+    if c.persist_on then
+        tcp_send_ctl(c, c.snd_una, TCP_ACK)
+    else
+        tcp_send_ctl(c, c.snd_max, TCP_ACK)
+    end
+end
+
+-- Acknowledges an out-of-order or repeated segment; while rcv_nxt has not moved since the last announcement it repeats that window, which keeps the right edge and lets BSD peers count the duplicates.
+proc tcp_send_dup_ack(c: @TcpConn) in net
+    var w = tcp_window(c)
+    if c.adv_rcv_nxt == c.rcv_nxt then w <- c.adv_wnd as u16 end
+    var seq = c.snd_max
+    if c.persist_on then seq <- c.snd_una end
+    tcp_emit(c.local_port, c.remote_ip, c.remote_port, seq, c.rcv_nxt, TCP_ACK, tcp_announce(c, w), 0, false)
+end
+
+-- Sends the SYN of an active open or the SYN-ACK of a passive one, both with the MSS option.
+proc tcp_send_syn(c: @TcpConn) in net
+    if c.state == TCP_SYN_SENT then
+        tcp_emit(c.local_port, c.remote_ip, c.remote_port, c.iss, 0, TCP_SYN, tcp_announce(c, tcp_window(c)), 0, true)
+    else
+        tcp_emit(c.local_port, c.remote_ip, c.remote_port, c.iss, c.rcv_nxt, TCP_SYN | TCP_ACK, tcp_announce(c, tcp_window(c)), 0, true)
+    end
+end
+
+-- Sends n bytes of the send ring from the running position pos with sequence number seq.
+proc tcp_send_data(c: @TcpConn, pos: u64, seq: u32, n: u64) in net
+    tcp_ring_get(&c.tx_buf[0], TCP_TX_RING_SIZE, pos, &tcp_out_buf[TCP_HEADER_LEN], n)
+    tcp_emit(c.local_port, c.remote_ip, c.remote_port, seq, c.rcv_nxt, TCP_PSH | TCP_ACK, tcp_announce(c, tcp_window(c)), n, false)
+end
+
+-- Bytes sent from snd_una up to snd_nxt and not yet acknowledged.
+proc tcp_in_flight(c: @TcpConn) -> u64 in net
+    return (c.snd_nxt - c.snd_una) as u64
+end
+
+-- Length of the first unacknowledged data segment: the sent ring bytes from snd_una, at most one MSS.
+proc tcp_head_len(c: @TcpConn) -> u64 in net
+    var n = (c.snd_max - c.snd_una) as u64
+    queued = c.tx_tail - c.tx_head
+    if n > queued then n <- queued end
+    if n > c.mss then n <- c.mss end
+    return n
+end
+
+-- The computed RTO doubled backoff times, at most TCP_RTO_MAX; it times both retransmissions and window probes.
+proc tcp_rto_now(c: @TcpConn) -> u64 in net
+    var t = c.rto
+    var k: u64 = 0
+    while k < c.backoff and t < TCP_RTO_MAX do
+        t <- t * 2
+        k <- k + 1
+    end
+    if t > TCP_RTO_MAX then t <- TCP_RTO_MAX end
+    return t
+end
+
+-- Starts or restarts the retransmit timer with the current timeout.
+proc tcp_arm(c: @TcpConn) in net
+    t = tcp_rto_now(c)
+    if t > tcp_rto_peak then tcp_rto_peak <- t end
+    c.timer_on <- true
+    c.rto_deadline <- tcp_now + t
+end
+
+-- Folds a round-trip sample of r ticks into SRTT and RTTVAR and recomputes the RTO as SRTT + max(1, 4 RTTVAR), clamped (RFC 6298).
+proc tcp_rtt_sample(c: @TcpConn, r: u64) in net
+    r8 = r * 8
+    if not c.rtt_sampled then
+        c.srtt <- r8
+        c.rttvar <- r8 / 2
+        c.rtt_sampled <- true
+    else
+        var delta: u64 = 0
+        if c.srtt > r8 then delta <- c.srtt - r8 else delta <- r8 - c.srtt end
+        c.rttvar <- (3 * c.rttvar + delta) / 4
+        c.srtt <- (7 * c.srtt + r8) / 8
+    end
+    var k = 4 * c.rttvar
+    if k < 8 then k <- 8 end
+    var rto = (c.srtt + k) / 8
+    if rto < TCP_RTO_MIN then rto <- TCP_RTO_MIN end
+    if rto > TCP_RTO_MAX then rto <- TCP_RTO_MAX end
+    c.rto <- rto
+end
+
+-- Slow-start threshold after a loss: half the flight, at least two segments.
+proc tcp_loss_ssthresh(c: @TcpConn) -> u64 in net
+    half = tcp_in_flight(c) / 2
+    if half < 2 * c.mss then return 2 * c.mss end
+    return half
+end
+
+-- Sets the windows of a connection that has just become established: ten segments, or one when the SYN had to be repeated (RFC 5681).
+proc tcp_cc_start(c: @TcpConn) in net
+    if c.retries == 0 then c.cwnd <- TCP_INITIAL_WINDOW * c.mss else c.cwnd <- c.mss end
+    c.ssthresh <- TCP_INITIAL_SSTHRESH
+    c.recover <- c.snd_una
+    c.backoff <- 0
+end
+
+-- Starts the persist timer when data waits, nothing is in flight and the peer's window is zero, and stops it once that changes.
+proc tcp_persist_update(c: @TcpConn) in net
+    if c.snd_wnd == 0 and tcp_in_flight(c) == 0 and c.tx_tail != c.tx_head then
+        if not c.persist_on then
+            c.persist_on <- true
+            c.backoff <- 0
+            c.persist_deadline <- tcp_now + tcp_rto_now(c)
+        end
+    elif c.persist_on then
+        c.persist_on <- false
+        c.backoff <- 0
+    end
+end
+
+-- Sends the byte at snd_una beyond the closed window, so the peer's answer reports its window; snd_nxt stays, snd_max covers the byte.
+proc tcp_probe(c: @TcpConn) in net
+    if c.tx_tail == c.tx_head then return end
+    end_seq = c.snd_una + 1
+    if tcp_seq_lt(c.snd_max, end_seq) then c.snd_max <- end_seq end
+    tcp_probe_total <- tcp_probe_total + 1
+    tcp_send_data(c, c.tx_head, c.snd_una, 1)
+end
+
+proc tcp_enter_time_wait(c: @TcpConn) in net
+    c.state <- TCP_TIME_WAIT
+    c.timer_on <- false
+    c.tw_deadline <- tcp_now + TCP_TIME_WAIT_TICKS
+end
+
+-- Sends segments of up to one MSS within the congestion window, the peer window and the ring, timing one new segment at a time, else a requested FIN once the ring has drained; after a timeout it waits for an ACK that makes progress.
+proc tcp_push(c: @TcpConn) -> bool in net
+    if c.state != TCP_ESTABLISHED and c.state != TCP_CLOSE_WAIT then return false end
+    if c.fin_sent or c.retries != 0 then return false end
+    var wnd = c.cwnd
+    if wnd > c.snd_wnd then wnd <- c.snd_wnd end
+    if wnd > TCP_TX_RING_SIZE then wnd <- TCP_TX_RING_SIZE end
+    var sent = false
+    loop
+        flight = tcp_in_flight(c)
+        var n = c.tx_tail - c.tx_head - flight
+        if n == 0 or flight >= wnd then break end
+        if n > c.mss then n <- c.mss end
+        if n > wnd - flight then n <- wnd - flight end
+        if not c.rtt_on and c.snd_nxt == c.snd_max then
+            c.rtt_on <- true
+            c.rtt_seq <- c.snd_nxt
+            c.rtt_start <- tcp_now
+        end
+        if not c.timer_on then tcp_arm(c) end
+        tcp_send_data(c, c.tx_head + flight, c.snd_nxt, n)
+        c.snd_nxt <- c.snd_nxt + n as u32
+        if tcp_seq_lt(c.snd_max, c.snd_nxt) then c.snd_max <- c.snd_nxt end
+        sent <- true
+    end
+    tcp_persist_update(c)
+    if sent or c.tx_tail != c.tx_head or not c.close_req then return sent end
+    c.fin_sent <- true
+    c.snd_nxt <- c.snd_una + 1
+    c.snd_max <- c.snd_nxt
+    if c.state == TCP_ESTABLISHED then c.state <- TCP_FIN_WAIT_1 else c.state <- TCP_LAST_ACK end
+    tcp_arm(c)
+    tcp_send_ctl(c, c.snd_una, TCP_FIN | TCP_ACK)
+    return true
+end
+
+-- Sends the outstanding SYN, SYN-ACK or FIN again, or the first unacknowledged segment, behind which snd_nxt restarts (Go-Back-N).
+proc tcp_retransmit(c: @TcpConn) in net
+    c.rtt_on <- false
+    if c.state == TCP_SYN_SENT or c.state == TCP_SYN_RECEIVED then
+        tcp_send_syn(c)
+        return
+    end
+    n = tcp_head_len(c)
+    if n != 0 then
+        c.snd_nxt <- c.snd_una + n as u32
+        tcp_send_data(c, c.tx_head, c.snd_una, n)
+    elif c.fin_sent and c.snd_una != c.snd_max then
+        tcp_send_ctl(c, c.snd_una, TCP_FIN | TCP_ACK)
+    else
+        c.timer_on <- false
+        c.retries <- 0
+    end
+end
+
+-- Gives up on a connection: tells the peer with RST and frees the slot.
+proc tcp_abort(id: u64) in net
+    c = &tcp_conns[id]
+    tcp_emit(c.local_port, c.remote_ip, c.remote_port, c.snd_max, 0, TCP_RST, 0, 0, false)
+    tcp_free(id)
+end
+
+-- Handles an expired retransmission timer: doubles the timeout, collapses the congestion window to one segment, halves ssthresh on the first expiry and resends from snd_una.
+proc tcp_timeout(c: @TcpConn) in net
+    if c.retries == 0 then c.ssthresh <- tcp_loss_ssthresh(c) end
+    c.cwnd <- c.mss
+    c.recovering <- false
+    c.recover <- c.snd_max
+    c.dup_acks <- 0
+    c.retries <- c.retries + 1
+    c.backoff <- c.backoff + 1
+    tcp_timeout_total <- tcp_timeout_total + 1
+    tcp_retx_total <- tcp_retx_total + 1
+    tcp_arm(c)
+    tcp_retransmit(c)
+end
+
+-- Handles an expired persist timer: sends a window probe and doubles the interval up to TCP_RTO_MAX.
+proc tcp_persist_expire(c: @TcpConn) in net
+    c.retries <- c.retries + 1
+    c.backoff <- c.backoff + 1
+    c.persist_deadline <- tcp_now + tcp_rto_now(c)
+    tcp_probe(c)
+end
+
+-- Advances the clock: retransmits overdue segments, probes closed windows, aborts after the last attempt and expires TIME_WAIT and FIN_WAIT_2.
+proc tcp_tick(now: u64) in net
+    tcp_now <- now
+    for i in 0 .. TCP_MAX_CONNS do
+        c = &tcp_conns[i]
+        if c.used then
+            if (c.state == TCP_TIME_WAIT or c.state == TCP_FIN_WAIT_2) and now >= c.tw_deadline then
+                tcp_free(i)
+            elif not c.accepted and c.state == TCP_CLOSE_WAIT then
+                tcp_orphans_closed <- tcp_orphans_closed + 1
+                tcp_close_slot(i)
+            elif c.timer_on and now >= c.rto_deadline then
+                if c.retries >= TCP_MAX_RETRIES then tcp_abort(i) else tcp_timeout(c) end
+            elif c.persist_on and now >= c.persist_deadline then
+                if c.retries >= TCP_MAX_RETRIES then tcp_abort(i) else tcp_persist_expire(c) end
+            end
+        end
+    end
+end
+
+-- Opens a connection to ip:port; the SYN goes out at once and the id is valid until the connection closes.
+proc tcp_connect(ip: u32, port: u16) -> u64 in net
+    if port == 0 then return TCP_NONE end
+    id = tcp_alloc()
+    if id == TCP_NONE then return TCP_NONE end
+    c = &tcp_conns[id]
+    c.local_port <- tcp_ephemeral_port()
+    c.remote_ip <- ip
+    c.remote_port <- port
+    c.iss <- tcp_next_iss()
+    c.snd_una <- c.iss
+    c.snd_nxt <- c.iss + 1
+    c.snd_max <- c.snd_nxt
+    c.recover <- c.iss
+    c.accepted <- true
+    c.state <- TCP_SYN_SENT
+    tcp_arm(c)
+    tcp_send_syn(c)
+    return tcp_handle(id)
+end
+
+-- Queues up to len bytes for sending and returns how many the send ring took.
+proc tcp_send(conn: u64, data: @u8, len: u64) -> u64 in net
+    slot = tcp_slot(conn)
+    if slot == TCP_NONE then return 0 end
+    c = &tcp_conns[slot]
+    if not c.used or c.close_req then return 0 end
+    st = c.state
+    if st != TCP_SYN_SENT and st != TCP_SYN_RECEIVED and st != TCP_ESTABLISHED and st != TCP_CLOSE_WAIT then return 0 end
+    var n = tcp_tx_free(c)
+    if n > len then n <- len end
+    if n == 0 then return 0 end
+    tcp_ring_put(&c.tx_buf[0], TCP_TX_RING_SIZE, c.tx_tail, data, n)
+    c.tx_tail <- c.tx_tail + n
+    tcp_push(c)
+    return n
+end
+
+-- Takes up to max received bytes; announces the reopened window when the ring had been nearly full.
+proc tcp_recv(conn: u64, buf: @u8, max: u64) -> u64 in net
+    slot = tcp_slot(conn)
+    if slot == TCP_NONE then return 0 end
+    c = &tcp_conns[slot]
+    if not c.used then return 0 end
+    before = tcp_rx_free(c)
+    var n = c.rx_tail - c.rx_head
+    if n > max then n <- max end
+    if n == 0 then return 0 end
+    tcp_ring_get(&c.rx_buf[0], TCP_RX_RING_SIZE, c.rx_head, buf, n)
+    c.rx_head <- c.rx_head + n
+    st = c.state
+    if before < TCP_MSS and tcp_rx_free(c) >= TCP_MSS and (st == TCP_ESTABLISHED or st == TCP_FIN_WAIT_1 or st == TCP_FIN_WAIT_2) then
+        tcp_send_ack(c)
+    end
+    return n
+end
+
+-- Closes the sending direction: the FIN follows once the send ring has drained; a slot without a synchronized peer is freed at once.
+proc tcp_close(conn: u64) in net
+    tcp_close_slot(tcp_slot(conn))
+end
+
+proc tcp_close_slot(slot: u64) in net
+    if slot >= TCP_MAX_CONNS then return end
+    c = &tcp_conns[slot]
+    if not c.used then return end
+    if c.state == TCP_CLOSED or c.state == TCP_SYN_SENT then
+        tcp_free(slot)
+        return
+    end
+    c.close_req <- true
+    tcp_push(c)
+end
+
+proc tcp_state(conn: u64) -> u64 in net
+    slot = tcp_slot(conn)
+    if slot == TCP_NONE then return TCP_CLOSED end
+    return tcp_conns[slot].state
+end
+
+-- True once the peer's FIN has arrived; with an empty receive ring this is the end of the stream.
+proc tcp_peer_closed(conn: u64) -> bool in net
+    slot = tcp_slot(conn)
+    if slot == TCP_NONE then return false end
+    return tcp_conns[slot].peer_closed
+end
+
+-- Hands out an established connection on port that the application has not seen yet, or TCP_NONE.
+proc tcp_accept(port: u16) -> u64 in net
+    for i in 0 .. TCP_MAX_CONNS do
+        c = &tcp_conns[i]
+        if c.used and not c.accepted and c.local_port == port and (c.state == TCP_ESTABLISHED or c.state == TCP_CLOSE_WAIT) then
+            c.accepted <- true
+            return tcp_handle(i)
+        end
+    end
+    return TCP_NONE
+end
+
+proc tcp_find(ip: u32, remote_port: u16, local_port: u16) -> u64 in net
+    for i in 0 .. TCP_MAX_CONNS do
+        c = &tcp_conns[i]
+        if c.used and c.local_port == local_port and c.remote_port == remote_port and c.remote_ip == ip then return i end
+    end
+    return TCP_NONE
+end
+
+-- MSS announced in the options of a SYN, capped at TCP_MSS; the RFC 1122 default when absent.
+proc tcp_parse_mss(seg: @u8, hlen: u64) -> u64 in net
+    var i = TCP_HEADER_LEN
+    while i < hlen do
+        kind = seg[i]
+        if kind == 0 then break end
+        if kind == 1 then
+            i <- i + 1
+        else
+            if i + 1 >= hlen then break end
+            olen = seg[i + 1] as u64
+            if olen < 2 or i + olen > hlen then break end
+            if kind == 2 and olen == 4 then
+                mss = seg[i + 2] as u64 << 8 | seg[i + 3] as u64
+                if mss == 0 then return TCP_DEFAULT_MSS end
+                if mss > TCP_MSS then return TCP_MSS end
+                -- A tiny MSS would let a peer ask for a flood of one-byte segments.
+                if mss < TCP_MIN_MSS then return TCP_MIN_MSS end
+                return mss
+            end
+            i <- i + olen
+        end
+    end
+    return TCP_DEFAULT_MSS
+end
+
+proc tcp_ack_acceptable(c: @TcpConn, ack: u32) -> bool in net
+    return tcp_seq_lt(c.snd_una, ack) and tcp_seq_le(ack, c.snd_max)
+end
+
+proc tcp_seq_in_window(c: @TcpConn, seq: u32) -> bool in net
+    off = (seq - c.rcv_nxt) as u64
+    return off == 0 or off < tcp_rx_free(c)
+end
+
+proc tcp_fin_acked(c: @TcpConn) -> bool in net
+    return c.fin_sent and c.snd_una == c.snd_max
+end
+
+-- Resends the first unacknowledged segment without moving snd_nxt, for fast retransmit and partial ACKs.
+proc tcp_fast_resend(c: @TcpConn) in net
+    n = tcp_head_len(c)
+    if n == 0 then return end
+    c.rtt_on <- false
+    tcp_retx_total <- tcp_retx_total + 1
+    tcp_fast_retx_total <- tcp_fast_retx_total + 1
+    tcp_send_data(c, c.tx_head, c.snd_una, n)
+end
+
+-- Adjusts the congestion window to acked new bytes: slow start or congestion avoidance, or in fast recovery the exit on a full ACK and a resend with deflation on a partial one (RFC 5681, RFC 6582).
+proc tcp_cc_ack(c: @TcpConn, ack: u32, acked: u64) in net
+    if c.recovering then
+        if tcp_seq_le(c.recover, ack) then
+            c.recovering <- false
+            c.cwnd <- c.ssthresh
+            return
+        end
+        if c.cwnd > acked then c.cwnd <- c.cwnd - acked else c.cwnd <- 0 end
+        if acked >= c.mss then c.cwnd <- c.cwnd + c.mss end
+        if c.cwnd < c.mss then c.cwnd <- c.mss end
+        tcp_fast_resend(c)
+        return
+    end
+    if tcp_seq_lt(c.recover, c.snd_una) then c.recover <- c.snd_una end
+    var add: u64 = 0
+    if c.cwnd < c.ssthresh then
+        add <- acked
+        if add > c.mss then add <- c.mss end
+    else
+        add <- c.mss * c.mss / c.cwnd
+        if add == 0 then add <- 1 end
+    end
+    c.cwnd <- c.cwnd + add
+    if c.cwnd > TCP_TX_RING_SIZE then c.cwnd <- TCP_TX_RING_SIZE end
+end
+
+-- Applies a new acknowledgment: frees acknowledged ring bytes, keeps snd_nxt from falling behind snd_una, takes the RTT sample, updates the congestion window and stops or restarts the retransmit timer.
+proc tcp_ack_advance(c: @TcpConn, ack: u32) in net
+    if not tcp_seq_lt(c.snd_una, ack) then return end
+    acked = (ack - c.snd_una) as u64
+    var data = acked
+    queued = c.tx_tail - c.tx_head
+    if data > queued then data <- queued end
+    c.tx_head <- c.tx_head + data
+    c.snd_una <- ack
+    if tcp_seq_lt(c.snd_nxt, ack) then c.snd_nxt <- ack end
+    c.dup_acks <- 0
+    c.retries <- 0
+    c.backoff <- 0
+    if c.rtt_on and tcp_seq_lt(c.rtt_seq, ack) then
+        c.rtt_on <- false
+        tcp_rtt_sample(c, tcp_now - c.rtt_start)
+    end
+    tcp_cc_ack(c, ack, acked)
+    if c.snd_una == c.snd_max then c.timer_on <- false else tcp_arm(c) end
+end
+
+-- Counts a duplicate ACK: the third starts fast retransmit and fast recovery unless it repeats data sent before a timeout, later ones inflate the window during recovery.
+proc tcp_dup_ack(c: @TcpConn) in net
+    c.dup_acks <- c.dup_acks + 1
+    if c.recovering then
+        c.cwnd <- c.cwnd + c.mss
+        if c.cwnd > TCP_TX_RING_SIZE then c.cwnd <- TCP_TX_RING_SIZE end
+        return
+    end
+    if c.dup_acks != TCP_DUP_ACKS or tcp_seq_lt(c.snd_una, c.recover) or tcp_head_len(c) == 0 then return end
+    c.ssthresh <- tcp_loss_ssthresh(c)
+    c.cwnd <- c.ssthresh + 3 * c.mss
+    c.recovering <- true
+    c.recover <- c.snd_max
+    tcp_fast_resend(c)
+end
+
+-- Merges the received range from offset s to e beyond rcv_nxt into the sorted, disjoint ranges; false when it would need a range beyond TCP_OOO_MAX.
+proc tcp_ooo_add(c: @TcpConn, s: u64, e: u64) -> bool in net
+    var ts: [u64; TCP_OOO_MAX + 1]
+    var te: [u64; TCP_OOO_MAX + 1]
+    var n: u64 = 0
+    var ns = s
+    var ne = e
+    var put = false
+    for i in 0 .. c.ooo_count do
+        rs = (c.ooo_start[i] - c.rcv_nxt) as u64
+        re = (c.ooo_end[i] - c.rcv_nxt) as u64
+        if re < ns then
+            ts[n] <- rs
+            te[n] <- re
+            n <- n + 1
+        elif ne < rs then
+            if not put then
+                ts[n] <- ns
+                te[n] <- ne
+                n <- n + 1
+                put <- true
+            end
+            ts[n] <- rs
+            te[n] <- re
+            n <- n + 1
+        else
+            if rs < ns then ns <- rs end
+            if re > ne then ne <- re end
+        end
+    end
+    if not put then
+        ts[n] <- ns
+        te[n] <- ne
+        n <- n + 1
+    end
+    if n > TCP_OOO_MAX then return false end
+    for i in 0 .. n do
+        c.ooo_start[i] <- c.rcv_nxt + ts[i] as u32
+        c.ooo_end[i] <- c.rcv_nxt + te[i] as u32
+    end
+    c.ooo_count <- n
+    return true
+end
+
+-- Keeps out-of-order data that fits the free ring at its offset from rcv_nxt and remembers a FIN behind it; false when the segment had to be dropped.
+proc tcp_ooo_store(c: @TcpConn, seq: u32, data: @u8, dlen: u64, fin: bool) -> bool in net
+    off = (seq - c.rcv_nxt) as u64
+    avail = tcp_rx_free(c)
+    if off >= avail then return false end
+    var n = dlen
+    if n > avail - off then n <- avail - off end
+    if n > 0 then
+        if not tcp_ooo_add(c, off, off + n) then return false end
+        tcp_ring_put(&c.rx_buf[0], TCP_RX_RING_SIZE, c.rx_tail + off, data, n)
+    end
+    if fin and n == dlen then
+        c.fin_pending <- true
+        c.fin_seq <- seq + dlen as u32
+    end
+    return true
+end
+
+-- Moves rcv_nxt and rx_tail over the stored ranges that in-order data has reached; their bytes are already in the ring.
+proc tcp_ooo_absorb(c: @TcpConn) in net
+    loop
+        if c.ooo_count == 0 or tcp_seq_lt(c.rcv_nxt, c.ooo_start[0]) then break end
+        e = c.ooo_end[0]
+        if tcp_seq_lt(c.rcv_nxt, e) then
+            c.rx_tail <- c.rx_tail + (e - c.rcv_nxt) as u64
+            c.rcv_nxt <- e
+        end
+        for i in 1 .. c.ooo_count do
+            c.ooo_start[i - 1] <- c.ooo_start[i]
+            c.ooo_end[i - 1] <- c.ooo_end[i]
+        end
+        c.ooo_count <- c.ooo_count - 1
+    end
+end
+
+-- Answers a segment that matches no connection with RST, as RFC 793 prescribes for the CLOSED state.
+proc tcp_reply_rst(src: u32, h: @TcpHeader, dlen: u64) in net
+    flags = h.flags
+    if flags & TCP_RST != 0 then return end
+    if flags & TCP_ACK != 0 then
+        tcp_emit(h.dst_port, src, h.src_port, h.ack, 0, TCP_RST, 0, 0, false)
+        return
+    end
+    var span = dlen as u32
+    if flags & TCP_SYN != 0 then span <- span + 1 end
+    if flags & TCP_FIN != 0 then span <- span + 1 end
+    tcp_emit(h.dst_port, src, h.src_port, 0, h.seq + span, TCP_RST | TCP_ACK, 0, 0, false)
+end
+
+-- Segment without a connection: a SYN to a listening port opens one in SYN_RECEIVED, anything else gets RST.
+proc tcp_input_closed(src: u32, h: @TcpHeader, seg: @u8, hlen: u64, len: u64) in net
+    flags = h.flags
+    if flags & TCP_SYN != 0 and flags & (TCP_ACK | TCP_RST | TCP_FIN) == 0 and tcp_listening(h.dst_port) then
+        id = tcp_alloc()
+        if id == TCP_NONE then
+            tcp_drop_total <- tcp_drop_total + 1
+            return
+        end
+        c = &tcp_conns[id]
+        c.local_port <- h.dst_port
+        c.remote_ip <- src
+        c.remote_port <- h.src_port
+        c.irs <- h.seq
+        c.rcv_nxt <- h.seq + 1
+        c.iss <- tcp_next_iss()
+        c.snd_una <- c.iss
+        c.snd_nxt <- c.iss + 1
+        c.snd_max <- c.snd_nxt
+        c.recover <- c.iss
+        c.snd_wnd <- h.window as u64
+        c.mss <- tcp_parse_mss(seg, hlen)
+        c.state <- TCP_SYN_RECEIVED
+        tcp_arm(c)
+        tcp_send_syn(c)
+        return
+    end
+    tcp_drop_total <- tcp_drop_total + 1
+    tcp_reply_rst(src, h, len - hlen)
+end
+
+-- Segment for a connection in SYN_SENT: a matching SYN-ACK establishes it, a matching RST refuses it.
+proc tcp_input_syn_sent(id: u64, c: @TcpConn, h: @TcpHeader, seg: @u8, hlen: u64) in net
+    flags = h.flags
+    ack = h.ack
+    if flags & TCP_ACK != 0 and not tcp_ack_acceptable(c, ack) then
+        if flags & TCP_RST == 0 then
+            tcp_emit(c.local_port, c.remote_ip, c.remote_port, ack, 0, TCP_RST, 0, 0, false)
+        end
+        tcp_drop_total <- tcp_drop_total + 1
+        return
+    end
+    if flags & TCP_RST != 0 then
+        if flags & TCP_ACK != 0 then
+            tcp_free(id)
+        else
+            tcp_drop_total <- tcp_drop_total + 1
+        end
+        return
+    end
+    if flags & TCP_SYN == 0 then
+        tcp_drop_total <- tcp_drop_total + 1
+        return
+    end
+    c.irs <- h.seq
+    c.rcv_nxt <- h.seq + 1
+    c.snd_wnd <- h.window as u64
+    c.mss <- tcp_parse_mss(seg, hlen)
+    if flags & TCP_ACK != 0 then
+        c.snd_una <- ack
+        c.state <- TCP_ESTABLISHED
+        c.timer_on <- false
+        tcp_cc_start(c)
+        c.retries <- 0
+        if not tcp_push(c) then tcp_send_ack(c) end
+        return
+    end
+    c.state <- TCP_SYN_RECEIVED
+    c.retries <- 0
+    c.backoff <- 0
+    tcp_arm(c)
+    tcp_send_syn(c)
+end
+
+-- Segment for a synchronized connection: RFC 793 checks in order (sequence, RST, SYN, ACK, data, FIN), then the reply; data beyond rcv_nxt is kept for reassembly and answered with a duplicate ACK.
+proc tcp_input_sync(id: u64, c: @TcpConn, h: @TcpHeader, seg: @u8, hlen: u64, len: u64) in net
+    flags = h.flags
+    var seq = h.seq
+    var data = &seg[hlen]
+    var dlen = len - hlen
+    var fin = flags & TCP_FIN != 0
+    -- A reset counts only at the next expected sequence number; one elsewhere in the window gets an ACK, as RFC 5961 asks, so a guessed one cannot close the connection.
+    if flags & TCP_RST != 0 then
+        if seq == c.rcv_nxt then
+            tcp_free(id)
+        else
+            if tcp_seq_in_window(c, seq) then tcp_send_ack(c) end
+            tcp_drop_total <- tcp_drop_total + 1
+        end
+        return
+    end
+    if flags & TCP_SYN != 0 then
+        if c.state == TCP_SYN_RECEIVED and seq == c.irs then
+            tcp_send_syn(c)
+        else
+            tcp_send_ack(c)
+        end
+        return
+    end
+    if tcp_seq_lt(seq, c.rcv_nxt) then
+        skip = (c.rcv_nxt - seq) as u64
+        var span = dlen
+        if fin then span <- span + 1 end
+        if skip >= span then
+            if c.state == TCP_TIME_WAIT and fin then c.tw_deadline <- tcp_now + TCP_TIME_WAIT_TICKS end
+            tcp_drop_total <- tcp_drop_total + 1
+            tcp_send_dup_ack(c)
+            return
+        end
+        data <- &data[skip]
+        dlen <- dlen - skip
+        seq <- c.rcv_nxt
+    end
+    var ahead = false
+    if seq != c.rcv_nxt then
+        if (seq - c.rcv_nxt) as u64 >= TCP_ACK_AHEAD_MAX then
+            tcp_drop_total <- tcp_drop_total + 1
+            tcp_send_dup_ack(c)
+            return
+        end
+        ahead <- dlen > 0 or fin
+    end
+    if flags & TCP_ACK == 0 then
+        tcp_drop_total <- tcp_drop_total + 1
+        return
+    end
+    ack = h.ack
+    if c.state == TCP_SYN_RECEIVED then
+        if not tcp_ack_acceptable(c, ack) then
+            tcp_emit(c.local_port, c.remote_ip, c.remote_port, ack, 0, TCP_RST, 0, 0, false)
+            tcp_drop_total <- tcp_drop_total + 1
+            return
+        end
+        c.state <- TCP_ESTABLISHED
+        c.snd_una <- c.snd_una + 1
+        c.timer_on <- false
+        tcp_cc_start(c)
+        c.retries <- 0
+    end
+    if tcp_seq_lt(c.snd_max, ack) then
+        tcp_drop_total <- tcp_drop_total + 1
+        tcp_send_ack(c)
+        return
+    end
+    if ack == c.snd_una and tcp_in_flight(c) != 0 and len == hlen and not fin and h.window as u64 == c.snd_wnd then
+        tcp_dup_ack(c)
+    end
+    tcp_ack_advance(c, ack)
+    if not tcp_seq_lt(ack, c.snd_una) then c.snd_wnd <- h.window as u64 end
+    -- An ACK while the peer's window is or was closed proves the peer alive, so probes and resends against it never abort the connection.
+    if c.snd_wnd == 0 or c.persist_on then c.retries <- 0 end
+    if tcp_fin_acked(c) then
+        if c.state == TCP_FIN_WAIT_1 then
+            c.state <- TCP_FIN_WAIT_2
+            c.tw_deadline <- tcp_now + TCP_FIN_WAIT_2_TICKS
+        elif c.state == TCP_CLOSING then
+            tcp_enter_time_wait(c)
+        elif c.state == TCP_LAST_ACK then
+            tcp_free(id)
+            return
+        end
+    end
+    st = c.state
+    receiving = st == TCP_ESTABLISHED or st == TCP_FIN_WAIT_1 or st == TCP_FIN_WAIT_2
+    if ahead then
+        if not receiving or not tcp_ooo_store(c, seq, data, dlen, fin) then tcp_drop_total <- tcp_drop_total + 1 end
+        tcp_send_dup_ack(c)
+        tcp_push(c)
+        return
+    end
+    var need_ack = false
+    if dlen > 0 then
+        var take: u64 = 0
+        if receiving then
+            take <- tcp_rx_free(c)
+            if take > dlen then take <- dlen end
+            tcp_ring_put(&c.rx_buf[0], TCP_RX_RING_SIZE, c.rx_tail, data, take)
+            c.rx_tail <- c.rx_tail + take
+            c.rcv_nxt <- c.rcv_nxt + take as u32
+            tcp_ooo_absorb(c)
+            if st == TCP_FIN_WAIT_2 then c.tw_deadline <- tcp_now + TCP_FIN_WAIT_2_TICKS end
+        end
+        if take < dlen then
+            fin <- false
+            tcp_drop_total <- tcp_drop_total + 1
+        end
+        need_ack <- true
+    end
+    if not fin and receiving and c.fin_pending and c.rcv_nxt == c.fin_seq then
+        fin <- true
+        c.fin_pending <- false
+    end
+    if fin then
+        c.rcv_nxt <- c.rcv_nxt + 1
+        c.peer_closed <- true
+        need_ack <- true
+        if c.state == TCP_ESTABLISHED then
+            c.state <- TCP_CLOSE_WAIT
+        elif c.state == TCP_FIN_WAIT_1 then
+            c.state <- TCP_CLOSING
+        elif c.state == TCP_FIN_WAIT_2 then
+            tcp_enter_time_wait(c)
+        end
+    end
+    if not tcp_push(c) and need_ack then tcp_send_ack(c) end
+end
+
+-- Entry from IP: verifies length and checksum, then dispatches the segment to its connection or the closed-port handling.
+proc tcp_input(src: u32, dst: u32, seg: @u8, len: u64) in net
+    tcp_rx_total <- tcp_rx_total + 1
+    if len < TCP_HEADER_LEN or dst != net_ip then
+        tcp_drop_total <- tcp_drop_total + 1
+        return
+    end
+    if checksum_finish(checksum_sum(checksum_pseudo(0, src, dst, TCP_PROTO, len), seg, len)) != 0 then
+        tcp_badsum_total <- tcp_badsum_total + 1
+        tcp_drop_total <- tcp_drop_total + 1
+        return
+    end
+    h = trust @TcpHeader seg
+    hlen = (h.data_off >> 4) as u64 * 4
+    if hlen < TCP_HEADER_LEN or hlen > len then
+        tcp_drop_total <- tcp_drop_total + 1
+        return
+    end
+    id = tcp_find(src, h.src_port, h.dst_port)
+    if id == TCP_NONE then
+        tcp_input_closed(src, h, seg, hlen, len)
+        return
+    end
+    c = &tcp_conns[id]
+    if c.state == TCP_SYN_SENT then
+        tcp_input_syn_sent(id, c, h, seg, hlen)
+        return
+    end
+    tcp_input_sync(id, c, h, seg, hlen, len)
+end
+
+-- Moves as many received bytes as the send ring takes back to the peer and closes once the peer closed and all was echoed; id is the connection's handle.
+proc tcp_echo_conn(id: u64, c: @TcpConn) in net
+    loop
+        var n = c.rx_tail - c.rx_head
+        room = tcp_tx_free(c)
+        if n > room then n <- room end
+        if n > TCP_ECHO_CHUNK then n <- TCP_ECHO_CHUNK end
+        if n == 0 then break end
+        got = tcp_recv(id, &tcp_echo_buf[0], n)
+        tcp_send(id, &tcp_echo_buf[0], got)
+    end
+    if c.peer_closed and not c.close_req and c.rx_tail == c.rx_head and c.tx_tail == c.tx_head then
+        tcp_close(id)
+    end
+end
+
+-- Echo service: accepts pending connections on port 7 and echoes every accepted one.
+proc tcp_echo_poll() in net
+    loop
+        if tcp_accept(TCP_ECHO_PORT) == TCP_NONE then break end
+    end
+    for i in 0 .. TCP_MAX_CONNS do
+        c = &tcp_conns[i]
+        if c.used and c.accepted and c.local_port == TCP_ECHO_PORT then tcp_echo_conn(tcp_handle(i), c) end
+    end
+end
+
+-- Checks the listen table on a port nobody uses and the slot allocator without touching the network.
+proc tcp_selftest() -> bool in net
+    if tcp_listening(TCP_SELFTEST_PORT) then return false end
+    if not tcp_listen(TCP_SELFTEST_PORT) or not tcp_listen(TCP_SELFTEST_PORT) then return false end
+    var listed: u64 = 0
+    for i in 0 .. TCP_MAX_LISTEN do
+        if tcp_listen_ports[i] == TCP_SELFTEST_PORT then listed <- listed + 1 end
+    end
+    tcp_unlisten(TCP_SELFTEST_PORT)
+    if listed != 1 or tcp_listen(0) or tcp_listening(TCP_SELFTEST_PORT) then return false end
+    free = tcp_free_slots()
+    id = tcp_alloc()
+    if id == TCP_NONE then return false end
+    var ok = tcp_free_slots() == free - 1 and tcp_state(tcp_handle(id)) == TCP_CLOSED
+    stale = tcp_handle(id)
+    tcp_close(stale)
+    if ok then ok <- tcp_free_slots() == free and tcp_state(stale) == TCP_CLOSED end
+    again = tcp_alloc()
+    if again == TCP_NONE then return false end
+    if ok then ok <- again == id and tcp_handle(again) != stale end
+    tcp_close(tcp_handle(again))
+    return ok and tcp_free_slots() == free
+end

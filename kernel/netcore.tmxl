@@ -1,0 +1,79 @@
+-- Who pumps the domain net (ADR 0071): the first core in its main loop, a core between slices and when it wakes, and a core that a card's interrupt wakes while the first core runs a program.
+
+use "net/net.tmxl"
+use "smp.tmxl"
+
+-- Pumps of the first core that moved frames or records.
+static net_first_pumps : u64
+-- 1 while a pump runs; a second one would only wait for it and find nothing left.
+static net_pumping : u64 shared
+-- The core the last interrupt's search started at.
+static net_wake_next : u64
+
+-- True when a card interrupted or an owner queued TLS data since the last pump.
+proc net_kicked() -> bool in any
+    return atomic.load(&net_kick) != 0
+end
+
+-- True when a pump is due: kicked, or a tick passed since the timers last ran.
+proc net_due() -> bool in any
+    return net_kicked() or pit_ticks() != atomic.load(&net_pump_tick)
+end
+
+-- The first core's pump in the main loop, skipped while a core pumps, since that one does the same work.
+proc net_pump_first() -> u64 in thread
+    if not atomic.cas(&net_pumping, 0, 1) then return 0 end
+    var moved: u64 = 0
+    enter net do
+        moved <- net_pump()
+    end
+    atomic.store(&net_pumping, 0)
+    if moved != 0 then net_first_pumps <- net_first_pumps + 1 end
+    return moved
+end
+
+-- A core's pump when one is due and no other runs; the first core is woken when it moved something, since its SSH and web sessions read the sockets.
+proc core_net_pump(c: @Core) in core
+    if not net_due() or not atomic.cas(&net_pumping, 0, 1) then return end
+    var moved: u64 = 0
+    enter net do
+        moved <- net_pump()
+    end
+    atomic.store(&net_pumping, 0)
+    if moved != 0 then
+        atomic.add(&c.net, 1)
+        core_ipi(core_bsp_apic, SMP_VECTOR_ANSWER)
+    end
+end
+
+-- A card interrupted while the first core runs a program: a sleeping core is woken to pump, else a core running a program ends its slice for it; with the main loop running the first core pumps itself.
+proc net_wake_core() in any
+    if not smp_on or proc_current == PROC_NONE or smp_count == 0 then return end
+    var busy = CORE_NONE
+    -- The search starts one core further each time, so the pumps' time is shared by the programs of every core.
+    net_wake_next <- (net_wake_next + 1) % smp_count
+    for j in 0 .. smp_count do
+        k = (net_wake_next + j) % smp_count
+        c = &core_slots[k]
+        if c.state == CORE_IDLE and not c.jobbing then
+            if c.held == CORE_NONE then
+                smp_wake(k)
+                return
+            end
+            if busy == CORE_NONE then busy <- k end
+        end
+    end
+    if busy != CORE_NONE then smp_wake(busy) end
+end
+
+-- TLS data was queued: a sleeping core is woken to seal it, so the first core's next round does not have to.
+proc net_wake_idle() in any
+    if not smp_on then return end
+    for k in 0 .. smp_count do
+        c = &core_slots[k]
+        if c.state == CORE_IDLE and not c.jobbing and c.held == CORE_NONE then
+            smp_wake(k)
+            return
+        end
+    end
+end

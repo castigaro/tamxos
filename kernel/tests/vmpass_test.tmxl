@@ -1,0 +1,450 @@
+-- Host test of vmpass.tmxl: three model functions behind the configuration hooks (one with two memory BARs, one of them 64-bit, an I/O BAR, an expansion ROM, MSI, MSI-X and a function-level reset; one with MSI-X alone; one without either) handed to a guest on a test pmm: the BARs and the ROM sized and restored, laid out largest first and mapped, the ROM's shadow, the header the guest reads, the MSI it programs, the I/O forward, each device's interrupt reaching its own vector, the refusals and the return.
+
+use "../vmpass.tmxl"
+use "../vmdev.tmxl"
+use "../vmint.tmxl"
+
+const T_FRAMES: u64 = 200
+const T_ARENA_SIZE: u64 = 823296
+const T_TABLE_SIZE: u64 = 8192
+-- The model functions are devices 4, 5 and 6 of bus 0, 64 dwords of header each.
+const T_DEV_FIRST: u64 = 4
+const T_DEVS: u64 = 3
+-- Where the first function's PCI Express capability lies, whose device control starts a reset.
+const T_PCIE: u64 = 0x90
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+-- The functions' headers, the writable bits of their BAR registers, the resets seen, and the waits asked for.
+static t_cfg : [u32; 192]
+static t_mask : [u32; 18]
+static t_flr : u64
+static t_waited : u64
+-- The second function's register block, aligned to 16 KiB inside the buffer, with its MSI-X table at 0x2000.
+static t_buf : [u8; 32768]
+-- The first function's expansion ROM as its uncached mapping shows it, the writable bits of each function's ROM register, and what the ROM register and the command held when the ROM was mapped.
+static t_rom : [u8; 8192]
+static t_rom_mask : [u32; 3]
+static t_rom_reg : u64
+static t_rom_cmd : u64
+static t_rom_size : u64
+
+-- Gives the pmm the arena's first frames as its usable RAM.
+proc t_setup(start: u64, frames: u64) -> bool in boot
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- frames * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    return pmm_init(&t_info, KERNEL_LOAD) and pmm_free_frames() == frames
+end
+
+-- The model function's index for a device number, T_DEVS for none.
+proc t_index(bus: u8, dev: u8, func: u8) -> u64 in any
+    if bus != 0 or func != 0 or (dev as u64) < T_DEV_FIRST or (dev as u64) >= T_DEV_FIRST + T_DEVS then return T_DEVS end
+    return dev as u64 - T_DEV_FIRST
+end
+
+-- Reads a dword of a model function's header, all ones for nothing there.
+proc t_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
+    i = t_index(bus, dev, func)
+    if i >= T_DEVS or offset >= 256 then return 0xFFFFFFFF end
+    return t_cfg[i * 64 + offset / 4]
+end
+
+-- Writes a dword: a BAR register keeps its read-only bits, the status register its value, a reset of the first function clears its BARs and command, anything else is stored.
+proc t_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
+    i = t_index(bus, dev, func)
+    if i >= T_DEVS or offset >= 256 then return end
+    r = offset / 4
+    if r >= 4 and r < 10 then
+        m = t_mask[i * 6 + r - 4]
+        t_cfg[i * 64 + r] <- (value & m) | (t_cfg[i * 64 + r] & ~m)
+    elif r == 12 then
+        m = t_rom_mask[i]
+        t_cfg[i * 64 + r] <- (value & m) | (t_cfg[i * 64 + r] & ~m)
+    elif r == 1 then
+        t_cfg[i * 64 + 1] <- (t_cfg[i * 64 + 1] & 0xFFFF0000) | (value & 0xFFFF)
+    elif i == 0 and offset == T_PCIE + 8 and value & 0x8000 != 0 then
+        t_flr <- t_flr + 1
+        for k in 4 .. 10 do t_cfg[k] <- t_cfg[k] & 0xF end
+        t_cfg[1] <- t_cfg[1] & 0xFFFF0000
+    else
+        t_cfg[i * 64 + r] <- value
+    end
+end
+
+-- The model's space stands in for the function's ECAM window.
+proc t_ecam(d: @PciDevice) -> u64 in any
+    i = t_index(d.bus, d.dev, d.func)
+    if i >= T_DEVS then return 0 end
+    return trust u64 &t_cfg[i * 64]
+end
+
+-- The uncached mapping always works on the host.
+proc t_map(phys: u64, size: u64) -> bool in any
+    return true
+end
+
+-- The first function's ROM mapping is the test's buffer, with the ROM register and command at that moment recorded.
+proc t_rom_map(phys: u64, size: u64) -> u64 in any
+    t_rom_reg <- t_cfg[12] as u64
+    t_rom_cmd <- t_cfg[1] as u64 & 0xFFFF
+    t_rom_size <- size
+    if phys != 0xFEC00000 then return 0 end
+    return trust u64 &t_rom[0]
+end
+
+-- The host's MSI address.
+proc t_msi_address() -> u64 in any
+    return 0xFEE00000
+end
+
+-- Records the wait after a reset.
+proc t_wait(ms: u64) in any
+    t_waited <- t_waited + ms
+end
+
+-- The leaf that maps guest physical gpa, 0 when a table on the way is missing.
+proc t_leaf(root: u64, gpa: u64) -> u64 in any
+    var table = root
+    var shift: u64 = 39
+    while shift > 12 do
+        e = (trust @u64 table)[(gpa >> shift) & 0x1FF]
+        if e & EPT_RWX == 0 then return 0 end
+        table <- e & EPT_ADDR
+        shift <- shift - 9
+    end
+    return (trust @u64 table)[(gpa >> 12) & 0x1FF]
+end
+
+-- A read of size bytes at off of device n's header through the guest's configuration ports.
+proc t_rd(g: @Guest, n: u64, off: u64, size: u64) -> u64 in any
+    vmpci_out(g, 0xCF8, 4, 0x80000000 | (n << 11) | (off & 0xFC))
+    return vmpci_in(g, 0xCFC + (off & 3), size)
+end
+
+-- A write of size bytes at off of device n's header through the guest's configuration ports.
+proc t_wr(g: @Guest, n: u64, off: u64, size: u64, v: u64) in any
+    vmpci_out(g, 0xCF8, 4, 0x80000000 | (n << 11) | (off & 0xFC))
+    vmpci_out(g, 0xCFC + (off & 3), size, v)
+end
+
+-- The first function: 8086:10d3, a 64-bit BAR0 of 128 KiB at 4 GiB, 32 ports at 0xE000, BAR3 of 16 KiB with the MSI-X table at 0x2000, BAR4 of 256 bytes inside a page, MSI at 0x40, MSI-X at 0x70, PCI Express with a reset at 0x90.
+proc t_model0() in any
+    t_cfg[0] <- 0x10D38086
+    t_cfg[1] <- 0x00100002
+    t_cfg[2] <- 0x02000003
+    t_cfg[3] <- 0x00800010
+    t_cfg[4] <- 0x00000004
+    t_cfg[5] <- 0x00000001
+    t_cfg[6] <- 0x0000E001
+    t_cfg[7] <- 0xFEB80000
+    t_cfg[8] <- 0xFEB90100
+    t_cfg[11] <- 0x11118086
+    t_cfg[13] <- 0x40
+    t_cfg[15] <- 0x0000010B
+    t_cfg[16] <- 0x00807005
+    t_cfg[28] <- 0x000F9011
+    t_cfg[29] <- 0x00002003
+    t_cfg[30] <- 0x00003003
+    t_cfg[36] <- 0x00000010
+    t_cfg[37] <- 0x10000000
+    t_cfg[38] <- 0x00002810
+    t_mask[0] <- 0xFFFE0000
+    t_mask[1] <- 0xFFFFFFFF
+    t_mask[2] <- 0xFFFFFFE0
+    t_mask[3] <- 0xFFFFC000
+    t_mask[4] <- 0xFFFFFF00
+    t_cfg[12] <- 0xFEC00000
+    t_rom_mask[0] <- 0xFFFFE001
+end
+
+-- The second function: 1b36:0010 with a 64-bit BAR0 of 16 KiB at buf, MSI-X alone with four entries at 0x2000, and a ROM of 64 KiB whose register still holds the firmware's probe.
+proc t_model1(buf: u64) in any
+    t_cfg[64] <- 0x00101B36
+    t_cfg[65] <- 0x00100006
+    t_cfg[66] <- 0x01080202
+    t_cfg[68] <- ((buf & 0xFFFFFFFF) | 4) as u32
+    t_cfg[69] <- (buf >> 32) as u32
+    t_cfg[77] <- 0x40
+    t_cfg[80] <- 0x00030011
+    t_cfg[81] <- 0x00002000
+    t_cfg[82] <- 0x00003000
+    t_mask[6] <- 0xFFFFC000
+    t_mask[7] <- 0xFFFFFFFF
+    t_cfg[76] <- 0xFFFF0000
+    t_rom_mask[1] <- 0xFFFF0001
+end
+
+-- The third function: 8086:1234 with one page of registers, no capabilities and interrupt pin A.
+proc t_model2() in any
+    t_cfg[128] <- 0x12348086
+    t_cfg[143] <- 0x00000100
+    t_cfg[132] <- 0xFEBA0000
+    t_mask[12] <- 0xFFFFF000
+end
+
+-- Dword i of the model headers.
+proc tc(i: u64) -> u64 in any
+    return t_cfg[i % 192] as u64
+end
+
+-- True when both strings hold the same bytes.
+proc t_same(a: str, b: str) -> bool in any
+    if a.len != b.len then return false end
+    for i in 0 .. a.len do
+        if a.bytes[i] != b.bytes[i] then return false end
+    end
+    return true
+end
+
+-- Puts model function i into pci_devices with its BAR registers as the scan reads them.
+proc t_device(i: u64, vendor: u16, device: u16) in boot
+    d = &pci_devices[i]
+    d.bus <- 0
+    d.dev <- (T_DEV_FIRST + i) as u8
+    d.func <- 0
+    d.vendor <- vendor
+    d.device <- device
+    d.header <- 0
+    d.owner <- PCI_OWNER_FREE
+    for b in 0 .. 6 do d.bar[b] <- t_cfg[i * 64 + 4 + b] end
+end
+
+proc kmain(info: u64) -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    if not t_setup(start, T_FRAMES) then return 1 end
+    free0 = pmm_free_frames()
+    buf = ((trust u64 &t_buf[0]) + 16383) & ~16383
+    t_model0()
+    t_model1(buf)
+    t_model2()
+    pci_cfg_read <- t_read
+    pci_cfg_write <- t_write
+    vmpass_ecam <- t_ecam
+    pci_map_mmio <- t_map
+    pci_msi_address <- t_msi_address
+    vmpass_rom_map <- t_rom_map
+    t_rom[0] <- 0x55
+    t_rom[1] <- 0xAA
+    t_rom[4096] <- 0x5A
+    t_rom[8191] <- 0xA5
+    vmpass_wait <- t_wait
+    intr_mode <- INTR_APIC
+    t_device(0, 0x8086, 0x10D3)
+    t_device(1, 0x1B36, 0x0010)
+    t_device(2, 0x8086, 0x1234)
+    pci_device_count <- 3
+    d0 = &pci_devices[0]
+    d1 = &pci_devices[1]
+    d2 = &pci_devices[2]
+    vm_reset(1)
+    g = &vm_guests[1]
+    g.used <- true
+    var frames: u64 = 0
+    g.ept <- ept_build(16 * VM_PAGE, &frames)
+    if g.ept == 0 then return 1 end
+    g.frames <- frames
+    g.apic.spiv <- VMAPIC_SPIV_ENABLE
+    if not vmpci_setup(g) then return 1 end
+    -- 2: a function without MSI or MSI-X is refused with the reason, its slot stays empty and its header untouched.
+    n = vmpass_free_slot(g)
+    if n != 5 then return 2 end
+    if vmpass_attach(g, n, d2) or vmpci_dev(g, n).present or not t_same(vmpass_why, "device has no msi") then return 2 end
+    if tc(132) != 0xFEBA0000 or tc(129) != 0 then return 2 end
+    -- 3: the first function attached: every BAR sized and written back, the command register as before during sizing and on afterwards, the sizes and host addresses.
+    f0 = g.frames
+    if not vmpass_attach(g, n, d0) then return 3 end
+    dv = vmpci_dev(g, n)
+    if not dv.present or dv.kind != VM_PCI_PASS or dv.host != 1 or dv.pass_io_base != VM_PASS_IO_BASE then return 3 end
+    if tc(4) != 4 or tc(5) != 1 or tc(6) != 0xE001 or tc(7) != 0xFEB80000 or tc(8) != 0xFEB90100 or tc(9) != 0 then return 3 end
+    if dv.pass_size[0] != 0x20000 or dv.pass_size[1] != 0 or dv.pass_size[2] != 32 or dv.pass_size[3] != 0x4000 or dv.pass_size[4] != 256 or dv.pass_size[5] != 0 then return 3 end
+    if dv.pass_host_bar[0] != 0x100000000 or dv.pass_host_bar[2] != 0xE000 or dv.pass_host_bar[3] != 0xFEB80000 or dv.pass_host_bar[4] != 0xFEB90100 then return 3 end
+    if tc(1) & 0xFFFF != 0x407 then return 3 end
+    -- 22: the expansion ROM sized (8 KiB) and its register written back, its decoding on while it was copied, its shadow mapped after the memory BARs aligned to its span in two frames of the guest holding the ROM's bytes.
+    if dv.pass_rom_size != 0x2000 or dv.pass_rom_host != 0xFEC00000 or tc(12) != 0xFEC00000 then return 22 end
+    if t_rom_reg != 0xFEC00001 or t_rom_cmd & 2 == 0 or t_rom_size != 0x2000 then return 22 end
+    if dv.pass_rom_bar != 0xC0026000 or dv.pass_rom_pages != 2 then return 22 end
+    r0 = t_leaf(g.ept, 0xC0026000)
+    r1 = t_leaf(g.ept, 0xC0027000)
+    if r0 & 0xFFF != EPT_LEAF or r1 & 0xFFF != EPT_LEAF or r0 & EPT_SHARED != 0 then return 22 end
+    rb0 = trust @u8 (r0 & EPT_ADDR)
+    rb1 = trust @u8 (r1 & EPT_ADDR)
+    if rb0[0] != 0x55 or rb0[1] != 0xAA or rb1[0] != 0x5A or rb1[4095] != 0xA5 then return 22 end
+    -- 4: the guest's BARs laid out upwards aligned to their spans, the small BAR at its offset in its page, the I/O BAR at the device's ports.
+    if dv.pass_bar[0] != 0xC0000000 or dv.pass_bar[2] != 0xC200 or dv.pass_bar[3] != 0xC0020000 or dv.pass_bar[4] != 0xC0024100 or g.pass_mmio_next != 0xC0028000 then return 4 end
+    -- 5: the EPT leaves point at the host pages uncached, readable, writable and kept by ept_free; the MSI-X table's page is left out; new tables counted.
+    for p in 0 .. 32 do
+        if t_leaf(g.ept, 0xC0000000 + p * VM_PAGE) != (0x100000000 + p * VM_PAGE) | EPT_RWX | EPT_SHARED then return 5 end
+    end
+    if t_leaf(g.ept, 0xC0020000) != 0xFEB80000 | EPT_RWX | EPT_SHARED or t_leaf(g.ept, 0xC0021000) != 0xFEB81000 | EPT_RWX | EPT_SHARED then return 5 end
+    if t_leaf(g.ept, 0xC0022000) != 0 or t_leaf(g.ept, 0xC0023000) != 0xFEB83000 | EPT_RWX | EPT_SHARED then return 5 end
+    if t_leaf(g.ept, 0xC0024000) != 0xFEB90000 | EPT_RWX | EPT_SHARED or t_leaf(g.ept, 0xC0025000) != 0 then return 5 end
+    if dv.pass_pages != 36 or g.frames < f0 + 2 then return 5 end
+    -- 6: the real function's interrupt: MSI at 64-bit address 0xFEE00000 with the host vector of slot 1's first device, enabled, MSI-X off.
+    if dv.pass_vec != VM_PASS_MAX or tc(17) != 0xFEE00000 or tc(18) != 0 or tc(19) != VM_PASS_VECTOR_FIRST + VM_PASS_MAX or (tc(16) >> 16) & 1 != 1 or (tc(28) >> 16) & 0x8000 != 0 then return 6 end
+    -- 7: the guest's header: ids, command 0, status with the capabilities bit alone, class, header type, subsystem, pin A on line 5.
+    if t_rd(g, n, 0, 4) != 0x10D38086 or t_rd(g, n, 4, 4) != 0x00100000 or t_rd(g, n, 8, 4) != 0x02000003 or t_rd(g, n, 0x0E, 1) != 0 then return 7 end
+    if t_rd(g, n, 0x2C, 4) != 0x11118086 or t_rd(g, n, 0x3C, 2) != 0x0105 or t_rd(g, n, 0x30, 4) != 0xC0026000 then return 7 end
+    -- 8: the BARs at the guest's addresses with the real type bits, the upper half of BAR0, and the size masks after all ones; the addresses never move.
+    if t_rd(g, n, 0x10, 4) != 0xC0000004 or t_rd(g, n, 0x14, 4) != 0 or t_rd(g, n, 0x18, 4) != 0xC201 or t_rd(g, n, 0x1C, 4) != 0xC0020000 or t_rd(g, n, 0x20, 4) != 0xC0024100 or t_rd(g, n, 0x24, 4) != 0 then return 8 end
+    for i in 0 .. 6 do t_wr(g, n, 0x10 + i * 4, 4, 0xFFFFFFFF) end
+    if t_rd(g, n, 0x10, 4) != 0xFFFE0004 or t_rd(g, n, 0x14, 4) != 0xFFFFFFFF or t_rd(g, n, 0x18, 4) != 0xFFFFFFE1 or t_rd(g, n, 0x1C, 4) != 0xFFFFC000 or t_rd(g, n, 0x20, 4) != 0xFFFFFF00 or t_rd(g, n, 0x24, 4) != 0 then return 8 end
+    t_wr(g, n, 0x10, 4, 0x12340004)
+    t_wr(g, n, 0x14, 4, 0)
+    t_wr(g, n, 0x18, 4, 0xC201)
+    if t_rd(g, n, 0x10, 4) != 0xC0000004 or t_rd(g, n, 0x18, 4) != 0xC201 or tc(4) != 4 then return 8 end
+    -- 23: the ROM register: the size mask after all ones with bit 0 clear, the fixed address with the guest's enable bit after any other write.
+    t_wr(g, n, 0x30, 4, 0xFFFFF800)
+    if t_rd(g, n, 0x30, 4) != 0xFFFFE000 then return 23 end
+    t_wr(g, n, 0x30, 4, 0xFFFFFFFF)
+    if t_rd(g, n, 0x30, 4) != 0xFFFFE000 or t_rd(g, n, 0x31, 1) != 0xE0 then return 23 end
+    t_wr(g, n, 0x30, 4, 0x12340001)
+    if t_rd(g, n, 0x30, 4) != 0xC0026001 or tc(12) != 0xFEC00000 then return 23 end
+    t_wr(g, n, 0x30, 1, 0)
+    if t_rd(g, n, 0x30, 4) != 0xC0026000 then return 23 end
+    -- 9: the capability list ends at the MSI capability, the real ones read zero.
+    if t_rd(g, n, 0x34, 1) != VM_PASS_CAP_MSI or t_rd(g, n, 0x50, 4) != 0x00800005 then return 9 end
+    if t_rd(g, n, 0x40, 4) != 0 or t_rd(g, n, 0x70, 4) != 0 or t_rd(g, n, 0x90, 4) != 0 then return 9 end
+    -- 10: the guest's command register is its own; the real one stays on.
+    t_wr(g, n, 4, 2, 0x0006)
+    if t_rd(g, n, 4, 2) != 6 or tc(1) & 0xFFFF != 0x407 then return 10 end
+    -- 11: the guest programs its MSI: address, data, enable; its vector taken, the real function's message unchanged.
+    t_wr(g, n, 0x54, 4, 0xFEE00000)
+    t_wr(g, n, 0x58, 4, 0)
+    t_wr(g, n, 0x5C, 2, 0x41)
+    if dv.pass_msi_on then return 11 end
+    t_wr(g, n, 0x52, 2, 1)
+    if not dv.pass_msi_on or g.pass_vector != 0x41 or t_rd(g, n, 0x50, 4) != 0x00810005 or t_rd(g, n, 0x54, 4) != 0xFEE00000 or t_rd(g, n, 0x5C, 2) != 0x41 then return 11 end
+    if tc(19) != VM_PASS_VECTOR_FIRST + VM_PASS_MAX then return 11 end
+    -- 12: the I/O BAR forwarded: an IN of 2 bytes at 0xC204 reads port 0xE004, an OUT of 4 at 0xC21C writes 0xE01C; past the BAR and an empty block nothing is touched.
+    vmpass_ports_fake <- true
+    vmpass_port_answer <- 0x12345678
+    if vmdev_in_at(g, 0xC204, 2, 0) != 0x5678 or vmpass_port_seen[0] != 0xE004 or vmpass_port_seen[1] != 2 then return 12 end
+    vmdev_out_at(g, 0xC21C, 4, 0xCAFEF00D, 0)
+    if vmpass_port_seen[0] != 0xE01C or vmpass_port_seen[1] != 4 or vmpass_port_seen[2] != 0xCAFEF00D or vmpass_port_count != 2 then return 12 end
+    if vmdev_in_at(g, 0xC21E, 4, 0) != 0xFFFFFFFF or vmdev_in_at(g, 0xC300, 1, 0) != 0xFF or vmpass_port_count != 2 then return 12 end
+    -- 13: the slot's virtio ports read all ones and take nothing.
+    if vmdev_in_at(g, VM_PCI_IO_BASE + n * VM_PCI_IO_STEP, 4, 0) != 0xFFFFFFFF then return 13 end
+    -- 14: an interrupt: the handler's flags, then vmint_poll requests the guest's vector in its APIC.
+    intr_mode <- INTR_PIC
+    vmpass_irq(VM_PASS_MAX)
+    if atomic.load(&g.pass_pending) != 1 or atomic.load(&dv.pass_pending) != 1 or vmapic_pending_vector(g) != VMAPIC_NONE then return 14 end
+    vmint_poll(g, 0)
+    if atomic.load(&g.pass_pending) != 0 or atomic.load(&dv.pass_pending) != 0 or vmapic_pending_vector(g) != 0x41 then return 14 end
+    if vmapic_take(g) != 0x41 then return 14 end
+    vmapic_eoi(g)
+    -- 15: with the guest's MSI off an interrupt pulses the device's line instead.
+    t_wr(g, n, 0x52, 2, 0)
+    vmpass_irq(VM_PASS_MAX)
+    vmpass_poll(g)
+    if atomic.load(&g.pass_pending) != 0 or vmapic_pending_vector(g) != VMAPIC_NONE or g.pic.irr[0] & 0x20 == 0 then return 15 end
+    t_wr(g, n, 0x52, 2, 1)
+    intr_mode <- INTR_APIC
+    -- 16: the second function at the next slot: no ROM, MSI-X entry 0 at the slot's second host vector, unmasked and enabled, its BAR after the first's, its table page left out, its ports the second block.
+    n2 = vmpass_free_slot(g)
+    if n2 != 6 or not vmpass_attach(g, n2, d1) then return 16 end
+    dv2 = vmpci_dev(g, n2)
+    if dv2.pass_io_base != VM_PASS_IO_BASE + VM_PASS_IO_STEP or dv2.pass_bar[0] != 0xC0028000 or dv2.pass_size[0] != 0x4000 or dv2.pass_vec != VM_PASS_MAX + 1 or dv2.pass_rom_size != 0 then return 16 end
+    table2 = trust @u32 (buf + 0x2000)
+    if table2[0] != 0xFEE00000 or table2[1] != 0 or table2[2] != (VM_PASS_VECTOR_FIRST + VM_PASS_MAX + 1) as u32 or table2[3] & 1 != 0 then return 16 end
+    if (tc(80) >> 16) & 0x8000 == 0 or tc(65) & 0x404 != 0x404 then return 16 end
+    if t_leaf(g.ept, 0xC0028000) != buf | EPT_RWX | EPT_SHARED or t_leaf(g.ept, 0xC002A000) != 0 or t_leaf(g.ept, 0xC002B000) != (buf + 0x3000) | EPT_RWX | EPT_SHARED then return 16 end
+    if t_rd(g, n2, 0, 4) != 0x00101B36 or t_rd(g, n2, 0x10, 4) != 0xC0028004 or t_rd(g, n2, 0x34, 1) != VM_PASS_CAP_MSI then return 16 end
+    -- 27: with two devices held a third still finds room (0.60.0): the third line, the slot's third vector and a free slot of the bus.
+    if vmpass_free_line(g) != VM_PASS_LINE_THIRD or vmpass_free_vec(g, 1) != VM_PASS_MAX + 2 or vmpass_free_slot(g) >= VM_PCI_DEVS or vmpass_count(g) != 2 then return 27 end
+    t_wr(g, n2, 0x30, 4, 0xFFFFFFFF)
+    if t_rd(g, n2, 0x30, 4) != 0 or dv2.pass_rom_written != 0 or tc(76) != 0xFFFF0000 then return 16 end
+    -- 17: each device's interrupt reaches only its own vector while both have MSI on, and both at once reach both.
+    t_wr(g, n2, 0x5C, 2, 0x51)
+    t_wr(g, n2, 0x52, 2, 1)
+    intr_mode <- INTR_PIC
+    vmpass_irq(VM_PASS_MAX + 1)
+    vmint_poll(g, 0)
+    if vmapic_take(g) != 0x51 then return 17 end
+    vmapic_eoi(g)
+    if vmapic_pending_vector(g) != VMAPIC_NONE then return 17 end
+    vmpass_irq(VM_PASS_MAX)
+    vmint_poll(g, 0)
+    if vmapic_take(g) != 0x41 then return 17 end
+    vmapic_eoi(g)
+    if vmapic_pending_vector(g) != VMAPIC_NONE then return 17 end
+    vmpass_irq(VM_PASS_MAX)
+    vmpass_irq(VM_PASS_MAX + 1)
+    vmint_poll(g, 0)
+    intr_mode <- INTR_APIC
+    if vmapic_take(g) != 0x51 then return 17 end
+    vmapic_eoi(g)
+    if vmapic_take(g) != 0x41 then return 17 end
+    vmapic_eoi(g)
+    -- 24: a vector of another slot reaches nothing of this guest.
+    pend0 = g.pass_injected
+    intr_mode <- INTR_PIC
+    vmpass_irq(2 * VM_PASS_MAX)
+    vmint_poll(g, 0)
+    intr_mode <- INTR_APIC
+    if vmapic_pending_vector(g) != VMAPIC_NONE or g.pass_injected != pend0 or atomic.load(&g.pass_pending) != 0 then return 24 end
+    -- 18: a device without MSI is refused in a further slot too.
+    if vmpass_attach(g, 7, d2) or vmpci_dev(g, 7).present then return 18 end
+    -- 21: the bytes outside the header and the capabilities are the real function's: a device-specific register reads live and a byte written there changes it alone, while the hidden capabilities read zero and drop writes.
+    t_cfg[47] <- 0x28001234
+    if t_rd(g, n, 0xBC, 4) != 0x28001234 or t_rd(g, n, 0xBD, 1) != 0x12 then return 21 end
+    t_wr(g, n, 0xBF, 1, 0x20)
+    if t_cfg[47] != 0x20001234 or t_rd(g, n, 0xBF, 1) != 0x20 then return 21 end
+    msix_was = t_cfg[28]
+    msi_was = t_cfg[17]
+    pcie_was = t_cfg[38]
+    t_wr(g, n, 0x72, 2, 0xFFFF)
+    t_wr(g, n, 0x44, 4, 0xFFFFFFFF)
+    t_wr(g, n, 0x98, 2, 0x8000)
+    if t_rd(g, n, 0x70, 4) != 0 or t_rd(g, n, 0x44, 4) != 0 or t_rd(g, n, 0x90, 4) != 0 or t_flr != 0 then return 21 end
+    if t_cfg[28] != msix_was or t_cfg[17] != msi_was or t_cfg[38] != pcie_was then return 21 end
+    if t_rd(g, n, 0x4E, 2) != 0 or t_rd(g, n, 0xA4, 4) != 0 then return 21 end
+    -- 19: the first function given back: bus mastering and MSI off, a reset with its wait, the BARs and the command written back, the leaves cleared, the slot empty.
+    vmpass_detach(g, n)
+    if t_flr != 1 or t_waited != 100 then return 19 end
+    if tc(4) != 4 or tc(5) != 1 or tc(6) != 0xE001 or tc(7) != 0xFEB80000 or tc(8) != 0xFEB90100 or tc(1) & 0xFFFF != 2 then return 19 end
+    if (tc(16) >> 16) & 1 != 0 then return 19 end
+    if t_leaf(g.ept, 0xC0000000) != 0 or t_leaf(g.ept, 0xC0020000) != 0 or t_leaf(g.ept, 0xC0024000) != 0 or vmpci_dev(g, n).present then return 19 end
+    if t_leaf(g.ept, 0xC0026000) != 0 or t_leaf(g.ept, 0xC0027000) != 0 or tc(12) != 0xFEC00000 then return 19 end
+    if vmdev_in_at(g, 0xC204, 2, 0) != 0xFFFF then return 19 end
+    -- 20: a device attached again takes the freed ports, and ept_free leaves the device pages alone: every frame of the pmm comes back.
+    if not vmpass_attach(g, n, d0) or vmpci_dev(g, n).pass_io_base != VM_PASS_IO_BASE or vmpci_dev(g, n).pass_vec != VM_PASS_MAX then return 20 end
+    rbar = vmpci_dev(g, n).pass_rom_bar
+    ra = t_leaf(g.ept, rbar)
+    if rbar < 0xC002C000 or rbar & 0x1FFF != 0 or ra == 0 or (trust @u8 (ra & EPT_ADDR))[1] != 0xAA or t_rd(g, n, 0x30, 4) != rbar then return 20 end
+    vmpass_detach(g, n)
+    -- 25: a ROM without the signature leaves no shadow: register 0x30 reads 0 and its frames go back.
+    t_rom[1] <- 0
+    if not vmpass_attach(g, n, d0) or vmpci_dev(g, n).pass_rom_size != 0 or vmpci_dev(g, n).pass_rom_pages != 0 or t_rd(g, n, 0x30, 4) != 0 then return 25 end
+    if t_leaf(g.ept, vmpci_dev(g, n).pass_rom_bar) != 0 or tc(12) != 0xFEC00000 then return 25 end
+    vmpass_detach(g, n)
+    t_rom[1] <- 0xAA
+    -- 26: a function without MSI, MSI-X and an interrupt pin (a display adapter) goes over without interrupts: its page mapped, its command on, nothing of an MSI written.
+    t_cfg[143] <- 0
+    if not vmpass_attach(g, n, d2) then return 26 end
+    dv3 = vmpci_dev(g, n)
+    if dv3.pass_cap_msi != 0 or dv3.pass_cap_msix != 0 or tc(129) & 0xFFFF != 0x407 or t_rd(g, n, 0, 4) != 0x12348086 then return 26 end
+    if t_leaf(g.ept, dv3.pass_bar[0] & ~0xFFF) != 0xFEBA0000 | EPT_RWX | EPT_SHARED then return 26 end
+    vmpass_detach(g, n)
+    t_cfg[143] <- 0x00000100
+    vmpass_detach(g, n2)
+    if vmpci_dev(g, n2).present or (tc(80) >> 16) & 0x8000 != 0 or g.pass_mmio_next != 0 then return 20 end
+    if not vmpass_attach(g, n2, d1) or vmpci_dev(g, n2).pass_bar[0] != 0xC0000000 then return 20 end
+    ept_free(g.ept)
+    g.ept <- 0
+    if pmm_free_frames() != free0 then return 20 end
+    return 0
+end

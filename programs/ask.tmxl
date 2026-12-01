@@ -1,0 +1,193 @@
+-- The guest connector at work (M61): asks the daemon of the guest whose id is the argument for uname once, date and run echo hi a hundred times each, then checks the guest's shared memory with sum and fill, and (M72) sends run echo with 16000 letters, a request of four pieces; each step logs what it found.
+
+use "/lib/sys.tmxl"
+use "/lib/guest.tmxl"
+
+const ROUNDS: u64 = 100
+const SHM_TEST: u64 = 65536
+const FILL_AT: u64 = 65536
+const FILL_LEN: u64 = 4096
+const FILL_BYTE: u64 = 170
+const OUT_CAP: u64 = 65536
+const LONG_LEN: u64 = 16000
+
+static args : [u8; 64]
+static out : [u8; 65536]
+static got : u64
+static g : Grant
+static long_req : [u8; 16016]
+
+-- The guest's id from the first word of the arguments, 0 without one.
+proc parse_id() -> u64 in any
+    n = sys_args(&args[0], 64)
+    var at: u64 = 0
+    while at < n and args[at] == ' ' do at <- at + 1 end
+    var v: u64 = 0
+    while at < n and args[at] >= '0' and args[at] <= '9' do
+        v <- v * 10 + (args[at] - '0') as u64
+        at <- at + 1
+    end
+    return v
+end
+
+-- Logs a refusal of the request what with its code.
+proc log_refusal(what: str, code: u64) in any
+    sys_print("ask: ")
+    sys_print(what)
+    sys_print(" refused: ")
+    sys_print(guest_code_text(code))
+    sys_print(" (")
+    sys_print_dec(code)
+    sys_print(")\n")
+end
+
+-- Logs the answer in out without its last line end.
+proc print_answer() in any
+    var n = got
+    if n > 0 and out[n - 1] == 10 then n <- n - 1 end
+    sys.write(&out[0], n)
+end
+
+-- True when the answer in out is the text s, a line end after it allowed.
+proc answer_is(s: str) -> bool in any
+    var n = got
+    if n > 0 and out[n - 1] == 10 then n <- n - 1 end
+    if n != s.len then return false end
+    for k in 0 .. n do
+        if out[k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+-- The decimal number at the start of the answer in out.
+proc answer_number() -> u64 in any
+    var v: u64 = 0
+    var k: u64 = 0
+    while k < got and out[k] >= '0' and out[k] <= '9' do
+        v <- v * 10 + (out[k] - '0') as u64
+        k <- k + 1
+    end
+    return v
+end
+
+-- Asks s ROUNDS times and counts the answers that equal want (any answer when want is empty); stops at the first refusal and logs it.
+proc rounds(id: u64, s: str, want: str) -> u64 in any
+    var answered: u64 = 0
+    for r in 0 .. ROUNDS do
+        code = guest_ask_str(id, s, &out[0], OUT_CAP, &got)
+        if code != GUEST_OK then
+            log_refusal(s, code)
+            return answered
+        end
+        if want.len == 0 or answer_is(want) then answered <- answered + 1 end
+    end
+    return answered
+end
+
+-- Fills the first SHM_TEST bytes of the share at p, lets the daemon sum them and fill a range, and checks both.
+proc check_share(id: u64, p: @u8) -> u64 in any
+    var own: u64 = 0
+    for k in 0 .. SHM_TEST do
+        p[k] <- (k & 0xFF) as u8
+        own <- own + (k & 0xFF)
+    end
+    code = guest_ask_str(id, "sum 0 65536", &out[0], OUT_CAP, &got)
+    if code != GUEST_OK then
+        log_refusal("sum", code)
+        return 4
+    end
+    theirs = answer_number()
+    sys_print("ask: sum ")
+    print_answer()
+    sys_print(" own ")
+    sys_print_dec(own)
+    if theirs == own and got != 0 then sys_print(" equal\n") else sys_print(" differ\n") end
+    code2 = guest_ask_str(id, "fill 65536 4096 170", &out[0], OUT_CAP, &got)
+    if code2 != GUEST_OK then
+        log_refusal("fill", code2)
+        return 5
+    end
+    var same = answer_is("ok")
+    for k in 0 .. FILL_LEN do
+        if p[FILL_AT + k] != FILL_BYTE as u8 then same <- false end
+    end
+    if same then sys_print("ask: fill seen\n") else sys_print("ask: fill not seen\n") end
+    if theirs != own or not same then return 6 end
+    return 0
+end
+
+-- Sends run echo with LONG_LEN letters, a request that leaves in four pieces (M72), and checks that the echo comes back whole.
+proc check_long(id: u64) -> u64 in any
+    head = "run echo "
+    mem.copy(&long_req[0], &head.bytes[0], head.len)
+    for k in 0 .. LONG_LEN do long_req[head.len + k] <- 'x' end
+    code = guest_ask(id, &long_req[0], head.len + LONG_LEN, &out[0], OUT_CAP, &got)
+    if code != GUEST_OK then
+        log_refusal("run echo (long)", code)
+        return 7
+    end
+    var n = got
+    if n > 0 and out[n - 1] == 10 then n <- n - 1 end
+    var same = n == LONG_LEN
+    for k in 0 .. n do
+        if out[k] != 'x' then same <- false end
+    end
+    sys_print("ask: long request ")
+    sys_print_dec(head.len + LONG_LEN)
+    sys_print(" bytes, echo ")
+    sys_print_dec(n)
+    if same then sys_print(" bytes whole\n") else sys_print(" bytes differ\n") end
+    if not same then return 7 end
+    return 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    id = parse_id()
+    code = guest_ask_str(id, "uname", &out[0], OUT_CAP, &got)
+    if code != GUEST_OK then
+        log_refusal("uname", code)
+    else
+        sys_print("ask: uname ")
+        print_answer()
+        sys_print("\n")
+    end
+    t0 = sys_uptime_ms()
+    dates = rounds(id, "date", "")
+    runs = rounds(id, "run echo hi", "hi")
+    sys_print("ask: date ")
+    sys_print_dec(dates)
+    sys_print("/100 run ")
+    sys_print_dec(runs)
+    sys_print("/100 in ")
+    sys_print_dec(sys_uptime_ms() - t0)
+    sys_print(" ms\n")
+    lr = check_long(id)
+    if lr != 0 then return lr end
+    shm = guest_shm(id)
+    if shm == 0 then
+        sys_print("ask: no shared memory\n")
+        return 2
+    end
+    bytes = sys_share_map(&g, shm, true)
+    var rc: u64 = 3
+    if bytes < FILL_AT + FILL_LEN then
+        sys_print("ask: share ")
+        sys_print_dec(shm)
+        sys_print(" not mapped\n")
+        return rc
+    end
+    match g
+    case granted(p) then
+        sys_print("ask: share ")
+        sys_print_dec(shm)
+        sys_print(" mapped ")
+        sys_print_dec(bytes / 1024)
+        sys_print(" KiB\n")
+        rc <- check_share(id, p)
+    case refused then
+        sys_print("ask: share refused\n")
+    end
+    if code != GUEST_OK or dates != ROUNDS or runs != ROUNDS then rc <- 1 end
+    sys_print("ask: done\n")
+    return rc
+end

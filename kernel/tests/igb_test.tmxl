@@ -1,0 +1,634 @@
+-- Host test of igb.tmxl against a card model in memory: probe per family, reset and its timeout, the MAC from RAL/RAH, EERD and iNVM, rings, send, receive, wrap-around, link and ack.
+
+use "../net/igb.tmxl"
+
+const FAKE_BAR: u64 = 0xFEA00000
+const MODEL_BYTES: u64 = 0x13000
+const MODEL_WORDS: u64 = 19456
+
+static mregs : [u32; 19456] in net
+-- Model configuration for the next reset: the reset bit, the ICR and EERD offsets, how the MAC appears, and the faults.
+static m_rst_bit : u32 in net
+static m_icr_off : u64 in net
+static m_ims_off : u64 in net
+static m_imc_off : u64 in net
+static m_eerd_off : u64 in net
+static m_mac_loaded : bool in net
+static m_mac : [u8; 6] in net
+static m_nvm : [u16; 512] in net
+static m_status : u32 in net
+static m_eecd : u32 in net
+static m_hang_reset : bool in net
+static m_rx_stuck : bool in net
+static m_tx_stall : bool in net
+static m_resets : u64 in net
+static m_icr_reads : u64 in net
+static m_mdic_last : u32 in net
+static m_eerd_reads : u64 in net
+static m_rdt_writes : u64 in net
+static bad : u64 in net
+
+static sent : [u8; 2048] in net
+static sent_len : u64 in net
+static sent_count : u64 in net
+static frame : [u8; 2048] in net
+static got : [u8; 2048] in net
+
+static log_buf : [u8; 1024] in net
+static log_len : u64 in net
+static clock : u64 in net
+static mapped_base : u64 in net
+static mapped_size : u64 in net
+static pci_command : u32
+-- The model's PCI device, which the domain's part of the probe gets instead of the first core's table.
+static dev0 : PciDevice in net
+
+proc fake_clock() -> u64 in net
+    clock <- clock + 1
+    return clock
+end
+
+proc fake_map(base: u64, size: u64) -> bool in net
+    mapped_base <- base
+    mapped_size <- size
+    return true
+end
+
+proc fake_cfg_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
+    if offset == 4 then return pci_command end
+    return 0
+end
+
+proc fake_cfg_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
+    if offset == 4 then pci_command <- value end
+end
+
+proc cap_log(p: @u8, n: u64) in net
+    for i in 0 .. n do
+        if log_len < 1024 then
+            log_buf[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < 1024 then
+        log_buf[log_len] <- 10
+        log_len <- log_len + 1
+    end
+end
+
+proc log_is(text: str) -> bool in net
+    if log_len != text.len then return false end
+    for i in 0 .. text.len do
+        if log_buf[i] != text.bytes[i] then return false end
+    end
+    return true
+end
+
+proc str_is(a: str, b: str) -> bool in net
+    if a.len != b.len then return false end
+    for i in 0 .. a.len do
+        if a.bytes[i] != b.bytes[i] then return false end
+    end
+    return true
+end
+
+proc reg(off: u64) -> u32 in net
+    return mregs[off / 4]
+end
+
+proc set_reg(off: u64, v: u32) in net
+    mregs[off / 4] <- v
+end
+
+proc get32(addr: u64) -> u32 in net
+    p = trust @u32 addr
+    return p^
+end
+
+proc put32(addr: u64, v: u32) in net
+    p = trust @u32 addr
+    p^ <- v
+end
+
+proc get64(addr: u64) -> u64 in net
+    return get32(addr) as u64 | (get32(addr + 4) as u64) << 32
+end
+
+proc same(a: @u8, b: @u8, n: u64) -> bool in net
+    for k in 0 .. n do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+-- What the hardware does on a reset: interrupts masked, queues and both directions off, RAL0/RAH0 from the NVM when it autoloads.
+proc model_reset() in net
+    set_reg(0x00D0, 0)
+    set_reg(0x1508, 0)
+    set_reg(0x0100, 0)
+    set_reg(0x0400, 0)
+    set_reg(0xC028, 0)
+    set_reg(0xE028, 0)
+    set_reg(0x0008, m_status)
+    set_reg(0x0010, m_eecd)
+    if m_mac_loaded then
+        set_reg(0x5400, m_mac[0] as u32 | (m_mac[1] as u32) << 8 | (m_mac[2] as u32) << 16 | (m_mac[3] as u32) << 24)
+        set_reg(0x5404, m_mac[4] as u32 | (m_mac[5] as u32) << 8 | 0x80000000)
+    else
+        set_reg(0x5400, 0)
+        set_reg(0x5404, 0)
+    end
+end
+
+-- Consumes transmit descriptors from TDH to TDT, checks their format, keeps the last frame and writes DD back.
+proc model_tx_run() in net
+    if reg(0xE010) == reg(0xE018) then return end
+    if reg(0x0400) & 0x2 == 0 or reg(0xE028) & 0x02000000 == 0 then
+        bad <- 30
+        return
+    end
+    ring = reg(0xE000) as u64 | (reg(0xE004) as u64) << 32
+    entries = reg(0xE008) as u64 / 16
+    if ring & 0x7F != 0 or entries != 32 then bad <- 31 end
+    var head = reg(0xE010) as u64
+    tail = reg(0xE018) as u64
+    while head != tail do
+        d = ring + head * 16
+        addr = get64(d)
+        cmd = get32(d + 8)
+        olinfo = get32(d + 12)
+        len = (cmd & 0xFFFF) as u64
+        if cmd & 0xFFF00000 != 0x2B300000 then bad <- 32 end
+        if (olinfo >> 14) as u64 != len or len == 0 or len > 2048 then bad <- 33 end
+        mem.copy(&sent[0], trust @u8 addr, len)
+        sent_len <- len
+        sent_count <- sent_count + 1
+        put32(d, 0)
+        put32(d + 4, 0)
+        put32(d + 8, 0)
+        put32(d + 12, 1)
+        head <- (head + 1) % entries
+    end
+    set_reg(0xE010, head as u32)
+end
+
+-- Puts a frame into the descriptor at RDH as the card does, with extra status bits; false when the ring has no free descriptor.
+proc deliver(p: @u8, len: u64, extra: u32) -> bool in net
+    if reg(0x0100) & 0x2 == 0 or reg(0xC028) & 0x02000000 == 0 then
+        bad <- 40
+        return false
+    end
+    if reg(0xC00C) != 0x02000002 then bad <- 41 end
+    ring = reg(0xC000) as u64 | (reg(0xC004) as u64) << 32
+    entries = reg(0xC008) as u64 / 16
+    if ring & 0x7F != 0 or entries != 256 then bad <- 42 end
+    head = reg(0xC010) as u64
+    if head == reg(0xC018) as u64 then return false end
+    d = ring + head * 16
+    addr = get64(d)
+    if get64(d + 8) != 0 or addr == 0 or addr & 0x7F != 0 then bad <- 43 end
+    mem.copy(trust @u8 addr, p, len)
+    put32(d, 0x11)
+    put32(d + 4, 0x22)
+    put32(d + 8, 0x3 | extra)
+    put32(d + 12, len as u32)
+    set_reg(0xC010, ((head + 1) % entries) as u32)
+    return true
+end
+
+proc fake_rd(addr: u64) -> u32 in net
+    if addr < FAKE_BAR or addr >= FAKE_BAR + MODEL_BYTES or addr & 3 != 0 then
+        bad <- 20
+        return 0
+    end
+    off = addr - FAKE_BAR
+    if off == m_icr_off then
+        m_icr_reads <- m_icr_reads + 1
+        v = reg(off)
+        set_reg(off, 0)
+        return v
+    end
+    return reg(off)
+end
+
+proc fake_wr(addr: u64, v: u32) in net
+    if addr < FAKE_BAR or addr >= FAKE_BAR + MODEL_BYTES or addr & 3 != 0 then
+        bad <- 21
+        return
+    end
+    off = addr - FAKE_BAR
+    if off == 0 then
+        if v & m_rst_bit != 0 then
+            m_resets <- m_resets + 1
+            if m_hang_reset then
+                set_reg(0, v)
+            else
+                set_reg(0, v & ~m_rst_bit)
+                model_reset()
+            end
+        else
+            if v & 0x24000000 != 0 then bad <- 22 end
+            set_reg(0, v)
+        end
+    elif off == m_ims_off then
+        set_reg(off, reg(off) | v)
+    elif off == m_imc_off then
+        set_reg(m_ims_off, reg(m_ims_off) & ~v)
+    elif off == m_eerd_off then
+        if v & 1 != 0 then
+            m_eerd_reads <- m_eerd_reads + 1
+            w = ((v >> 2) & 0x3FFF) as u64
+            set_reg(off, (m_nvm[w] as u32) << 16 | (w << 2) as u32 | 2)
+        end
+    elif off == 0x0020 then
+        m_mdic_last <- v
+        set_reg(off, v | 0x10000000)
+    elif off == 0xC028 then
+        if m_rx_stuck then
+            set_reg(off, v & ~0x02000000)
+        else
+            set_reg(off, v)
+        end
+    elif off == 0xC018 then
+        m_rdt_writes <- m_rdt_writes + 1
+        set_reg(off, v)
+    elif off == 0xE018 then
+        set_reg(off, v)
+        if not m_tx_stall then model_tx_run() end
+    elif off == 0x00C0 or off == 0x00D0 or off == 0x00D8 or off == 0x1500 or off == 0x1508 or off == 0x150C or off == 0x0014 or off == 0x12014 then
+        -- The other family's interrupt or EERD registers must stay untouched.
+        bad <- 23
+    else
+        set_reg(off, v)
+    end
+end
+
+-- A card in the state firmware leaves it, with the igb or igc register layout, as PCI device 1 behind an unrelated Intel NIC.
+proc setup(device: u16, igc: bool) in net
+    mem.set(trust @u8 &mregs[0], 0, MODEL_WORDS * 4)
+    if igc then
+        m_rst_bit <- 0x20000000
+        m_icr_off <- 0x1500
+        m_ims_off <- 0x1508
+        m_imc_off <- 0x150C
+        m_eerd_off <- 0x12014
+    else
+        m_rst_bit <- 0x04000000
+        m_icr_off <- 0x00C0
+        m_ims_off <- 0x00D0
+        m_imc_off <- 0x00D8
+        m_eerd_off <- 0x0014
+    end
+    m_mac[0] <- 0x52
+    m_mac[1] <- 0x54
+    m_mac[2] <- 0x00
+    m_mac[3] <- 0x12
+    m_mac[4] <- 0x34
+    m_mac[5] <- 0x56
+    m_mac_loaded <- true
+    m_status <- 0x80
+    m_eecd <- 0x200
+    m_hang_reset <- false
+    m_rx_stuck <- false
+    m_tx_stall <- false
+    m_resets <- 0
+    m_icr_reads <- 0
+    m_eerd_reads <- 0
+    m_rdt_writes <- 0
+    for w in 0 .. 512 do
+        m_nvm[w] <- 0xFFFF
+    end
+    model_reset()
+    set_reg(0x00D0, 0xFFFF)
+    set_reg(0x0100, 0x2)
+    log_len <- 0
+    mapped_base <- 0
+    mapped_size <- 0
+    sent_count <- 0
+    sent_len <- 0
+    d = &dev0
+    d.vendor <- 0x8086
+    d.device <- device
+    d.header <- 0
+    if igc then
+        d.bar[0] <- (FAKE_BAR as u32) | 0x4
+        d.bar[1] <- 0
+    else
+        d.bar[0] <- FAKE_BAR as u32
+    end
+end
+
+-- The probe's part in the domain on the model's device; like the probe at boot it forgets an earlier card first.
+proc t_probe() -> bool in net
+    igb_forget()
+    if dev0.vendor != IGB_VENDOR then return false end
+    fam = igb_family_of(dev0.device)
+    if fam == IGB_FAM_NONE then return false end
+    return igb_start(&dev0, fam)
+end
+
+proc t_hooks() in net
+    igb_read32 <- fake_rd
+    igb_write32 <- fake_wr
+    igb_map <- fake_map
+    igb_clock <- fake_clock
+    igb_log <- cap_log
+end
+
+proc fill(p: @u8, n: u64, seed: u64) in net
+    for k in 0 .. n do
+        p[k] <- (k * 7 + seed * 13 + k / 256) as u8
+    end
+end
+
+proc mac_is(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8) -> bool in net
+    return net_mac[0] == a and net_mac[1] == b and net_mac[2] == c and net_mac[3] == d and net_mac[4] == e and net_mac[5] == f
+end
+
+-- Puts NVM words 0 to 2 at offset for the MAC 02:aa:bb:cc:dd:ee.
+proc nvm_mac(offset: u64) in net
+    m_nvm[offset] <- 0xAA02
+    m_nvm[offset + 1] <- 0xCCBB
+    m_nvm[offset + 2] <- 0xEEDD
+end
+
+proc t_main(u: u64) -> u64 in net
+    t_hooks()
+    log_len <- 0
+
+    -- 1: no PCI device, then only an unknown Intel NIC: nothing is set up.
+    dev0.vendor <- 0
+    if t_probe() then return 1 end
+    if not log_is("") then return 2 end
+    setup(0x10C9, false)
+    dev0.device <- 0x100E
+    log_len <- 0
+    if t_probe() or not log_is("") then return 3 end
+    if igb_selftest() or igb_link_up() or igb_device() != 0 then return 4 end
+    igb_send(&frame[0], 60)
+    if igb_tx_dropped() != 1 or igb_recv(&got[0], 2048) != 0 then return 5 end
+
+    -- 2: QEMU's 82576 with the MAC loaded into RAL0/RAH0.
+    setup(0x10C9, false)
+    if not t_probe() then return 10 end
+    if bad != 0 then return 1000 + bad end
+    if not log_is("igb: igb 82576 8086:10c9 mac 52:54:00:12:34:56\n") then return 11 end
+    if not mac_is(0x52, 0x54, 0x00, 0x12, 0x34, 0x56) then return 12 end
+    if mapped_base != FAKE_BAR or mapped_size < 0x12224 then return 13 end
+    if m_resets != 1 or reg(0) & 0x04000000 != 0 or reg(0) & 0x40 == 0 then return 15 end
+    if reg(0x0018) & 0x10000000 == 0 then return 16 end
+    -- Autonegotiation restarted on PHY 1, register 0, through MDIC.
+    if m_mdic_last != 0x04201340 then return 16 end
+    if reg(0x0100) != 0x04008012 then return 17 end
+    if reg(0x0400) & 0x0A != 0x0A then return 18 end
+    if reg(0xC00C) != 0x02000002 or reg(0xC028) & 0x02000000 == 0 or reg(0xE028) & 0x02000000 == 0 then return 19 end
+    rx_ring = reg(0xC000) as u64 | (reg(0xC004) as u64) << 32
+    tx_ring = reg(0xE000) as u64 | (reg(0xE004) as u64) << 32
+    if rx_ring & 0xFF != 0 or tx_ring & 0xFF != 0 or rx_ring == tx_ring then return 20 end
+    if (trust u64 &igb_dma_raw[0]) >> 32 != rx_ring >> 32 or rx_ring + 4096 != tx_ring then return 21 end
+    if reg(0xC008) != 4096 or reg(0xE008) != 512 then return 22 end
+    if reg(0xC010) != 0 or reg(0xC018) != 255 or reg(0xE010) != 0 or reg(0xE018) != 0 then return 23 end
+    if reg(0x00D0) != 0x94 or reg(0x1528) != 0xFFFFFFFF then return 24 end
+    if reg(0x5404) & 0x80000000 == 0 then return 25 end
+    if igb_device() != &dev0 then return 26 end
+    if not str_is(igb_name(), "igb 82576") then return 27 end
+    if not igb_selftest() or igb_tx_dropped() != 0 then return 28 end
+    for k in 0 .. 256 do
+        if get64(rx_ring + k * 16) != get64(rx_ring) + k * 2048 or get64(rx_ring + k * 16 + 8) != 0 then return 29 end
+    end
+
+    -- Promiscuous mode sets UPE and MPE beside the receiver's bits and clears only UPE again.
+    igb_promisc(true)
+    if reg(0x0100) != 0x0400801A then return 34 end
+    igb_promisc(false)
+    if reg(0x0100) != 0x04008012 then return 35 end
+
+    -- 3: one sent frame with its length and bytes, and lengths outside 1 to 1514 dropped.
+    fill(&frame[0], 1514, 1)
+    igb_send(&frame[0], 60)
+    if sent_count != 1 or sent_len != 60 or not same(&sent[0], &frame[0], 60) then return 30 end
+    if reg(0xE018) != 1 or reg(0xE010) != 1 then return 31 end
+    igb_send(&frame[0], 1514)
+    if sent_count != 2 or sent_len != 1514 or not same(&sent[0], &frame[0], 1514) then return 32 end
+    igb_send(&frame[0], 1515)
+    igb_send(&frame[0], 0)
+    if sent_count != 2 or igb_tx_dropped() != 2 then return 33 end
+    if bad != 0 then return 1000 + bad end
+
+    -- 4: a stalled card fills the ring after 31 frames and the 32nd is dropped; once the card runs, sending works again.
+    m_tx_stall <- true
+    for k in 0 .. 31 do
+        igb_send(&frame[0], 100)
+    end
+    if igb_tx_dropped() != 2 or sent_count != 2 then return 40 end
+    igb_send(&frame[0], 100)
+    if igb_tx_dropped() != 3 then return 41 end
+    m_tx_stall <- false
+    model_tx_run()
+    if sent_count != 33 then return 42 end
+    igb_send(&frame[0], 70)
+    if igb_tx_dropped() != 3 or sent_count != 34 or sent_len != 70 then return 43 end
+
+    -- 5: 100 frames of different lengths and contents wrap the transmit ring three times.
+    for k in 0 .. 100 do
+        fill(&frame[0], 1514, k + 5)
+        len = 60 + k * 13
+        igb_send(&frame[0], len)
+        if sent_count != 35 + k or sent_len != len or not same(&sent[0], &frame[0], len) then return 50 end
+    end
+    if igb_tx_dropped() != 3 or bad != 0 then return 51 end
+
+    -- 6: receive: nothing pending, a frame, a frame longer than max, and a damaged frame that is skipped.
+    if igb_recv(&got[0], 2048) != 0 then return 60 end
+    fill(&frame[0], 1514, 9)
+    if not deliver(&frame[0], 64, 0) then return 61 end
+    if igb_recv(&got[0], 2048) != 64 or not same(&got[0], &frame[0], 64) then return 62 end
+    if reg(0xC018) != 0 then return 63 end
+    if igb_recv(&got[0], 2048) != 0 then return 64 end
+    if not deliver(&frame[0], 1514, 0) then return 65 end
+    got[100] <- 0xEE
+    if igb_recv(&got[0], 100) != 100 or not same(&got[0], &frame[0], 100) or got[100] != 0xEE then return 66 end
+    if reg(0xC018) != 1 then return 67 end
+    fill(&frame[0], 1514, 10)
+    if not deliver(&frame[0], 300, 0x80000000) then return 68 end
+    if not deliver(&frame[0], 200, 0) then return 69 end
+    if igb_recv(&got[0], 2048) != 200 or not same(&got[0], &frame[0], 200) then return 70 end
+    if reg(0xC018) != 3 or igb_recv(&got[0], 2048) != 0 then return 71 end
+    if bad != 0 then return 1000 + bad end
+
+    -- 7: 300 frames wrap the receive ring; then a full ring takes 255 frames and refuses the 256th until the driver reads.
+    for k in 0 .. 300 do
+        fill(&frame[0], 1514, k)
+        len = 60 + (k * 11) % 1400
+        if not deliver(&frame[0], len, 0) then return 72 end
+        if igb_recv(&got[0], 2048) != len or not same(&got[0], &frame[0], len) then return 73 end
+    end
+    for k in 0 .. 255 do
+        frame[0] <- k as u8
+        if not deliver(&frame[0], 60, 0) then return 74 end
+    end
+    if deliver(&frame[0], 60, 0) then return 75 end
+    for k in 0 .. 255 do
+        if igb_recv(&got[0], 2048) != 60 or got[0] != k as u8 then return 76 end
+    end
+    if igb_recv(&got[0], 2048) != 0 or not deliver(&frame[0], 60, 0) then return 77 end
+    if igb_recv(&got[0], 2048) != 60 or bad != 0 then return 78 end
+
+    -- 8: link up and down from STATUS.LU, and the ack reads and so clears ICR.
+    set_reg(0x0008, 0x83)
+    if not igb_link_up() then return 80 end
+    set_reg(0x0008, 0x81)
+    if igb_link_up() then return 81 end
+    set_reg(0x00C0, 0x84)
+    before = m_icr_reads
+    igb_ack()
+    if m_icr_reads != before + 1 or reg(0x00C0) != 0 then return 82 end
+
+    -- 9: an 82576 whose RAL0/RAH0 stay empty takes the MAC from the NVM through EERD and writes it back.
+    setup(0x10C9, false)
+    m_mac_loaded <- false
+    nvm_mac(0)
+    if not t_probe() then return 90 end
+    if not log_is("igb: igb 82576 8086:10c9 mac 02:aa:bb:cc:dd:ee\n") then return 91 end
+    if m_eerd_reads != 3 then return 92 end
+    if reg(0x5400) != 0xCCBBAA02 or reg(0x5404) != 0x8000EEDD then return 93 end
+    -- The second port of an 82576 gets the next address.
+    setup(0x10E6, false)
+    m_mac_loaded <- false
+    m_status <- 0x84
+    nvm_mac(0)
+    if not t_probe() or not mac_is(0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEF) then return 94 end
+    -- Port 1 of an I350 reads its own NVM section at 0x80.
+    setup(0x1521, false)
+    m_mac_loaded <- false
+    m_status <- 0x84
+    nvm_mac(0x80)
+    if not t_probe() or not mac_is(0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE) then return 95 end
+    if bad != 0 then return 1000 + bad end
+
+    -- 10: an I211 has no EERD NVM and takes the MAC from word autoload records in the iNVM, past a CSR record.
+    setup(0x1539, false)
+    m_mac_loaded <- false
+    set_reg(0x12120, 0x00000002)
+    set_reg(0x12124, 0x12345678)
+    set_reg(0x12128, 0xAA020001)
+    set_reg(0x1212C, 0xCCBB0201)
+    set_reg(0x12130, 0xEEDD0401)
+    if not t_probe() or not mac_is(0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE) then return 100 end
+    if m_eerd_reads != 0 or not str_is(igb_name(), "igb I211") then return 101 end
+    -- A flashless I210 does the same; one with flash uses EERD.
+    setup(0x157B, false)
+    m_mac_loaded <- false
+    set_reg(0x12120, 0xAA020001)
+    set_reg(0x12124, 0xCCBB0201)
+    set_reg(0x12128, 0xEEDD0401)
+    if not t_probe() or m_eerd_reads != 0 then return 102 end
+    setup(0x1533, false)
+    m_mac_loaded <- false
+    m_eecd <- 0x80200
+    nvm_mac(0)
+    if not t_probe() or m_eerd_reads != 3 or not mac_is(0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE) then return 103 end
+    if bad != 0 then return 1000 + bad end
+
+    -- 11: the I225 resets through DEV_RST, uses the igc interrupt registers at 0x1500 and EERD at 0x12014.
+    setup(0x15F3, true)
+    if not t_probe() then return 110 end
+    if not log_is("igb: igc I225 8086:15f3 mac 52:54:00:12:34:56\n") then return 111 end
+    if m_resets != 1 or reg(0x1508) != 0x94 or reg(0x00D0) != 0 then return 112 end
+    set_reg(0x1500, 0x4)
+    igb_ack()
+    if reg(0x1500) != 0 then return 113 end
+    fill(&frame[0], 1514, 3)
+    igb_send(&frame[0], 99)
+    if sent_count != 1 or sent_len != 99 or not same(&sent[0], &frame[0], 99) then return 114 end
+    setup(0x125C, true)
+    m_mac_loaded <- false
+    nvm_mac(0)
+    if not t_probe() or m_eerd_reads != 3 or not str_is(igb_name(), "igc I226") then return 115 end
+    if bad != 0 then return 1000 + bad end
+
+    -- 12: one known ID per family comes up with its name.
+    for f in 0 .. 9 do
+        var id: u16 = 0x10A7
+        var name = "igb 82575"
+        var igc = false
+        if f == 1 then
+            id <- 0x10C9
+            name <- "igb 82576"
+        elif f == 2 then
+            id <- 0x150E
+            name <- "igb 82580"
+        elif f == 3 then
+            id <- 0x1521
+            name <- "igb I350"
+        elif f == 4 then
+            id <- 0x1F41
+            name <- "igb I354"
+        elif f == 5 then
+            id <- 0x1533
+            name <- "igb I210"
+        elif f == 6 then
+            id <- 0x1539
+            name <- "igb I211"
+        elif f == 7 then
+            id <- 0x0D9F
+            name <- "igc I225"
+            igc <- true
+        elif f == 8 then
+            id <- 0x125B
+            name <- "igc I226"
+            igc <- true
+        end
+        setup(id, igc)
+        if not t_probe() or not str_is(igb_name(), name) then return 120 + f end
+    end
+    if bad != 0 then return 1000 + bad end
+
+    -- 13: a reset bit that never clears times out after 100 ms of ticks and leaves no card.
+    setup(0x10C9, false)
+    m_hang_reset <- true
+    before_clock = clock
+    if t_probe() then return 130 end
+    if clock - before_clock < 10 then return 131 end
+    if not log_is("igb: reset timeout\n") then return 132 end
+    if igb_selftest() or igb_link_up() then return 133 end
+    igb_send(&frame[0], 60)
+    if igb_tx_dropped() != 1 then return 134 end
+
+    -- 14: a receive queue that never enables, and an NVM without an address, fail the probe.
+    setup(0x10C9, false)
+    m_rx_stuck <- true
+    if t_probe() or not log_is("igb: receive queue does not start\n") then return 140 end
+    setup(0x10C9, false)
+    m_mac_loaded <- false
+    if t_probe() or not log_is("igb: no mac address\n") then return 141 end
+    if bad != 0 then return 1000 + bad end
+    return 0
+end
+
+-- The probe's PCI part runs on the first core and turns on memory and bus mastering of the card it finds; the rest of the test runs inside the domain net.
+proc kmain(u: u64) -> u64 in boot
+    pci_cfg_read <- fake_cfg_read
+    pci_cfg_write <- fake_cfg_write
+    enter net do
+        t_hooks()
+        setup(0x10C9, false)
+    end
+    n = &pci_devices[0]
+    n.vendor <- 0x8086
+    n.device <- 0x100E
+    n.bar[0] <- 0xFEB00000
+    d = &pci_devices[1]
+    d.vendor <- 0x8086
+    d.device <- 0x10C9
+    d.bar[0] <- FAKE_BAR as u32
+    pci_device_count <- 2
+    pci_command <- 0
+    if not igb_probe() then return 9 end
+    if pci_command & 6 != 6 then return 14 end
+    var r: u64 = 0
+    enter net do
+        r <- t_main(u)
+    end
+    return r
+end

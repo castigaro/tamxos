@@ -1,0 +1,753 @@
+-- Shortcuts at work on the desktop (1.1.0): the grid every icon sits in, moved with the mouse and kept in ~/.desktop, the menu of the right button, the form that makes or changes a shortcut, and the question before one goes; the first core reads and writes the files.
+
+use "shortcuts.tmxl"
+
+const DESKTOP_BUTTON_RIGHT: u8 = 2
+const DESKTOP_DRAG_ICON: u64 = 9
+-- The menu of the right button, the form of a shortcut, the question before deleting one.
+const DESK_DLG_MENU: u64 = 6
+const DESK_DLG_FORM: u64 = 7
+const DESK_DLG_DELETE: u64 = 8
+-- Jobs for the first core, a the user: save the form's shortcut, delete the one the question named, write the places of the icons.
+const DESK_DO_SC_SAVE: u64 = 16
+const DESK_DO_SC_DELETE: u64 = 17
+const DESK_DO_LAYOUT: u64 = 18
+-- The icons the grid places and the cells it has at most; a cell is row << 16 | column, a pin the cell plus one, 0 for none.
+const DESK_GRID_ICONS: u64 = 40
+const DESK_GRID_CELLS: u64 = 4096
+-- How far the pointer travels before a press on an icon becomes a drag.
+const DESK_DRAG_SLOP: i64 = 5
+-- The form: three fields of DESK_FORM_COLS characters after labels of DESK_FORM_LABEL, rows of DESK_FORM_ROW pixels, OK and cancel after the fields in the order of focus.
+const DESK_FORM_COLS: u64 = 36
+const DESK_FORM_LABEL: u64 = 9
+const DESK_FORM_ROW: u32 = 18
+const DESK_FORM_BUTTON_W: u32 = 64
+const DESK_FORM_OK: u64 = 3
+const DESK_FORM_CANCEL: u64 = 4
+const DESK_FORM_PARTS: u64 = 5
+-- What the form says below its fields; the first core answers with one of them, DESK_NOTE_NONE when it saved.
+const DESK_NOTE_NONE: u64 = 0
+const DESK_NOTE_NAME: u64 = 1
+const DESK_NOTE_COMMAND: u64 = 2
+const DESK_NOTE_NO_PICTURE: u64 = SC_STORE_NO_PICTURE
+const DESK_NOTE_BAD_PICTURE: u64 = SC_STORE_BAD_PICTURE
+const DESK_NOTE_FULL: u64 = SC_STORE_FULL
+const DESK_NOTE_TAKEN: u64 = SC_STORE_TAKEN
+const DESK_NOTE_WRITE: u64 = SC_STORE_WRITE
+const DESK_NOTE_SAVING: u64 = 8
+
+-- Where each icon sits now, and where the user put each fixed icon and each shortcut.
+static desk_cell : [u64; 40] in desk
+static desk_fixed_pin : [u64; 8] in desk
+static desk_short_pin : [u64; 32] in desk
+-- What the grid was laid out for; another screen, another set of icons or a new pin lays it out again.
+static desk_layout_w : u32 in desk
+static desk_layout_h : u32 in desk
+static desk_layout_n : u64 in desk
+static desk_layout_fixed : u64 in desk
+static desk_layout_dirty : bool in desk = true
+-- An icon on its way: drawn at the ghost's corner instead of its cell.
+static desk_icon_moving : bool in desk
+static desk_ghost_x : u32 in desk
+static desk_ghost_y : u32 in desk
+-- What the right button pressed: the icon, DESK_NONE for free space, the cell and the point.
+static desk_menu_icon : u64 in desk = DESK_NONE
+static desk_menu_cell : u64 in desk = DESK_NONE
+static desk_menu_px : u32 in desk
+static desk_menu_py : u32 in desk
+-- The number in an escape sequence on the empty desktop, so that ESC [ 3 ~ is Delete.
+static desk_kparam : u64 in desk
+-- The desktop has the keyboard instead of the window on top: an icon was clicked, until a window is clicked or opened or Esc lets go.
+static desk_kbd_desktop : bool in desk
+-- The form: the name at 0, the command at 64 and the picture's path at 320, their lengths, the part in focus, the shortcut's old name when it is changed, the cell of a new one, what it says, and whether the first core is at work on it.
+static desk_form_text : [u8; 576] in desk
+static desk_form_len : [u64; 3] in desk
+static desk_form_at : u64 in desk
+static desk_form_edit : bool in desk
+static desk_form_old : [u8; 64] in desk
+static desk_form_old_len : u64 in desk
+static desk_form_cell : u64 in desk = DESK_NONE
+static desk_form_note : u64 in desk
+static desk_form_busy : bool in desk
+
+-- Gives the keyboard to the desktop or back to the window on top, whose title bar shows it.
+proc desk_desktop_focus(on: bool) in desk
+    if desk_kbd_desktop == on then return end
+    desk_kbd_desktop <- on
+    desk_paint_title(desk_top())
+end
+
+-- Forgets every place the user gave the icons.
+proc desk_pins_clear() in desk
+    for k in 0 .. 8 do desk_fixed_pin[k] <- 0 end
+    for k in 0 .. DESK_SHORTCUTS_MAX do desk_short_pin[k] <- 0 end
+    desk_layout_dirty <- true
+end
+
+-- The rows of the grid that fit the screen, at least one.
+proc desk_grid_rows() -> u64 in desk
+    var rows: u64 = 1
+    if fb_height > DESK_ICON_Y + DESK_ICON_H then rows <- (fb_height - DESK_ICON_Y - DESK_ICON_H) as u64 / DESK_ICON_ROW as u64 + 1 end
+    return rows
+end
+
+proc desk_icon_pin(k: u64) -> u64 in desk
+    fixed = desk_fixed_icons()
+    if k < fixed then return desk_fixed_pin[k % 8] end
+    j = k - fixed
+    if j >= DESK_SHORTCUTS_MAX then return 0 end
+    return desk_short_pin[j]
+end
+
+proc desk_icon_pin_set(k: u64, pin: u64) in desk
+    fixed = desk_fixed_icons()
+    if k < fixed then
+        desk_fixed_pin[k % 8] <- pin
+    elif k - fixed < DESK_SHORTCUTS_MAX then
+        desk_short_pin[k - fixed] <- pin
+    end
+end
+
+-- Places every icon shown in a cell: first those pinned to a cell that fits the screen and is still free, then the rest in the free cells row by row, as the icons stood before they could move.
+proc desk_layout_ensure() in desk
+    n = desk_icon_count()
+    fixed = desk_fixed_icons()
+    if not desk_layout_dirty and desk_layout_w == fb_width and desk_layout_h == fb_height and desk_layout_n == n and desk_layout_fixed == fixed then return end
+    desk_layout_dirty <- false
+    desk_layout_w <- fb_width
+    desk_layout_h <- fb_height
+    desk_layout_n <- n
+    desk_layout_fixed <- fixed
+    cols = desk_icons_per_row()
+    rows = desk_grid_rows()
+    var cells = cols * rows
+    if cells > DESK_GRID_CELLS then cells <- DESK_GRID_CELLS end
+    var taken: [u64; 64]
+    for k in 0 .. DESK_GRID_ICONS do desk_cell[k] <- DESK_NONE end
+    for k in 0 .. n do
+        if k < DESK_GRID_ICONS then
+            pin = desk_icon_pin(k)
+            if pin != 0 then
+                c = (pin - 1) & 0xFFFF
+                r = (pin - 1) >> 16
+                at = r * cols + c
+                if c < cols and r < rows and at < cells and taken[at / 64] & (1 << (at % 64)) == 0 then
+                    taken[at / 64] <- taken[at / 64] | (1 << (at % 64))
+                    desk_cell[k] <- r << 16 | c
+                end
+            end
+        end
+    end
+    var free: u64 = 0
+    for k in 0 .. n do
+        if k < DESK_GRID_ICONS and desk_cell[k] == DESK_NONE then
+            while free < cells and taken[free / 64] & (1 << (free % 64)) != 0 do free <- free + 1 end
+            if free < cells then
+                taken[free / 64] <- taken[free / 64] | (1 << (free % 64))
+                desk_cell[k] <- (free / cols) << 16 | (free % cols)
+                free <- free + 1
+            end
+        end
+    end
+end
+
+-- The icon under a point, DESK_NONE for none.
+proc desk_icon_at(px: u32, py: u32) -> u64 in desk
+    var r: Rect
+    for k in 0 .. desk_icon_count() do
+        desk_icon_rect_at(k, &r)
+        if rect_contains(&r, px, py) then return k end
+    end
+    return DESK_NONE
+end
+
+-- The grid's cell under a point, cut to the grid.
+proc desk_cell_at(px: u32, py: u32) -> u64 in desk
+    var c: u64 = 0
+    if px + DESK_ICON_W / 2 > DESK_ICON_X + DESK_ICON_BOX / 2 then c <- ((px + DESK_ICON_W / 2 - DESK_ICON_X - DESK_ICON_BOX / 2) / DESK_ICON_STEP) as u64 end
+    var r: u64 = 0
+    if py > DESK_ICON_Y then r <- ((py - DESK_ICON_Y) / DESK_ICON_ROW) as u64 end
+    cols = desk_icons_per_row()
+    rows = desk_grid_rows()
+    if c >= cols then c <- cols - 1 end
+    if r >= rows then r <- rows - 1 end
+    return r << 16 | c
+end
+
+-- A press on icon k may become a drag once the pointer moves.
+proc desk_icon_drag_arm(k: u64, px: u32, py: u32) in desk
+    if desk_phone then return end
+    desk_drag <- DESKTOP_DRAG_ICON
+    desk_drag_win <- k
+    desk_drag_px <- px
+    desk_drag_py <- py
+    desk_icon_moving <- false
+end
+
+proc desk_ghost_rect(r: @Rect) in desk
+    rect_set(r, desk_ghost_x + DESK_ICON_BOX / 2 - DESK_ICON_W / 2, desk_ghost_y, DESK_ICON_W, DESK_ICON_H)
+end
+
+-- The pointer moved or let go while a press on an icon was armed: past DESK_DRAG_SLOP the icon follows it, kept on the screen; the release drops it into the nearest cell.
+proc desk_icon_drag_update(down: bool) in desk
+    k = desk_drag_win
+    dx = ptr_x as i64 - desk_drag_px as i64
+    dy = ptr_y as i64 - desk_drag_py as i64
+    if not desk_icon_moving then
+        if not down or k >= desk_icon_count() then
+            desk_drag <- DESKTOP_DRAG_NONE
+            return
+        end
+        var ax = dx
+        if ax < 0 then ax <- -ax end
+        var ay = dy
+        if ay < 0 then ay <- -ay end
+        if ax + ay < DESK_DRAG_SLOP then return end
+        desk_icon_moving <- true
+        desk_click_tick <- 0
+        desk_ghost_x <- desk_icon_x(k)
+        desk_ghost_y <- desk_icon_y(k)
+    end
+    var old: Rect
+    desk_ghost_rect(&old)
+    var gx = desk_icon_x(k) as i64 + dx
+    var gy = desk_icon_y(k) as i64 + dy
+    lo_x = DESK_ICON_X as i64
+    hi_x = fb_width as i64 - (DESK_ICON_BOX / 2 + DESK_ICON_W / 2) as i64
+    if gx > hi_x then gx <- hi_x end
+    if gx < lo_x then gx <- lo_x end
+    lo_y = DESKTOP_STATUS_H as i64
+    hi_y = fb_height as i64 - DESK_ICON_H as i64
+    if gy > hi_y then gy <- hi_y end
+    if gy < lo_y then gy <- lo_y end
+    desk_ghost_x <- gx as u32
+    desk_ghost_y <- gy as u32
+    if not down then
+        desk_icon_moving <- false
+        desk_drag <- DESKTOP_DRAG_NONE
+        desk_paint_rect(&old)
+        desk_icon_drop(k)
+        return
+    end
+    var now: Rect
+    desk_ghost_rect(&now)
+    desk_paint_rect(&old)
+    desk_paint_rect(&now)
+end
+
+-- Drops icon k at the ghost's nearest cell: every icon is pinned where it is, one already in that cell takes k's old one, and the first core writes the places down.
+proc desk_icon_drop(k: u64) in desk
+    cols = desk_icons_per_row()
+    rows = desk_grid_rows()
+    var c: u64 = 0
+    gx = desk_ghost_x as i64 + (DESK_ICON_STEP / 2) as i64 - DESK_ICON_X as i64
+    if gx > 0 then c <- (gx / DESK_ICON_STEP as i64) as u64 end
+    var r: u64 = 0
+    gy = desk_ghost_y as i64 + (DESK_ICON_ROW / 2) as i64 - DESK_ICON_Y as i64
+    if gy > 0 then r <- (gy / DESK_ICON_ROW as i64) as u64 end
+    if c >= cols then c <- cols - 1 end
+    if r >= rows then r <- rows - 1 end
+    target = r << 16 | c
+    n = desk_icon_count()
+    desk_layout_ensure()
+    if k >= n or k >= DESK_GRID_ICONS then return end
+    from = desk_cell[k]
+    for j in 0 .. n do
+        if j < DESK_GRID_ICONS and desk_cell[j] != DESK_NONE then desk_icon_pin_set(j, desk_cell[j] + 1) end
+    end
+    for j in 0 .. n do
+        if j != k and j < DESK_GRID_ICONS and desk_cell[j] == target then desk_icon_pin_set(j, from + 1) end
+    end
+    desk_icon_pin_set(k, target + 1)
+    desk_layout_dirty <- true
+    var all: Rect
+    desk_icons_rect(&all)
+    desk_paint_rect(&all)
+    desk_do(DESK_DO_LAYOUT, 0, 0, desktop_user as u64, 0, 0)
+end
+
+-- The word ~/.desktop names fixed icon k with.
+proc desk_fixed_key(k: u64) -> str in any
+    if k == 0 then return "shell" end
+    if k == 1 then return "files" end
+    if k == 2 then return "edit" end
+    if k == 3 then return "view" end
+    if k == 4 then return "calc" end
+    if k == 5 then return "clock" end
+    return "extra"
+end
+
+-- The places of the icons as ~/.desktop keeps them for the first core: a line per icon of its column, its row, f and the fixed icon's word, or s and the shortcut's name; the bytes written.
+proc desk_layout_text(out: @u8, cap: u64) -> u64 in desk
+    desk_layout_ensure()
+    n = desk_icon_count()
+    fixed = desk_fixed_icons()
+    var at: u64 = 0
+    for k in 0 .. n do
+        if k < DESK_GRID_ICONS and desk_cell[k] != DESK_NONE and at + 120 <= cap then
+            at <- at + sc_num_put(&out[at], desk_cell[k] & 0xFFFF)
+            out[at] <- ' '
+            at <- at + 1
+            at <- at + sc_num_put(&out[at], desk_cell[k] >> 16)
+            out[at] <- ' '
+            if k < fixed then
+                key = desk_fixed_key(k)
+                out[at + 1] <- 'f'
+                out[at + 2] <- ' '
+                at <- at + 3
+                mem.copy(&out[at], &key.bytes[0], key.len)
+                at <- at + key.len
+            else
+                j = k - fixed
+                nl = desk_shortcut_name_len[j]
+                out[at + 1] <- 's'
+                out[at + 2] <- ' '
+                at <- at + 3
+                mem.copy(&out[at], &desk_shortcut_names[j * DESK_SHORTCUT_NAME], nl)
+                at <- at + nl
+            end
+            out[at] <- 10
+            at <- at + 1
+        end
+    end
+    return at
+end
+
+-- Takes the places of the session user's icons from the text of ~/.desktop, as desk_layout_text writes it, and lays the grid out anew; a line that names nothing shown is skipped, text for another user is ignored.
+proc desk_layout_set(uid: u32, p: @u8, n: u64) in desk
+    if desktop_user != uid then return end
+    desk_pins_clear()
+    var at: u64 = 0
+    while at < n do
+        var e = at
+        while e < n and p[e] != 10 do e <- e + 1 end
+        var d = e
+        while d > at and (p[d - 1] == 13 or p[d - 1] == ' ') do d <- d - 1 end
+        var i = at
+        c = sc_num(p, d, &i)
+        r = sc_num(p, d, &i)
+        if c != SC_NO_CELL and r != SC_NO_CELL and i + 3 <= d and p[i] == ' ' and p[i + 2] == ' ' then
+            kind = p[i + 1]
+            ks = i + 3
+            kl = d - ks
+            pin = (r << 16 | c) + 1
+            if kind == 'f' then
+                for k in 0 .. 7 do
+                    key = desk_fixed_key(k)
+                    if key.len == kl and sc_same(&p[ks], &key.bytes[0], kl) then desk_fixed_pin[k] <- pin end
+                end
+            elif kind == 's' then
+                for j in 0 .. desk_shortcut_n do
+                    if desk_shortcut_name_len[j] == kl and sc_same(&p[ks], &desk_shortcut_names[j * DESK_SHORTCUT_NAME], kl) then desk_short_pin[j] <- pin end
+                end
+            end
+        end
+        at <- e + 1
+    end
+    desk_layout_dirty <- true
+    if not desktop_ready then return end
+    var all: Rect
+    desk_icons_rect(&all)
+    desk_paint_rect(&all)
+end
+
+-- The right button on the desktop: on an icon a menu to open it and, for a shortcut, to change or delete it; on free space a menu to make a shortcut there. An open menu goes first; windows, dialogs and the bar take no right button.
+proc desk_right_press() in desk
+    if desktop_user == USERS_NONE or desk_phone then return end
+    px = ptr_x
+    py = ptr_y
+    top = desk_top()
+    if top != DESK_NONE and desk_wins[top].kind == DESK_KIND_DIALOG then
+        if desk_wins[top].dialog.purpose != DESK_DLG_MENU then return end
+        desk_close(top)
+    end
+    if py < DESKTOP_STATUS_H or desk_win_at(px, py) != DESK_NONE then return end
+    k = desk_icon_at(px, py)
+    desk_menu_icon <- k
+    desk_menu_cell <- desk_cell_at(px, py)
+    desk_menu_px <- px
+    desk_menu_py <- py
+    if k != DESK_NONE and desk_icon_selected != k then
+        old = desk_icon_selected
+        desk_icon_selected <- k
+        var r: Rect
+        desk_icon_rect_at(k, &r)
+        desk_paint_rect(&r)
+        if old != DESK_NONE and old < desk_icon_count() then
+            desk_icon_rect_at(old, &r)
+            desk_paint_rect(&r)
+        end
+    end
+    desk_open_dialog(DESK_DLG_MENU)
+end
+
+-- Fills the rows of the menu, the form and the question for desk_open_dialog.
+proc desk_short_dialog(d: @Dialog, purpose: u64) in desk
+    if purpose == DESK_DLG_MENU then
+        k = desk_menu_icon
+        if k == DESK_NONE then
+            dialog_reset(d, purpose, "desktop")
+            dialog_add(d, DLG_ROW_BUTTON, "new shortcut...", true)
+        else
+            dialog_reset(d, purpose, "icon")
+            dialog_add(d, DLG_ROW_BUTTON, "open", true)
+            if k >= desk_fixed_icons() then
+                dialog_add(d, DLG_ROW_BUTTON, "edit...", true)
+                dialog_add(d, DLG_ROW_BUTTON, "delete", true)
+            end
+        end
+    elif purpose == DESK_DLG_DELETE then
+        dialog_reset(d, purpose, "delete")
+        var q: [u8; 48]
+        head = "Delete "
+        mem.copy(&q[0], &head.bytes[0], head.len)
+        var n = desk_form_old_len
+        if n > DLG_TEXT - head.len - 1 then n <- DLG_TEXT - head.len - 1 end
+        mem.copy(&q[head.len], &desk_form_old[0], n)
+        q[head.len + n] <- '?'
+        dialog_add_bytes(d, DLG_ROW_TEXT, &q[0], head.len + n + 1, true)
+        dialog_add(d, DLG_ROW_BUTTON, "delete", true)
+        dialog_add(d, DLG_ROW_BUTTON, "cancel", true)
+        d.selected <- 2
+    elif desk_form_edit then
+        dialog_reset(d, purpose, "edit shortcut")
+    else
+        dialog_reset(d, purpose, "new shortcut")
+    end
+end
+
+-- Acts on the chosen row of the menu or the question.
+proc desk_short_choose(purpose: u64, row: u64) in desk
+    if purpose == DESK_DLG_MENU then
+        k = desk_menu_icon
+        fixed = desk_fixed_icons()
+        if k == DESK_NONE then
+            if row == 0 then desk_form_open(DESK_NONE) end
+        elif k < desk_icon_count() then
+            if row == 0 then
+                desk_icon_open(k)
+            elif row == 1 and k >= fixed then
+                desk_form_open(k - fixed)
+            elif row == 2 and k >= fixed then
+                desk_delete_ask(k - fixed)
+            end
+        end
+    elif purpose == DESK_DLG_DELETE and row == 1 then
+        desk_do(DESK_DO_SC_DELETE, 0, 0, desktop_user as u64, 0, 0)
+    end
+end
+
+-- Puts a menu with its corner at the point, inside the screen below the bar.
+proc desk_place(w: @Window, x: u32, y: u32) in desk
+    var px = x
+    var py = y
+    if px + w.w > fb_width then
+        px <- 0
+        if fb_width > w.w then px <- fb_width - w.w end
+    end
+    if py < DESKTOP_STATUS_H then py <- DESKTOP_STATUS_H end
+    if py + w.h > fb_height then
+        py <- DESKTOP_STATUS_H
+        if fb_height > w.h + DESKTOP_STATUS_H then py <- fb_height - w.h end
+    end
+    w.x <- px
+    w.y <- py
+    w.want_x <- px
+    w.want_y <- py
+end
+
+-- Asks before shortcut j goes.
+proc desk_delete_ask(j: u64) in desk
+    if j >= desk_shortcut_n then return end
+    n = desk_shortcut_name_len[j]
+    mem.copy(&desk_form_old[0], &desk_shortcut_names[j * DESK_SHORTCUT_NAME], n)
+    desk_form_old_len <- n
+    desk_open_dialog(DESK_DLG_DELETE)
+end
+
+-- Delete on the empty desktop: the chosen icon, when it is a shortcut, goes after the question.
+proc desk_delete_key() in desk
+    var k = desk_icon_selected
+    if k == DESK_NONE and desk_focus != DESK_NONE and desk_focus != DESK_FOCUS_POWER then k <- desk_focus end
+    fixed = desk_fixed_icons()
+    if k == DESK_NONE or k < fixed or k >= desk_icon_count() then return end
+    desk_delete_ask(k - fixed)
+end
+
+proc desk_form_base(f: u64) -> u64 in any
+    if f == 0 then return 0 end
+    if f == 1 then return 64 end
+    return 320
+end
+
+proc desk_form_cap(f: u64) -> u64 in any
+    if f == 0 then return DESK_SHORTCUT_NAME end
+    return 256
+end
+
+-- Opens the form for shortcut j with its name, command and picture, or empty for a new one in the cell the right button pressed when j is DESK_NONE.
+proc desk_form_open(j: u64) in desk
+    for f in 0 .. 3 do desk_form_len[f] <- 0 end
+    desk_form_at <- 0
+    desk_form_note <- DESK_NOTE_NONE
+    desk_form_busy <- false
+    desk_form_edit <- false
+    desk_form_old_len <- 0
+    desk_form_cell <- desk_menu_cell
+    if j != DESK_NONE then
+        if j >= desk_shortcut_n then return end
+        desk_form_edit <- true
+        desk_form_cell <- DESK_NONE
+        n = desk_shortcut_name_len[j]
+        mem.copy(&desk_form_text[0], &desk_shortcut_names[j * DESK_SHORTCUT_NAME], n)
+        desk_form_len[0] <- n
+        mem.copy(&desk_form_old[0], &desk_shortcut_names[j * DESK_SHORTCUT_NAME], n)
+        desk_form_old_len <- n
+        cl = desk_shortcut_cmd_len[j]
+        mem.copy(&desk_form_text[64], &desk_shortcut_cmds[j * DESK_SHORTCUT_CMD], cl)
+        desk_form_len[1] <- cl
+        pl = desk_shortcut_pic_len[j]
+        mem.copy(&desk_form_text[320], &desk_shortcut_pic_path[j * DESK_ICON_PATH], pl)
+        desk_form_len[2] <- pl
+    end
+    desk_open_dialog(DESK_DLG_FORM)
+end
+
+proc desk_form_w() -> u32 in desk
+    return DLG_PAD * 2 + ((DESK_FORM_LABEL + DESK_FORM_COLS) as u32) * 8 + 6
+end
+
+proc desk_form_h() -> u32 in desk
+    return DESKTOP_TITLE_H + 2 + DLG_PAD * 2 + 3 * DESK_FORM_ROW + 16 + 16
+end
+
+-- The rectangle of part f of the form in window w: a field, OK or cancel.
+proc desk_form_part(w: @Window, f: u64, r: @Rect) in desk
+    top = w.y + 1 + DESKTOP_TITLE_H + DLG_PAD
+    if f < 3 then
+        rect_set(r, w.x + DLG_PAD + (DESK_FORM_LABEL as u32) * 8, top + (f as u32) * DESK_FORM_ROW, (DESK_FORM_COLS as u32) * 8 + 4, 14)
+        return
+    end
+    by = top + 3 * DESK_FORM_ROW + 16
+    var bx = w.x + w.w - DLG_PAD - DESK_FORM_BUTTON_W
+    if f == DESK_FORM_OK then bx <- bx - DESK_FORM_BUTTON_W - 8 end
+    rect_set(r, bx, by, DESK_FORM_BUTTON_W, 14)
+end
+
+proc desk_form_label(f: u64) -> str in any
+    if f == 0 then return "Name" end
+    if f == 1 then return "Command" end
+    if f == 2 then return "Picture" end
+    if f == DESK_FORM_OK then return "OK" end
+    return "cancel"
+end
+
+proc desk_form_note_text(note: u64) -> str in any
+    if note == DESK_NOTE_NAME then return "A name is up to 32 printable characters." end
+    if note == DESK_NOTE_COMMAND then return "A command is needed, without tabs." end
+    if note == DESK_NOTE_NO_PICTURE then return "There is no such picture file." end
+    if note == DESK_NOTE_BAD_PICTURE then return "The picture is no PPM of up to 30 x 30." end
+    if note == DESK_NOTE_FULL then return "There are 32 shortcuts already." end
+    if note == DESK_NOTE_TAKEN then return "Another shortcut has that name." end
+    if note == DESK_NOTE_WRITE then return "The shortcuts could not be written." end
+    if note == DESK_NOTE_SAVING then return "Saving..." end
+    return "The picture is a PPM file of up to 30 x 30."
+end
+
+-- Turns n bytes of UTF-8 into the Latin-1 cells the font draws; how many.
+proc desk_cells(p: @u8, n: u64, out: @u8, cap: u64) -> u64 in any
+    var i: u64 = 0
+    var k: u64 = 0
+    while i < n and k < cap do
+        len = utf8_len_at(p, n, i)
+        out[k] <- utf8_cell(&p[i], len)
+        k <- k + 1
+        i <- i + len
+    end
+    return k
+end
+
+-- Draws the form in window w: the three fields with the end of their text and a cursor in the one in focus, the note, OK and cancel.
+proc desk_form_draw(w: @Window, clip: @Rect) in desk
+    draw_fill(w.x + 1, w.y + 1 + DESKTOP_TITLE_H, w.w - 2, w.h - 2 - DESKTOP_TITLE_H, DLG_COLOR_BODY, clip)
+    var r: Rect
+    for f in 0 .. 3 do
+        desk_form_part(w, f, &r)
+        draw_text(w.x + DLG_PAD, r.y + 3, desk_form_label(f), DLG_COLOR_TEXT, DLG_COLOR_BODY, clip)
+        var edge = DLG_COLOR_DIM
+        if desk_form_at == f then edge <- DLG_COLOR_ACCENT end
+        draw_fill(r.x, r.y, r.w, r.h, edge, clip)
+        draw_fill(r.x + 1, r.y + 1, r.w - 2, r.h - 2, DLG_COLOR_BUTTON, clip)
+        var cells: [u8; 256]
+        n = desk_cells(&desk_form_text[desk_form_base(f)], desk_form_len[f], &cells[0], 256)
+        var first: u64 = 0
+        if n + 1 > DESK_FORM_COLS then first <- n + 1 - DESK_FORM_COLS end
+        for i in first .. n do
+            draw_glyph(r.x + 2 + ((i - first) as u32) * 8, r.y + 3, cells[i], DLG_COLOR_TEXT, DLG_COLOR_BUTTON, clip)
+        end
+        if desk_form_at == f and not desk_form_busy then draw_fill(r.x + 2 + ((n - first) as u32) * 8, r.y + 3, 7, 8, DLG_COLOR_ACCENT, clip) end
+    end
+    var note_color = DLG_COLOR_DIM
+    if desk_form_note != DESK_NOTE_NONE then note_color <- DLG_COLOR_ACCENT end
+    draw_text(w.x + DLG_PAD, w.y + 1 + DESKTOP_TITLE_H + DLG_PAD + 3 * DESK_FORM_ROW + 2, desk_form_note_text(desk_form_note), note_color, DLG_COLOR_BODY, clip)
+    for f in DESK_FORM_OK .. DESK_FORM_PARTS do
+        desk_form_part(w, f, &r)
+        var edge = DLG_COLOR_DIM
+        var fill = DLG_COLOR_BUTTON
+        if desk_form_at == f then
+            edge <- DLG_COLOR_ACCENT
+            fill <- DLG_COLOR_ACCENT
+        end
+        draw_fill(r.x, r.y, r.w, r.h, edge, clip)
+        draw_fill(r.x + 1, r.y + 1, r.w - 2, r.h - 2, fill, clip)
+        label = desk_form_label(f)
+        draw_text(r.x + (r.w - (label.len as u32) * 8) / 2, r.y + 3, label, DLG_COLOR_TEXT, fill, clip)
+    end
+end
+
+proc desk_form_paint(i: u64) in desk
+    var r: Rect
+    desk_rect(&desk_wins[i], &r)
+    desk_paint_rect(&r)
+end
+
+-- The open form's window, DESK_NONE for none.
+proc desk_form_window() -> u64 in desk
+    for i in 0 .. DESK_WINDOWS_MAX do
+        w = &desk_wins[i]
+        if w.used and w.kind == DESK_KIND_DIALOG and w.dialog.purpose == DESK_DLG_FORM then return i end
+    end
+    return DESK_NONE
+end
+
+-- A key byte for the form in window i: Tab and Enter go on, Enter on the picture or OK saves, Backspace takes the last character, Esc and Enter on cancel close it, other bytes are typed.
+proc desk_form_key(i: u64, c: u8) in desk
+    if desk_form_busy then return end
+    f = desk_form_at
+    if c == 27 then
+        desk_close(i)
+        return
+    elif c == 9 then
+        desk_form_at <- (f + 1) % DESK_FORM_PARTS
+    elif c == 13 then
+        if f == DESK_FORM_CANCEL then
+            desk_close(i)
+            return
+        elif f == DESK_FORM_OK or f == 2 then
+            desk_form_save(i)
+            return
+        end
+        desk_form_at <- f + 1
+    elif c == 127 or c == 8 then
+        if f < 3 and desk_form_len[f] > 0 then
+            base = desk_form_base(f)
+            desk_form_len[f] <- desk_form_len[f] - utf8_len_before(&desk_form_text[base], desk_form_len[f])
+        end
+    elif c >= 32 and f < 3 then
+        if desk_form_len[f] < desk_form_cap(f) then
+            desk_form_text[desk_form_base(f) + desk_form_len[f]] <- c
+            desk_form_len[f] <- desk_form_len[f] + 1
+        end
+    end
+    desk_form_paint(i)
+end
+
+-- A complete escape sequence for the form: Shift+Tab and the up arrow go back, the down arrow on.
+proc desk_form_seq(i: u64, p: @u8, n: u64) in desk
+    if desk_form_busy or n != 3 then return end
+    c = p[2]
+    if c == 'Z' or c == 'A' then
+        desk_form_at <- (desk_form_at + DESK_FORM_PARTS - 1) % DESK_FORM_PARTS
+    elif c == 'B' then
+        desk_form_at <- (desk_form_at + 1) % DESK_FORM_PARTS
+    else
+        return
+    end
+    desk_form_paint(i)
+end
+
+-- A click on the form in window i: a field takes the focus, OK saves, cancel closes.
+proc desk_form_click(i: u64, px: u32, py: u32) in desk
+    if desk_form_busy then return end
+    w = &desk_wins[i]
+    var r: Rect
+    for f in 0 .. DESK_FORM_PARTS do
+        desk_form_part(w, f, &r)
+        if rect_contains(&r, px, py) then
+            desk_form_at <- f
+            if f == DESK_FORM_OK then
+                desk_form_save(i)
+            elif f == DESK_FORM_CANCEL then
+                desk_close(i)
+            else
+                desk_form_paint(i)
+            end
+            return
+        end
+    end
+end
+
+-- Whether n bytes hold a tab or a line end, which a line of ~/.shortcuts cannot.
+proc desk_has_break(p: @u8, n: u64) -> bool in any
+    for i in 0 .. n do
+        if p[i] == 9 or p[i] == 10 or p[i] == 13 then return true end
+    end
+    return false
+end
+
+-- Checks the form and hands it to the first core, which answers through desk_form_done; a bad name or command shows at once.
+proc desk_form_save(i: u64) in desk
+    nl = desk_form_len[0]
+    if not sc_name_ok(&desk_form_text[0], nl) or desk_form_text[0] == ' ' or desk_form_text[nl - 1] == ' ' then
+        desk_form_note <- DESK_NOTE_NAME
+        desk_form_at <- 0
+        desk_form_paint(i)
+        return
+    end
+    if desk_form_len[1] == 0 or desk_has_break(&desk_form_text[64], desk_form_len[1]) then
+        desk_form_note <- DESK_NOTE_COMMAND
+        desk_form_at <- 1
+        desk_form_paint(i)
+        return
+    end
+    if desk_has_break(&desk_form_text[320], desk_form_len[2]) then
+        desk_form_note <- DESK_NOTE_NO_PICTURE
+        desk_form_at <- 2
+        desk_form_paint(i)
+        return
+    end
+    desk_form_busy <- true
+    desk_form_note <- DESK_NOTE_SAVING
+    desk_form_paint(i)
+    desk_do(DESK_DO_SC_SAVE, 0, 0, desktop_user as u64, 0, 0)
+end
+
+-- Part f of the form for the first core into out, 3 the old name, also the name the question asked about; its length.
+proc desk_form_field(f: u64, out: @u8, cap: u64) -> u64 in desk
+    if f == 3 then
+        var n = desk_form_old_len
+        if n > cap then n <- cap end
+        mem.copy(out, &desk_form_old[0], n)
+        return n
+    end
+    var n = desk_form_len[f % 3]
+    if n > cap then n <- cap end
+    mem.copy(out, &desk_form_text[desk_form_base(f % 3)], n)
+    return n
+end
+
+-- The first core's answer to the form of user uid: closed when it saved, else the note says why and the form waits.
+proc desk_form_done(uid: u32, note: u64) in desk
+    if desktop_user != uid then return end
+    desk_form_busy <- false
+    i = desk_form_window()
+    if i == DESK_NONE then return end
+    if note == DESK_NOTE_NONE then
+        desk_close(i)
+        return
+    end
+    desk_form_note <- note
+    if note == DESK_NOTE_TAKEN then desk_form_at <- 0 end
+    if note == DESK_NOTE_NO_PICTURE or note == DESK_NOTE_BAD_PICTURE then desk_form_at <- 2 end
+    desk_form_paint(i)
+end

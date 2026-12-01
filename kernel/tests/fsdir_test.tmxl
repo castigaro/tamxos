@@ -1,0 +1,226 @@
+-- Host test of fsdir.tmxl: path normalization, kind tests, listings, mkdir and rmdir, rename and removal of trees and the listing caps over the real directories of TamFS 2 on a RAM disk.
+
+use "../fsdir.tmxl"
+
+const DISK_SIZE: u64 = 2097152
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+const NAME58: str = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+const NAME59: str = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+
+static disk : [u8; DISK_SIZE] in fs
+static nbuf : [u8; 256] in fs
+static long_path : [u8; 300] in fs
+static lst : FsDirList in fs
+static name_buf : [u8; 8] in fs
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+-- Normalizes a path and compares the result with the expected text.
+proc norm_is(path: str, want: str) -> bool in fs
+    n = fsdir_normalize(&path.bytes[0], path.len, &nbuf[0], 256)
+    if n != want.len then return false end
+    for i in 0 .. n do
+        if nbuf[i] != want.bytes[i] then return false end
+    end
+    return true
+end
+
+proc norm_bad(path: str) -> bool in fs
+    return fsdir_normalize(&path.bytes[0], path.len, &nbuf[0], 256) == FSDIR_BAD
+end
+
+proc mk(path: str, text: str) -> bool in fs
+    return fs_write(&path.bytes[0], path.len, 0, &text.bytes[0], text.len)
+end
+
+proc isd(path: str) -> bool in fs
+    return fsdir_is_dir(&path.bytes[0], path.len)
+end
+
+proc isf(path: str) -> bool in fs
+    return fsdir_is_file(&path.bytes[0], path.len)
+end
+
+proc mkd(path: str) -> bool in fs
+    return fsdir_mkdir(&path.bytes[0], path.len)
+end
+
+proc rmd(path: str) -> bool in fs
+    return fsdir_rmdir(&path.bytes[0], path.len)
+end
+
+proc mvv(old: str, new: str) -> bool in fs
+    return fsdir_rename(&old.bytes[0], old.len, &new.bytes[0], new.len)
+end
+
+proc rmt(path: str) -> u64 in fs
+    return fsdir_remove_tree(&path.bytes[0], path.len)
+end
+
+proc lsd(path: str) -> bool in fs
+    return fsdir_list(&path.bytes[0], path.len, &lst)
+end
+
+-- True when listing entry i is the given name, kind and size.
+proc ent(i: u64, name: str, dir: bool, size: u64) -> bool in fs
+    if i >= lst.count then return false end
+    e = &lst.entries[i]
+    if e.name_len as u64 != name.len or e.is_dir != dir or e.size != size then return false end
+    start = e.name_start as u64
+    for k in 0 .. name.len do
+        if lst.names[start + k] != name.bytes[k] then return false end
+    end
+    return true
+end
+
+proc file_exists(path: str) -> bool in fs
+    return fs_exists(&path.bytes[0], path.len)
+end
+
+proc file_size(path: str) -> u64 in fs
+    return fs_size(&path.bytes[0], path.len)
+end
+
+proc gen_name(prefix: u8, i: u64) -> u64 in fs
+    name_buf[0] <- prefix
+    name_buf[1] <- (i / 100 % 10) as u8 + '0'
+    name_buf[2] <- (i / 10 % 10) as u8 + '0'
+    name_buf[3] <- (i % 10) as u8 + '0'
+    return 4
+end
+
+proc t_main(u: u64) -> u64 in fs
+    blk_sectors <- DISK_SECTORS
+    blk_read <- ram_read
+    blk_write <- ram_write
+
+    -- 1: normalization drops empty and dot segments, resolves dot-dot and rejects what leaves the root, a NUL byte, a component over 58 bytes and a path over 255 bytes or the room given.
+    if not norm_is("", "") or not norm_is("/", "") or not norm_is(".", "") or not norm_is("//", "") then return 1 end
+    if not norm_is("a", "a") or not norm_is("/a//b/", "a/b") or not norm_is("./a/./b", "a/b") then return 1 end
+    if not norm_is("a/../b", "b") or not norm_is("a/b/..", "a") or not norm_is("a/..", "") or not norm_is("a/b/../../c", "c") then return 1 end
+    if not norm_is("..a/.b/...", "..a/.b/...") or not norm_is("a/./../a", "a") or not norm_is("a b/c", "a b/c") then return 1 end
+    if not norm_bad("..") or not norm_bad("a/../..") or not norm_bad("/../a") or not norm_bad("a\x00") then return 1 end
+    if not norm_is(NAME58, NAME58) or not norm_bad(NAME59) then return 1 end
+    for i in 0 .. 300 do
+        long_path[i] <- 'p'
+    end
+    for i in 0 .. 5 do
+        long_path[i * 50 + 49] <- '/'
+    end
+    if fsdir_normalize(&long_path[0], 255, &nbuf[0], 256) != 255 or fsdir_normalize(&long_path[0], 256, &nbuf[0], 256) != FSDIR_BAD then return 1 end
+    if fsdir_normalize(&"abcdef".bytes[0], 6, &nbuf[0], 3) != FSDIR_BAD then return 1 end
+
+    -- 2: without a file system only the root is a directory and nothing can be created.
+    if not isd("") or not isd("/") or isd("a") or isf("a") or mkd("x") or lsd("x") then return 2 end
+
+    if not fs_format(DISK_SECTORS) then return 3 end
+
+    -- 3: the empty root lists nothing; unknown paths are neither files nor directories.
+    if not lsd("") or lst.count != 0 or not lsd("/") or lst.count != 0 then return 3 end
+    if isd("a") or isf("a") or lsd("a") or isf("") then return 3 end
+
+    -- 4: writing a file creates its missing directories.
+    if not mk("a/b/c.txt", "abc") or not mk("a/d.txt", "d") or not mk("top.txt", "hello") or not mk("a/b/e/f", "") then return 4 end
+    if not isd("a") or not isd("a/b/") or not isd("/a/../a/./b") or not isd("a/b/e") or isd("a/b/c.txt") or isd("a/x") or isd("a/b/c") then return 4 end
+    if not isf("a/d.txt") or not isf("/a/b/../d.txt") or isf("a") or isf("a/b") or isf("") or isf("a/b/c.tx") or isf("..") then return 4 end
+    if isd("..") or isd("a/../..") then return 4 end
+
+    -- 5: a listing holds the immediate children, directories first and then files in directory order.
+    if not lsd("") or lst.count != 2 or not ent(0, "a", true, 0) or not ent(1, "top.txt", false, 5) then return 5 end
+    if not lsd("a") or lst.count != 2 or not ent(0, "b", true, 0) or not ent(1, "d.txt", false, 1) then return 5 end
+    if not lsd("a/b/") or lst.count != 2 or not ent(0, "e", true, 0) or not ent(1, "c.txt", false, 3) then return 5 end
+    if not lsd("a/b/e") or lst.count != 1 or not ent(0, "f", false, 0) then return 5 end
+    if lsd("top.txt") or lsd("a/b/c.txt") or lsd("a/zz") or lsd("../a") then return 5 end
+
+    -- 6: mkdir creates an empty directory and refuses existing names and missing parents; directories list in name order.
+    if not mkd("empty") or not isd("empty") or isf("empty") then return 6 end
+    if mkd("empty") or mkd("a") or mkd("a/b") or mkd("top.txt") or mkd("") or mkd("/") or mkd("..") then return 6 end
+    if mkd("x/y") or mkd("top.txt/x") or mkd("a/d.txt/x") then return 6 end
+    if not mkd("empty/sub/") or not isd("empty/sub") or not mkd("a/new") then return 6 end
+    if not lsd("") or lst.count != 3 or not ent(0, "a", true, 0) or not ent(1, "empty", true, 0) or not ent(2, "top.txt", false, 5) then return 6 end
+    if not lsd("empty") or lst.count != 1 or not ent(0, "sub", true, 0) then return 6 end
+    if not lsd("a") or lst.count != 3 or not ent(0, "b", true, 0) or not ent(1, "new", true, 0) or not ent(2, "d.txt", false, 1) then return 6 end
+
+    -- 7: rmdir removes only an empty directory.
+    if rmd("empty") or rmd("a") or rmd("a/b") or rmd("top.txt") or rmd("nope") or rmd("") then return 7 end
+    if not rmd("empty/sub") or isd("empty/sub") or not isd("empty") or not rmd("empty") or isd("empty") then return 7 end
+    if not rmd("a/new") or isd("a/new") then return 7 end
+    if not mkd("tmp") or not mk("tmp/x", "1") or rmd("tmp") then return 7 end
+    if not fs_delete(&"tmp/x".bytes[0], 5) or not rmd("tmp") then return 7 end
+
+    -- 8: renaming a file checks the target first.
+    if mvv("top.txt", "a") or mvv("top.txt", "a/b/c.txt") or mvv("top.txt", "a/b") or mvv("top.txt", "top.txt") or mvv("top.txt", "top.txt/x") then return 8 end
+    if mvv("top.txt", "..") or mvv("top.txt", "") or mvv("nope", "x") or mvv("", "x") or mvv("top.txt", "a/d.txt/y") then return 8 end
+    if not isf("top.txt") or not mvv("top.txt", "/a/./moved.txt") or isf("top.txt") or not isf("a/moved.txt") then return 8 end
+    if file_size("a/moved.txt") != 5 then return 8 end
+    if not mvv("a/moved.txt", "top.txt") or not isf("top.txt") then return 8 end
+
+    -- 9: renaming a directory moves everything under it.
+    if not mkd("a/b/empty") or not mkd("a/b/e/deep") then return 9 end
+    if not mvv("a/b", "z") then return 9 end
+    if isd("a/b") or file_exists("a/b/c.txt") or not isf("z/c.txt") or not isf("z/e/f") or not isd("z/empty") or not isd("z/e/deep") then return 9 end
+    if file_size("z/c.txt") != 3 then return 9 end
+    if not lsd("a") or lst.count != 1 or not ent(0, "d.txt", false, 1) then return 9 end
+    if mvv("z", "z/inner") or mvv("z", "a") or mvv("z", "top.txt") or mvv("a", "z") or mvv("", "q") then return 9 end
+    if not mvv("z/e", "a/e2") or not isf("a/e2/f") or not isd("a/e2/deep") or isd("z/e") then return 9 end
+
+    -- 10: a rename into itself or to an invalid name changes nothing.
+    if not mk("q/x", "x") or not mk("q/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "y") then return 10 end
+    if mvv("q", "q/inner") or mvv("q", NAME59) or not isf("q/x") or not isf("q/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy") or isd("q/inner") then return 10 end
+    if not mvv("q", "r") or not isf("r/x") or isf("q/x") or not isf("r/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy") then return 10 end
+
+    -- 11: remove_tree deletes every file below a directory and the directories in it.
+    if not mkd("r/hole") then return 11 end
+    if rmt("") != 0 or rmt("top.txt") != 0 or rmt("nope") != 0 or rmt("..") != 0 then return 11 end
+    if rmt("r") != 2 or isd("r") or isd("r/hole") or file_exists("r/x") then return 11 end
+    if rmt("z") != 1 or isd("z") or isd("z/empty") then return 11 end
+    if not isf("top.txt") or not isf("a/d.txt") or not isf("a/e2/f") then return 11 end
+    if rmt("a") != 2 or isd("a") or isd("a/e2/deep") or fs_count() != 1 then return 11 end
+
+    -- 12: the listing stops at 256 entries with the directories first.
+    if not fs_format(DISK_SECTORS) then return 12 end
+    for i in 0 .. 250 do
+        n = gen_name('f', i)
+        if not fs_write(&name_buf[0], n, 0, &name_buf[0], 0) then return 12 end
+    end
+    for i in 0 .. 10 do
+        n = gen_name('d', i)
+        if not fsdir_mkdir(&name_buf[0], n) then return 12 end
+    end
+    if not lsd("") or lst.count != FSDIR_ENTRY_CAP then return 12 end
+    if not ent(0, "d000", true, 0) or not ent(9, "d009", true, 0) or not ent(10, "f000", false, 0) or not ent(255, "f245", false, 0) then return 12 end
+
+    -- 13: directories have no fixed limit.
+    for i in 0 .. 10 do
+        n = gen_name('d', i)
+        if not fsdir_rmdir(&name_buf[0], n) then return 13 end
+    end
+    for i in 0 .. 100 do
+        n = gen_name('t', i)
+        if not fsdir_mkdir(&name_buf[0], n) then return 13 end
+    end
+    if not mkd("one-more") or not rmd("one-more") then return 13 end
+    for i in 0 .. 100 do
+        n = gen_name('t', i)
+        if not fsdir_rmdir(&name_buf[0], n) then return 13 end
+    end
+    if not mkd("again") or not rmd("again") or not lsd("") or lst.count != FSDIR_ENTRY_CAP - 6 then return 13 end
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

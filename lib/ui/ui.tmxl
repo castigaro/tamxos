@@ -1,0 +1,294 @@
+-- The toolkit's core (ADR 0050): the Ui record over a program's pixels, the desktop's colours, the kernel's font and the clipped drawing of rectangles, glyphs and text.
+
+use "/lib/sys.tmxl"
+use "utf8.tmxl"
+
+const UI_BG: u32 = 0x1B2A41
+const UI_PANEL: u32 = 0x2A3A55
+const UI_PANEL_DIM: u32 = 0x1F2A3F
+const UI_BORDER: u32 = 0x4A5F80
+const UI_TEXT: u32 = 0xE0E0E0
+const UI_TEXT_DIM: u32 = 0x9AA8BC
+const UI_ACCENT: u32 = 0xFF8800
+const UI_SELECT: u32 = 0x3A5A8A
+const UI_MARK: u32 = 0xFFD070
+const UI_BLACK: u32 = 0x000000
+const UI_GLYPH_W: u64 = 8
+const UI_GLYPH_H: u64 = 8
+-- A text row is 10 pixels high, as in the desktop's terminal.
+const UI_ROW_H: u64 = 10
+
+-- A program's drawing surface: the pixels, their size, the font and the rectangle changed since the last flush.
+record Ui
+    pixels : @u32
+    width  : u64
+    height : u64
+    font   : [u8; 1792]
+    dirty  : bool
+    dx0    : u64
+    dy0    : u64
+    dx1    : u64
+    dy1    : u64
+end
+
+-- Takes the pixels and fetches the kernel's font; false when the kernel gave no font.
+proc ui_init(u: @Ui, pixels: @u32, w: u64, h: u64) -> bool in any
+    u.pixels <- pixels
+    u.width <- w
+    u.height <- h
+    u.dirty <- false
+    return sys_font(&u.font[0], SYS_FONT_BYTES) == SYS_FONT_BYTES
+end
+
+-- Pixels reserved through sys_reserve for a window that may change its size (M66); the pointer is read only through match.
+union UiPixels
+    granted : @u32
+    refused : u64
+end
+
+-- The size a window opens at: the start size cut to the desktop's room where that is smaller, as on a phone, but not below the minimum; width << 32 | height.
+proc ui_win_fit(start_w: u64, start_h: u64, min_w: u64, min_h: u64) -> u64 in any
+    room = sys_win_room()
+    var w = start_w
+    var h = start_h
+    if room != 0 then
+        rw = room >> 32
+        rh = room & 0xFFFFFFFF
+        if rw < w then w <- rw end
+        if rh < h then h <- rh end
+    end
+    if w < min_w then w <- min_w end
+    if h < min_h then h <- min_h end
+    return w << 32 | h
+end
+
+-- The pixels a resizable window reserves, width << 32 | height: the start size and the room, and on a screen up to 1024 wide the room's longer side both ways, so the window can turn with a phone.
+proc ui_win_area(start_w: u64, start_h: u64) -> u64 in any
+    room = sys_win_room()
+    var w = start_w
+    var h = start_h
+    rw = room >> 32
+    rh = room & 0xFFFFFFFF
+    if rw > w then w <- rw end
+    if rh > h then h <- rh end
+    var side = rw
+    if rh > side then side <- rh end
+    if rw != 0 and rw <= 1024 then
+        if side > w then w <- side end
+        if side > h then h <- side end
+    end
+    return w << 32 | h
+end
+
+-- Reserves w x h pixels into g; their address, 0 when the memory is refused.
+proc ui_take_pixels(g: @UiPixels, w: u64, h: u64) -> @u32 in any
+    sys.call(SYS_RESERVE, g, w * h * 4, 0)
+    match g
+    case granted(p) then
+        return p
+    case refused then
+        return 0
+    end
+    return 0
+end
+
+-- Adds a rectangle to the dirty one.
+proc ui_mark(u: @Ui, x: u64, y: u64, w: u64, h: u64) in any
+    if w == 0 or h == 0 then return end
+    if not u.dirty then
+        u.dirty <- true
+        u.dx0 <- x
+        u.dy0 <- y
+        u.dx1 <- x + w
+        u.dy1 <- y + h
+        return
+    end
+    if x < u.dx0 then u.dx0 <- x end
+    if y < u.dy0 then u.dy0 <- y end
+    if x + w > u.dx1 then u.dx1 <- x + w end
+    if y + h > u.dy1 then u.dy1 <- y + h end
+end
+
+-- Shows what changed since the last flush.
+proc ui_flush(u: @Ui) in any
+    if not u.dirty then return end
+    u.dirty <- false
+    var x1 = u.dx1
+    var y1 = u.dy1
+    if x1 > u.width then x1 <- u.width end
+    if y1 > u.height then y1 <- u.height end
+    if u.dx0 >= x1 or u.dy0 >= y1 then return end
+    sys_flush(u.dx0, u.dy0, x1 - u.dx0, y1 - u.dy0)
+end
+
+-- Fills a rectangle, clipped to the surface.
+proc ui_fill(u: @Ui, x: u64, y: u64, w: u64, h: u64, rgb: u32) in any
+    if x >= u.width or y >= u.height then return end
+    var x1 = x + w
+    var y1 = y + h
+    if x1 > u.width then x1 <- u.width end
+    if y1 > u.height then y1 <- u.height end
+    px = u.pixels
+    for row in y .. y1 do
+        base = row * u.width
+        for col in x .. x1 do
+            px[base + col] <- rgb
+        end
+    end
+    ui_mark(u, x, y, x1 - x, y1 - y)
+end
+
+-- Draws a border of one pixel.
+proc ui_frame(u: @Ui, x: u64, y: u64, w: u64, h: u64, rgb: u32) in any
+    if w == 0 or h == 0 then return end
+    ui_fill(u, x, y, w, 1, rgb)
+    ui_fill(u, x, y + h - 1, w, 1, rgb)
+    ui_fill(u, x, y, 1, h, rgb)
+    ui_fill(u, x + w - 1, y, 1, h, rgb)
+end
+
+-- Draws one glyph, an ASCII or Latin-1 byte, with its background; bytes outside the font show as a space.
+proc ui_glyph(u: @Ui, x: u64, y: u64, c: u8, fg: u32, bg: u32) in any
+    if x + UI_GLYPH_W > u.width or y + UI_GLYPH_H > u.height then
+        ui_fill(u, x, y, UI_GLYPH_W, UI_GLYPH_H, bg)
+        return
+    end
+    var g = c
+    if g < SYS_FONT_FIRST or (g > 126 and g < 160) then g <- ' ' end
+    base = (g - SYS_FONT_FIRST) as u64 * 8
+    px = u.pixels
+    for row in 0 .. 8 do
+        bits = u.font[base + row] as u64
+        at = (y + row) * u.width + x
+        for col in 0 .. 8 do
+            if bits & (0x80 >> col) != 0 then px[at + col] <- fg else px[at + col] <- bg end
+        end
+    end
+    ui_mark(u, x, y, UI_GLYPH_W, UI_GLYPH_H)
+end
+
+-- Draws n bytes of UTF-8 from x, one glyph per character, and returns the x after them.
+proc ui_text(u: @Ui, x: u64, y: u64, p: @u8, n: u64, fg: u32, bg: u32) -> u64 in any
+    var cx = x
+    var i: u64 = 0
+    while i < n do
+        k = ui_utf8_len_at(p, n, i)
+        ui_glyph(u, cx, y, ui_utf8_cell(&p[i], k), fg, bg)
+        cx <- cx + UI_GLYPH_W
+        i <- i + k
+    end
+    return cx
+end
+
+-- Draws at most cols characters of the bytes and fills the rest of the columns with the background.
+proc ui_text_cols(u: @Ui, x: u64, y: u64, p: @u8, n: u64, cols: u64, fg: u32, bg: u32) in any
+    bytes = ui_utf8_skip(p, n, 0, cols)
+    shown = ui_utf8_count(p, bytes)
+    cx = ui_text(u, x, y, p, bytes, fg, bg)
+    if shown < cols then ui_fill(u, cx, y, (cols - shown) * UI_GLYPH_W, UI_GLYPH_H, bg) end
+end
+
+-- Draws one glyph with every font pixel a square of scale pixels.
+proc ui_glyph_big(u: @Ui, x: u64, y: u64, c: u8, scale: u64, fg: u32, bg: u32) in any
+    var g = c
+    if g < SYS_FONT_FIRST or (g > 126 and g < 160) then g <- ' ' end
+    base = (g - SYS_FONT_FIRST) as u64 * 8
+    for row in 0 .. 8 do
+        bits = u.font[base + row] as u64
+        for col in 0 .. 8 do
+            var rgb = bg
+            if bits & (0x80 >> col) != 0 then rgb <- fg end
+            ui_fill(u, x + col * scale, y + row * scale, scale, scale, rgb)
+        end
+    end
+end
+
+-- Draws n bytes of UTF-8 at scale, one glyph per character, and returns the x after them.
+proc ui_text_big(u: @Ui, x: u64, y: u64, p: @u8, n: u64, scale: u64, fg: u32, bg: u32) -> u64 in any
+    var cx = x
+    var i: u64 = 0
+    while i < n do
+        k = ui_utf8_len_at(p, n, i)
+        ui_glyph_big(u, cx, y, ui_utf8_cell(&p[i], k), scale, fg, bg)
+        cx <- cx + UI_GLYPH_W * scale
+        i <- i + k
+    end
+    return cx
+end
+
+proc ui_str(u: @Ui, x: u64, y: u64, s: str, fg: u32, bg: u32) -> u64 in any
+    return ui_text(u, x, y, &s.bytes[0], s.len, fg, bg)
+end
+
+-- Writes v in decimal into buf at pos and returns the position after it.
+proc ui_put_dec(buf: @u8, pos: u64, v: u64) -> u64 in any
+    var digits: u64 = 1
+    var rest = v / 10
+    while rest != 0 do
+        digits <- digits + 1
+        rest <- rest / 10
+    end
+    var n = v
+    var i = digits
+    while i > 0 do
+        i <- i - 1
+        buf[pos + i] <- (n % 10) as u8 + '0'
+        n <- n / 10
+    end
+    return pos + digits
+end
+
+-- Draws v in decimal and returns the x after it.
+proc ui_dec(u: @Ui, x: u64, y: u64, v: u64, fg: u32, bg: u32) -> u64 in any
+    var digits: [u8; 20]
+    n = ui_put_dec(&digits[0], 0, v)
+    return ui_text(u, x, y, &digits[0], n, fg, bg)
+end
+
+-- Draws v right-aligned in cols columns.
+proc ui_dec_right(u: @Ui, x: u64, y: u64, v: u64, cols: u64, fg: u32, bg: u32) in any
+    var digits: [u8; 20]
+    n = ui_put_dec(&digits[0], 0, v)
+    var pad: u64 = 0
+    if n < cols then pad <- cols - n end
+    ui_fill(u, x, y, pad * UI_GLYPH_W, UI_GLYPH_H, bg)
+    var shown = n
+    if shown > cols then shown <- cols end
+    ui_text(u, x + pad * UI_GLYPH_W, y, &digits[0], shown, fg, bg)
+end
+
+-- Copies a string into a byte buffer and returns its length, cut to cap.
+proc ui_copy_str(out: @u8, cap: u64, s: str) -> u64 in any
+    var n = s.len
+    if n > cap then n <- cap end
+    mem.copy(out, &s.bytes[0], n)
+    return n
+end
+
+-- True when the point lies in the rectangle.
+proc ui_hit(x: u64, y: u64, w: u64, h: u64, px: u64, py: u64) -> bool in any
+    return px >= x and py >= y and px < x + w and py < y + h
+end
+
+-- True when two byte strings are equal.
+proc ui_bytes_equal(a: @u8, an: u64, b: @u8, bn: u64) -> bool in any
+    if an != bn then return false end
+    for i in 0 .. an do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+-- Compares two names as a sort would: lower-case letters first, then the bytes; negative, 0 or positive as i64.
+proc ui_compare(a: @u8, an: u64, b: @u8, bn: u64) -> i64 in any
+    var n = an
+    if bn < n then n <- bn end
+    for i in 0 .. n do
+        var x = a[i]
+        var y = b[i]
+        if x >= 'A' and x <= 'Z' then x <- x + 32 end
+        if y >= 'A' and y <= 'Z' then y <- y + 32 end
+        if x != y then return x as i64 - y as i64 end
+    end
+    return an as i64 - bn as i64
+end

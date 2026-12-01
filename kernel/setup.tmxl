@@ -1,0 +1,360 @@
+-- install-disk: clones the root disk's boot area, TamFS partition and ESP raw onto another disk and gives it a GPT of its own, in steps of 1 MiB.
+
+use "blk.tmxl"
+use "blkdev.tmxl"
+use "gpt.tmxl"
+use "fs.tmxl"
+use "fat.tmxl"
+use "pit.tmxl"
+use "live.tmxl"
+use "setupblock.tmxl"
+
+const SETUP_E_NONE: u64 = 0
+const SETUP_E_UNKNOWN: u64 = 1
+const SETUP_E_ROOT: u64 = 2
+const SETUP_E_NOT_BLANK: u64 = 3
+const SETUP_E_SMALL: u64 = 4
+const SETUP_E_GPT: u64 = 5
+const SETUP_E_BUSY: u64 = 6
+const SETUP_E_SYNC: u64 = 7
+const SETUP_E_IO: u64 = 8
+
+const SETUP_IDLE: u64 = 0
+const SETUP_RUNNING: u64 = 1
+const SETUP_DONE: u64 = 2
+const SETUP_FAILED: u64 = 3
+
+const SETUP_STEP_FAILED: u64 = 0xFFFFFFFFFFFFFFFF
+-- One step covers 1 MiB of sectors.
+const SETUP_STEP: u64 = 2048
+const SETUP_CHUNK: u64 = 256
+const SETUP_CHUNK_BYTES: u64 = 131072
+-- Steps before the copy: the zeros over the first and over the last MiB.
+const SETUP_HEAD_STEPS: u64 = 2
+-- Without a step from the shell for 3 s at 100 ticks per second, setup_poll carries the copy on.
+const SETUP_ORPHAN_TICKS: u64 = 300
+const SETUP_MSG_CAP: u64 = 96
+
+-- The devices as setup sees them; host tests replace these with RAM disks.
+static setup_dev_root : proc() -> u64 in fs in fs = blkdev_root
+static setup_dev_find : proc(@u8, u64) -> u64 in fs in fs = blkdev_find
+static setup_dev_sectors : proc(u64) -> u64 in fs in fs = blkdev_sectors
+static setup_dev_blank : proc(u64) -> bool in fs in fs = blkdev_blank
+static setup_dev_read : proc(u64, u64, u64, @u8) -> bool in fs in fs = blkdev_read
+static setup_dev_write : proc(u64, u64, u64, @u8) -> bool in fs in fs = blkdev_write
+static setup_dev_flush : proc(u64) -> bool in fs in fs = blkdev_flush
+static setup_sync_fs : proc() -> bool in fs in fs = fs_sync
+static setup_sync_fat : proc() -> bool in fs in fs = fat_sync
+static setup_clock : proc() -> u64 in fs in fs = fs_ticks
+
+proc setup_log_unset(p: @u8, n: u64) in fs
+    return
+end
+
+-- Line output for a copy that setup_poll finishes; main.tmxl points it at the serial console.
+static setup_log : proc(@u8, u64) in fs in fs = setup_log_unset
+
+-- While set, every write to the root disk through setup_root_write fails, so the source stays as the copy reads it.
+static setup_copying : bool in fs
+-- The write hook of the root below setup_root_write.
+static setup_root_next : proc(u64, u64, @u8) -> bool in fs in fs = blk_write_unset
+
+static setup_state : u64 in fs
+static setup_err : u64 in fs
+static setup_source : u64 in fs
+static setup_target : u64 in fs
+static setup_size : u64 in fs
+-- The end of the copy: one sector past the last partition of the root.
+static setup_end : u64 in fs
+static setup_pos : u64 in fs
+static setup_steps : u64 in fs
+static setup_last_tick : u64 in fs
+static setup_buf : [u8; 131072] in fs
+static setup_hdr : [u8; 512] in fs
+static setup_entries : [u8; 16384] in fs
+static setup_msg : [u8; 96] in fs
+static setup_msg_len : u64 in fs
+
+-- Write hook of the root disk: refuses every write while a copy runs.
+proc setup_root_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if setup_copying then return false end
+    return setup_root_next(sector, count, buf)
+end
+
+-- Puts setup_root_write in front of the root's write hook; call after blkdev_choose_root and before the volume is unlocked.
+proc setup_wrap_root() in fs
+    setup_root_next <- blk_write
+    blk_write <- setup_root_write
+end
+
+proc setup_error() -> u64 in fs
+    return setup_err
+end
+
+proc setup_running() -> bool in fs
+    return setup_state == SETUP_RUNNING
+end
+
+-- Steps of the running or last copy, the zeros and the table included.
+proc setup_total_steps() -> u64 in fs
+    return setup_steps
+end
+
+-- MiB of the root that the copy reads, rounded up.
+proc setup_copy_mib() -> u64 in fs
+    return (setup_end + SETUP_STEP - 1) / SETUP_STEP
+end
+
+proc setup_target_index() -> u64 in fs
+    return setup_target
+end
+
+-- True when a partition of kind k goes onto the target: every partition of a running system, from a stick (M76) only the BIOS boot partition, the TamFS and the ESP, so a partition of guest sets stays on the stick.
+proc setup_counts(k: u64) -> bool in fs
+    if k == GPT_KIND_NONE then return false end
+    if live_mode == LIVE_NONE then return true end
+    return k == GPT_KIND_BIOS or k == GPT_KIND_TAMFS or k == GPT_KIND_ESP
+end
+
+-- One sector past the root's last partition that goes onto the target, 0 when the root has no complete GPT with an ESP.
+proc setup_source_end() -> u64 in fs
+    if not gpt_present or gpt_pending or gpt_esp_sectors == 0 then return 0 end
+    var e: u64 = gpt_esp_start + gpt_esp_sectors
+    for i in 0 .. gpt_entry_count() do
+        if setup_counts(gpt_part_kind(i)) and gpt_part_last(i) + 1 > e then e <- gpt_part_last(i) + 1 end
+    end
+    return e
+end
+
+-- Sectors a target needs: the root's partitions and the backup GPT behind them, 0 without a complete GPT.
+proc setup_needed() -> u64 in fs
+    e = setup_source_end()
+    if e == 0 then return 0 end
+    return e + GPT_TAIL
+end
+
+-- Checks a copy of the root onto device i without writing; SETUP_E_NONE when it may start.
+proc setup_check(i: u64, erase: bool) -> u64 in fs
+    if setup_state == SETUP_RUNNING then return SETUP_E_BUSY end
+    if i == BLKDEV_NONE then return SETUP_E_UNKNOWN end
+    root = setup_dev_root()
+    if root == BLKDEV_NONE or gpt_shared or setup_needed() == 0 then return SETUP_E_GPT end
+    if i == root then return SETUP_E_ROOT end
+    if not erase and not setup_dev_blank(i) then return SETUP_E_NOT_BLANK end
+    if setup_dev_sectors(i) < setup_needed() then return SETUP_E_SMALL end
+    return SETUP_E_NONE
+end
+
+-- Syncs the file systems and starts the copy onto device i with the root's writes held; the error code, SETUP_E_NONE on a start.
+proc setup_begin(i: u64, erase: bool) -> u64 in fs
+    r = setup_check(i, erase)
+    if r != SETUP_E_NONE then return r end
+    if not setup_sync_fs() or not setup_sync_fat() then return SETUP_E_SYNC end
+    setup_source <- setup_dev_root()
+    setup_target <- i
+    setup_size <- setup_dev_sectors(i)
+    setup_end <- setup_source_end()
+    setup_fresh <- live_mode != LIVE_NONE
+    setup_fs_lo <- gpt_fs_start
+    setup_fs_hi <- gpt_fs_start + gpt_fs_sectors
+    setup_esp_shift <- 0
+    if setup_fresh then setup_esp_shift <- setup_grown_esp(setup_size) - gpt_esp_start end
+    setup_fs_new_hi <- setup_fs_hi + setup_esp_shift
+    setup_pos <- 0
+    setup_steps <- SETUP_HEAD_STEPS + (setup_end - GPT_BIOS_FIRST + SETUP_STEP - 1) / SETUP_STEP + 1
+    setup_err <- SETUP_E_NONE
+    setup_state <- SETUP_RUNNING
+    setup_copying <- true
+    setup_last_tick <- setup_clock()
+    return SETUP_E_NONE
+end
+
+proc setup_target_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    return setup_dev_read(setup_target, sector, count, buf)
+end
+
+proc setup_target_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    return setup_dev_write(setup_target, sector, count, buf)
+end
+
+-- Writes zeros over count sectors of the target from first.
+proc setup_zero(first: u64, count: u64) -> bool in fs
+    mem.set(&setup_buf[0], 0, SETUP_CHUNK_BYTES)
+    var done: u64 = 0
+    while done < count do
+        var n = count - done
+        if n > SETUP_CHUNK then n <- SETUP_CHUNK end
+        if not setup_target_write(first + done, n, &setup_buf[0]) then return false end
+        done <- done + n
+    end
+    return true
+end
+
+-- From a stick (M52b) the copy leaves out the stick's TamFS partition [setup_fs_lo, setup_fs_hi): the target gets a blank TamFS with the setup block of install-user instead, and no stick mode.
+static setup_fresh : bool in fs
+static setup_fs_lo : u64 in fs
+static setup_fs_hi : u64 in fs
+-- The end of the target's TamFS partition on a fresh install, where its ESP starts; setup_fs_hi when the layout keeps the stick's.
+static setup_fs_new_hi : u64 in fs
+-- Sectors the ESP moves by on a fresh install, so that the TamFS partition fills the target.
+static setup_esp_shift : u64 in fs
+
+-- The ESP's first sector on a fresh install onto size sectors: the last aligned place before the backup GPT, or the root's own when its layout is not boot area, TamFS and ESP last or the target gives no more room.
+proc setup_grown_esp(size: u64) -> u64 in fs
+    if gpt_fs_start + gpt_fs_sectors != gpt_esp_start then return gpt_esp_start end
+    for i in 0 .. gpt_entry_count() do
+        k = gpt_part_kind(i)
+        if setup_counts(k) and k != GPT_KIND_ESP and gpt_part_last(i) >= gpt_esp_start then return gpt_esp_start end
+    end
+    if size < GPT_TAIL + gpt_esp_sectors then return gpt_esp_start end
+    x = (size - GPT_TAIL - gpt_esp_sectors) / GPT_ALIGN * GPT_ALIGN
+    if x <= gpt_esp_start then return gpt_esp_start end
+    return x
+end
+
+-- MiB of the target's TamFS partition on a fresh install, 0 for the copy of a running system.
+proc setup_fs_new_mib() -> u64 in fs
+    if not setup_fresh then return 0 end
+    return (setup_fs_new_hi - setup_fs_lo) / SETUP_STEP
+end
+
+-- Copies count sectors from first of the root to the target, past the stick's TamFS partition and with the ESP at its new place on a fresh install.
+proc setup_copy(first: u64, count: u64) -> bool in fs
+    if not setup_fresh then return setup_copy_plain(first, count, 0) end
+    stop = first + count
+    if first < setup_fs_lo then
+        var n = count
+        if stop > setup_fs_lo then n <- setup_fs_lo - first end
+        if not setup_copy_plain(first, n, 0) then return false end
+    end
+    if stop > setup_fs_hi then
+        var from = first
+        if from < setup_fs_hi then from <- setup_fs_hi end
+        return setup_copy_plain(from, stop - from, setup_esp_shift)
+    end
+    return true
+end
+
+-- Gives the target of a fresh install its blank TamFS, the setup block and no stick mode.
+proc setup_fresh_area() -> bool in fs
+    if not setup_fresh then return true end
+    if not setup_zero(setup_fs_lo, 8) or not setup_zero(setup_fs_new_hi - 8, 8) or not setup_zero(LIVE_MODE_SECTOR, 1) then return false end
+    if setupblock_build() == 0 then return true end
+    return setup_target_write(setup_fs_lo + SETUPBLOCK_OFFSET, SETUPBLOCK_SECTORS, &setupblock_buf[0])
+end
+
+-- Copies count sectors from first of the root to the target's sectors shift further on.
+proc setup_copy_plain(first: u64, count: u64, shift: u64) -> bool in fs
+    var done: u64 = 0
+    while done < count do
+        var n = count - done
+        if n > SETUP_CHUNK then n <- SETUP_CHUNK end
+        if not setup_dev_read(setup_source, first + done, n, &setup_buf[0]) then return false end
+        if not setup_target_write(first + done + shift, n, &setup_buf[0]) then return false end
+        done <- done + n
+    end
+    return true
+end
+
+-- Copies the boot sector without its disk signature, so the table step draws a new one.
+proc setup_copy_boot() -> bool in fs
+    if not setup_dev_read(setup_source, 0, 1, &setup_buf[0]) then return false end
+    mem.set(&setup_buf[GPT_MBR_SIGNATURE], 0, 4)
+    return setup_target_write(0, 1, &setup_buf[0])
+end
+
+-- Writes the target's GPT: the root's entries that go onto it with new partition GUIDs, on a fresh install the TamFS partition up to the moved ESP, a new disk GUID, the backup at its end, then the protective MBR.
+proc setup_table() -> bool in fs
+    mem.copy(&setup_entries[0], &gpt_entries[0], GPT_ARRAY_BYTES)
+    for i in 0 .. GPT_ENTRIES do
+        e = trust @GptEntry &setup_entries[i * GPT_ENTRY_SIZE]
+        k = gpt_kind(e)
+        if k != GPT_KIND_NONE and not setup_counts(k) then
+            mem.set(&setup_entries[i * GPT_ENTRY_SIZE], 0, GPT_ENTRY_SIZE)
+            continue
+        end
+        if k != GPT_KIND_NONE then gpt_guid(&e.part_guid[0]) end
+        if setup_esp_shift != 0 and k == GPT_KIND_TAMFS and e.first == setup_fs_lo then
+            e.last <- setup_fs_new_hi - 1
+        elif setup_esp_shift != 0 and k == GPT_KIND_ESP and e.first == setup_fs_hi then
+            e.first <- e.first + setup_esp_shift
+            e.last <- e.last + setup_esp_shift
+        end
+    end
+    alt = setup_size - 1
+    gpt_build_header(&setup_hdr[0], &setup_entries[0], alt)
+    if not gpt_write_backup_on(&setup_hdr[0], &setup_entries[0], alt, setup_target_write) then return false end
+    if not setup_target_write(2, GPT_ARRAY_SECTORS, &setup_entries[0]) or not setup_target_write(1, 1, &setup_hdr[0]) then return false end
+    if not gpt_protect_on(setup_target_read, setup_target_write, setup_size) then return false end
+    if not setup_fresh_area() then return false end
+    return setup_dev_flush(setup_target)
+end
+
+-- Runs step setup_pos: the zeros over the first MiB, over the last MiB, 1 MiB of the copy, or the table and the flush.
+proc setup_run_step() -> bool in fs
+    k = setup_pos
+    var n = SETUP_STEP
+    if n > setup_size then n <- setup_size end
+    if k == 0 then return setup_zero(0, n) end
+    if k == 1 then return setup_zero(setup_size - n, n) end
+    if k + 1 == setup_steps then return setup_table() end
+    first = GPT_BIOS_FIRST + (k - SETUP_HEAD_STEPS) * SETUP_STEP
+    var count = SETUP_STEP
+    if first + count > setup_end then count <- setup_end - first end
+    if k == SETUP_HEAD_STEPS and not setup_copy_boot() then return false end
+    return setup_copy(first, count)
+end
+
+-- Does the next step of the copy; the steps left, 0 once it is done, SETUP_STEP_FAILED once it failed, which releases the root either way.
+proc setup_step() -> u64 in fs
+    if setup_state == SETUP_DONE then return 0 end
+    if setup_state != SETUP_RUNNING then return SETUP_STEP_FAILED end
+    setup_last_tick <- setup_clock()
+    if not setup_run_step() then
+        setup_err <- SETUP_E_IO
+        setup_state <- SETUP_FAILED
+        setup_copying <- false
+        return SETUP_STEP_FAILED
+    end
+    setup_pos <- setup_pos + 1
+    if setup_pos < setup_steps then return setup_steps - setup_pos end
+    setup_state <- SETUP_DONE
+    setup_copying <- false
+    return 0
+end
+
+proc setup_msg_str(s: str) in fs
+    for i in 0 .. s.len do
+        if setup_msg_len < SETUP_MSG_CAP then
+            setup_msg[setup_msg_len] <- s.bytes[i]
+            setup_msg_len <- setup_msg_len + 1
+        end
+    end
+end
+
+-- Finishes a copy whose shell stopped stepping it, such as one of a closed SSH session, and logs the outcome.
+proc setup_poll() in fs
+    if setup_state != SETUP_RUNNING then return end
+    if setup_clock() - setup_last_tick < SETUP_ORPHAN_TICKS then return end
+    var left: u64 = 1
+    while left != 0 and left != SETUP_STEP_FAILED do left <- setup_step() end
+    setup_msg_len <- 0
+    if left == 0 then
+        setup_msg_str("install-disk: finished without its shell; the disk holds TamXOs")
+    else
+        setup_msg_str("install-disk: device error without its shell, stopped")
+    end
+    setup_log(&setup_msg[0], setup_msg_len)
+end
+
+-- The device of that name, BLKDEV_NONE when there is none.
+proc setup_find(name: @u8, len: u64) -> u64 in fs
+    return setup_dev_find(name, len)
+end
+
+static setup_dev_name : proc(u64, @u8, u64) -> u64 in fs in fs = blkdev_name
+
+-- The name of the copy's target into out, its length.
+proc setup_target_name(out: @u8, cap: u64) -> u64 in fs
+    return setup_dev_name(setup_target, out, cap)
+end

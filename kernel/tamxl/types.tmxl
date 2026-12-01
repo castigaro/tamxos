@@ -1,0 +1,939 @@
+-- Interned types and record layouts of the TamXL checker, a port of seed/src/lang/types.rs: equal types share one id.
+
+use "strings.tmxl"
+use "diag.tmxl"
+use "ast.tmxl"
+
+-- Type kinds in the order of the seed's Type enum.
+const TY_INT: u64 = 1
+const TY_BOOL: u64 = 2
+const TY_PTR: u64 = 3
+const TY_STR: u64 = 4
+const TY_RECORD: u64 = 5
+const TY_ARRAY: u64 = 6
+const TY_PROC: u64 = 7
+const TY_UNIT: u64 = 8
+-- The secret label around an integer or bool type; elem is the labeled type.
+const TY_SECRET: u64 = 9
+-- A tagged union; rec is the index into the union table.
+const TY_UNION: u64 = 10
+-- A distinct integer or floating-point type declared with type; rec is the index into the named type table.
+const TY_NAMED: u64 = 11
+-- An IEEE 754 type (ADR 0111); int_kind holds the float kind.
+const TY_FLOAT: u64 = 12
+
+-- Float kinds in the order of the seed's FloatKind enum, the same numbers as FL_F32 and FL_F64 of float.tmxl.
+const FK_F32: u64 = 1
+const FK_F64: u64 = 2
+
+-- Integer kinds in the order of the seed's IntKind enum.
+const IK_U8: u64 = 1
+const IK_U16: u64 = 2
+const IK_U32: u64 = 3
+const IK_U64: u64 = 4
+const IK_I32: u64 = 5
+const IK_I64: u64 = 6
+const IK_U16BE: u64 = 7
+const IK_U32BE: u64 = 8
+
+-- An index into the type table; equal types share one id and 0 means none.
+type TypeId = u64
+
+-- Predefined type ids; the integer types share their numbers with the integer kinds.
+const TY_ID_U8: TypeId = 1
+const TY_ID_U16: TypeId = 2
+const TY_ID_U32: TypeId = 3
+const TY_ID_U64: TypeId = 4
+const TY_ID_I32: TypeId = 5
+const TY_ID_I64: TypeId = 6
+const TY_ID_U16BE: TypeId = 7
+const TY_ID_U32BE: TypeId = 8
+const TY_ID_BOOL: TypeId = 9
+const TY_ID_STR: TypeId = 10
+const TY_ID_UNIT: TypeId = 11
+const TY_ID_F32: TypeId = 12
+const TY_ID_F64: TypeId = 13
+
+const TY_HASH_MASK: u64 = 131071
+-- The lifetime value of a record or union that holds pointers into two lifetimes.
+const LT_TWO: u64 = 0xFFFFFFFF
+-- Returned by rec_add when the record table is full.
+const REC_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- Fields that a kind does not use stay 0.
+record TypeRec
+    kind     : u32
+    int_kind : u32
+    space    : u32
+    rec      : u32
+    elem     : u32
+    ctx      : u32
+    params   : u32
+    ret      : u32
+    count    : u64
+end
+
+record TyListCell
+    ty   : u32
+    next : u32
+end
+
+-- life is the name id of the lifetime the record holds pointers into, 0 for none, LT_TWO for two; the checker sets it after the layouts.
+record RecEntry
+    name  : u32
+    decl  : u32
+    state : u32
+    head  : u32
+    tail  : u32
+    life  : u32
+    size  : u64
+end
+
+record FldCell
+    name   : u32
+    ty     : u32
+    next   : u32
+    pad    : u32
+    offset : u64
+end
+
+arena ty_table : [TypeRec; 65536] in compile
+-- Open-addressing tables of ids; 0 marks an empty slot.
+arena ty_hash : [u32; 131072] in compile
+arena tylist_cells : [TyListCell; 65536] in compile
+arena tylist_hash : [u32; 131072] in compile
+arena rec_table : [RecEntry; 1024] in compile
+arena fld_cells : [FldCell; 16384] in compile
+
+-- Unions: cases of one union occupy a contiguous run of the case arrays, reserved when the union is added.
+record UnEntry
+    name       : u32
+    decl       : u32
+    case_start : u32
+    case_count : u32
+    state      : u32
+    life       : u32
+    size       : u64
+end
+
+arena un_table : [UnEntry; 1024] in compile
+arena un_case_names : [u32; 16384] in compile
+arena un_case_tys : [u32; 16384] in compile
+
+-- Named types: the name and the id of the base type (an integer kind's id is the kind, f32 and f64 are 12 and 13), in declaration order.
+arena nm_names : [u32; 1024] in compile
+arena nm_kinds : [u8; 1024] in compile
+
+-- Arenas in declaration order: the lifetime's name id, the declaration, the element type and count once resolved, and the static index of the counter (the elements follow it).
+record ArEntry
+    name   : u32
+    life   : u32
+    decl   : u32
+    elem   : u32
+    stat   : u32
+    pad    : u32
+    len    : u64
+end
+
+arena ar_table : [ArEntry; 256] in compile
+-- Lifetimes in the order of their first arena, as name ids.
+arena lt_names : [u32; 64] in compile
+
+proc ty_mix(h: u64, v: u64) -> u64 in any
+    return (h xor v) * 0x100000001B3
+end
+
+-- Returns the id of the type with these fields, creating it on first sight; 0 after recording an error when the table is full.
+proc ty_intern(kind: u64, ik: u64, space: u64, rec: u64, elem: TypeId, ctx: u64, params: u64, ret: TypeId, count: u64) -> TypeId in compile
+    var h: u64 = 0xCBF29CE484222325
+    h <- ty_mix(h, kind)
+    h <- ty_mix(h, ik)
+    h <- ty_mix(h, space)
+    h <- ty_mix(h, rec)
+    h <- ty_mix(h, elem as u64)
+    h <- ty_mix(h, ctx)
+    h <- ty_mix(h, params)
+    h <- ty_mix(h, ret as u64)
+    h <- ty_mix(h, count)
+    var slot = (h xor (h >> 29)) & TY_HASH_MASK
+    loop
+        id = ty_hash[slot] as TypeId
+        if id == 0 then
+            n = arena.used(ty_table)
+            t = arena.new(ty_table)
+            if t == 0 then
+                diag_error(0, 0, "too many types")
+                return 0
+            end
+            t.kind <- kind as u32
+            t.int_kind <- ik as u32
+            t.space <- space as u32
+            t.rec <- rec as u32
+            t.elem <- elem as u32
+            t.ctx <- ctx as u32
+            t.params <- params as u32
+            t.ret <- ret as u32
+            t.count <- count
+            ty_hash[slot] <- n as u32
+            return n as TypeId
+        end
+        t = &ty_table[id]
+        if t.kind as u64 == kind and t.int_kind as u64 == ik and t.space as u64 == space and t.rec as u64 == rec and t.elem as TypeId == elem and t.ctx as u64 == ctx and t.params as u64 == params and t.ret as TypeId == ret and t.count == count then
+            return id
+        end
+        slot <- (slot + 1) & TY_HASH_MASK
+    end
+end
+
+-- Takes the hash tables whole and zeroed and slot 0 of the types, list cells and fields, then recreates the predefined ids 1 to 13.
+proc ty_reset() in compile
+    arena.new(ty_hash, 131072)
+    arena.new(tylist_hash, 131072)
+    arena.new(ty_table)
+    arena.new(tylist_cells)
+    arena.new(fld_cells)
+    for k in 1 .. 9 do
+        ty_intern(TY_INT, k, 0, 0, 0, 0, 0, 0, 0)
+    end
+    ty_intern(TY_BOOL, 0, 0, 0, 0, 0, 0, 0, 0)
+    ty_intern(TY_STR, 0, 0, 0, 0, 0, 0, 0, 0)
+    ty_intern(TY_UNIT, 0, 0, 0, 0, 0, 0, 0, 0)
+    ty_intern(TY_FLOAT, FK_F32, 0, 0, 0, 0, 0, 0, 0)
+    ty_intern(TY_FLOAT, FK_F64, 0, 0, 0, 0, 0, 0, 0)
+end
+
+proc ty_total() -> u64 in compile
+    return arena.used(ty_table)
+end
+
+proc ty_ptr(space: u64, elem: TypeId) -> TypeId in compile
+    return ty_intern(TY_PTR, 0, space, 0, elem, 0, 0, 0, 0)
+end
+
+proc ty_array(elem: TypeId, count: u64) -> TypeId in compile
+    return ty_intern(TY_ARRAY, 0, 0, 0, elem, 0, 0, 0, count)
+end
+
+proc ty_record(rec: u64) -> TypeId in compile
+    return ty_intern(TY_RECORD, 0, 0, rec, 0, 0, 0, 0, 0)
+end
+
+proc ty_proc(params: u64, ret: TypeId, ctx: u64) -> TypeId in compile
+    return ty_intern(TY_PROC, 0, 0, 0, 0, ctx, params, ret, 0)
+end
+
+proc ty_union(index: u64) -> TypeId in compile
+    return ty_intern(TY_UNION, 0, 0, index, 0, 0, 0, 0, 0)
+end
+
+proc ty_named(index: u64) -> TypeId in compile
+    return ty_intern(TY_NAMED, 0, 0, index, 0, 0, 0, 0, 0)
+end
+
+proc ty_secret(elem: TypeId) -> TypeId in compile
+    return ty_intern(TY_SECRET, 0, 0, 0, elem, 0, 0, 0, 0)
+end
+
+-- The type with the secret label stripped; a named type keeps its name, every other type is its own unlabeled type.
+proc ty_unlabeled(id: TypeId) -> TypeId in compile
+    if ty_table[id].kind as u64 == TY_SECRET then
+        return ty_table[id].elem as TypeId
+    end
+    return id
+end
+
+proc ty_is_secret(id: TypeId) -> bool in compile
+    return ty_table[id].kind as u64 == TY_SECRET
+end
+
+-- The type with the secret label added when on is true; 0 after recording an error when the table is full.
+proc ty_labeled(id: TypeId, on: bool) -> TypeId in compile
+    if on and not ty_is_secret(id) then
+        return ty_secret(id)
+    end
+    return id
+end
+
+-- Returns the interned list cell (ty, next); 0 is the empty list and the result after recording an error when the table is full.
+proc tylist_cons(ty: TypeId, next: u64) -> u64 in compile
+    var h: u64 = 0xCBF29CE484222325
+    h <- ty_mix(h, ty as u64)
+    h <- ty_mix(h, next)
+    var slot = (h xor (h >> 29)) & TY_HASH_MASK
+    loop
+        id = tylist_hash[slot] as u64
+        if id == 0 then
+            n = arena.used(tylist_cells)
+            c = arena.new(tylist_cells)
+            if c == 0 then
+                diag_error(0, 0, "too many type lists")
+                return 0
+            end
+            c.ty <- ty as u32
+            c.next <- next as u32
+            tylist_hash[slot] <- n as u32
+            return n
+        end
+        c = &tylist_cells[id]
+        if c.ty as TypeId == ty and c.next as u64 == next then
+            return id
+        end
+        slot <- (slot + 1) & TY_HASH_MASK
+    end
+end
+
+proc tylist_ty(cell: u64) -> TypeId in compile
+    return tylist_cells[cell].ty as TypeId
+end
+
+proc tylist_next(cell: u64) -> u64 in compile
+    return tylist_cells[cell].next as u64
+end
+
+proc tylist_len(head: u64) -> u64 in compile
+    var n: u64 = 0
+    var c = head
+    while c != 0 do
+        n <- n + 1
+        c <- tylist_cells[c].next as u64
+    end
+    return n
+end
+
+proc ty_kind(id: TypeId) -> u64 in compile
+    return ty_table[id].kind as u64
+end
+
+-- The integer kind of an integer type, looking through the secret label and a named type to its base kind.
+proc ty_int_kind(id: TypeId) -> u64 in compile
+    return ty_table[ty_plain(id)].int_kind as u64
+end
+
+-- The type with the secret label and the name stripped, the code generator's view: a named type gives its base type, whose id nm_kind holds.
+proc ty_plain(id: TypeId) -> TypeId in compile
+    u = ty_unlabeled(id)
+    if ty_table[u].kind as u64 == TY_NAMED then
+        return nm_kind(ty_table[u].rec as u64) as TypeId
+    end
+    return u
+end
+
+proc ty_space(id: TypeId) -> u64 in compile
+    return ty_table[id].space as u64
+end
+
+proc ty_elem(id: TypeId) -> TypeId in compile
+    return ty_table[id].elem as TypeId
+end
+
+proc ty_count(id: TypeId) -> u64 in compile
+    return ty_table[id].count
+end
+
+proc ty_rec(id: TypeId) -> u64 in compile
+    return ty_table[id].rec as u64
+end
+
+proc ty_ctx(id: TypeId) -> u64 in compile
+    return ty_table[id].ctx as u64
+end
+
+proc ty_params(id: TypeId) -> u64 in compile
+    return ty_table[id].params as u64
+end
+
+proc ty_ret(id: TypeId) -> TypeId in compile
+    return ty_table[id].ret as TypeId
+end
+
+proc ik_bytes(ik: u64) -> u64 in any
+    if ik == IK_U8 then return 1 end
+    if ik == IK_U16 or ik == IK_U16BE then return 2 end
+    if ik == IK_U32 or ik == IK_I32 or ik == IK_U32BE then return 4 end
+    return 8
+end
+
+proc ik_signed(ik: u64) -> bool in any
+    return ik == IK_I32 or ik == IK_I64
+end
+
+proc ik_is_big_endian(ik: u64) -> bool in any
+    return ik == IK_U16BE or ik == IK_U32BE
+end
+
+-- The host-order kind a big-endian storage kind reads and writes as.
+proc ik_view(ik: u64) -> u64 in any
+    if ik == IK_U16BE then return IK_U16 end
+    if ik == IK_U32BE then return IK_U32 end
+    return ik
+end
+
+proc ik_from_name(name: u64) -> u64 in compile
+    if name_is(name, "u8") then return IK_U8 end
+    if name_is(name, "u16") then return IK_U16 end
+    if name_is(name, "u32") then return IK_U32 end
+    if name_is(name, "u64") then return IK_U64 end
+    if name_is(name, "i32") then return IK_I32 end
+    if name_is(name, "i64") then return IK_I64 end
+    if name_is(name, "u16be") then return IK_U16BE end
+    if name_is(name, "u32be") then return IK_U32BE end
+    return 0
+end
+
+proc ik_name(ik: u64) -> str in any
+    if ik == IK_U8 then return "u8" end
+    if ik == IK_U16 then return "u16" end
+    if ik == IK_U32 then return "u32" end
+    if ik == IK_U64 then return "u64" end
+    if ik == IK_I32 then return "i32" end
+    if ik == IK_I64 then return "i64" end
+    if ik == IK_U16BE then return "u16be" end
+    return "u32be"
+end
+
+-- Truncates a 64-bit pattern to the kind and zero- or sign-extends it.
+proc ik_normalize(ik: u64, v: u64) -> u64 in any
+    if ik == IK_U8 then return v & 0xFF end
+    if ik == IK_U16 or ik == IK_U16BE then return v & 0xFFFF end
+    if ik == IK_U32 or ik == IK_U32BE then return v & 0xFFFFFFFF end
+    if ik == IK_I32 then
+        low = v & 0xFFFFFFFF
+        if low & 0x80000000 != 0 then
+            return low | 0xFFFFFFFF00000000
+        end
+        return low
+    end
+    return v
+end
+
+-- Whether a literal written as a non-negative number fits the kind; i32 also takes sign-extended negative patterns.
+proc ik_fits_literal(ik: u64, v: u64) -> bool in any
+    if ik == IK_U8 then return v <= 0xFF end
+    if ik == IK_U16 or ik == IK_U16BE then return v <= 0xFFFF end
+    if ik == IK_U32 or ik == IK_U32BE then return v <= 0xFFFFFFFF end
+    if ik == IK_I32 then
+        return v <= 0x7FFFFFFF or v >= 0xFFFFFFFF80000000
+    end
+    return true
+end
+
+proc ty_is_big_endian(id: TypeId) -> bool in compile
+    return ty_kind(ty_plain(id)) == TY_INT and ik_is_big_endian(ty_int_kind(id))
+end
+
+-- Integer types: the built-in ones and the named ones, with or without the secret label.
+proc ty_is_int(id: TypeId) -> bool in compile
+    return ty_kind(ty_plain(id)) == TY_INT
+end
+
+-- Floating-point types: f32, f64 and the named ones.
+proc ty_is_float(id: TypeId) -> bool in compile
+    return ty_kind(ty_plain(id)) == TY_FLOAT
+end
+
+-- The float kind of a floating-point type, 0 for any other type.
+proc ty_float_kind(id: TypeId) -> u64 in compile
+    p = ty_plain(id)
+    if ty_kind(p) != TY_FLOAT then
+        return 0
+    end
+    return ty_table[p].int_kind as u64
+end
+
+-- An integer or a floating-point type, the operands of arithmetic.
+proc ty_is_number(id: TypeId) -> bool in compile
+    return ty_is_int(id) or ty_is_float(id)
+end
+
+proc fk_bytes(fk: u64) -> u64 in any
+    if fk == FK_F32 then return 4 end
+    return 8
+end
+
+proc fk_name(fk: u64) -> str in any
+    if fk == FK_F32 then return "f32" end
+    return "f64"
+end
+
+proc fk_from_name(name: u64) -> u64 in compile
+    if name_is(name, "f32") then return FK_F32 end
+    if name_is(name, "f64") then return FK_F64 end
+    return 0
+end
+
+proc ty_is_ptr(id: TypeId) -> bool in compile
+    k = ty_kind(id)
+    return k == TY_PTR or k == TY_STR
+end
+
+proc ty_is_value(id: TypeId) -> bool in compile
+    k = ty_kind(ty_plain(id))
+    if k == TY_RECORD or k == TY_ARRAY or k == TY_UNION or k == TY_UNIT or k == 0 then
+        return false
+    end
+    return not ty_is_big_endian(id)
+end
+
+-- The type a load through this storage type yields; a secret label stays on the host-order type.
+proc ty_view(id: TypeId) -> TypeId in compile
+    if ty_is_big_endian(id) then
+        v = ik_view(ty_int_kind(id)) as TypeId
+        if ty_is_secret(id) then
+            return ty_secret(v)
+        end
+        return v
+    end
+    return id
+end
+
+-- Width of the load or store for a value type.
+proc ty_width(id: TypeId) -> u64 in compile
+    k = ty_kind(ty_plain(id))
+    if k == TY_INT then return ik_bytes(ty_int_kind(id)) end
+    if k == TY_FLOAT then return fk_bytes(ty_float_kind(id)) end
+    if k == TY_BOOL then return 1 end
+    return 8
+end
+
+-- Size in memory in bytes; records must be laid out first.
+proc ty_size(id: TypeId) -> u64 in compile
+    if ty_is_secret(id) then
+        return ty_size(ty_plain(id))
+    end
+    k = ty_kind(id)
+    if k == TY_INT or (k == TY_NAMED and ty_is_int(id)) then return ik_bytes(ty_int_kind(id)) end
+    if k == TY_FLOAT or k == TY_NAMED then return fk_bytes(ty_float_kind(id)) end
+    if k == TY_BOOL then return 1 end
+    if k == TY_PTR or k == TY_STR or k == TY_PROC then return 8 end
+    if k == TY_RECORD then return rec_size(ty_rec(id)) end
+    if k == TY_ARRAY then return ty_size(ty_elem(id)) * ty_count(id) end
+    if k == TY_UNION then return un_size(ty_rec(id)) end
+    return 0
+end
+
+proc ty_space_name(space: u64) -> str in any
+    if space == SP_MEM then return "mem" end
+    if space == SP_PORT then return "port" end
+    if space == SP_MMIO then return "mmio" end
+    if space == SP_PHYS then return "phys" end
+    if space == SP_GUEST then return "guest" end
+    return "frame"
+end
+
+proc ty_ctx_name(ctx: u64) -> str in any
+    if ctx == CTX_BOOT then return "boot" end
+    if ctx == CTX_IRQ then return "irq" end
+    if ctx == CTX_THREAD then return "thread" end
+    if ctx == CTX_CORE then return "core" end
+    if ctx == CTX_WORKER then return "worker" end
+    return "any"
+end
+
+-- Appends the name of a context, a lifetime's name for CTX_LIFE and above.
+proc diag_ctx(ctx: u64) in compile
+    if ctx >= CTX_LIFE then
+        diag_name(ctx - CTX_LIFE)
+    else
+        diag_text(ty_ctx_name(ctx))
+    end
+end
+
+-- Appends the name of a space, an arena's name for SP_ARENA and above.
+proc diag_space(space: u64) in compile
+    if space >= SP_ARENA then
+        diag_name(ar_name(space - SP_ARENA))
+    else
+        diag_text(ty_space_name(space))
+    end
+end
+
+-- The name id of the lifetime a type holds pointers into: an arena pointer's own, an array's element's, a record's or union's recorded one; 0 for none, LT_TWO for two.
+proc ty_life(id: TypeId) -> u64 in compile
+    k = ty_kind(id)
+    if k == TY_PTR then
+        sp = ty_space(id)
+        if sp >= SP_ARENA then
+            return ar_life(sp - SP_ARENA)
+        end
+        return 0
+    end
+    if k == TY_ARRAY then
+        return ty_life(ty_elem(id))
+    end
+    if k == TY_RECORD then
+        return rec_table[ty_rec(id)].life as u64
+    end
+    if k == TY_UNION then
+        return un_table[ty_rec(id)].life as u64
+    end
+    return 0
+end
+
+-- Whether a type is a pointer into an arena.
+proc ty_is_arena_ptr(id: TypeId) -> bool in compile
+    return ty_kind(id) == TY_PTR and ty_space(id) >= SP_ARENA
+end
+
+-- Appends the seed's display form of a type to the diagnostic.
+proc diag_type(id: TypeId) in compile
+    k = ty_kind(id)
+    if k == TY_INT then
+        diag_text(ik_name(ty_int_kind(id)))
+    elif k == TY_FLOAT then
+        diag_text(fk_name(ty_float_kind(id)))
+    elif k == TY_BOOL then
+        diag_text("bool")
+    elif k == TY_PTR then
+        elem = ty_elem(id)
+        if ty_space(id) == SP_MEM and ty_is_secret(elem) then
+            diag_text("secret@")
+            diag_type(ty_unlabeled(elem))
+            return
+        end
+        if ty_space(id) != SP_MEM then
+            diag_space(ty_space(id))
+        end
+        diag_byte('@')
+        diag_type(elem)
+    elif k == TY_SECRET then
+        diag_text("secret ")
+        diag_type(ty_unlabeled(id))
+    elif k == TY_STR then
+        diag_text("str")
+    elif k == TY_RECORD then
+        r = ty_rec(id)
+        if r < arena.used(rec_table) then
+            diag_name(rec_table[r].name as u64)
+        else
+            diag_text("record")
+        end
+    elif k == TY_UNION then
+        u = ty_rec(id)
+        if u < arena.used(un_table) then
+            diag_name(un_table[u].name as u64)
+        else
+            diag_text("union")
+        end
+    elif k == TY_NAMED then
+        diag_name(nm_name(ty_rec(id)))
+    elif k == TY_ARRAY then
+        diag_byte('[')
+        diag_type(ty_elem(id))
+        diag_text("; ")
+        diag_dec(ty_count(id))
+        diag_byte(']')
+    elif k == TY_PROC then
+        diag_text("proc(")
+        var c = ty_params(id)
+        while c != 0 do
+            diag_type(tylist_ty(c))
+            c <- tylist_next(c)
+            if c != 0 then
+                diag_text(", ")
+            end
+        end
+        diag_byte(')')
+        if ty_ret(id) != TY_ID_UNIT then
+            diag_text(" -> ")
+            diag_type(ty_ret(id))
+        end
+        if ty_ctx(id) != CTX_ANY then
+            diag_text(" in ")
+            diag_ctx(ty_ctx(id))
+        end
+    else
+        diag_text("unit")
+    end
+end
+
+-- Records: index 0 is the built-in str record; fields are cells linked in declaration order.
+
+-- Returns the 0-based index of a new record, REC_NONE after recording an error when the table is full.
+proc rec_add(name: u64, decl: u64) -> u64 in compile
+    index = arena.used(rec_table)
+    r = arena.new(rec_table)
+    if r == 0 then
+        diag_error(0, 0, "too many records")
+        return REC_NONE
+    end
+    r.name <- name as u32
+    r.decl <- decl as u32
+    return index
+end
+
+proc rec_count() -> u64 in compile
+    return arena.used(rec_table)
+end
+
+proc rec_name(index: u64) -> u64 in compile
+    return rec_table[index].name as u64
+end
+
+proc rec_decl(index: u64) -> u64 in compile
+    return rec_table[index].decl as u64
+end
+
+proc rec_size(index: u64) -> u64 in compile
+    return rec_table[index].size
+end
+
+proc rec_state(index: u64) -> u64 in compile
+    return rec_table[index].state as u64
+end
+
+proc rec_set_size(index: u64, size: u64) in compile
+    rec_table[index].size <- size
+end
+
+proc rec_set_state(index: u64, state: u64) in compile
+    rec_table[index].state <- state as u32
+end
+
+proc rec_fields(index: u64) -> u64 in compile
+    return rec_table[index].head as u64
+end
+
+-- Appends a field cell to the record; false after recording an error when the cell table is full.
+proc rec_add_field(index: u64, name: u64, ty: TypeId, offset: u64) -> bool in compile
+    c = arena.used(fld_cells)
+    f = arena.new(fld_cells)
+    if f == 0 then
+        return diag_error(0, 0, "too many record fields")
+    end
+    f.name <- name as u32
+    f.ty <- ty as u32
+    f.offset <- offset
+    r = &rec_table[index]
+    if r.head == 0 then
+        r.head <- c as u32
+    else
+        fld_cells[r.tail].next <- c as u32
+    end
+    r.tail <- c as u32
+    return true
+end
+
+-- Returns the cell of the first field with this name, 0 when the record has none.
+proc rec_find_field(index: u64, name: u64) -> u64 in compile
+    var c = rec_table[index].head as u64
+    while c != 0 do
+        if fld_cells[c].name as u64 == name then
+            return c
+        end
+        c <- fld_cells[c].next as u64
+    end
+    return 0
+end
+
+proc fld_name(cell: u64) -> u64 in compile
+    return fld_cells[cell].name as u64
+end
+
+proc fld_ty(cell: u64) -> TypeId in compile
+    return fld_cells[cell].ty as TypeId
+end
+
+proc fld_offset(cell: u64) -> u64 in compile
+    return fld_cells[cell].offset
+end
+
+proc fld_next(cell: u64) -> u64 in compile
+    return fld_cells[cell].next as u64
+end
+
+-- Unions: index i is 0-based in declaration order; case k of union i is 0-based in declaration order and is the tag.
+
+-- Returns the index of a new union with case_count cases (names set, payload types 0), REC_NONE after recording an error when a table is full.
+proc un_add(name: u64, decl: u64, case_count: u64) -> u64 in compile
+    index = arena.used(un_table)
+    u = arena.new(un_table)
+    if u == 0 then
+        diag_error(0, 0, "too many unions")
+        return REC_NONE
+    end
+    start = arena.used(un_case_names)
+    if arena.new(un_case_names, case_count) == 0 or arena.new(un_case_tys, case_count) == 0 then
+        diag_error(0, 0, "too many union cases")
+        return REC_NONE
+    end
+    u.name <- name as u32
+    u.decl <- decl as u32
+    u.case_start <- start as u32
+    u.case_count <- case_count as u32
+    return index
+end
+
+proc un_count() -> u64 in compile
+    return arena.used(un_table)
+end
+
+proc un_name(i: u64) -> u64 in compile
+    return un_table[i].name as u64
+end
+
+proc un_decl(i: u64) -> u64 in compile
+    return un_table[i].decl as u64
+end
+
+proc un_size(i: u64) -> u64 in compile
+    return un_table[i].size
+end
+
+proc un_state(i: u64) -> u64 in compile
+    return un_table[i].state as u64
+end
+
+proc un_set_size(i: u64, size: u64) in compile
+    un_table[i].size <- size
+end
+
+proc un_set_state(i: u64, state: u64) in compile
+    un_table[i].state <- state as u32
+end
+
+proc un_case_count(i: u64) -> u64 in compile
+    return un_table[i].case_count as u64
+end
+
+proc un_case_name(i: u64, k: u64) -> u64 in compile
+    if k >= un_table[i].case_count as u64 then
+        return 0
+    end
+    return un_case_names[un_table[i].case_start as u64 + k] as u64
+end
+
+-- The payload type of case k, 0 when the case has none.
+proc un_case_ty(i: u64, k: u64) -> TypeId in compile
+    if k >= un_table[i].case_count as u64 then
+        return 0
+    end
+    return un_case_tys[un_table[i].case_start as u64 + k] as TypeId
+end
+
+proc un_set_case(i: u64, k: u64, name: u64, ty: TypeId) in compile
+    if k < un_table[i].case_count as u64 then
+        at = un_table[i].case_start as u64 + k
+        un_case_names[at] <- name as u32
+        un_case_tys[at] <- ty as u32
+    end
+end
+
+-- Returns the index plus one of the case with this name, 0 when the union has none.
+proc un_case_find(i: u64, name: u64) -> u64 in compile
+    n = un_table[i].case_count as u64
+    start = un_table[i].case_start as u64
+    for k in 0 .. n do
+        if un_case_names[start + k] as u64 == name then
+            return k + 1
+        end
+    end
+    return 0
+end
+
+-- Named types: index i is 0-based in declaration order.
+
+-- Returns the index of a new named type with the base type's id, REC_NONE after recording an error when the table is full.
+proc nm_add(name: u64, kind: u64) -> u64 in compile
+    index = arena.used(nm_names)
+    n = arena.new(nm_names)
+    k = arena.new(nm_kinds)
+    if n == 0 or k == 0 then
+        diag_error(0, 0, "too many named types")
+        return REC_NONE
+    end
+    n^ <- name as u32
+    k^ <- kind as u8
+    return index
+end
+
+proc nm_count() -> u64 in compile
+    return arena.used(nm_names)
+end
+
+proc nm_name(i: u64) -> u64 in compile
+    return nm_names[i] as u64
+end
+
+proc nm_kind(i: u64) -> u64 in compile
+    return nm_kinds[i] as u64
+end
+
+-- Arenas: index i is 0-based in declaration order; lifetimes are named by their name ids.
+
+-- Returns the index of a new arena of the lifetime life, REC_NONE after recording an error when the table is full; the first arena of a lifetime adds it.
+proc ar_add(name: u64, decl: u64, life: u64) -> u64 in compile
+    index = arena.used(ar_table)
+    a = arena.new(ar_table)
+    if a == 0 then
+        diag_error(0, 0, "too many arenas")
+        return REC_NONE
+    end
+    if lt_find(life) == 0 then
+        l = arena.new(lt_names)
+        if l == 0 then
+            diag_error(0, 0, "too many lifetimes")
+            return REC_NONE
+        end
+        l^ <- life as u32
+    end
+    a.name <- name as u32
+    a.life <- life as u32
+    a.decl <- decl as u32
+    return index
+end
+
+proc ar_count() -> u64 in compile
+    return arena.used(ar_table)
+end
+
+proc ar_name(i: u64) -> u64 in compile
+    return ar_table[i].name as u64
+end
+
+proc ar_life(i: u64) -> u64 in compile
+    return ar_table[i].life as u64
+end
+
+proc ar_decl(i: u64) -> u64 in compile
+    return ar_table[i].decl as u64
+end
+
+-- The element type, 0 until the checker resolved the declaration.
+proc ar_elem(i: u64) -> TypeId in compile
+    return ar_table[i].elem as TypeId
+end
+
+-- The number of elements N of [T; N].
+proc ar_len(i: u64) -> u64 in compile
+    return ar_table[i].len
+end
+
+-- The static index of the counter A.used; the elements A are the next static.
+proc ar_static(i: u64) -> u64 in compile
+    return ar_table[i].stat as u64
+end
+
+proc ar_set_layout(i: u64, elem: TypeId, len: u64, stat: u64) in compile
+    a = &ar_table[i]
+    a.elem <- elem as u32
+    a.len <- len
+    a.stat <- stat as u32
+end
+
+-- The position plus one of the lifetime with this name id, 0 when no arena names it.
+proc lt_find(name: u64) -> u64 in compile
+    for i in 0 .. arena.used(lt_names) do
+        if lt_names[i] as u64 == name then
+            return i + 1
+        end
+    end
+    return 0
+end
+
+proc lt_count() -> u64 in compile
+    return arena.used(lt_names)
+end
+
+proc lt_name(i: u64) -> u64 in compile
+    return lt_names[i] as u64
+end

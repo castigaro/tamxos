@@ -1,0 +1,204 @@
+-- Host test of guestmem.tmxl: every reader and writer on a guest of sixteen pages from a test pmm, values and buffers across a page boundary, unmapped memory refused, the guest-layout records read field by field through paths at the offsets of the virtio layouts, and a table read with a for counter.
+
+use "../guestmem.tmxl"
+
+const T_FRAMES: u64 = 64
+const T_ARENA_SIZE: u64 = 266240
+const T_TABLE_SIZE: u64 = 8192
+const T_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+static t_buf: [u8; 512]
+static t_back: [u8; 512]
+static g : Guest
+
+-- Gives the pmm the arena's first frames as its usable RAM.
+proc t_setup(start: u64, frames: u64) -> bool in boot
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- frames * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    return pmm_init(&t_info, KERNEL_LOAD) and pmm_free_frames() == frames
+end
+
+-- A byte at guest physical gpa, read through a fresh guest@ pointer; all ones when unmapped.
+proc t_rd8(gpa: u64) -> u64 in any
+    var v: u64 = 0
+    p = trust guest@u8 gpa
+    if not gm_rd8(&g, p, &v) then return T_NONE end
+    return v
+end
+
+-- A 16-bit value at guest physical gpa; all ones when unmapped.
+proc t_rd16(gpa: u64) -> u64 in any
+    var v: u64 = 0
+    p = trust guest@u16 gpa
+    if not gm_rd16(&g, p, &v) then return T_NONE end
+    return v
+end
+
+-- A 32-bit value at guest physical gpa; all ones when unmapped.
+proc t_rd32(gpa: u64) -> u64 in any
+    var v: u64 = 0
+    p = trust guest@u32 gpa
+    if not gm_rd32(&g, p, &v) then return T_NONE end
+    return v
+end
+
+-- A 64-bit value at guest physical gpa; all ones when unmapped.
+proc t_rd64(gpa: u64) -> u64 in any
+    var v: u64 = 0
+    p = trust guest@u64 gpa
+    if not gm_rd64(&g, p, &v) then return T_NONE end
+    return v
+end
+
+-- Reads the four fields of the descriptor at d, each once, into out.
+proc t_desc(d: guest@VirtqDescG, out: @VmvqDescCopy) -> bool in any
+    var a: u64 = 0
+    var l: u64 = 0
+    var f: u64 = 0
+    var n: u64 = 0
+    if not gm_rd64(&g, &d.addr, &a) or not gm_rd32(&g, &d.len, &l) or not gm_rd16(&g, &d.flags, &f) or not gm_rd16(&g, &d.next, &n) then return false end
+    out.addr <- a
+    out.len <- l
+    out.flags <- f
+    out.next <- n
+    return true
+end
+
+-- The sum of the addresses and lengths of the first n descriptors of table t, each field read once per round.
+proc t_table_sum(t: guest@VirtqDescG, n: u64) -> u64 in any
+    var s: u64 = 0
+    for i in 0 .. n do
+        var a: u64 = 0
+        var l: u64 = 0
+        if not gm_rd64(&g, &t[i].addr, &a) or not gm_rd32(&g, &t[i].len, &l) then return T_NONE end
+        s <- s + a + l
+    end
+    return s
+end
+
+-- The used element k of the used ring at u written through the paths of its id and len, then the index.
+proc t_used(u: guest@VirtqUsedG, k: u64, id: u64, len: u64, idx: u64) -> bool in any
+    return gm_wr32(&g, &u.ring[k].id, id) and gm_wr32(&g, &u.ring[k].len, len) and gm_wr16(&g, &u.idx, idx)
+end
+
+-- The available ring's index and its entry k, packed as idx << 16 | entry.
+proc t_avail(a: guest@VirtqAvailG, k: u64) -> u64 in any
+    var idx: u64 = 0
+    var e: u64 = 0
+    if not gm_rd16(&g, &a.idx, &idx) or not gm_rd16(&g, &a.ring[k], &e) then return T_NONE end
+    return idx << 16 | e
+end
+
+-- The block request's kind and sector, packed as sector << 32 | kind.
+proc t_blk(h: guest@VirtioBlkReqG) -> u64 in any
+    var kind: u64 = 0
+    var sector: u64 = 0
+    if not gm_rd32(&g, &h.kind, &kind) or not gm_rd64(&g, &h.sector, &sector) then return T_NONE end
+    return sector << 32 | kind
+end
+
+-- Writes the vsock header's op, len and fwd_cnt through their paths.
+proc t_vsock_put(h: guest@VsockHdrG) -> bool in any
+    return gm_wr16(&g, &h.op, 5) and gm_wr32(&g, &h.len, 0x1234) and gm_wr32(&g, &h.fwd_cnt, 0xCAFE)
+end
+
+-- Reads the net header's csum_offset, its last field.
+proc t_net_last(h: guest@VirtioNetHdrG) -> u64 in any
+    var v: u64 = 0
+    if not gm_rd16(&g, &h.csum_offset, &v) then return T_NONE end
+    return v
+end
+
+-- The copy of a descriptor the test reads into.
+record VmvqDescCopy
+    addr  : u64
+    len   : u64
+    flags : u64
+    next  : u64
+end
+
+proc kmain(info: u64) -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    if not t_setup(start, T_FRAMES) then return 1 end
+    var frames: u64 = 0
+    g.ept <- ept_build(16 * VM_PAGE, &frames)
+    if g.ept == 0 then return 1 end
+    -- 1: every writer and reader, little-endian and zero-extended.
+    p8 = trust guest@u8 0x1000
+    p16 = trust guest@u16 0x1002
+    p32 = trust guest@u32 0x1004
+    p64 = trust guest@u64 0x1008
+    if not gm_wr8(&g, p8, 0x1FE) or not gm_wr16(&g, p16, 0xBEEF) or not gm_wr32(&g, p32, 0xDEADBEEF) or not gm_wr64(&g, p64, 0x0123456789ABCDEF) then return 2 end
+    if t_rd8(0x1000) != 0xFE or t_rd16(0x1002) != 0xBEEF or t_rd32(0x1004) != 0xDEADBEEF or t_rd64(0x1008) != 0x0123456789ABCDEF then return 2 end
+    if t_rd8(0x1003) != 0xBE or t_rd16(0x1006) != 0xDEAD or t_rd32(0x1008) != 0x89ABCDEF then return 2 end
+    h = trust @u8 ept_host_frame(g.ept, 0x1000)
+    if h[0] != 0xFE or h[2] != 0xEF or h[15] != 0x01 then return 2 end
+    -- 3: a value across a page boundary lands in both frames and reads back whole.
+    q64 = trust guest@u64 0x3FFC
+    if not gm_wr64(&g, q64, 0x1122334455667788) or t_rd64(0x3FFC) != 0x1122334455667788 then return 3 end
+    lo = trust @u32 (ept_host_frame(g.ept, 0x3000) + 0xFFC)
+    hi = trust @u32 (ept_host_frame(g.ept, 0x4000))
+    if lo^ != 0x55667788 or hi^ != 0x11223344 or t_rd16(0x3FFE) != 0x5566 or t_rd32(0x3FFE) != 0x33445566 then return 3 end
+    -- 4: unmapped memory is refused, also when a value or a copy only ends there.
+    if t_rd8(16 * VM_PAGE) != T_NONE or t_rd16(16 * VM_PAGE - 1) != T_NONE or t_rd64(16 * VM_PAGE - 4) != T_NONE or t_rd32(0xFFFFF000) != T_NONE then return 4 end
+    w32 = trust guest@u32 0xFFFFF000
+    w16 = trust guest@u16 (16 * VM_PAGE)
+    if gm_wr32(&g, w32, 1) or gm_wr16(&g, w16, 1) then return 4 end
+    c_in = trust guest@u8 (16 * VM_PAGE - 256)
+    if gm_copy_in(&g, c_in, &t_back[0], 512) then return 4 end
+    far = trust guest@u8 (16 * VM_PAGE + 5)
+    if gm_host(&g, far) != 0 then return 4 end
+    near = trust guest@u8 0x2345
+    if gm_host(&g, near) != ept_host_frame(g.ept, 0x2000) + 0x345 then return 4 end
+    -- 5: a buffer of 300 bytes across a page boundary goes out and comes back unchanged.
+    for i in 0 .. 512 do t_buf[i] <- (i * 7 + 3) as u8 end
+    out = trust guest@u8 0x5F00
+    back = trust guest@u8 0x5F00
+    if not gm_copy_out(&g, out, &t_buf[0], 300) or not gm_copy_in(&g, back, &t_back[0], 300) then return 5 end
+    for i in 0 .. 300 do
+        if t_back[i] != t_buf[i] then return 5 end
+    end
+    if (trust @u8 (ept_host_frame(g.ept, 0x6000)))[0] != t_buf[256] then return 5 end
+    -- 6: a descriptor read field by field through paths at offsets 0, 8, 12 and 14.
+    for i in 0 .. 4 do
+        if not gm_value_out(&g, 0x7000 + 16 * i, 8, 0x10000 * (i + 1)) or not gm_value_out(&g, 0x7008 + 16 * i, 4, 100 + i) then return 6 end
+        if not gm_value_out(&g, 0x700C + 16 * i, 2, 3) or not gm_value_out(&g, 0x700E + 16 * i, 2, i + 1) then return 6 end
+    end
+    var d: VmvqDescCopy
+    if not t_desc(trust guest@VirtqDescG 0x7010, &d) or d.addr != 0x20000 or d.len != 101 or d.flags != 3 or d.next != 2 then return 6 end
+    -- 7: a table read with a for counter, each field once per round.
+    if t_table_sum(trust guest@VirtqDescG 0x7000, 4) != 0x10000 + 0x20000 + 0x30000 + 0x40000 + 100 + 101 + 102 + 103 then return 7 end
+    if t_table_sum(trust guest@VirtqDescG (16 * VM_PAGE - 32), 4) != T_NONE then return 7 end
+    -- 8: the rings' open arrays: the available entry k at 4 + 2k, the used element k at 4 + 8k with its len after its id.
+    if not gm_value_out(&g, 0x8002, 2, 9) or not gm_value_out(&g, 0x8004 + 2 * 5, 2, 77) then return 8 end
+    if t_avail(trust guest@VirtqAvailG 0x8000, 5) != (9 << 16 | 77) then return 8 end
+    if not t_used(trust guest@VirtqUsedG 0x9000, 3, 6, 4097, 4) then return 8 end
+    var v: u64 = 0
+    if not gm_value_in(&g, 0x9000 + 4 + 8 * 3, 4, &v) or v != 6 or not gm_value_in(&g, 0x9000 + 8 + 8 * 3, 4, &v) or v != 4097 then return 8 end
+    if not gm_value_in(&g, 0x9002, 2, &v) or v != 4 then return 8 end
+    -- 9: the block header's sector at 8, the vsock header's len at 24, op at 30 and fwd_cnt at 40, the net header's csum_offset at 8.
+    if not gm_value_out(&g, 0xA000, 4, 1) or not gm_value_out(&g, 0xA008, 8, 0x77) then return 9 end
+    if t_blk(trust guest@VirtioBlkReqG 0xA000) != (0x77 << 32 | 1) then return 9 end
+    if not t_vsock_put(trust guest@VsockHdrG 0xB000) then return 9 end
+    if not gm_value_in(&g, 0xB000 + 24, 4, &v) or v != 0x1234 or not gm_value_in(&g, 0xB000 + 30, 2, &v) or v != 5 or not gm_value_in(&g, 0xB000 + 40, 4, &v) or v != 0xCAFE then return 9 end
+    if sizeof(VsockHdrG) != 44 or sizeof(VirtioNetHdrG) != 10 or sizeof(VirtqDescG) != 16 or sizeof(VirtioBlkReqG) != 16 then return 9 end
+    if not gm_value_out(&g, 0xC008, 2, 0x4321) or t_net_last(trust guest@VirtioNetHdrG 0xC000) != 0x4321 then return 9 end
+    if ept_free(g.ept) != frames then return 10 end
+    return 0
+end

@@ -1,0 +1,719 @@
+-- The mounts under /mnt: up to four ext2, ext3, ext4, FAT32, exFAT or NTFS partitions, each at /mnt/<name>, the partitions they can come from, and /etc/mounts, which names the ones mounted at every boot.
+
+use "blkdev.tmxl"
+use "blk.tmxl"
+use "gpt.tmxl"
+use "mbr.tmxl"
+use "fat.tmxl"
+use "mnt.tmxl"
+use "ext4w.tmxl"
+use "ntfs.tmxl"
+use "ntfsw.tmxl"
+use "exfat.tmxl"
+use "fs.tmxl"
+use "users.tmxl"
+use "keys.tmxl"
+
+const MOUNTS_MAX: u64 = 4
+const MOUNTS_NAME_CAP: u64 = 24
+const MOUNTS_PART_CAP: u64 = 16
+const MOUNTS_LABEL_CAP: u64 = 16
+const MOUNTS_ID_CAP: u64 = 16
+const MOUNTS_CAND_MAX: u64 = 32
+const MOUNTS_KEEP_MAX: u64 = 8
+const MOUNTS_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+-- The context of the ESP at /boot among the FAT volumes that take turns in fat.tmxl.
+const MOUNTS_ESP: u64 = 4
+
+const MOUNTS_KIND_EXT: u64 = 1
+const MOUNTS_KIND_FAT: u64 = 2
+const MOUNTS_KIND_NTFS: u64 = 3
+const MOUNTS_KIND_EXFAT: u64 = 4
+-- The read-only reason of an NTFS mount, beside the ext4 writer's codes.
+
+const MOUNTS_OK: u64 = 0
+const MOUNTS_E_FULL: u64 = 1
+const MOUNTS_E_NAME: u64 = 2
+const MOUNTS_E_TAKEN: u64 = 3
+const MOUNTS_E_TWICE: u64 = 4
+const MOUNTS_E_FS: u64 = 5
+const MOUNTS_E_STORE: u64 = 6
+const MOUNTS_E_PART: u64 = 7
+const MOUNTS_E_BUSY: u64 = 8
+
+const MOUNTS_PATH: str = "/etc/mounts"
+const MOUNTS_FILE_MAX: u64 = 4096
+const MOUNTS_MODE_64: u64 = 6 * 8 + 4
+
+record Mount
+    used     : bool
+    kind     : u64
+    dev      : u64
+    first    : u64
+    sectors  : u64
+    name_len : u64
+    name     : [u8; 24]
+    part_len : u64
+    part     : [u8; 16]
+    id_len   : u64
+    id       : [u8; 16]
+    dirty    : bool
+    -- Why the ext4 writer leaves an ext mount alone, E4W_OK when it writes it.
+    ro_code  : u64
+end
+
+-- A partition that holds a file system a mount can show.
+record MountCand
+    dev       : u64
+    first     : u64
+    sectors   : u64
+    kind      : u64
+    part_len  : u64
+    part      : [u8; 16]
+    label_len : u64
+    label     : [u8; 16]
+    id_len    : u64
+    id        : [u8; 16]
+end
+
+-- An entry of /etc/mounts: the name and the file system's kind and UUID or serial.
+record MountKeep
+    name_len : u64
+    name     : [u8; 24]
+    kind     : u64
+    id_len   : u64
+    id       : [u8; 16]
+end
+
+static mounts_tab : [Mount; 4] in fs
+static mounts_cand : [MountCand; 32] in fs
+static mounts_cands : u64 in fs
+static mounts_keep : [MountKeep; 8] in fs
+static mounts_keeps : u64 in fs
+-- The ext reader's answer when a mount failed.
+static mounts_fs_code : u64 in fs
+static mounts_probe : [u8; 4096] in fs
+static mounts_file : [u8; 4096] in fs
+static mounts_log_buf : [u8; 160] in fs
+static mounts_log : proc(@u8, u64) in fs in fs = fs_klog
+
+-- The FAT volumes take turns in fat.tmxl: each mount and the ESP keep their state here while another one is in use.
+static mounts_fat_ctx : [u64; 80] in fs
+static mounts_fat_cur : u64 in fs = 4
+static mounts_fat_dev : u64 in fs
+
+proc mounts_fat_rd(lba: u64, count: u64, buf: @u8) -> bool in fs
+    return blkdev_read(mounts_fat_dev, lba, count, buf)
+end
+
+proc mounts_fat_wr(lba: u64, count: u64, buf: @u8) -> bool in fs
+    return blkdev_write(mounts_fat_dev, lba, count, buf)
+end
+
+-- Bytes
+
+proc mounts_same(a: @u8, b: @u8, n: u64) -> bool in any
+    for k in 0 .. n do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+proc mounts_same_str(p: @u8, s: str) -> bool in fs
+    return mounts_same(p, &s.bytes[0], s.len)
+end
+
+proc mounts_name_char(c: u8) -> bool in any
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.'
+end
+
+-- True for a name of 1 to 24 letters, digits, dashes, underscores and dots that is not . or ..
+proc mounts_name_ok(p: @u8, n: u64) -> bool in any
+    if n == 0 or n > MOUNTS_NAME_CAP then return false end
+    if n == 1 and p[0] == '.' then return false end
+    if n == 2 and p[0] == '.' and p[1] == '.' then return false end
+    for k in 0 .. n do
+        if not mounts_name_char(p[k]) then return false end
+    end
+    return true
+end
+
+proc mounts_hex_digit(v: u64) -> u8 in fs
+    if v < 10 then return '0' + v as u8 end
+    return 'a' + (v - 10) as u8
+end
+
+-- Appends the bytes of p as lowercase hex to out at at.
+proc mounts_put_hex(out: @u8, cap: u64, at: u64, p: @u8, n: u64) -> u64 in fs
+    var i = at
+    for k in 0 .. n do
+        if i + 2 > cap then return i end
+        out[i] <- mounts_hex_digit(p[k] as u64 >> 4)
+        out[i + 1] <- mounts_hex_digit(p[k] as u64 & 15)
+        i <- i + 2
+    end
+    return i
+end
+
+proc mounts_hex_value(c: u8) -> u64 in fs
+    if c >= '0' and c <= '9' then return (c - '0') as u64 end
+    if c >= 'a' and c <= 'f' then return (c - 'a') as u64 + 10 end
+    if c >= 'A' and c <= 'F' then return (c - 'A') as u64 + 10 end
+    return MOUNTS_NONE
+end
+
+-- What a partition holds
+
+-- Fills the candidate c from the partition's first 4 KiB when they hold ext2, ext3, ext4 or FAT32; false otherwise.
+proc mounts_probe_part(i: u64, first: u64, sectors: u64, c: @MountCand) -> bool in fs
+    if sectors < 8 or not blkdev_read(i, first, 8, &mounts_probe[0]) then return false end
+    p = &mounts_probe[0]
+    c.dev <- i
+    c.first <- first
+    c.sectors <- sectors
+    c.label_len <- 0
+    if p[1080] == 0x53 and p[1081] == 0xEF then
+        c.kind <- MOUNTS_KIND_EXT
+        mem.copy(&c.id[0], &p[1024 + 0x68], 16)
+        c.id_len <- 16
+        var n: u64 = 0
+        while n < MOUNTS_LABEL_CAP and p[1024 + 0x78 + n] != 0 do
+            c.label[n] <- p[1024 + 0x78 + n]
+            n <- n + 1
+        end
+        c.label_len <- n
+        return true
+    end
+    if p[510] == 0x55 and p[511] == 0xAA and mounts_same_str(&p[82], "FAT32   ") then
+        c.kind <- MOUNTS_KIND_FAT
+        mem.copy(&c.id[0], &p[67], 4)
+        c.id_len <- 4
+        var n: u64 = 11
+        while n > 0 and p[71 + n - 1] == ' ' do n <- n - 1 end
+        mem.copy(&c.label[0], &p[71], n)
+        c.label_len <- n
+        if n == 7 and mounts_same_str(&c.label[0], "NO NAME") then c.label_len <- 0 end
+        return true
+    end
+    if exfat_is_boot(p) then
+        c.kind <- MOUNTS_KIND_EXFAT
+        mem.copy(&c.id[0], &p[0x64], 4)
+        c.id_len <- 4
+        c.label_len <- exfat_label(i, first, sectors, &c.label[0], MOUNTS_LABEL_CAP)
+        return true
+    end
+    if ntfs_is_boot(p) then
+        c.kind <- MOUNTS_KIND_NTFS
+        mem.copy(&c.id[0], &p[0x48], 8)
+        c.id_len <- 8
+        c.label_len <- ntfs_label(i, first, sectors, &c.label[0], MOUNTS_LABEL_CAP)
+        return true
+    end
+    return false
+end
+
+proc mounts_cand_name(c: @MountCand, i: u64, number: u64) in fs
+    var n = blkdev_name(i, &c.part[0], MOUNTS_PART_CAP)
+    if number != 0 then
+        n <- blkdev_put_str(&c.part[0], MOUNTS_PART_CAP, n, "p")
+        n <- blkdev_put_dec(&c.part[0], MOUNTS_PART_CAP, n, number)
+    end
+    c.part_len <- n
+end
+
+-- True for the ESP that /boot shows, which no mount takes.
+proc mounts_is_boot_esp(i: u64, first: u64) -> bool in fs
+    return i == blkdev_root() and gpt_esp_sectors != 0 and first == gpt_esp_start
+end
+
+proc mounts_try(i: u64, number: u64, first: u64, sectors: u64) in fs
+    if mounts_cands == MOUNTS_CAND_MAX or mounts_is_boot_esp(i, first) then return end
+    c = &mounts_cand[mounts_cands]
+    if not mounts_probe_part(i, first, sectors, c) then return end
+    mounts_cand_name(c, i, number)
+    mounts_cands <- mounts_cands + 1
+end
+
+-- Finds every partition, or whole disk without a table, that holds a file system a mount can show; their number.
+proc mounts_scan() -> u64 in fs
+    mounts_cands <- 0
+    for i in 0 .. blkdev_count() do
+        if blkdev_gpt(i) != BLKDEV_GPT_NONE then
+            h = trust @GptHeader &blkdev_hdr[0]
+            count = h.entry_count as u64
+            -- The probe overwrites no part of the table, so the entries stay readable while each is probed.
+            for k in 0 .. count do
+                e = trust @GptEntry &blkdev_array[k * GPT_ENTRY_SIZE]
+                if gpt_kind(e) != GPT_KIND_NONE and e.last >= e.first then mounts_try(i, k + 1, e.first, e.last - e.first + 1) end
+            end
+        elif mbr_scan(blkdev_read, i, blkdev_sectors(i)) == MBR_OK then
+            for k in 0 .. mbr_count do
+                e = &mbr_parts[k]
+                if not mbr_is_extended(e.kind) then mounts_try(i, e.number, e.first, e.sectors) end
+            end
+        else
+            mounts_try(i, 0, 0, blkdev_sectors(i))
+        end
+    end
+    return mounts_cands
+end
+
+proc mounts_cand_at(k: u64) -> @MountCand in fs
+    return &mounts_cand[k]
+end
+
+-- The candidate whose partition name is p, MOUNTS_NONE when there is none.
+proc mounts_cand_find(p: @u8, n: u64) -> u64 in fs
+    for k in 0 .. mounts_cands do
+        c = &mounts_cand[k]
+        if c.part_len == n and mounts_same(&c.part[0], p, n) then return k end
+    end
+    return MOUNTS_NONE
+end
+
+-- Why a mount is read-only, or "read-write".
+proc mounts_ro_text(code: u64) -> str in any
+    if code == NTW_RO_HIBER then return "read-only, Windows is hibernated or uses fast startup; shut it down fully first" end
+    if code == NTW_RO_DIRTY then return "read-only, Windows did not shut down cleanly; run chkdsk in Windows first" end
+    if code == NTW_RO_FORMAT then return "read-only, TamXOs does not write this NTFS layout" end
+    return e4w_ro_text(code)
+end
+
+proc mounts_kind_text(kind: u64) -> str in any
+    if kind == MOUNTS_KIND_EXT then return "ext" end
+    if kind == MOUNTS_KIND_FAT then return "fat" end
+    if kind == MOUNTS_KIND_NTFS then return "ntfs" end
+    if kind == MOUNTS_KIND_EXFAT then return "exfat" end
+    return "?"
+end
+
+-- The ext version or FAT32 of a candidate, from its superblock's features.
+proc mounts_cand_fs(c: @MountCand) -> str in fs
+    if c.kind == MOUNTS_KIND_FAT then return "fat32" end
+    if c.kind == MOUNTS_KIND_NTFS then return "ntfs" end
+    if c.kind == MOUNTS_KIND_EXFAT then return "exfat" end
+    if not blkdev_read(c.dev, c.first + 2, 2, &mounts_probe[0]) then return "ext" end
+    p = &mounts_probe[0]
+    incompat = p[0x60] as u64 | (p[0x61] as u64 << 8)
+    if incompat & 0x40 != 0 then return "ext4" end
+    if p[0x5C] & 0x4 != 0 then return "ext3" end
+    return "ext2"
+end
+
+-- The table
+
+proc mounts_slot(k: u64) -> @Mount in fs
+    return &mounts_tab[k]
+end
+
+proc mounts_any() -> bool in fs
+    for k in 0 .. MOUNTS_MAX do
+        if mounts_tab[k].used then return true end
+    end
+    return false
+end
+
+proc mounts_count() -> u64 in fs
+    var n: u64 = 0
+    for k in 0 .. MOUNTS_MAX do
+        if mounts_tab[k].used then n <- n + 1 end
+    end
+    return n
+end
+
+-- The mount named p, MOUNTS_NONE when there is none.
+proc mounts_find(p: @u8, n: u64) -> u64 in fs
+    for k in 0 .. MOUNTS_MAX do
+        m = &mounts_tab[k]
+        if m.used and m.name_len == n and mounts_same(&m.name[0], p, n) then return k end
+    end
+    return MOUNTS_NONE
+end
+
+-- The mount of the partition, MOUNTS_NONE when it is not mounted.
+proc mounts_on_partition(dev: u64, first: u64) -> u64 in fs
+    for k in 0 .. MOUNTS_MAX do
+        m = &mounts_tab[k]
+        if m.used and m.dev == dev and m.first == first then return k end
+    end
+    return MOUNTS_NONE
+end
+
+proc mounts_keep_find(p: @u8, n: u64) -> u64 in fs
+    for k in 0 .. mounts_keeps do
+        e = &mounts_keep[k]
+        if e.name_len == n and mounts_same(&e.name[0], p, n) then return k end
+    end
+    return MOUNTS_NONE
+end
+
+proc mounts_kept(k: u64) -> bool in fs
+    m = &mounts_tab[k]
+    return mounts_keep_find(&m.name[0], m.name_len) != MOUNTS_NONE
+end
+
+-- A name for a mount of the candidate: its label in lowercase with other characters as dashes, else the partition's name, with a number when a mount has it already.
+proc mounts_suggest(c: @MountCand, out: @u8) -> u64 in fs
+    var n: u64 = 0
+    for k in 0 .. c.label_len do
+        var ch = c.label[k]
+        if ch >= 'A' and ch <= 'Z' then ch <- ch + 32 end
+        if not mounts_name_char(ch) then ch <- '-' end
+        if n < 20 then
+            out[n] <- ch
+            n <- n + 1
+        end
+    end
+    if not mounts_name_ok(out, n) then
+        mem.copy(out, &c.part[0], c.part_len)
+        n <- c.part_len
+    end
+    if mounts_find(out, n) == MOUNTS_NONE then return n end
+    for d in 2 .. 10 do
+        out[n] <- '0' + d as u8
+        if mounts_find(out, n + 1) == MOUNTS_NONE then return n + 1 end
+    end
+    return n
+end
+
+-- The FAT volumes
+
+-- Syncs and keeps the FAT volume in use and leaves none in use; install-part calls it before it mounts another ESP itself.
+proc mounts_fat_release() in fs
+    cur = mounts_fat_cur
+    if cur == MOUNTS_NONE then return end
+    fat_sync()
+    if cur != MOUNTS_ESP then blkdev_flush(mounts_tab[cur].dev) end
+    fat_save(&mounts_fat_ctx[cur * FAT_CTX_WORDS])
+    fat_unmount()
+    fat_dev_read <- blk_read_raw
+    fat_dev_write <- blk_write_raw
+    mounts_fat_cur <- MOUNTS_NONE
+end
+
+-- Makes the FAT volume of mount k, or the ESP for MOUNTS_ESP, the one fat.tmxl works on; false when it is not mounted.
+proc mounts_fat_select(k: u64) -> bool in fs
+    if mounts_fat_cur == k then return fat_mounted() end
+    mounts_fat_release()
+    if k != MOUNTS_ESP then
+        mounts_fat_dev <- mounts_tab[k].dev
+        fat_dev_read <- mounts_fat_rd
+        fat_dev_write <- mounts_fat_wr
+    end
+    fat_restore(&mounts_fat_ctx[k * FAT_CTX_WORDS])
+    mounts_fat_cur <- k
+    return fat_mounted()
+end
+
+-- The ESP's state after esp_init mounted or formatted it, kept as the context MOUNTS_ESP.
+proc mounts_esp_mounted() -> bool in fs
+    if mounts_fat_cur == MOUNTS_ESP then return fat_mounted() end
+    return mounts_fat_ctx[MOUNTS_ESP * FAT_CTX_WORDS] == 1
+end
+
+-- Makes mount k the volume to read; false with the reason in fat_error when it no longer mounts.
+proc mounts_use(k: u64) -> bool in fs
+    m = &mounts_tab[k]
+    if not m.used then return fat_fail(FAT_E_NO_MOUNT) end
+    if m.kind == MOUNTS_KIND_EXT then return mnt_use(m.dev, m.first, m.sectors) end
+    if m.kind == MOUNTS_KIND_NTFS then return ntfs_use(m.dev, m.first, m.sectors) end
+    if m.kind == MOUNTS_KIND_EXFAT then return exfat_use(m.dev, m.first, m.sectors) end
+    if not mounts_fat_select(k) then return fat_fail(FAT_E_NOT_MOUNTED) end
+    return true
+end
+
+-- Mounting
+
+proc mounts_free_slot() -> u64 in fs
+    for k in 0 .. MOUNTS_MAX do
+        if not mounts_tab[k].used then return k end
+    end
+    return MOUNTS_NONE
+end
+
+-- Mounts the candidate at /mnt/<name>; MOUNTS_OK or why not, with the ext reader's reason in mounts_fs_code.
+proc mounts_attach(c: @MountCand, name: @u8, n: u64) -> u64 in fs
+    if not mounts_name_ok(name, n) then return MOUNTS_E_NAME end
+    if mounts_find(name, n) != MOUNTS_NONE then return MOUNTS_E_TAKEN end
+    if mounts_on_partition(c.dev, c.first) != MOUNTS_NONE then return MOUNTS_E_TWICE end
+    if fat_stream_active() or e4w_busy() or exfat_stream_active() or ntfsw_stream_active() then return MOUNTS_E_BUSY end
+    k = mounts_free_slot()
+    if k == MOUNTS_NONE then return MOUNTS_E_FULL end
+    m = &mounts_tab[k]
+    m.ro_code <- E4W_OK
+    mounts_fs_code <- MNT_OK
+    if c.kind == MOUNTS_KIND_EXT then
+        r = mnt_mount(c.dev, c.first, c.sectors)
+        if r != MNT_OK then
+            mounts_fs_code <- r
+            return MOUNTS_E_FS
+        end
+        -- A journal that a change of TamXOs left behind goes into place before the reader looks.
+        if mnt_journal_pending() and e4w_recover() then mnt_mount(c.dev, c.first, c.sectors) end
+        m.ro_code <- e4w_probe()
+    elif c.kind == MOUNTS_KIND_NTFS then
+        r = ntfs_mount(c.dev, c.first, c.sectors)
+        if r != NTFS_OK then
+            mounts_fs_code <- r
+            return MOUNTS_E_FS
+        end
+        m.ro_code <- ntfsw_probe()
+    elif c.kind == MOUNTS_KIND_EXFAT then
+        r = exfat_mount(c.dev, c.first, c.sectors)
+        if r != EX_OK then
+            mounts_fs_code <- r
+            return MOUNTS_E_FS
+        end
+    else
+        mounts_fat_release()
+        mounts_fat_dev <- c.dev
+        fat_dev_read <- mounts_fat_rd
+        fat_dev_write <- mounts_fat_wr
+        if not fat_mount(c.first, c.sectors) then
+            fat_unmount()
+            fat_dev_read <- blk_read_raw
+            fat_dev_write <- blk_write_raw
+            mounts_fs_code <- MNT_E_MAGIC
+            return MOUNTS_E_FS
+        end
+        mounts_fat_cur <- k
+    end
+    m.kind <- c.kind
+    m.dev <- c.dev
+    m.first <- c.first
+    m.sectors <- c.sectors
+    mem.copy(&m.name[0], name, n)
+    m.name_len <- n
+    mem.copy(&m.part[0], &c.part[0], c.part_len)
+    m.part_len <- c.part_len
+    mem.copy(&m.id[0], &c.id[0], c.id_len)
+    m.id_len <- c.id_len
+    m.used <- true
+    return MOUNTS_OK
+end
+
+-- Takes mount k away from /mnt after writing back what a FAT volume still holds.
+proc mounts_detach(k: u64) -> bool in fs
+    m = &mounts_tab[k]
+    if not m.used then return false end
+    if m.kind == MOUNTS_KIND_FAT then
+        if mounts_fat_cur == k then
+            if fat_stream_active() then return false end
+            fat_sync()
+            blkdev_flush(m.dev)
+            fat_unmount()
+            fat_dev_read <- blk_read_raw
+            fat_dev_write <- blk_write_raw
+            mounts_fat_cur <- MOUNTS_NONE
+        end
+        mounts_fat_ctx[k * FAT_CTX_WORDS] <- 0
+    elif m.kind == MOUNTS_KIND_NTFS then
+        if ntfs_on_partition(m.dev, m.first) then
+            if ntfsw_stream_active() then return false end
+            ntfs_umount()
+        end
+    elif m.kind == MOUNTS_KIND_EXFAT then
+        if exfat_on_partition(m.dev, m.first) then
+            if exfat_stream_active() then return false end
+            exfat_umount()
+        end
+    else
+        if e4w_busy() and e4_dev == m.dev and e4_base == m.first then return false end
+        if mnt_on_partition(m.dev, m.first) then mnt_umount() end
+    end
+    m.used <- false
+    return true
+end
+
+-- /etc/mounts
+
+-- Parses /etc/mounts, lines "<name> <ext|fat> <hex id>", into the kept entries; lines it does not understand are dropped.
+proc mounts_keep_parse(p: @u8, n: u64) in fs
+    mounts_keeps <- 0
+    var at: u64 = 0
+    while at < n and mounts_keeps < MOUNTS_KEEP_MAX do
+        var end_at = at
+        while end_at < n and p[end_at] != 10 do end_at <- end_at + 1 end
+        var a = at
+        while a < end_at and p[a] != ' ' do a <- a + 1 end
+        var b = a + 1
+        while b < end_at and p[b] != ' ' do b <- b + 1 end
+        e = &mounts_keep[mounts_keeps]
+        var good = a < end_at and b < end_at and mounts_name_ok(&p[at], a - at)
+        var kind: u64 = 0
+        if good and b - a - 1 == 3 and mounts_same_str(&p[a + 1], "ext") then kind <- MOUNTS_KIND_EXT end
+        if good and b - a - 1 == 3 and mounts_same_str(&p[a + 1], "fat") then kind <- MOUNTS_KIND_FAT end
+        if good and b - a - 1 == 4 and mounts_same_str(&p[a + 1], "ntfs") then kind <- MOUNTS_KIND_NTFS end
+        if good and b - a - 1 == 5 and mounts_same_str(&p[a + 1], "exfat") then kind <- MOUNTS_KIND_EXFAT end
+        hex = end_at - b - 1
+        if kind == 0 or hex == 0 or hex % 2 != 0 or hex > 2 * MOUNTS_ID_CAP then good <- false end
+        if good then
+            for k in 0 .. hex / 2 do
+                hi = mounts_hex_value(p[b + 1 + 2 * k])
+                lo = mounts_hex_value(p[b + 2 + 2 * k])
+                if hi == MOUNTS_NONE or lo == MOUNTS_NONE then good <- false end
+                e.id[k] <- (hi << 4 | lo) as u8
+            end
+        end
+        if good then
+            mem.copy(&e.name[0], &p[at], a - at)
+            e.name_len <- a - at
+            e.kind <- kind
+            e.id_len <- hex / 2
+            mounts_keeps <- mounts_keeps + 1
+        end
+        at <- end_at + 1
+    end
+end
+
+proc mounts_keep_read() -> bool in fs
+    mounts_keeps <- 0
+    if not fs_mounted() then return false end
+    p = &MOUNTS_PATH.bytes[0]
+    users_sys_begin()
+    size = fs_size(p, MOUNTS_PATH.len)
+    var got: u64 = 0
+    if size != FS_NONE and size <= MOUNTS_FILE_MAX then got <- fs_read(p, MOUNTS_PATH.len, 0, &mounts_file[0], size) end
+    users_sys_end()
+    if got == FS_NONE then return false end
+    mounts_keep_parse(&mounts_file[0], got)
+    return mounts_keeps > 0
+end
+
+-- Writes the kept entries as /etc/mounts of the system, readable by everybody; with none left the file is removed.
+proc mounts_keep_write() -> bool in fs
+    if not fs_mounted() then return false end
+    var n: u64 = 0
+    for k in 0 .. mounts_keeps do
+        e = &mounts_keep[k]
+        n <- blkdev_put_bytes(&mounts_file[0], MOUNTS_FILE_MAX, n, &e.name[0], e.name_len)
+        n <- blkdev_put_str(&mounts_file[0], MOUNTS_FILE_MAX, n, " ")
+        n <- blkdev_put_str(&mounts_file[0], MOUNTS_FILE_MAX, n, mounts_kind_text(e.kind))
+        n <- blkdev_put_str(&mounts_file[0], MOUNTS_FILE_MAX, n, " ")
+        n <- mounts_put_hex(&mounts_file[0], MOUNTS_FILE_MAX, n, &e.id[0], e.id_len)
+        n <- blkdev_put_str(&mounts_file[0], MOUNTS_FILE_MAX, n, "\n")
+    end
+    p = &MOUNTS_PATH.bytes[0]
+    l = MOUNTS_PATH.len
+    users_sys_begin()
+    var ok = false
+    if n == 0 then
+        ok <- not fs_exists(p, l) or fs_delete(p, l)
+    else
+        ok <- (keys_system_dir("/etc") and fs_truncate(p, l, 0) and fs_write(p, l, 0, &mounts_file[0], n)
+            and fs_chown(p, l, FS_UID_SYSTEM) and fs_chmod(p, l, MOUNTS_MODE_64))
+    end
+    users_sys_end()
+    return ok
+end
+
+-- Adds mount k to /etc/mounts, replacing an entry of the same name.
+proc mounts_keep_add(k: u64) -> bool in fs
+    m = &mounts_tab[k]
+    var at = mounts_keep_find(&m.name[0], m.name_len)
+    if at == MOUNTS_NONE then
+        if mounts_keeps == MOUNTS_KEEP_MAX then return false end
+        at <- mounts_keeps
+        mounts_keeps <- mounts_keeps + 1
+    end
+    e = &mounts_keep[at]
+    mem.copy(&e.name[0], &m.name[0], m.name_len)
+    e.name_len <- m.name_len
+    e.kind <- m.kind
+    mem.copy(&e.id[0], &m.id[0], m.id_len)
+    e.id_len <- m.id_len
+    return mounts_keep_write()
+end
+
+-- Drops the entry named p from /etc/mounts; true when there was none.
+proc mounts_keep_drop(p: @u8, n: u64) -> bool in fs
+    at = mounts_keep_find(p, n)
+    if at == MOUNTS_NONE then return true end
+    for k in at + 1 .. mounts_keeps do
+        a = &mounts_keep[k - 1]
+        b = &mounts_keep[k]
+        mem.copy(&a.name[0], &b.name[0], b.name_len)
+        a.name_len <- b.name_len
+        a.kind <- b.kind
+        mem.copy(&a.id[0], &b.id[0], b.id_len)
+        a.id_len <- b.id_len
+    end
+    mounts_keeps <- mounts_keeps - 1
+    return mounts_keep_write()
+end
+
+-- Mounting at boot
+
+proc mounts_log_mount(k: u64) in fs
+    m = &mounts_tab[k]
+    var n = blkdev_put_str(&mounts_log_buf[0], 160, 0, "mounts: /mnt/")
+    n <- blkdev_put_bytes(&mounts_log_buf[0], 160, n, &m.name[0], m.name_len)
+    n <- blkdev_put_str(&mounts_log_buf[0], 160, n, " from ")
+    n <- blkdev_put_bytes(&mounts_log_buf[0], 160, n, &m.part[0], m.part_len)
+    mounts_log(&mounts_log_buf[0], n)
+end
+
+-- Mounts every entry of /etc/mounts whose file system a disk holds now and that is not mounted yet; the entries still missing.
+proc mounts_attach_kept() -> u64 in fs
+    var missing: u64 = 0
+    var scanned = false
+    for k in 0 .. mounts_keeps do
+        e = &mounts_keep[k]
+        if mounts_find(&e.name[0], e.name_len) == MOUNTS_NONE then
+            if not scanned then
+                mounts_scan()
+                scanned <- true
+            end
+            var hit = MOUNTS_NONE
+            for j in 0 .. mounts_cands do
+                c = &mounts_cand[j]
+                if c.kind == e.kind and c.id_len == e.id_len and mounts_same(&c.id[0], &e.id[0], e.id_len) then hit <- j end
+            end
+            if hit == MOUNTS_NONE then
+                missing <- missing + 1
+            else
+                r = mounts_attach(&mounts_cand[hit], &e.name[0], e.name_len)
+                if r == MOUNTS_OK then
+                    mounts_log_mount(mounts_find(&e.name[0], e.name_len))
+                else
+                    var n = blkdev_put_str(&mounts_log_buf[0], 160, 0, "mounts: /mnt/")
+                    n <- blkdev_put_bytes(&mounts_log_buf[0], 160, n, &e.name[0], e.name_len)
+                    n <- blkdev_put_str(&mounts_log_buf[0], 160, n, " not mounted, code ")
+                    n <- blkdev_put_dec(&mounts_log_buf[0], 160, n, r)
+                    mounts_log(&mounts_log_buf[0], n)
+                end
+            end
+        end
+    end
+    return missing
+end
+
+-- Reads /etc/mounts at boot and mounts what it names; a disk that comes later is tried by mounts_poll.
+proc mounts_boot() in fs
+    if not mounts_keep_read() then return end
+    missing = mounts_attach_kept()
+    if missing > 0 then
+        var n = blkdev_put_str(&mounts_log_buf[0], 160, 0, "mounts: ")
+        n <- blkdev_put_dec(&mounts_log_buf[0], 160, n, missing)
+        n <- blkdev_put_str(&mounts_log_buf[0], 160, n, " of /etc/mounts not found yet")
+        mounts_log(&mounts_log_buf[0], n)
+    end
+end
+
+-- Takes the mounts of pulled USB disks away and, once a disk was plugged in, tries the entries of /etc/mounts that are not mounted yet.
+proc mounts_poll() in fs
+    for k in 0 .. MOUNTS_MAX do
+        m = &mounts_tab[k]
+        if m.used and blkdev_gone(m.dev) then
+            name_len = m.name_len
+            var n = blkdev_put_str(&mounts_log_buf[0], 160, 0, "mounts: /mnt/")
+            n <- blkdev_put_bytes(&mounts_log_buf[0], 160, n, &m.name[0], name_len)
+            n <- blkdev_put_str(&mounts_log_buf[0], 160, n, " gone with its disk")
+            if fat_stream_active() and mounts_fat_cur == k then fat_stream_end(false) end
+            mounts_detach(k)
+            mounts_log(&mounts_log_buf[0], n)
+        end
+    end
+    if not blkdev_add_plugged() then return end
+    if mounts_keeps > 0 then mounts_attach_kept() end
+end

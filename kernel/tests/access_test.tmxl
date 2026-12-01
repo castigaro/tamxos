@@ -1,0 +1,153 @@
+-- Host test of access.tmxl: the ways' names, the text of /etc/access, the listeners and the UDP echo the mask opens, and the file on a RAM disk with the rule for a system without it.
+
+use "../access.tmxl"
+
+const DISK_SIZE: u64 = 2097152
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+
+static disk : [u8; DISK_SIZE] in fs
+static text : [u8; 64] in fs
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+proc parse(s: str) -> u64 in any
+    if s.len == 0 then return access_parse(&text[0], 0) end
+    return access_parse(&s.bytes[0], s.len)
+end
+
+proc format_is(mask: u64, s: str) -> bool in any
+    n = access_format(mask, &text[0])
+    if n != s.len then return false end
+    for i in 0 .. n do
+        if text[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc file_is_in(s: str) -> bool in fs
+    p = &ACCESS_PATH.bytes[0]
+    users_sys_begin()
+    size = fs_size(p, ACCESS_PATH.len)
+    var got: u64 = 0
+    if size != FS_NONE and size <= 64 then got <- fs_read(p, ACCESS_PATH.len, 0, &text[0], size) end
+    users_sys_end()
+    if got != s.len then return false end
+    for i in 0 .. got do
+        if text[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc file_is(s: str) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- file_is_in(s)
+    end
+    return r
+end
+
+proc write_file_in(s: str) -> bool in fs
+    p = &ACCESS_PATH.bytes[0]
+    users_sys_begin()
+    ok = keys_system_dir("/etc") and fs_truncate(p, ACCESS_PATH.len, 0) and fs_write(p, ACCESS_PATH.len, 0, &s.bytes[0], s.len)
+    users_sys_end()
+    return ok
+end
+
+proc write_file(s: str) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- write_file_in(s)
+    end
+    return r
+end
+
+-- True when exactly the ports of the mask listen and the UDP echo follows it.
+proc listening_is(mask: u64) -> bool in any
+    if sock_listening(SSH_PORT) != (mask & ACCESS_SSH != 0) then return false end
+    if sock_listening(REMOTE_PORT) != (mask & ACCESS_WEB != 0) then return false end
+    if sock_listening(REMOTE_RAW_PORT) != (mask & ACCESS_VIEWER != 0) then return false end
+    if sock_listening(TCP_ECHO_PORT) != (mask & ACCESS_ECHO != 0) or sock_udp_echo_on() != (mask & ACCESS_ECHO != 0) then return false end
+    return access_mask == mask
+end
+
+proc quiet(p: @u8, n: u64) in any
+end
+
+proc kmain(u: u64) -> u64 in boot
+    access_out <- quiet
+    -- 1: the names of the ways and the text of /etc/access.
+    var c88 = false
+    enter fs do
+        c88 <- parse("ssh") != ACCESS_SSH or parse("web viewer") != ACCESS_WEB | ACCESS_VIEWER or parse("ssh,echo\n") != ACCESS_SSH | ACCESS_ECHO
+    end
+    if c88 then return 1 end
+    var c89 = false
+    enter fs do
+        c89 <- parse("none\n") != 0 or parse("") != 0 or parse(" \r\n") != 0 or parse("ssh ssh") != ACCESS_SSH
+    end
+    if c89 then return 1 end
+    var c90 = false
+    enter fs do
+        c90 <- parse("telnet") != ACCESS_BAD or parse("ssh SSH") != ACCESS_BAD or parse("sshx") != ACCESS_BAD
+    end
+    if c90 then return 1 end
+    var c91 = false
+    enter fs do
+        c91 <- not format_is(0, "none") or not format_is(ACCESS_SSH, "ssh") or not format_is(ACCESS_ALL, "ssh web viewer echo") or not format_is(ACCESS_WEB | ACCESS_ECHO, "web echo")
+    end
+    if c91 then return 2 end
+
+    -- 3: the listeners follow the mask both ways; HTTPS waits for the TLS keys, which the host has not.
+    access_apply(ACCESS_SSH | ACCESS_WEB)
+    if not listening_is(ACCESS_SSH | ACCESS_WEB) or sock_listening(REMOTE_TLS_PORT) then return 3 end
+    access_apply(ACCESS_VIEWER | ACCESS_ECHO)
+    if not listening_is(ACCESS_VIEWER | ACCESS_ECHO) then return 3 end
+    access_apply(0)
+    if not listening_is(0) then return 3 end
+
+    -- 4: without a file system nothing is stored and the listeners stay.
+    if access_set(ACCESS_SSH) or not listening_is(0) then return 4 end
+
+    -- 5-7: /etc/access on a RAM disk: a fresh system without a password and without a .env gets none, written at once; the file then decides.
+    enter fs do
+        blk_sectors <- DISK_SECTORS
+    end
+    enter fs do
+        blk_read <- ram_read
+    end
+    enter fs do
+        blk_write <- ram_write
+    end
+    var c130 = false
+    enter fs do
+        c130 <- not fs_format(DISK_SECTORS)
+    end
+    if c130 then return 5 end
+    access_apply(ACCESS_ALL)
+    access_start()
+    if not listening_is(0) or not file_is("none\n") then return 5 end
+    if not access_set(ACCESS_SSH | ACCESS_WEB) or not file_is("ssh web\n") or not listening_is(ACCESS_SSH | ACCESS_WEB) then return 6 end
+    var st: FsStat
+    var c140 = false
+    enter fs do
+        c140 <- not fs_stat(&ACCESS_PATH.bytes[0], ACCESS_PATH.len, &st) or st.owner != FS_UID_SYSTEM or st.mode != ACCESS_MODE_64
+    end
+    if c140 then return 6 end
+    access_apply(0)
+    access_start()
+    if not listening_is(ACCESS_SSH | ACCESS_WEB) then return 7 end
+    -- An unknown word falls back to the rule, as a missing file does.
+    if not write_file("ssh gopher\n") then return 7 end
+    access_start()
+    if not listening_is(0) or not file_is("none\n") then return 7 end
+    return 0
+end

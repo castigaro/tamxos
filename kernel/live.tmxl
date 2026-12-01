@@ -1,0 +1,224 @@
+-- The live stick (M52b, ADR 0068): the mode a stick's boot area names, and the RAM disk that takes the writes to its TamFS partition, so a live session leaves nothing on the stick.
+
+use "blk.tmxl"
+use "pmm.tmxl"
+use "memory.tmxl"
+
+-- The sector before the install marker names the stick's mode; the seed writes it, stick persist and stick live change it.
+const LIVE_MODE_SECTOR: u64 = 8190
+const LIVE_TAG_LIVE: str = "TAMXOS-STICK live"
+const LIVE_TAG_PERSISTENT: str = "TAMXOS-STICK persistent"
+-- A persistent stick that stick live turned back: the next live boot wipes its TamFS partition, then it is live.
+const LIVE_TAG_WIPE: str = "TAMXOS-STICK live wipe"
+
+-- What the root is: no stick (or a stick from before M52b, which keeps its data), a live stick, a persistent stick.
+const LIVE_NONE: u64 = 0
+const LIVE_LIVE: u64 = 1
+const LIVE_PERSISTENT: u64 = 2
+const LIVE_WIPE: u64 = 3
+-- Sectors the wipe writes per round of the main loop.
+const LIVE_WIPE_STEP: u64 = 512
+
+static live_mode : u64 in fs
+static live_sector : [u8; 512] in fs
+
+-- The RAM disk: sectors [live_lo, live_hi) of the root are served from frames, one per 4 KiB block, 0 for a block never written, which reads as zeros.
+static live_on : bool in fs
+static live_lo : u64 in fs
+static live_hi : u64 in fs
+static live_blocks : @u64 in fs
+static live_count : u64 in fs
+static live_used : u64 in fs
+static live_dev_read : proc(u64, u64, @u8) -> bool in fs in fs = blk_read_unset
+static live_dev_write : proc(u64, u64, @u8) -> bool in fs in fs = blk_write_unset
+-- The wipe of a stick that stick live turned back: the next sector to write, true while it runs.
+static live_wiping : bool in fs
+static live_wipe_at : u64 in fs
+static live_zero : [u8; 4096] in fs
+static live_wipe_done : proc() in fs in fs = live_wipe_quiet
+
+proc live_wipe_quiet() in fs
+end
+
+-- A frame for a block that was not written yet, or 0; tests replace it, and the kernel's keeps the admins' reserve.
+proc live_frame_kernel() -> u64 in fs
+    if pmm_free_frames() * FRAME_SIZE <= mem_keep(true) + FRAME_SIZE then return 0 end
+    return pmm_alloc_as(PMM_OWN_PROGRAM)
+end
+
+static live_frame : proc() -> u64 in fs in fs = live_frame_kernel
+
+proc live_free_kernel(f: u64) in fs
+    pmm_free_as(f, PMM_OWN_PROGRAM)
+end
+
+static live_free : proc(u64) in fs in fs = live_free_kernel
+
+-- The mode the boot area of the root names, from its sector LIVE_MODE_SECTOR.
+proc live_read_mode() -> u64 in fs
+    if not blk_read_raw(LIVE_MODE_SECTOR, 1, &live_sector[0]) then return LIVE_NONE end
+    if live_tag_is(LIVE_TAG_LIVE) then return LIVE_LIVE end
+    if live_tag_is(LIVE_TAG_PERSISTENT) then return LIVE_PERSISTENT end
+    if live_tag_is(LIVE_TAG_WIPE) then return LIVE_WIPE end
+    return LIVE_NONE
+end
+
+-- True when live_sector holds the tag followed by zeros.
+proc live_tag_is(tag: str) -> bool in fs
+    for i in 0 .. 512 do
+        var want: u8 = 0
+        if i < tag.len then want <- tag.bytes[i] end
+        if live_sector[i] != want then return false end
+    end
+    return true
+end
+
+-- Writes the tag of mode into the root's mode sector; LIVE_NONE clears it, as an install onto a disk does.
+proc live_write_mode(mode: u64) -> bool in fs
+    mem.set(&live_sector[0], 0, 512)
+    if mode == LIVE_LIVE then mem.copy(&live_sector[0], &LIVE_TAG_LIVE.bytes[0], LIVE_TAG_LIVE.len) end
+    if mode == LIVE_PERSISTENT then mem.copy(&live_sector[0], &LIVE_TAG_PERSISTENT.bytes[0], LIVE_TAG_PERSISTENT.len) end
+    if mode == LIVE_WIPE then mem.copy(&live_sector[0], &LIVE_TAG_WIPE.bytes[0], LIVE_TAG_WIPE.len) end
+    return live_raw_write(LIVE_MODE_SECTOR, 1, &live_sector[0])
+end
+
+-- Puts the RAM disk over sectors [lo, hi) of the root: a table of one word per 4 KiB block from frames; false when there is no room for the table.
+proc live_attach(lo: u64, hi: u64) -> bool in fs
+    if hi <= lo then return false end
+    count = (hi - lo + 7) / 8
+    frames = (count * 8 + FRAME_SIZE - 1) / FRAME_SIZE
+    table = pmm_alloc_contiguous(frames)
+    if table == 0 then return false end
+    mem.set(trust @u8 table, 0, frames * FRAME_SIZE)
+    live_use(trust @u64 table, count, lo, hi)
+    return true
+end
+
+-- Chains the RAM disk in front of the root's hooks with the block table given; host tests hand in a static one.
+proc live_use(table: @u64, count: u64, lo: u64, hi: u64) in fs
+    live_blocks <- table
+    live_count <- count
+    live_lo <- lo
+    live_hi <- hi
+    live_used <- 0
+    live_dev_read <- blk_read
+    live_dev_write <- blk_write
+    blk_read <- live_read
+    blk_write <- live_write
+    live_on <- true
+end
+
+-- Sectors of [sector, sector + count) inside the RAM disk come from frames, the rest from the device.
+proc live_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    for k in 0 .. count do
+        s = sector + k
+        out = &buf[k * 512]
+        if s >= live_lo and s < live_hi then
+            b = (s - live_lo) / 8
+            f = live_blocks[b]
+            if f == 0 then
+                mem.set(out, 0, 512)
+            else
+                mem.copy(out, trust @u8 (f + (s - live_lo) % 8 * 512), 512)
+            end
+        elif not live_dev_read(s, 1, out) then
+            return false
+        end
+    end
+    return true
+end
+
+proc live_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    for k in 0 .. count do
+        s = sector + k
+        src = &buf[k * 512]
+        if s >= live_lo and s < live_hi then
+            b = (s - live_lo) / 8
+            var f = live_blocks[b]
+            if f == 0 then
+                f <- live_frame()
+                if f == 0 then return false end
+                live_blocks[b] <- f
+                live_used <- live_used + 1
+            end
+            mem.copy(trust @u8 (f + (s - live_lo) % 8 * 512), src, 512)
+        elif not live_dev_write(s, 1, src) then
+            return false
+        end
+    end
+    return true
+end
+
+-- Reads or writes sectors of the stick itself, past the RAM disk, for the undo log of shrink and for stick persist.
+proc live_raw_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if live_on then return live_dev_read(sector, count, buf) end
+    return blk_read(sector, count, buf)
+end
+
+proc live_raw_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if live_on then return live_dev_write(sector, count, buf) end
+    return blk_write(sector, count, buf)
+end
+
+-- The bytes the RAM disk holds.
+proc live_bytes() -> u64 in fs
+    return live_used * FRAME_SIZE
+end
+
+-- The address of the frame of block b of the RAM disk, 0 for one never written.
+proc live_block(b: u64) -> u64 in fs
+    if b >= live_count then return 0 end
+    return live_blocks[b]
+end
+
+-- Starts the wipe of the stick's TamFS partition behind the RAM disk.
+proc live_wipe_start() in fs
+    if not live_on then return end
+    live_wipe_at <- live_lo
+    live_wiping <- true
+end
+
+-- One round of the wipe from the main loop; at its end the stick is marked live.
+proc live_wipe_poll() in fs
+    if not live_wiping then return end
+    var n = live_hi - live_wipe_at
+    if n > LIVE_WIPE_STEP then n <- LIVE_WIPE_STEP end
+    var done: u64 = 0
+    while done < n do
+        var k = n - done
+        if k > 8 then k <- 8 end
+        if not live_dev_write(live_wipe_at + done, k, &live_zero[0]) then
+            live_wiping <- false
+            return
+        end
+        done <- done + k
+    end
+    live_wipe_at <- live_wipe_at + n
+    if live_wipe_at < live_hi then return end
+    live_wiping <- false
+    live_write_mode(LIVE_LIVE)
+    live_wipe_done()
+end
+
+-- Copies the RAM disk's written blocks onto the stick, then takes the RAM disk away, so the session goes on on the stick itself; false when a write failed, the RAM disk then still in place.
+proc live_persist() -> bool in fs
+    if not live_on then return false end
+    for b in 0 .. live_count do
+        f = live_blocks[b]
+        if f != 0 then
+            at = live_lo + b * 8
+            var n: u64 = 8
+            if at + n > live_hi then n <- live_hi - at end
+            if not live_dev_write(at, n, trust @u8 f) then return false end
+        end
+    end
+    blk_read <- live_dev_read
+    blk_write <- live_dev_write
+    live_on <- false
+    for b in 0 .. live_count do
+        f = live_blocks[b]
+        if f != 0 then live_free(f) end
+    end
+    live_used <- 0
+    return true
+end

@@ -1,0 +1,187 @@
+-- Poly1305 one-time authenticator (RFC 8439) with five 26-bit limbs in the style of poly1305-donna.
+
+const POLY1305_MASK: u64 = 0x3FFFFFF
+const POLY1305_HIBIT: u64 = 1 << 24
+
+-- Running state: the clamped r limbs, the accumulator limbs and the 16-byte s half of the key.
+record Poly1305
+    r : [u64; 5]
+    h : [u64; 5]
+    s : [secret u8; 16]
+end
+
+proc poly1305_load32(p: @u8) -> u64 in any
+    return p[0] as u64 | p[1] as u64 << 8 | p[2] as u64 << 16 | p[3] as u64 << 24
+end
+
+proc poly1305_store32(p: @u8, v: u64) in any
+    p[0] <- v as u8
+    p[1] <- (v >> 8) as u8
+    p[2] <- (v >> 16) as u8
+    p[3] <- (v >> 24) as u8
+end
+
+-- Starts a state for the 32-byte one-time key r || s.
+proc poly1305_init(st: @Poly1305, key: secret@u8) in any
+    st.r[0] <- poly1305_load32(&key[0]) & POLY1305_MASK
+    st.r[1] <- poly1305_load32(&key[3]) >> 2 & 0x3FFFF03
+    st.r[2] <- poly1305_load32(&key[6]) >> 4 & 0x3FFC0FF
+    st.r[3] <- poly1305_load32(&key[9]) >> 6 & 0x3F03FFF
+    st.r[4] <- poly1305_load32(&key[12]) >> 8 & 0x00FFFFF
+    for i in 0 .. 5 do
+        st.h[i] <- 0
+    end
+    for i in 0 .. 16 do
+        st.s[i] <- key[16 + i]
+    end
+end
+
+-- Absorbs the whole 16-byte blocks of len data bytes, each with hibit (POLY1305_HIBIT, or 0 for a padded final block) added above its 128 bits.
+proc poly1305_blocks(st: @Poly1305, data: @u8, len: u64, hibit: u64) in any
+    r0 = st.r[0]
+    r1 = st.r[1]
+    r2 = st.r[2]
+    r3 = st.r[3]
+    r4 = st.r[4]
+    s1 = r1 * 5
+    s2 = r2 * 5
+    s3 = r3 * 5
+    s4 = r4 * 5
+    var h0 = st.h[0]
+    var h1 = st.h[1]
+    var h2 = st.h[2]
+    var h3 = st.h[3]
+    var h4 = st.h[4]
+    var pos: u64 = 0
+    while pos + 16 <= len do
+        m = &data[pos]
+        h0 <- h0 + (poly1305_load32(&m[0]) & POLY1305_MASK)
+        h1 <- h1 + (poly1305_load32(&m[3]) >> 2 & POLY1305_MASK)
+        h2 <- h2 + (poly1305_load32(&m[6]) >> 4 & POLY1305_MASK)
+        h3 <- h3 + (poly1305_load32(&m[9]) >> 6 & POLY1305_MASK)
+        h4 <- h4 + (poly1305_load32(&m[12]) >> 8 | hibit)
+        d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        var d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        var d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        var d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+        h0 <- d0 & POLY1305_MASK
+        d1 <- d1 + (d0 >> 26)
+        h1 <- d1 & POLY1305_MASK
+        d2 <- d2 + (d1 >> 26)
+        h2 <- d2 & POLY1305_MASK
+        d3 <- d3 + (d2 >> 26)
+        h3 <- d3 & POLY1305_MASK
+        d4 <- d4 + (d3 >> 26)
+        h4 <- d4 & POLY1305_MASK
+        h0 <- h0 + (d4 >> 26) * 5
+        h1 <- h1 + (h0 >> 26)
+        h0 <- h0 & POLY1305_MASK
+        pos <- pos + 16
+    end
+    st.h[0] <- h0
+    st.h[1] <- h1
+    st.h[2] <- h2
+    st.h[3] <- h3
+    st.h[4] <- h4
+end
+
+-- Writes the 16-byte tag of the absorbed blocks and wipes the state.
+proc poly1305_finish(st: @Poly1305, tag: secret@u8) in any
+    var h0 = st.h[0]
+    var h1 = st.h[1]
+    var h2 = st.h[2]
+    var h3 = st.h[3]
+    var h4 = st.h[4]
+
+    -- One more carry pass through all limbs before the final reduction.
+    var c = h1 >> 26
+    h1 <- h1 & POLY1305_MASK
+    h2 <- h2 + c
+    c <- h2 >> 26
+    h2 <- h2 & POLY1305_MASK
+    h3 <- h3 + c
+    c <- h3 >> 26
+    h3 <- h3 & POLY1305_MASK
+    h4 <- h4 + c
+    c <- h4 >> 26
+    h4 <- h4 & POLY1305_MASK
+    h0 <- h0 + c * 5
+    c <- h0 >> 26
+    h0 <- h0 & POLY1305_MASK
+    h1 <- h1 + c
+
+    -- g = h + 5 - 2^130; the borrow in bit 63 of g4 selects h, otherwise g, without a branch.
+    var g0 = h0 + 5
+    c <- g0 >> 26
+    g0 <- g0 & POLY1305_MASK
+    var g1 = h1 + c
+    c <- g1 >> 26
+    g1 <- g1 & POLY1305_MASK
+    var g2 = h2 + c
+    c <- g2 >> 26
+    g2 <- g2 & POLY1305_MASK
+    var g3 = h3 + c
+    c <- g3 >> 26
+    g3 <- g3 & POLY1305_MASK
+    g4 = h4 + c - (1 << 26)
+    pick_g = (g4 >> 63) - 1
+    pick_h = ~pick_g
+    h0 <- h0 & pick_h | g0 & pick_g
+    h1 <- h1 & pick_h | g1 & pick_g
+    h2 <- h2 & pick_h | g2 & pick_g
+    h3 <- h3 & pick_h | g3 & pick_g
+    h4 <- h4 & pick_h | g4 & pick_g
+
+    -- h mod 2^128 as four 32-bit words, plus s with carry.
+    w0 = (h0 | h1 << 26) & 0xFFFFFFFF
+    w1 = (h1 >> 6 | h2 << 20) & 0xFFFFFFFF
+    w2 = (h2 >> 12 | h3 << 14) & 0xFFFFFFFF
+    w3 = (h3 >> 18 | h4 << 8) & 0xFFFFFFFF
+    var f = w0 + poly1305_load32(&st.s[0])
+    poly1305_store32(&tag[0], f)
+    f <- w1 + poly1305_load32(&st.s[4]) + (f >> 32)
+    poly1305_store32(&tag[4], f)
+    f <- w2 + poly1305_load32(&st.s[8]) + (f >> 32)
+    poly1305_store32(&tag[8], f)
+    f <- w3 + poly1305_load32(&st.s[12]) + (f >> 32)
+    poly1305_store32(&tag[12], f)
+    for i in 0 .. 5 do
+        st.r[i] <- 0
+        st.h[i] <- 0
+    end
+    for i in 0 .. 16 do
+        st.s[i] <- 0
+    end
+end
+
+-- Writes the 16-byte tag of len data bytes under the 32-byte one-time key r || s.
+proc poly1305_mac(key: secret@u8, data: @u8, len: u64, tag: secret@u8) in any
+    var st: Poly1305
+    var last: [u8; 16]
+    poly1305_init(&st, key)
+    full = len & ~15
+    poly1305_blocks(&st, data, full, POLY1305_HIBIT)
+    if full < len then
+        rest = len - full
+        for i in 0 .. 16 do
+            last[i] <- 0
+        end
+        mem.copy(&last[0], &data[full], rest)
+        last[rest] <- 1
+        poly1305_blocks(&st, &last[0], 16, 0)
+        mem.set(&last[0], 0, 16)
+    end
+    poly1305_finish(&st, tag)
+end
+
+-- Recomputes the tag of len data bytes and compares it with the 16 bytes at expected without an early exit.
+proc poly1305_verify(key: secret@u8, data: @u8, len: u64, expected: @u8) -> bool in any
+    var tag: [secret u8; 16]
+    poly1305_mac(key, data, len, &tag[0])
+    var d: secret u64 = 0
+    for i in 0 .. 16 do
+        d <- d | (tag[i] xor expected[i]) as u64
+    end
+    return (trust u64 d) == 0
+end

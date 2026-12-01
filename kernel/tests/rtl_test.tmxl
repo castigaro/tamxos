@@ -1,0 +1,910 @@
+-- Host test of the Realtek driver against a chip model in memory: probe per family, reset, MAC and its backups, rings, send, receive, wrap-around, link and interrupt acknowledge.
+use "../net/rtl8169.tmxl"
+
+const BASE: u64 = 0xFE000000
+const NONE: u64 = 0xFFFF
+const MAC_IDR: str = "rtl: rtl8168h 10ec:8168 mac 00:e0:4c:68:00:01 xid 541"
+
+-- The model's register file, MAC OCP and ERI spaces.
+static regs : [u8; 8192] in net
+static ocp : [u16; 16384] in net
+static ocp_latch : u64 in net
+static eri : [u32; 256] in net
+static m_8125 : bool in net
+static m_xid : u32 in net
+static m_reset_reads : u64 in net
+static m_reset_stuck : bool in net
+static m_resets : u64 in net
+static m_tx_stall : bool in net
+static m_rx_idx : u64 in net
+static m_tx_idx : u64 in net
+static m_bad : u64 in net
+static m_tx_frames : u64 in net
+static m_tx_len : [u64; 128] in net
+static m_tx_first : [u8; 128] in net
+static m_tx_last : [u8; 2048] in net
+static m_rx_dropped : u64 in net
+-- A sticky model stops receiving after an overrun until a reset, as the RTL8168G on the first real PC did.
+static m_rx_sticky : bool in net
+static m_rx_stuck : bool in net
+-- A lapping model goes silent after one lap of the ring without a status bit, as that chip did on its first boot.
+static m_rx_lap : bool in net
+
+-- Register writes in order: offset, width in bytes and value.
+static wr_off : [u64; 1024] in net
+static wr_width : [u64; 1024] in net
+static wr_val : [u32; 1024] in net
+static wr_count : u64 in net
+
+static map_base : u64 in net
+static map_size : u64 in net
+static map_fail : bool in net
+static cfg_command : u32
+-- The model's PCI device, which the domain's part of the probe gets instead of the first core's table.
+static dev0 : PciDevice in net
+static clock : u64 in net
+
+static log_text : [u8; 2048] in net
+static log_len : u64 in net
+static log_lines : u64 in net
+
+static frame : [u8; 2048] in net
+static got : [u8; 2048] in net
+
+proc fake_cfg_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
+    if offset == 4 then return cfg_command end
+    return 0
+end
+
+proc fake_cfg_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
+    if offset == 4 then cfg_command <- value end
+end
+
+proc fake_map(phys: u64, size: u64) -> bool in net
+    if map_fail then return false end
+    map_base <- phys
+    if size > map_size then map_size <- size end
+    return true
+end
+
+proc fake_clock() -> u64 in net
+    clock <- clock + 1
+    return clock
+end
+
+proc capture(p: @u8, n: u64) in net
+    for i in 0 .. n do
+        if log_len < 2048 then
+            log_text[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < 2048 then
+        log_text[log_len] <- 10
+        log_len <- log_len + 1
+    end
+    log_lines <- log_lines + 1
+end
+
+-- True when the captured log holds s as a whole line.
+proc log_has(s: str) -> bool in net
+    if s.len + 1 > log_len then return false end
+    for at in 0 .. log_len - s.len do
+        var same = true
+        for k in 0 .. s.len do
+            if log_text[at + k] != s.bytes[k] then same <- false end
+        end
+        if same and log_text[at + s.len] == 10 and (at == 0 or log_text[at - 1] == 10) then return true end
+    end
+    return false
+end
+
+-- True when a line of the captured log starts with s.
+proc log_starts(s: str) -> bool in net
+    if s.len > log_len then return false end
+    for at in 0 .. log_len - s.len + 1 do
+        var same = true
+        for k in 0 .. s.len do
+            if log_text[at + k] != s.bytes[k] then same <- false end
+        end
+        if same and (at == 0 or log_text[at - 1] == 10) then return true end
+    end
+    return false
+end
+
+proc get32(addr: u64) -> u32 in net
+    p = trust @u32 addr
+    return p[0]
+end
+
+proc put32(addr: u64, v: u32) in net
+    p = trust @u32 addr
+    p[0] <- v
+end
+
+proc get64(addr: u64) -> u64 in net
+    p = trust @u64 addr
+    return p[0]
+end
+
+proc reg32(off: u64) -> u32 in net
+    return regs[off] as u32 | (regs[off + 1] as u32) << 8 | (regs[off + 2] as u32) << 16 | (regs[off + 3] as u32) << 24
+end
+
+proc set_reg32(off: u64, v: u32) in net
+    for k in 0 .. 4 do
+        regs[off + k] <- (v >> (k * 8) as u32) as u8
+    end
+end
+
+proc reg16(off: u64) -> u16 in net
+    return regs[off] as u16 | (regs[off + 1] as u16) << 8
+end
+
+proc set_reg16(off: u64, v: u16) in net
+    regs[off] <- v as u8
+    regs[off + 1] <- (v >> 8) as u8
+end
+
+proc reg64(off: u64) -> u64 in net
+    return reg32(off) as u64 | (reg32(off + 4) as u64) << 32
+end
+
+-- Offset of an access, counted as bad outside the mapping or the model.
+proc offset(addr: u64, width: u64) -> u64 in net
+    off = addr - BASE
+    if addr < BASE or off + width > map_size or off + width > 8192 then
+        m_bad <- m_bad + 1
+        return 0x100
+    end
+    return off
+end
+
+-- Interrupt registers of the other family are bad accesses: 16-bit mask and status on the 8125, 32-bit on the 8168.
+proc check_irq_width(off: u64, width: u64) in net
+    if m_8125 then
+        if width == 2 and (off == 0x3C or off == 0x3E) then m_bad <- m_bad + 1 end
+    else
+        if width == 4 and (off == 0x38 or off == 0x3C) then m_bad <- m_bad + 1 end
+    end
+end
+
+proc log_write(off: u64, width: u64, value: u32) in net
+    if wr_count < 1024 then
+        wr_off[wr_count] <- off
+        wr_width[wr_count] <- width
+        wr_val[wr_count] <- value
+        wr_count <- wr_count + 1
+    end
+end
+
+-- Index of the first write to off with width (and value unless any) at or after from, NONE when there is none.
+proc widx(off: u64, width: u64, value: u32, any: bool, from: u64) -> u64 in net
+    var i = from
+    while i < wr_count do
+        if wr_off[i] == off and wr_width[i] == width and (any or wr_val[i] == value) then return i end
+        i <- i + 1
+    end
+    return NONE
+end
+
+proc writes_to(off: u64) -> u64 in net
+    var n: u64 = 0
+    for i in 0 .. wr_count do
+        if wr_off[i] == off then n <- n + 1 end
+    end
+    return n
+end
+
+proc model_read8(addr: u64) -> u8 in net
+    off = offset(addr, 1)
+    if off == 0x37 and regs[0x37] & 0x10 != 0 and not m_reset_stuck then
+        m_reset_reads <- m_reset_reads + 1
+        if m_reset_reads >= 3 then regs[0x37] <- regs[0x37] & ~0x10 end
+    end
+    return regs[off]
+end
+
+proc model_read16(addr: u64) -> u16 in net
+    off = offset(addr, 2)
+    check_irq_width(off, 2)
+    return reg16(off)
+end
+
+proc model_read32(addr: u64) -> u32 in net
+    off = offset(addr, 4)
+    check_irq_width(off, 4)
+    if off == 0xB0 then
+        var v = ocp[(ocp_latch >> 1) & 0x3FFF] as u32
+        if ocp_latch == 0xE00E then v <- v | 0x2000 end
+        return v
+    end
+    return reg32(off)
+end
+
+-- Sends every descriptor the driver handed over, following the end-of-ring bit.
+proc model_tx() in net
+    if m_tx_stall then return end
+    base = reg64(0x20)
+    loop
+        d = base + m_tx_idx * 16
+        opts = get32(d)
+        if opts & 0x80000000 == 0 then break end
+        if opts & 0x30000000 != 0x30000000 then m_bad <- m_bad + 1 end
+        eor = opts & 0x40000000 != 0
+        if eor != (m_tx_idx == 31) then m_bad <- m_bad + 1 end
+        len = (opts & 0x3FFF) as u64
+        src = trust @u8 get64(d + 8)
+        if m_tx_frames < 128 then
+            m_tx_len[m_tx_frames] <- len
+            m_tx_first[m_tx_frames] <- src[0]
+        end
+        m_tx_frames <- m_tx_frames + 1
+        mem.copy(&m_tx_last[0], src, len)
+        put32(d, opts & ~0x80000000)
+        if eor then m_tx_idx <- 0 else m_tx_idx <- m_tx_idx + 1 end
+        set_reg16(0x3E, reg16(0x3E) | 0x04)
+    end
+end
+
+proc model_write8(addr: u64, value: u8) in net
+    off = offset(addr, 1)
+    log_write(off, 1, value as u32)
+    regs[off] <- value
+    if off == 0x37 and value & 0x10 != 0 then
+        m_resets <- m_resets + 1
+        m_reset_reads <- 0
+        m_rx_idx <- 0
+        m_rx_stuck <- false
+        m_tx_idx <- 0
+    end
+    if m_8125 then
+        if off == 0x90 and value == 1 then model_tx() end
+        if off == 0x38 then m_bad <- m_bad + 1 end
+    else
+        if off == 0x38 and value == 0x40 then model_tx() end
+        if off == 0x90 then m_bad <- m_bad + 1 end
+    end
+end
+
+proc model_write16(addr: u64, value: u16) in net
+    off = offset(addr, 2)
+    check_irq_width(off, 2)
+    log_write(off, 2, value as u32)
+    if off == 0x3E and not m_8125 then
+        set_reg16(off, reg16(off) & ~value)
+        return
+    end
+    set_reg16(off, value)
+end
+
+proc model_write32(addr: u64, value: u32) in net
+    off = offset(addr, 4)
+    check_irq_width(off, 4)
+    log_write(off, 4, value)
+    if off == 0x3C and m_8125 then
+        set_reg32(off, reg32(off) & ~value)
+        return
+    end
+    if off == 0xB0 then
+        reg = ((value >> 15) & 0xFFFF) as u64
+        if value & 0x80000000 != 0 then
+            ocp[(reg >> 1) & 0x3FFF] <- value as u16
+        else
+            ocp_latch <- reg
+        end
+        return
+    end
+    if off == 0x74 then
+        -- A write command stores ERIDR and clears the flag, a read loads ERIDR and sets it.
+        idx = ((value & 0xFFF) as u64 / 4) & 255
+        if value & 0x80000000 != 0 then
+            eri[idx] <- reg32(0x70)
+            set_reg32(0x74, value & ~0x80000000)
+        else
+            set_reg32(0x70, eri[idx])
+            set_reg32(0x74, value | 0x80000000)
+        end
+        return
+    end
+    if off == 0x40 then
+        -- The XID bits and the empty flag are read-only.
+        set_reg32(off, (value & ~0xFCF00000) | m_xid << 20 | 0x800)
+        return
+    end
+    set_reg32(off, value)
+end
+
+-- Delivers a frame with a 4-byte FCS into the next receive descriptor; false when the driver owns it.
+proc deliver(p: @u8, len: u64, extra: u32) -> bool in net
+    if m_rx_stuck then
+        m_rx_dropped <- m_rx_dropped + 1
+        return false
+    end
+    base = reg64(0xE4)
+    d = base + m_rx_idx * 16
+    opts = get32(d)
+    if opts & 0x80000000 == 0 then
+        m_rx_dropped <- m_rx_dropped + 1
+        if m_rx_sticky then
+            m_rx_stuck <- true
+            set_reg16(0x3E, reg16(0x3E) | 0x10)
+        end
+        return false
+    end
+    if opts & 0x3FFF != 2048 then m_bad <- m_bad + 1 end
+    eor = opts & 0x40000000 != 0
+    if eor != (m_rx_idx == 255) then m_bad <- m_bad + 1 end
+    dst = trust @u8 get64(d + 8)
+    mem.copy(dst, p, len)
+    for k in 0 .. 4 do dst[len + k] <- 0xEE end
+    put32(d + 4, 0)
+    put32(d, (opts & 0x40000000) | 0x30000000 | (len + 4) as u32 | extra)
+    if eor then m_rx_idx <- 0 else m_rx_idx <- m_rx_idx + 1 end
+    if eor and m_rx_lap then m_rx_stuck <- true end
+    if m_8125 then
+        set_reg32(0x3C, reg32(0x3C) | 1)
+    else
+        set_reg16(0x3E, reg16(0x3E) | 1)
+    end
+    return true
+end
+
+-- An Intel card first, then the Realtek one with an I/O BAR 0 and a 64-bit memory BAR 2.
+proc setup_model(vendor: u16, device: u16, xid: u32, is_8125: bool) in net
+    mem.set(&regs[0], 0, 8192)
+    mem.set(trust @u8 &ocp[0], 0, 32768)
+    mem.set(trust @u8 &eri[0], 0, 1024)
+    ocp_latch <- 0
+    m_8125 <- is_8125
+    m_xid <- xid
+    set_reg32(0x40, xid << 20 | 0x800)
+    regs[0xD3] <- 0xB0
+    set_reg32(0xF0, 0)
+    set_reg16(0xE0, 0x20E3)
+    regs[0] <- 0x00
+    regs[1] <- 0xE0
+    regs[2] <- 0x4C
+    regs[3] <- 0x68
+    regs[4] <- 0x00
+    regs[5] <- 0x01
+    regs[0x6C] <- 0x02
+    m_reset_reads <- 0
+    m_reset_stuck <- false
+    m_resets <- 0
+    m_tx_stall <- false
+    m_rx_idx <- 0
+    m_tx_idx <- 0
+    m_bad <- 0
+    m_tx_frames <- 0
+    m_rx_dropped <- 0
+    m_rx_sticky <- false
+    m_rx_stuck <- false
+    m_rx_lap <- false
+    wr_count <- 0
+    map_base <- 0
+    map_size <- 0
+    map_fail <- false
+    log_len <- 0
+    log_lines <- 0
+    d = &dev0
+    d.bus <- 3
+    d.dev <- 0
+    d.func <- 0
+    d.vendor <- vendor
+    d.device <- device
+    d.header <- 0
+    d.bar[0] <- 0xE001
+    d.bar[1] <- 0
+    d.bar[2] <- (BASE as u32) | 0x4
+    d.bar[3] <- 0
+    d.bar[4] <- 0
+    d.bar[5] <- 0
+end
+
+-- The probe's part in the domain on the model's device; like the probe at boot it forgets an earlier card first.
+proc t_probe() -> bool in net
+    rtl_forget()
+    index = rtl_id_index(dev0.vendor, dev0.device)
+    if index >= RTL_ID_COUNT then return false end
+    return rtl_start(&dev0, index)
+end
+
+proc t_hooks() in net
+    rtl_read8 <- model_read8
+    rtl_write8 <- model_write8
+    rtl_read16 <- model_read16
+    rtl_write16 <- model_write16
+    rtl_read32 <- model_read32
+    rtl_write32 <- model_write32
+    rtl_map <- fake_map
+    rtl_clock <- fake_clock
+    rtl_log <- capture
+end
+
+proc fill(n: u64, seed: u64) in net
+    for k in 0 .. n do
+        frame[k] <- ((k * 13 + seed) & 0xFF) as u8
+    end
+end
+
+proc same(a: @u8, b: @u8, n: u64) -> bool in net
+    for k in 0 .. n do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+-- Probes the RTL8168H and checks the register sequence; 0 when it passed.
+proc check_8168() -> u64 in net
+    setup_model(0x10EC, 0x8168, 0x541, false)
+    if not t_probe() then return 100 end
+    if not log_has(MAC_IDR) or not log_has("rtl: link up, set up again") or log_lines != 2 then return 101 end
+    if map_base != BASE or map_size < 256 or map_size > 4096 then return 103 end
+    if m_resets != 2 or regs[0x37] != 0x0C then return 104 end
+    if net_mac[0] != 0x00 or net_mac[1] != 0xE0 or net_mac[5] != 0x01 then return 105 end
+    if rtl_device() != &dev0 then return 106 end
+    -- The hardware init before the reset: RXDV gated, out-of-band mode off, link list mode set.
+    gate = widx(0xF0, 4, 0x80000, false, 0)
+    if gate == NONE or gate > widx(0x37, 1, 0x10, false, 0) then return 107 end
+    if regs[0xD3] & 0x80 != 0 then return 108 end
+    e8de = ocp_get(0xE8DE)
+    if e8de & 0x4000 != 0 or e8de & 0x8000 == 0 then return 109 end
+    if reg32(0xF0) & 0x80000 != 0 then return 110 end
+    -- Unlock, C+ command, sizes and ring addresses, lock, enable, then the receive configuration.
+    unlock = widx(0x50, 1, 0xC0, false, 0)
+    cplus = widx(0xE0, 2, 0, true, 0)
+    tx_hi = widx(0x24, 4, 0, true, 0)
+    tx_lo = widx(0x20, 4, 0, true, 0)
+    rx_hi = widx(0xE8, 4, 0, true, 0)
+    rx_lo = widx(0xE4, 4, 0, true, 0)
+    lock = widx(0x50, 1, 0x00, false, unlock)
+    enable = widx(0x37, 1, 0x0C, false, 0)
+    rxcfg = widx(0x44, 4, 0, true, 0)
+    if unlock == NONE or cplus == NONE or lock == NONE or enable == NONE or rxcfg == NONE then return 111 end
+    if not (unlock < cplus and cplus < tx_hi and tx_hi < tx_lo and tx_lo < rx_hi and rx_hi < rx_lo and rx_lo < lock and lock < enable and enable < rxcfg) then return 112 end
+    if reg16(0xE0) != 0x2003 then return 113 end
+    if reg16(0xDA) != 2048 or regs[0xEC] != 0x27 or reg16(0xE2) != 0 then return 114 end
+    if reg32(0x44) != 0xCF0E then return 115 end
+    if reg32(0x40) & 0x030007FF != 0x03000780 then return 116 end
+    if reg32(0x08) != 0xFFFFFFFF or reg32(0x0C) != 0xFFFFFFFF then return 117 end
+    if reg16(0x3C) != 0x23 or writes_to(0x38) != 0 then return 118 end
+    -- Rings: 256-byte aligned, receive descriptors owned by the chip with 2048-byte buffers, the end bit on the last.
+    if rtl_dma & 0xFF != 0 or reg64(0xE4) != rtl_dma or reg64(0x20) != rtl_dma + 4096 then return 119 end
+    for i in 0 .. 256 do
+        rx = rtl_dma + i * 16
+        var want: u32 = 0x80000800
+        if i == 255 then want <- want | 0x40000000 end
+        if get32(rx) != want or get64(rx + 8) != rtl_dma + 4608 + i * 2048 then return 120 end
+    end
+    for i in 0 .. 32 do
+        if get32(rtl_dma + 4096 + i * 16) & 0x80000000 != 0 then return 121 end
+    end
+    if not rtl_selftest() or not rtl_link_up() or m_bad != 0 then return 122 end
+    -- The RTL8168H writes none of the ERI values of the RTL8168G.
+    if writes_to(0x74) != 0 then return 123 end
+    return 0
+end
+
+-- Writes an IPv4 UDP frame from port sport to dport with the Ethernet destination all ones (bcast) or our MAC into frame.
+proc udp_frame(n: u64, sport: u64, dport: u64, bcast: bool) in net
+    mem.set(&frame[0], 0, n)
+    for k in 0 .. 6 do
+        if bcast then frame[k] <- 0xFF else frame[k] <- net_mac[k] end
+    end
+    frame[12] <- 0x08
+    frame[14] <- 0x45
+    frame[23] <- 17
+    frame[34] <- (sport >> 8) as u8
+    frame[35] <- sport as u8
+    frame[36] <- (dport >> 8) as u8
+    frame[37] <- dport as u8
+end
+
+-- Index of the receive descriptor the model filled last.
+proc last_rx() -> u64 in net
+    return reg64(0xE4) + ((m_rx_idx + 255) % 256) * 16
+end
+
+-- The RTL8168G: its ERI values, the error counters, the diagnostic line and the bounded DHCP and broadcast logs; 0 when it passed.
+proc check_8168g() -> u64 in net
+    setup_model(0x10EC, 0x8168, 0x4C0, false)
+    eri[48] <- 0xFFFF
+    eri[191] <- 0x06
+    eri[108] <- 0x1003
+    if not t_probe() or not log_has("rtl: rtl8168g 10ec:8168 mac 00:e0:4c:68:00:01 xid 4c0") or log_lines != 2 then return 600 end
+    if eri[50] != 0x00080010 or eri[58] != 0x00020006 or eri[51] != 0x38 or eri[52] != 0x48 then return 601 end
+    if eri[190] != 0x1D8F or eri[48] != 0 or eri[46] != 0 or eri[191] != 0x01 or eri[108] != 0x0003 then return 602 end
+    -- The packet filter reset clears bit 0 of ERI 0xDC, then sets it.
+    f0 = widx(0x70, 4, 0, false, 0)
+    f1 = widx(0x74, 4, 0x8000F0DC, false, 0)
+    f2 = widx(0x74, 4, 0x8000F0DC, false, f1 + 1)
+    if f1 == NONE or f2 == NONE or eri[55] != 1 or rtl_eri_timeouts != 0 then return 603 end
+    if f0 == NONE or reg32(0x44) != 0xCF0E or reg32(0xF0) & 0x80000 != 0 or m_bad != 0 then return 604 end
+
+    -- One good frame, then one errored frame per flag, a split one and one longer than the buffer.
+    fill(60, 1)
+    deliver(&frame[0], 60, 0)
+    if rtl_recv(&got[0], 2048) != 60 then return 610 end
+    deliver(&frame[0], 60, 0x280000)
+    deliver(&frame[0], 60, 0x300000)
+    deliver(&frame[0], 60, 0x600000)
+    deliver(&frame[0], 60, 0xA00000)
+    deliver(&frame[0], 80, 0)
+    put32(last_rx(), get32(last_rx()) & ~0x10000000)
+    deliver(&frame[0], 60, 0x1000)
+    if rtl_recv(&got[0], 2048) != 0 or rtl_rx_errors != 6 then return 611 end
+    fill(64, 2)
+    rtl_send(&frame[0], 64)
+    rtl_send(&frame[0], 64)
+    -- An interrupt for an overrun and one with no status bit are counted by cause.
+    set_reg16(0x3E, 0x0010)
+    rtl_ack()
+    rtl_ack()
+    var line: [u8; 160]
+    n = rtl_diag(&line[0], 160)
+    want = "rx ok 1 errors 6 crc 1 runt 1 rwt 1 fovf 1 split 1 long 1 tx done 2 status 0010 restarts 0 own 256 next 7 irq rx 0 ovf 1 link 0 other 0 none 1"
+    if n != want.len or not same(&line[0], &want.bytes[0], n) then return 612 end
+    if rtl_diag(&line[0], 5) != 5 or line[0] != 'r' then return 613 end
+
+    -- The first two DHCP frames sent are logged with their length and slot, the third is not.
+    log_len <- 0
+    log_lines <- 0
+    for k in 0 .. 3 do
+        udp_frame(342, 68, 67, true)
+        rtl_send(&frame[0], 342)
+    end
+    if m_tx_frames != 5 or log_lines != 2 or not log_has("rtl: tx dhcp frame 342 bytes slot 2") or not log_has("rtl: tx dhcp frame 342 bytes slot 3") then return 620 end
+    -- Received: two frames for port 68 and two broadcast UDP frames are logged.
+    udp_frame(342, 67, 68, true)
+    deliver(&frame[0], 342, 0)
+    udp_frame(590, 67, 68, false)
+    deliver(&frame[0], 590, 0)
+    deliver(&frame[0], 590, 0)
+    udp_frame(92, 137, 137, true)
+    deliver(&frame[0], 92, 0)
+    deliver(&frame[0], 92, 0)
+    deliver(&frame[0], 92, 0)
+    for k in 0 .. 6 do
+        if rtl_recv(&got[0], 2048) == 0 then return 621 end
+    end
+    if log_lines != 6 or not log_has("rtl: rx udp 67 > 68 342 bytes broadcast") or not log_has("rtl: rx udp 67 > 68 590 bytes unicast") then return 622 end
+    if not log_has("rtl: rx udp 137 > 137 92 bytes broadcast") or m_bad != 0 then return 623 end
+    return 0
+end
+
+-- A chip that stops receiving after a ring overrun: restarted after two silent seconds, not before and not without an overrun; 0 when it passed.
+proc check_stall() -> u64 in net
+    setup_model(0x10EC, 0x8168, 0x4C0, false)
+    if not t_probe() then return 700 end
+    m_rx_sticky <- true
+    for k in 0 .. 257 do
+        fill(60, k)
+        deliver(&frame[0], 60, 0)
+    end
+    if m_rx_dropped != 1 then return 701 end
+    for k in 0 .. 256 do
+        if rtl_recv(&got[0], 2048) != 60 then return 702 end
+    end
+    fill(60, 77)
+    if deliver(&frame[0], 60, 0) then return 703 end
+    log_len <- 0
+    log_lines <- 0
+    before = m_resets
+    if rtl_recv(&got[0], 2048) != 0 then return 704 end
+    clock <- clock + 100
+    if rtl_recv(&got[0], 2048) != 0 or m_resets != before or rtl_restarts != 0 then return 705 end
+    clock <- clock + 300
+    if rtl_recv(&got[0], 2048) != 0 or m_resets != before + 1 or rtl_restarts != 1 then return 706 end
+    if not log_has("rtl: receive stalled after 256 frames, status 0011, chip restarted") or log_lines != 1 then return 707 end
+    -- Receiving works again from the first descriptor.
+    fill(70, 88)
+    if not deliver(&frame[0], 70, 0) then return 708 end
+    if rtl_recv(&got[0], 2048) != 70 or not same(&got[0], &frame[0], 70) then return 709 end
+    -- Silence without an overrun restarts nothing.
+    if rtl_recv(&got[0], 2048) != 0 then return 710 end
+    clock <- clock + 300
+    if rtl_recv(&got[0], 2048) != 0 or rtl_restarts != 1 or m_bad != 0 then return 711 end
+
+    -- A chip that goes silent after one lap without flagging an overrun is restarted too.
+    setup_model(0x10EC, 0x8168, 0x4C0, false)
+    if not t_probe() then return 720 end
+    m_rx_lap <- true
+    for k in 0 .. 256 do
+        fill(60, k)
+        deliver(&frame[0], 60, 0)
+        if rtl_recv(&got[0], 2048) != 60 then return 721 end
+    end
+    if deliver(&frame[0], 60, 0) then return 722 end
+    log_len <- 0
+    log_lines <- 0
+    before2 = m_resets
+    rtl_recv(&got[0], 2048)
+    clock <- clock + 300
+    if rtl_recv(&got[0], 2048) != 0 or m_resets != before2 + 1 or rtl_restarts != 1 then return 723 end
+    if not log_has("rtl: receive stalled after 256 frames, status 0001, chip restarted") then return 724 end
+    m_rx_lap <- false
+    fill(70, 3)
+    if not deliver(&frame[0], 70, 0) or rtl_recv(&got[0], 2048) != 70 or m_bad != 0 then return 725 end
+    return 0
+end
+
+-- The RTL8168G is set up once more when its link is up, and once only without a link; an empty frame is named with its descriptor; 0 when it passed.
+proc check_settle() -> u64 in net
+    setup_model(0x10EC, 0x8168, 0x4C0, false)
+    regs[0x6C] <- 0
+    log_len <- 0
+    log_lines <- 0
+    if not t_probe() or m_resets != 1 or not log_has("rtl: no link yet, set up once") then return 800 end
+    setup_model(0x10EC, 0x8168, 0x4C0, false)
+    log_len <- 0
+    log_lines <- 0
+    if not t_probe() or m_resets != 2 or not log_has("rtl: link up, set up again") then return 801 end
+    for k in 0 .. 264 do
+        fill(60, k)
+        if not deliver(&frame[0], 60, 0) then return 802 end
+        if rtl_recv(&got[0], 2048) != 60 or not same(&got[0], &frame[0], 60) then return 803 end
+    end
+    mem.set(&frame[0], 0, 60)
+    deliver(&frame[0], 60, 0)
+    if rtl_recv(&got[0], 2048) != 60 or not log_starts("rtl: empty frame in descriptor 8, status 30000040, buffer ") or m_bad != 0 then return 804 end
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in net
+    t_hooks()
+
+    -- No card: false without a log line, and nothing works.
+    setup_model(0x10EC, 0x8168, 0x541, false)
+    dev0.vendor <- 0x8086
+    dev0.device <- 0x100E
+    if t_probe() or log_lines != 0 then return 1 end
+    if rtl_selftest() or rtl_link_up() or rtl_recv(&got[0], 2048) != 0 then return 2 end
+    rtl_send(&frame[0], 64)
+    if rtl_tx_dropped() != 1 then return 3 end
+    -- The RTL8101 (10ec:8136) is not supported.
+    setup_model(0x10EC, 0x8136, 0x541, false)
+    if t_probe() or log_lines != 0 or wr_count != 0 then return 4 end
+
+    -- The RTL8168H with its register sequence.
+    r = check_8168()
+    if r != 0 then return r end
+    if rtl_name().len != 8 or rtl_name().bytes[7] != 'h' then return 5 end
+
+    -- Promiscuous mode adds AcceptAllPhys to RxConfig and takes it away again; a setup while it is on, and the second setup once the link is up, keep it.
+    rtl_promisc(true)
+    if reg32(0x44) != 0xCF0F or regs[0x37] != 0x0C then return 6 end
+    rtl_promisc(false)
+    if reg32(0x44) != 0xCF0E then return 7 end
+    rtl_promisc(true)
+    setup_model(0x10EC, 0x8168, 0x541, false)
+    if not t_probe() or reg32(0x44) != 0xCF0F then return 8 end
+    rtl_promisc(false)
+    r1 = check_8168()
+    if r1 != 0 then return r1 end
+
+    -- Sending: bytes and length, a short frame padded to 60, the poll on TxPoll.
+    fill(100, 1)
+    rtl_send(&frame[0], 100)
+    if m_tx_frames != 1 or m_tx_len[0] != 100 or not same(&m_tx_last[0], &frame[0], 100) then return 200 end
+    if widx(0x38, 1, 0x40, false, 0) == NONE then return 201 end
+    fill(20, 2)
+    rtl_send(&frame[0], 20)
+    if m_tx_frames != 2 or m_tx_len[1] != 60 or not same(&m_tx_last[0], &frame[0], 20) then return 202 end
+    for k in 20 .. 60 do
+        if m_tx_last[k] != 0 then return 203 end
+    end
+    rtl_send(&frame[0], 1515)
+    rtl_send(&frame[0], 0)
+    if rtl_tx_dropped() != 2 or m_tx_frames != 2 then return 204 end
+    fill(1514, 3)
+    rtl_send(&frame[0], 1514)
+    if m_tx_frames != 3 or m_tx_len[2] != 1514 or not same(&m_tx_last[0], &frame[0], 1514) then return 205 end
+
+    -- A full ring drops the 33rd frame; once the chip catches up, sending works again.
+    m_tx_stall <- true
+    for k in 0 .. 32 do
+        fill(64, 10 + k)
+        rtl_send(&frame[0], 64)
+    end
+    if rtl_tx_dropped() != 2 then return 210 end
+    rtl_send(&frame[0], 64)
+    if rtl_tx_dropped() != 3 then return 211 end
+    m_tx_stall <- false
+    model_tx()
+    if m_tx_frames != 35 or m_tx_first[34] != ((10 + 31) & 0xFF) as u8 then return 212 end
+    fill(64, 99)
+    rtl_send(&frame[0], 64)
+    if m_tx_frames != 36 or rtl_tx_dropped() != 3 or m_tx_first[35] != 99 then return 213 end
+
+    -- Sending wraps the ring more than twice, in order.
+    for k in 0 .. 70 do
+        fill(80, k)
+        rtl_send(&frame[0], 80 + k)
+    end
+    if m_tx_frames != 106 or rtl_tx_dropped() != 3 or m_bad != 0 then return 214 end
+    for k in 0 .. 70 do
+        if m_tx_first[36 + k] != k as u8 or m_tx_len[36 + k] != 80 + k then return 215 end
+    end
+
+    -- Receiving: nothing pending, one frame without its FCS, a frame cut to max, an errored frame skipped.
+    if rtl_recv(&got[0], 2048) != 0 then return 300 end
+    fill(200, 7)
+    if not deliver(&frame[0], 200, 0) then return 301 end
+    if rtl_recv(&got[0], 2048) != 200 or not same(&got[0], &frame[0], 200) then return 302 end
+    if rtl_recv(&got[0], 2048) != 0 then return 303 end
+    fill(300, 8)
+    deliver(&frame[0], 300, 0)
+    got[100] <- 0x5A
+    if rtl_recv(&got[0], 100) != 100 or not same(&got[0], &frame[0], 100) or got[100] != 0x5A then return 304 end
+    fill(90, 9)
+    deliver(&frame[0], 90, 0x200000)
+    fill(70, 10)
+    deliver(&frame[0], 70, 0)
+    if rtl_recv(&got[0], 2048) != 70 or not same(&got[0], &frame[0], 70) then return 305 end
+    if rtl_rx_errors != 1 then return 306 end
+
+    -- Receiving wraps the ring more than twice; 256 frames fill it and the 257th waits for a free descriptor.
+    for k in 0 .. 256 do
+        fill(60, 100 + k)
+        if not deliver(&frame[0], 60 + k, 0) then return 310 end
+    end
+    fill(60, 50)
+    if deliver(&frame[0], 60, 0) then return 311 end
+    for k in 0 .. 256 do
+        n = rtl_recv(&got[0], 2048)
+        if n != 60 + k or got[0] != (100 + k) as u8 then return 312 end
+    end
+    for k in 0 .. 300 do
+        fill(64, k * 3)
+        if not deliver(&frame[0], 64 + k, 0) then return 313 end
+        if rtl_recv(&got[0], 2048) != 64 + k or not same(&got[0], &frame[0], 64 + k) then return 314 end
+    end
+    if m_bad != 0 then return 315 end
+
+    -- Link from PHYstatus, and the acknowledge clears the 16-bit status by writing its bits back.
+    regs[0x6C] <- 0
+    if rtl_link_up() then return 320 end
+    regs[0x6C] <- 0x03
+    if not rtl_link_up() then return 321 end
+    set_reg16(0x3E, 0x0025)
+    before = wr_count
+    rtl_ack()
+    if reg16(0x3E) != 0 or widx(0x3E, 2, 0x0025, false, before) == NONE then return 322 end
+    if m_bad != 0 then return 323 end
+
+    -- The reset times out.
+    setup_model(0x10EC, 0x8168, 0x541, false)
+    m_reset_stuck <- true
+    if t_probe() or not log_has("rtl: reset timed out") or log_lines != 1 then return 400 end
+    if rtl_selftest() then return 401 end
+
+    -- No memory BAR, a mapping that fails, a chip that reads all ones.
+    setup_model(0x10EC, 0x8168, 0x541, false)
+    dev0.bar[2] <- 0xE101
+    if t_probe() or not log_has("rtl: no memory BAR") then return 402 end
+    setup_model(0x10EC, 0x8168, 0x541, false)
+    map_fail <- true
+    if t_probe() or not log_has("rtl: cannot map the registers") then return 403 end
+    setup_model(0x10EC, 0x8168, 0x541, false)
+    set_reg32(0x40, 0xFFFFFFFF)
+    if t_probe() or not log_has("rtl: chip does not answer") then return 404 end
+
+    -- The RTL8168H MAC from ERI 0xE0 when IDR is empty, written back to IDR under the unlock.
+    setup_model(0x10EC, 0x8168, 0x541, false)
+    for k in 0 .. 6 do regs[k] <- 0 end
+    eri[56] <- 0x12345600
+    eri[57] <- 0x9A78
+    if not t_probe() then return 410 end
+    if not log_has("rtl: rtl8168h 10ec:8168 mac 00:56:34:12:78:9a xid 541") then return 411 end
+    unlock = widx(0x50, 1, 0xC0, false, 0)
+    mac4 = widx(0x04, 4, 0x9A78, false, 0)
+    mac0 = widx(0x00, 4, 0x12345600, false, 0)
+    lock = widx(0x50, 1, 0x00, false, 0)
+    if unlock == NONE or mac4 == NONE or mac0 == NONE or not (unlock < mac4 and mac4 < mac0 and mac0 < lock) then return 412 end
+    if net_mac[1] != 0x56 or regs[1] != 0x56 or regs[5] != 0x9A then return 413 end
+    -- Neither IDR nor the backup hold a valid address.
+    setup_model(0x10EC, 0x8168, 0x541, false)
+    for k in 0 .. 6 do regs[k] <- 0 end
+    if t_probe() or not log_has("rtl: no valid MAC address") then return 414 end
+    -- An older RTL8168 (8168C) has no backup; a multicast address in IDR is refused.
+    setup_model(0x10EC, 0x8168, 0x3C0, false)
+    regs[0] <- 0x01
+    if t_probe() or not log_has("rtl: no valid MAC address") then return 415 end
+
+    -- The RTL8168C: no hardware init, its RxConfig and the full Tx packet size.
+    setup_model(0x10EC, 0x8168, 0x3C0, false)
+    if not t_probe() or not log_has("rtl: rtl8168c 10ec:8168 mac 00:e0:4c:68:00:01 xid 3c0") then return 420 end
+    if writes_to(0xF0) != 0 or writes_to(0xB0) != 0 then return 421 end
+    if reg32(0x44) != 0xC70E or regs[0xEC] != 0x3F or reg32(0x40) & 0x80 != 0 then return 422 end
+
+    -- An unknown XID takes the common RTL8168 path and is named by the family.
+    setup_model(0x10EC, 0x8161, 0x7C7, false)
+    if not t_probe() or not log_has("rtl: rtl8168 10ec:8161 mac 00:e0:4c:68:00:01 xid 7c7") then return 425 end
+    if reg32(0x44) != 0x870E or m_bad != 0 then return 426 end
+
+    -- The PCI RTL8169 behind a D-Link ID: PCIMulRW in C+ command, its RxConfig and no coalescing.
+    setup_model(0x1186, 0x4300, 0x008, false)
+    if not t_probe() or not log_has("rtl: rtl8169 1186:4300 mac 00:e0:4c:68:00:01 xid 008") then return 430 end
+    if reg16(0xE0) != 0x600B or reg32(0x44) != 0xE70E or regs[0xEC] != 0x3F or reg16(0xE2) != 0 then return 431 end
+    fill(64, 5)
+    rtl_send(&frame[0], 64)
+    if m_tx_frames != 1 or m_bad != 0 then return 432 end
+
+    -- The RTL8125B: hardware init with its OCP values, 32-bit interrupt registers, TxPoll at 0x90.
+    setup_model(0x10EC, 0x8125, 0x641, true)
+    if not t_probe() then return 500 end
+    if not log_has("rtl: rtl8125b 10ec:8125 mac 00:e0:4c:68:00:01 xid 641") or log_lines != 1 then return 501 end
+    if map_size < 0x19E6 then return 502 end
+    if ocp_get(0xC0AA) != 0x07D0 or ocp_get(0xC0A6) != 0x0150 or ocp_get(0xC01E) != 0x5555 then return 503 end
+    if ocp_get(0xE8DE) & 0xC000 != 0 or regs[0xD3] & 0x80 != 0 or reg32(0xF0) & 0x80000 != 0 then return 504 end
+    if reg32(0x44) != 0x40000F0E or reg32(0x40) & 0x80 == 0 then return 505 end
+    if reg32(0x38) != 0x23 or writes_to(0x3E) != 0 then return 506 end
+    if widx(0xA7C, 4, 0, false, 0) == NONE or widx(0xA80, 4, 0, true, 0) != NONE or widx(0x7A, 2, 0, false, 0) == NONE then return 507 end
+    if reg64(0xE4) != rtl_dma or reg64(0x20) != rtl_dma + 4096 then return 508 end
+    fill(120, 4)
+    rtl_send(&frame[0], 120)
+    if m_tx_frames != 1 or m_tx_len[0] != 120 or widx(0x90, 1, 1, false, 0) == NONE then return 509 end
+    for k in 0 .. 40 do
+        fill(60, k)
+        rtl_send(&frame[0], 60)
+        deliver(&frame[0], 60, 0)
+        if rtl_recv(&got[0], 2048) != 60 or not same(&got[0], &frame[0], 60) then return 510 end
+    end
+    if m_tx_frames != 41 or m_bad != 0 then return 511 end
+    set_reg32(0x3C, 0x21)
+    rtl_ack()
+    if reg32(0x3C) != 0 or m_bad != 0 then return 512 end
+    if not rtl_link_up() or not rtl_selftest() then return 513 end
+
+    -- The Killer E3000 (10ec:3000) as an RTL8125A, with the MAC from MAC0_BKP.
+    setup_model(0x10EC, 0x3000, 0x609, true)
+    for k in 0 .. 6 do regs[k] <- 0 end
+    for k in 0 .. 6 do regs[0x19E0 + k] <- (0x10 + k * 0x11) as u8 end
+    if not t_probe() then return 520 end
+    if not log_has("rtl: rtl8125a 10ec:3000 mac 10:21:32:43:54:65 xid 609") then return 521 end
+    if widx(0xAFC, 4, 0, false, 0) == NONE or widx(0x7A, 2, 0, true, 0) != NONE then return 522 end
+    if reg32(0x44) != 0x4000070E or regs[1] != 0x21 or m_bad != 0 then return 523 end
+
+    rg = check_8168g()
+    if rg != 0 then return rg end
+    rs = check_stall()
+    if rs != 0 then return rs end
+    rr = check_settle()
+    if rr != 0 then return rr end
+    return 0
+end
+
+proc ocp_get(reg: u64) -> u16 in net
+    return ocp[(reg >> 1) & 0x3FFF]
+end
+
+-- The probe's PCI part runs on the first core: memory, bus mastering and INTx off for the card it finds; the rest of the test runs inside the domain net.
+proc kmain(u: u64) -> u64 in boot
+    pci_cfg_read <- fake_cfg_read
+    pci_cfg_write <- fake_cfg_write
+    enter net do
+        t_hooks()
+        setup_model(0x10EC, 0x8168, 0x541, false)
+    end
+    a = &pci_devices[0]
+    a.dev <- 2
+    a.vendor <- 0x8086
+    a.device <- 0x100E
+    a.bar[0] <- 0xFEB80000
+    d = &pci_devices[1]
+    d.bus <- 3
+    d.vendor <- 0x10EC
+    d.device <- 0x8168
+    d.bar[0] <- 0xE001
+    d.bar[2] <- (BASE as u32) | 0x4
+    pci_device_count <- 2
+    cfg_command <- 0x0003
+    if not rtl_probe() then return 99 end
+    if cfg_command & 0x406 != 0x406 then return 102 end
+    var r: u64 = 0
+    enter net do
+        r <- t_main(u)
+    end
+    return r
+end

@@ -1,0 +1,385 @@
+-- Host test of iommu.tmxl on a register block in RAM: the tables of every unit, the register sequence of the set-up and of translation, a device handed to a second-level copy of a guest's EPT over a test pmm and taken back, a fault record decoded, and no unit without pass-through.
+
+use "../iommu.tmxl"
+use "../ept.tmxl"
+
+const T_FRAMES: u64 = 600
+const T_ARENA_SIZE: u64 = 2461696
+const T_TABLE_SIZE: u64 = 8192
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+
+-- Gives the pmm the arena's frames as its usable RAM.
+proc t_setup() -> bool in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+        pmm_table_given_size <- T_TABLE_SIZE
+        pmm_base <- start
+    end
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- T_FRAMES * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    return pmm_init(&t_info, KERNEL_LOAD) and pmm_free_frames() == T_FRAMES
+end
+
+-- Counts the tables of a second-level copy at level and below; 0 when an entry holds a bit beyond read, write and the address.
+proc sl_scan(table: u64, level: u64) -> u64 in any
+    t = iommu_table(table)
+    var n: u64 = 1
+    for i in 0 .. 512 do
+        e = t[i]
+        if e & ~(IOMMU_SL_ADDR | IOMMU_SL_RW) != 0 then return 0 end
+        if e != 0 and e & IOMMU_SL_RW != IOMMU_SL_RW then return 0 end
+        if e != 0 and level > 1 then
+            m = sl_scan(e & IOMMU_SL_ADDR, level - 1)
+            if m == 0 then return 0 end
+            n <- n + m
+        end
+    end
+    return n
+end
+
+-- The leaf of a second-level copy for gpa, 0 when a level is absent.
+proc sl_leaf(root: u64, gpa: u64) -> u64 in any
+    var table = root
+    var shift: u64 = 39
+    while shift > 12 do
+        e = iommu_table(table)[(gpa >> shift) & 0x1FF]
+        if e == 0 then return 0 end
+        table <- e & IOMMU_SL_ADDR
+        shift <- shift - 9
+    end
+    return iommu_table(table)[(gpa >> 12) & 0x1FF]
+end
+
+const T_CAP: u64 = 0x22 << 24 | 0x2F << 16 | 0x4 << 8 | 0x80 | 0x2 | 1 << 39 | 3 << 34
+const T_ECAP: u64 = 0xF00F5E
+const T_IOTLB: u64 = 0xF8
+const T_FRCD: u64 = 0x220
+
+static tb : [u8; 512]
+static regs : [u64; 512]
+static regs1 : [u64; 512]
+static frames_raw : [u8; 69632]
+static frames_next : u64
+static trace_off : [u64; 64]
+static trace_val : [u64; 64]
+static trace_n : u64
+static flushes : u64
+static said : [u8; 128]
+static said_n : u64
+static text : [u8; 512]
+
+proc put16(at: u64, v: u64) in any
+    tb[at] <- v as u8
+    tb[at + 1] <- (v >> 8) as u8
+end
+
+proc put32(at: u64, v: u64) in any
+    put16(at, v & 0xFFFF)
+    put16(at + 2, v >> 16)
+end
+
+proc put64(at: u64, v: u64) in any
+    put32(at, v & 0xFFFFFFFF)
+    put32(at + 4, v >> 32)
+end
+
+-- The register block a base names: unit 0's or unit 1's.
+proc block(base: u64) -> @u64 in any
+    if base == trust u64 &regs1[0] then return &regs1[0] end
+    return &regs[0]
+end
+
+-- Reads 4 or 8 bytes of the model's block.
+proc model_read(base: u64, off: u64, bytes: u64) -> u64 in any
+    r = block(base)
+    w = r[off / 8]
+    if bytes == 8 then return w end
+    return (w >> ((off & 4) * 8)) & 0xFFFFFFFF
+end
+
+proc model_store(r: @u64, off: u64, bytes: u64, v: u64) in any
+    if bytes == 8 then
+        r[off / 8] <- v
+        return
+    end
+    shift = (off & 4) * 8
+    r[off / 8] <- (r[off / 8] & ~(0xFFFFFFFF << shift)) | (v & 0xFFFFFFFF) << shift
+end
+
+-- Writes like the hardware: GCMD sets GSTS, the invalidations finish at once, fault bits clear by writing one.
+proc model_write(base: u64, off: u64, bytes: u64, v: u64) in any
+    r = block(base)
+    if base == trust u64 &regs[0] and trace_n < 64 then
+        trace_off[trace_n] <- off
+        trace_val[trace_n] <- v
+        trace_n <- trace_n + 1
+    end
+    if off == IOMMU_REG_GCMD then
+        var s = v & IOMMU_GCMD_TE
+        if v & IOMMU_GCMD_SRTP != 0 then s <- s | IOMMU_GCMD_SRTP end
+        model_store(r, IOMMU_REG_GSTS, 4, s)
+    elif off == IOMMU_REG_CCMD then
+        model_store(r, off, 8, v & ~IOMMU_CCMD_ICC)
+    elif off == T_IOTLB then
+        model_store(r, off, 8, v & ~IOMMU_IOTLB_IVT)
+    elif off == T_FRCD + 12 then
+        if v & 0x80000000 != 0 then r[(T_FRCD + 8) / 8] <- r[(T_FRCD + 8) / 8] & 0x7FFFFFFFFFFFFFFF end
+    elif off == IOMMU_REG_FSTS then
+        model_store(r, off, 4, model_read(base, off, 4) & ~(v & 0x71))
+    else
+        model_store(r, off, bytes, v)
+    end
+end
+
+-- A zeroed frame of the arena.
+proc model_frame() -> u64 in any
+    if frames_next == 0 then frames_next <- (trust u64 &frames_raw[0] + 4095) & ~4095 end
+    f = frames_next
+    frames_next <- frames_next + 4096
+    mem.set(trust @u8 f, 0, 4096)
+    return f
+end
+
+proc model_flush() in any
+    flushes <- flushes + 1
+end
+
+proc model_map(phys: u64, size: u64) -> bool in any
+    return true
+end
+
+proc model_log(p: @u8, n: u64) in any
+    said_n <- n
+    for i in 0 .. n do
+        if i < 128 then said[i] <- p[i] end
+    end
+end
+
+proc str_same(a: str, b: str) -> bool in any
+    if a.len != b.len then return false end
+    for i in 0 .. a.len do
+        if a.bytes[i] != b.bytes[i] then return false end
+    end
+    return true
+end
+
+proc said_is(t: str) -> bool in any
+    if said_n != t.len then return false end
+    for i in 0 .. t.len do
+        if said[i] != t.bytes[i] then return false end
+    end
+    return true
+end
+
+proc text_is(n: u64, t: str) -> bool in any
+    if n != t.len then return false end
+    for i in 0 .. t.len do
+        if text[i] != t.bytes[i] then return false end
+    end
+    return true
+end
+
+-- The index in the trace of the first write to off with all of bits set, at or after from; 64 when none.
+proc traced(from: u64, off: u64, bits: u64) -> u64 in any
+    for i in from .. trace_n do
+        if trace_off[i] == off and trace_val[i] & bits == bits then return i end
+    end
+    return 64
+end
+
+-- A DMAR table with unit 0 for all devices and unit 1 for the endpoint 00:02.0.
+proc build_dmar() -> u64 in any
+    for i in 0 .. 512 do tb[i] <- 0 end
+    tb[0] <- 'D'
+    tb[1] <- 'M'
+    tb[2] <- 'A'
+    tb[3] <- 'R'
+    tb[36] <- 47
+    var at: u64 = 48
+    put16(at, 0)
+    put16(at + 2, 24)
+    put64(at + 8, trust u64 &regs1[0])
+    tb[at + 16] <- VIRT_SCOPE_ENDPOINT as u8
+    tb[at + 17] <- 8
+    tb[at + 22] <- 2
+    at <- at + 24
+    put16(at, 0)
+    put16(at + 2, 16)
+    tb[at + 4] <- 1
+    put64(at + 8, trust u64 &regs[0])
+    at <- at + 16
+    put32(4, at)
+    return at
+end
+
+proc add_device(i: u64, bus: u8, dev: u8, func: u8) in any
+    d = &pci_devices[i]
+    d.bus <- bus
+    d.dev <- dev
+    d.func <- func
+    d.vendor <- 0x8086
+    d.device <- 0x10D3
+    d.owner <- PCI_OWNER_FREE
+end
+
+-- Sets up the model: the units of the table with their capabilities, three devices, the hooks.
+proc setup(ecap0: u64) in any
+    for i in 0 .. 512 do
+        regs[i] <- 0
+        regs1[i] <- 0
+    end
+    len = build_dmar()
+    virt_parse_dmar(&tb[0], len)
+    virt_units[1].cap <- T_CAP
+    virt_units[1].ecap <- ecap0
+    virt_units[1].ver <- 0x10
+    virt_units[0].cap <- T_CAP
+    virt_units[0].ecap <- 0xF00F1E
+    regs[1] <- T_CAP
+    regs[2] <- ecap0
+    add_device(0, 0, 2, 0)
+    add_device(1, 0, 3, 0)
+    add_device(2, 1, 0, 1)
+    pci_device_count <- 3
+    trace_n <- 0
+    flushes <- 0
+end
+
+proc kmain(info: u64) -> u64 in boot
+    iommu_reg_read <- model_read
+    iommu_reg_write <- model_write
+    iommu_frame <- model_frame
+    iommu_cache_flush <- model_flush
+    iommu_log <- model_log
+    pci_map_mmio <- model_map
+    setup(T_ECAP)
+    -- 1: unit 1 (the table's second, for all devices) is built, unit 0 lacks pass-through and stays off.
+    iommu_init()
+    if not iommu_ready() or iommu_on() then return 1 end
+    if not said_is("iommu: 1 units ready") then return 1 end
+    if iommu_unit_ready(0) or not iommu_unit_ready(1) then return 1 end
+    -- 2: the root table names the context tables of buses 0 and 1 and no other.
+    u = &iommu_units[1]
+    root = iommu_table(u.root)
+    if root[0] != u.ctx[0] | 1 or root[2] != u.ctx[1] | 1 or root[4] != 0 or u.ctx[2] != 0 then return 2 end
+    if u.ctx[0] == 0 or u.ctx[1] == 0 or u.ctx[0] & 0xFFF != 0 then return 2 end
+    -- 3: 00:03.0 and 01:00.1 pass through in the host's domain; 00:02.0 (unit 0's) and the unlisted 00:04.0 are absent.
+    c0 = iommu_table(u.ctx[0])
+    c1 = iommu_table(u.ctx[1])
+    if c0[24 * 2] != 0x9 or c0[24 * 2 + 1] != 2 | 1 << 8 then return 3 end
+    if c1[1 * 2] != 0x9 or c1[1 * 2 + 1] != 2 | 1 << 8 then return 3 end
+    if c0[16 * 2] != 0 or c0[32 * 2] != 0 or c1[0] != 0 then return 3 end
+    if iommu_domain_of(&pci_devices[1]) != IOMMU_DID_HOST or iommu_domain_of(&pci_devices[0]) != 0 then return 3 end
+    -- 4: the sequence: fault events masked, the root table, SRTP, a global context-cache and a global IOTLB invalidation with drains; the caches written back first, since the unit does not snoop; translation off.
+    a = traced(0, IOMMU_REG_FECTL, IOMMU_FECTL_IM)
+    b = traced(0, IOMMU_REG_RTADDR, 0)
+    if a == 64 or b == 64 or a > b or trace_val[b] != u.root then return 4 end
+    s = traced(b, IOMMU_REG_GCMD, IOMMU_GCMD_SRTP)
+    cc = traced(s, IOMMU_REG_CCMD, IOMMU_CCMD_GLOBAL)
+    tl = traced(cc, T_IOTLB, IOMMU_IOTLB_GLOBAL)
+    if s == 64 or cc == 64 or tl == 64 then return 4 end
+    if trace_val[cc] != IOMMU_CCMD_GLOBAL or trace_val[tl] != IOMMU_IOTLB_GLOBAL then return 4 end
+    if trace_val[s] & IOMMU_GCMD_TE != 0 or regs[3] >> 32 & IOMMU_GCMD_TE != 0 then return 4 end
+    if flushes == 0 then return 4 end
+    -- 21: a guest of 1 MiB whose EPT also maps a share's page at 2 MiB and a device page at 0xfeb00000, over the test pmm.
+    if not t_setup() then return 21 end
+    iommu_frame <- iommu_frame_pmm
+    var ept_frames: u64 = 0
+    ept = ept_build(0x100000, &ept_frames)
+    if ept == 0 then return 21 end
+    shared = pmm_alloc_as(PMM_OWN_GUEST)
+    device = pmm_alloc_as(PMM_OWN_GUEST)
+    var more: u64 = 0
+    if not ept_map_shared(ept, 0x200000, shared, &more) or not ept_map(ept, 0xFEB00000, device, &more) then return 21 end
+    free0 = pmm_free_frames()
+    -- 5: handing 00:03.0 to a guest: second-level entry with the copy's root and the guest's domain, invalidated twice, translation switched on.
+    trace_n <- 0
+    if not iommu_give(&pci_devices[1], ept | EPT_POINTER_BITS, IOMMU_DID_GUEST + 1) then return 5 end
+    copy = iommu_copies[0].root
+    if copy == 0 or copy == ept or c0[48] != copy | 1 or c0[49] != 2 | 3 << 8 then return 5 end
+    -- 22: the copy: seven tables (the root, a PDPT, two PDs, three PTs), only read, write and the address in every entry, every leaf of the EPT found with its frame.
+    if iommu_copy_frames(&pci_devices[1]) != 7 or pmm_free_frames() != free0 - 7 then return 22 end
+    if sl_scan(copy, 4) != 7 then return 22 end
+    var gpa: u64 = 0
+    while gpa < 0x100000 do
+        if sl_leaf(copy, gpa) != ept_host_frame(ept, gpa) | 3 then return 22 end
+        gpa <- gpa + 4096
+    end
+    if sl_leaf(copy, 0x200000) != shared | 3 or sl_leaf(copy, 0xFEB00000) != device | 3 then return 22 end
+    if sl_leaf(copy, 0x100000) != 0 or sl_leaf(copy, 0x201000) != 0 then return 22 end
+    -- 23: a second give of the same device frees the first copy.
+    if not iommu_give(&pci_devices[1], ept, IOMMU_DID_GUEST + 1) or pmm_free_frames() != free0 - 7 then return 23 end
+    if iommu_copies[0].root == copy and iommu_copies[1].host != 0 then return 23 end
+    c0b = iommu_copies[0].root
+    if c0[48] != c0b | 1 then return 23 end
+    i1 = traced(0, IOMMU_REG_CCMD, IOMMU_CCMD_GLOBAL)
+    i2 = traced(i1 + 1, IOMMU_REG_CCMD, IOMMU_CCMD_GLOBAL)
+    t2 = traced(i2, T_IOTLB, IOMMU_IOTLB_GLOBAL)
+    te = traced(t2, IOMMU_REG_GCMD, IOMMU_GCMD_TE)
+    if i1 == 64 or i2 == 64 or t2 == 64 or te == 64 then return 5 end
+    if not iommu_on() or not iommu_unit_on(1) or regs[3] >> 32 & IOMMU_GCMD_TE == 0 then return 5 end
+    if not said_is("iommu: translation on, unit 1") then return 5 end
+    if iommu_domain_of(&pci_devices[1]) != 3 | 1 << 16 then return 5 end
+    -- 6: a device of a unit without tables, a host domain and no root are refused.
+    if iommu_give(&pci_devices[0], 0x12345000, 2) then return 6 end
+    if iommu_give(&pci_devices[2], 0x12345000, IOMMU_DID_HOST) or iommu_give(&pci_devices[2], 0, 2) then return 6 end
+    -- 7: taken back: pass-through in the host's domain again, invalidated, translation stays on.
+    trace_n <- 0
+    if not iommu_take(&pci_devices[1]) then return 7 end
+    if c0[48] != 0x9 or c0[49] != 2 | 1 << 8 or iommu_domain_of(&pci_devices[1]) != IOMMU_DID_HOST then return 7 end
+    if traced(0, T_IOTLB, IOMMU_IOTLB_GLOBAL) == 64 or not iommu_on() then return 7 end
+    -- 24: the copy freed with the take, the guest's EPT untouched and freed after it.
+    if pmm_free_frames() != free0 or iommu_copies[0].host != 0 or iommu_copy_frames(&pci_devices[1]) != 0 then return 24 end
+    if ept_host_frame(ept, 0x1000) == 0 then return 24 end
+    ept_free(ept)
+    pmm_free_as(shared, PMM_OWN_GUEST)
+    if pmm_free_frames() != T_FRAMES then return 24 end
+    -- 8: no fault yet.
+    n0 = iommu_faults(&text[0], 512)
+    if not text_is(n0, "faults: none\n") or iommu_fault_count() != 0 then return 8 end
+    -- 9: a read of 00:03.0 at 0xabcde123 with reason 5: decoded, its F bit and the status cleared, kept for later reads.
+    regs[T_FRCD / 8] <- 0xABCDE123
+    regs[T_FRCD / 8 + 1] <- 0x8000000000000000 | 0x4000000000000000 | 5 << 32 | 0x18
+    regs[IOMMU_REG_FSTS / 8] <- (IOMMU_FSTS_PPF | IOMMU_FSTS_PFO) << 32
+    n1 = iommu_faults(&text[0], 512)
+    if not text_is(n1, "faults: 1, overflow\nfault reason 0x05 read 00:03.0 at 0x0000abcde000\n") then return 9 end
+    if iommu_fault_count() != 1 or regs[T_FRCD / 8 + 1] >> 63 != 0 or regs[IOMMU_REG_FSTS / 8] >> 32 & 1 != 0 then return 9 end
+    n2 = iommu_faults(&text[0], 512)
+    if n2 != n1 or iommu_fault_count() != 1 then return 9 end
+    -- 10: a short buffer is filled to its end and no further.
+    if iommu_faults(&text[0], 10) != 10 then return 10 end
+    -- 11: translation off again.
+    iommu_disable()
+    if iommu_on() or regs[3] >> 32 & IOMMU_GCMD_TE != 0 then return 11 end
+    -- 12: without pass-through in any unit nothing is ready and nothing switches on.
+    setup(0xF00F1E)
+    iommu_init()
+    if iommu_ready() or iommu_enable() or not said_is("iommu: none") then return 12 end
+    if regs[IOMMU_REG_RTADDR / 8] != 0 then return 12 end
+    -- 13 to 20: the owners of pci.tmxl: claim, set, names, lookup and bdf parsing.
+    d = &pci_devices[2]
+    pci_claim(d)
+    if d.owner != PCI_OWNER_TAMXOS then return 13 end
+    pci_set_owner(d, PCI_OWNER_GUEST + 1)
+    if d.owner != 3 then return 18 end
+    if not str_same(pci_owner_name(PCI_OWNER_FREE), "free") or not str_same(pci_owner_name(PCI_OWNER_TAMXOS), "tamxos") or not str_same(pci_owner_name(3), "guest 1") then return 14 end
+    if pci_find_bdf(1, 0, 1) != d or pci_find_bdf(1, 0, 2) != 0 then return 15 end
+    var bus: u64 = 0
+    var dv: u64 = 0
+    var fn: u64 = 0
+    if not pci_parse_bdf(&"00:1f.3".bytes[0], 7, &bus, &dv, &fn) or bus != 0 or dv != 0x1F or fn != 3 then return 19 end
+    if not pci_parse_bdf(&"a:5.0".bytes[0], 5, &bus, &dv, &fn) or bus != 10 or dv != 5 or fn != 0 then return 16 end
+    if pci_parse_bdf(&"00:20.0".bytes[0], 7, &bus, &dv, &fn) or pci_parse_bdf(&"00:1f.8".bytes[0], 7, &bus, &dv, &fn) then return 17 end
+    if pci_parse_bdf(&"001:1f.0".bytes[0], 8, &bus, &dv, &fn) or pci_parse_bdf(&"00:1f".bytes[0], 5, &bus, &dv, &fn) or pci_parse_bdf(&"00:1f.33".bytes[0], 8, &bus, &dv, &fn) then return 20 end
+    pci_device_count <- 0
+    pci_claim_class(3)
+    return 0
+end

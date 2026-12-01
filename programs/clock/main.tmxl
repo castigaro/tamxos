@@ -1,0 +1,335 @@
+-- The clock of TamXOs (ADR 0059): the local time large, the date, the time zone of /etc/timezone with its offset, and a stopwatch with laps.
+
+use "/lib/sys.tmxl"
+use "/lib/ui/widgets.tmxl"
+use "civil.tmxl"
+
+const CLOCK_W: u64 = 464
+const CLOCK_H: u64 = 304
+const CLOCK_MIN_W: u64 = 160
+const CLOCK_MIN_H: u64 = 200
+const CLOCK_LAPS_MAX: u64 = 99
+-- How often the program looks at the time, and how often it reads /etc/timezone again.
+const CLOCK_SLEEP_MS: u64 = 50
+const CLOCK_ZONE_EVERY_MS: u64 = 10000
+
+static clock_pixels : @u32
+static clock_px_grant : UiPixels
+static clock_max_w : u64
+static clock_max_h : u64
+static clock_lay : ClockLayout
+static clock_ui : Ui
+static clock_req : WinReq
+static clock_ev : Event
+static clock_keys : UiKeys
+static clock_cur_key : UiKey
+static clock_quit : bool
+static clock_text : [u8; 96]
+static clock_zone : [u8; 64]
+static clock_zone_len : u64
+static clock_zone_at : u64
+static clock_file : FileReq
+static clock_shown_second : u64 = 0xFFFFFFFFFFFFFFFF
+static clock_shown_tenth : u64 = 0xFFFFFFFFFFFFFFFF
+static clock_running : bool
+static clock_started_ms : u64
+static clock_banked_ms : u64
+static clock_laps : [u64; 99]
+static clock_lap_count : u64
+static clock_buttons : [UiButton; 3]
+static clock_hot : u64 = UI_NONE
+
+-- Reads the zone's name from /etc/timezone, up to the first line end; empty without the file.
+proc clock_read_zone() in any
+    path = "/etc/timezone"
+    clock_file.path <- &path.bytes[0]
+    clock_file.path_len <- path.len
+    clock_file.offset <- 0
+    clock_file.buf <- &clock_zone[0]
+    clock_file.len <- 64
+    got = sys_read(&clock_file)
+    var n: u64 = 0
+    if got != SYS_FAIL then
+        while n < got and clock_zone[n % 64] != 10 and clock_zone[n % 64] != 13 and clock_zone[n % 64] != ' ' do n <- n + 1 end
+    end
+    clock_zone_len <- n
+    clock_zone_at <- sys_uptime_ms()
+end
+
+-- The stopwatch's reading in milliseconds.
+proc clock_elapsed() -> u64 in any
+    if clock_running then return clock_banked_ms + sys_uptime_ms() - clock_started_ms end
+    return clock_banked_ms
+end
+
+-- Draws the text centred at scale, or smaller when the window is too narrow for it.
+proc clock_centered(u: @Ui, y: u64, n: u64, scale: u64, fg: u32) in any
+    chars = ui_utf8_count(&clock_text[0], n)
+    ui_fill(u, 0, y, u.width, UI_GLYPH_H * scale, UI_BG)
+    var s = scale
+    while s > 1 and chars * UI_GLYPH_W * s > u.width do s <- s - 1 end
+    var w = chars * UI_GLYPH_W * s
+    if w > u.width then w <- u.width end
+    ui_text_big(u, (u.width - w) / 2, y, &clock_text[0], n, s, fg, UI_BG)
+end
+
+-- The time, the date and the zone line, from one reading of the local and the UTC time.
+proc clock_draw_time(u: @Ui, local: u64, utc: u64) in any
+    var n = cv_time(&clock_text[0], 0, local)
+    clock_centered(u, clock_lay.time_y, n, clock_lay.time_scale, UI_TEXT)
+    var d: CvDate
+    cv_date(local / 86400, &d)
+    n <- cv_long_date(&clock_text[0], 0, &d)
+    clock_centered(u, clock_lay.date_y, n, 2, UI_ACCENT)
+    n <- 0
+    if clock_zone_len > 0 then
+        mem.copy(&clock_text[0], &clock_zone[0], clock_zone_len)
+        n <- clock_zone_len
+        n <- cv_put(&clock_text[0], n, ", ")
+    end
+    n <- cv_offset(&clock_text[0], n, cv_offset_minutes(local, utc))
+    clock_centered(u, clock_lay.zone_y, n, 1, UI_TEXT_DIM)
+end
+
+proc clock_draw_watch(u: @Ui) in any
+    n = cv_watch(&clock_text[0], 0, clock_elapsed())
+    var fg = UI_TEXT
+    if clock_running then fg <- UI_MARK end
+    clock_centered(u, clock_lay.watch_y, n, clock_lay.watch_scale, fg)
+end
+
+-- The last laps in the rows the layout leaves, each with its split when the window is wide enough.
+proc clock_draw_laps(u: @Ui) in any
+    shown = clock_lay.laps_rows
+    ui_fill(u, 0, clock_lay.laps_y, u.width, shown * CLOCK_LAP_ROW, UI_BG)
+    var first: u64 = 0
+    if clock_lap_count > shown then first <- clock_lap_count - shown end
+    split = u.width >= 288
+    for i in first .. clock_lap_count do
+        y = clock_lay.laps_y + (i - first) * CLOCK_LAP_ROW
+        var n = cv_put(&clock_text[0], 0, "Lap ")
+        n <- cv_dec(&clock_text[0], n, i + 1)
+        n <- cv_put(&clock_text[0], n, "   ")
+        at = clock_laps[i % CLOCK_LAPS_MAX]
+        n <- cv_watch(&clock_text[0], n, at)
+        if split then
+            var before: u64 = 0
+            if i > 0 then before <- clock_laps[(i - 1) % CLOCK_LAPS_MAX] end
+            n <- cv_put(&clock_text[0], n, "   +")
+            n <- cv_watch(&clock_text[0], n, at - before)
+        end
+        var x: u64 = 4
+        if u.width > n * UI_GLYPH_W + 8 then x <- (u.width - n * UI_GLYPH_W) / 2 end
+        ui_text(u, x, y, &clock_text[0], n, UI_TEXT, UI_BG)
+    end
+end
+
+proc clock_draw_buttons(u: @Ui) in any
+    for i in 0 .. 3 do ui_button_draw(u, &clock_buttons[i], clock_hot == i) end
+end
+
+proc clock_draw_static(u: @Ui) in any
+    l = &clock_lay
+    ui_fill(u, 0, 0, u.width, u.height, UI_BG)
+    ui_fill(u, 16, l.rule_y, u.width - 32, 1, UI_BORDER)
+    ui_str(u, 16, l.label_y, "Stopwatch", UI_TEXT_DIM, UI_BG)
+    if l.hint == CLOCK_HINT_FULL then
+        ui_str(u, 16, l.hint_y, "Space start/stop   L lap   R reset   F10 quit", UI_TEXT_DIM, UI_BG)
+    elif l.hint == CLOCK_HINT_SHORT then
+        ui_str(u, 16, l.hint_y, "Space  L  R  F10 quit", UI_TEXT_DIM, UI_BG)
+    end
+    clock_draw_buttons(u)
+    clock_draw_laps(u)
+end
+
+-- Places the three buttons from the layout, with a shorter label for the first when it is narrow.
+proc clock_place_buttons() in any
+    l = &clock_lay
+    w = l.button_w
+    step = w + l.button_gap
+    var first = "Start/Stop"
+    if w < 88 then first <- "Go/Stop" end
+    if w < 60 then first <- "Go" end
+    ui_button_init(&clock_buttons[0], l.button_x, l.button_y, w, l.button_h, first)
+    ui_button_init(&clock_buttons[1], l.button_x + step, l.button_y, w, l.button_h, "Lap")
+    ui_button_init(&clock_buttons[2], l.button_x + 2 * step, l.button_y, w, l.button_h, "Reset")
+end
+
+-- Takes the size the desktop asks for: everything is laid out and drawn again before the window takes the size.
+proc clock_resize(w: u64, h: u64) in any
+    if w < CLOCK_MIN_W or h < CLOCK_MIN_H or w > 4096 or h > 4096 or w * h > clock_max_w * clock_max_h then return end
+    clock_layout(&clock_lay, w, h)
+    clock_place_buttons()
+    clock_ui.width <- w
+    clock_ui.height <- h
+    clock_draw_static(&clock_ui)
+    local = sys_time(TIME_LOCAL)
+    clock_shown_second <- local
+    clock_draw_time(&clock_ui, local, sys_time(TIME_UTC))
+    clock_shown_tenth <- clock_elapsed() / 100
+    clock_draw_watch(&clock_ui)
+    sys_resize(w, h)
+    ui_flush(&clock_ui)
+    sys_print("clock: size ")
+    sys_print_dec(w)
+    sys_print("x")
+    sys_print_dec(h)
+    sys_print("\n")
+end
+
+proc clock_log_watch(what: str, ms: u64) in any
+    n = cv_watch(&clock_text[0], 0, ms)
+    sys_print("clock: ")
+    sys_print(what)
+    sys_print(" ")
+    sys.write(&clock_text[0], n)
+    sys_print("\n")
+end
+
+proc clock_toggle() in any
+    now = sys_uptime_ms()
+    if clock_running then
+        clock_banked_ms <- clock_banked_ms + now - clock_started_ms
+        clock_running <- false
+        clock_log_watch("stopped", clock_banked_ms)
+    else
+        clock_started_ms <- now
+        clock_running <- true
+        sys_print("clock: started\n")
+    end
+    clock_shown_tenth <- 0xFFFFFFFFFFFFFFFF
+end
+
+proc clock_lap() in any
+    if not clock_running or clock_lap_count == CLOCK_LAPS_MAX then return end
+    at = clock_elapsed()
+    clock_laps[clock_lap_count % CLOCK_LAPS_MAX] <- at
+    clock_lap_count <- clock_lap_count + 1
+    clock_log_watch("lap", at)
+    clock_draw_laps(&clock_ui)
+end
+
+proc clock_reset() in any
+    clock_running <- false
+    clock_banked_ms <- 0
+    clock_lap_count <- 0
+    sys_print("clock: reset\n")
+    clock_shown_tenth <- 0xFFFFFFFFFFFFFFFF
+    clock_draw_laps(&clock_ui)
+end
+
+proc clock_on_key(k: @UiKey) in any
+    if k.code == UI_KEY_F1 + 9 or k.code == UI_KEY_ESC or ui_key_ctrl(k, 'q') or ui_key_is(k, 'q') then
+        clock_quit <- true
+    elif ui_key_is(k, ' ') or k.code == UI_KEY_ENTER then
+        clock_toggle()
+    elif ui_key_is(k, 'l') then
+        clock_lap()
+    elif ui_key_is(k, 'r') then
+        clock_reset()
+    end
+end
+
+proc clock_button_at(x: u64, y: u64) -> u64 in any
+    for i in 0 .. 3 do
+        if ui_button_hit(&clock_buttons[i], x, y) then return i end
+    end
+    return UI_NONE
+end
+
+proc clock_event(e: @Event) in any
+    if e.kind == EV_KEY then
+        if ui_keys_feed(&clock_keys, e.a as u8, &clock_cur_key) then clock_on_key(&clock_cur_key) end
+    elif e.kind == EV_DOWN then
+        b = clock_button_at(e.a, e.b)
+        if b == 0 then clock_toggle() end
+        if b == 1 then clock_lap() end
+        if b == 2 then clock_reset() end
+    elif e.kind == EV_MOVE then
+        b = clock_button_at(e.a, e.b)
+        if b != clock_hot then
+            clock_hot <- b
+            clock_draw_buttons(&clock_ui)
+        end
+    elif e.kind == EV_RESIZE then
+        clock_resize(e.a, e.b)
+    elif e.kind == EV_CLOSE then
+        clock_quit <- true
+    end
+end
+
+proc clock_log_time() in any
+    local = sys_time(TIME_LOCAL)
+    utc = sys_time(TIME_UTC)
+    var d: CvDate
+    cv_date(local / 86400, &d)
+    var n = cv_iso_date(&clock_text[0], 0, &d)
+    clock_text[n] <- ' '
+    n <- cv_time(&clock_text[0], n + 1, local)
+    clock_text[n] <- ' '
+    n <- n + 1
+    mem.copy(&clock_text[n], &clock_zone[0], clock_zone_len)
+    n <- n + clock_zone_len
+    clock_text[n] <- ' '
+    n <- cv_offset(&clock_text[0], n + 1, cv_offset_minutes(local, utc))
+    sys_print("clock: ")
+    sys.write(&clock_text[0], n)
+    sys_print("\n")
+end
+
+proc kmain(u: u64) -> u64 in boot
+    title = "Clock"
+    area = ui_win_area(CLOCK_W, CLOCK_H)
+    clock_max_w <- area >> 32
+    clock_max_h <- area & 0xFFFFFFFF
+    clock_pixels <- ui_take_pixels(&clock_px_grant, clock_max_w, clock_max_h)
+    if clock_pixels == 0 then
+        sys_print("clock: no memory for the window\n")
+        return 3
+    end
+    fit = ui_win_fit(CLOCK_W, CLOCK_H, CLOCK_MIN_W, CLOCK_MIN_H)
+    w = fit >> 32
+    h = fit & 0xFFFFFFFF
+    clock_req.pixels <- clock_pixels
+    clock_req.width <- w
+    clock_req.height <- h
+    clock_req.title <- &title.bytes[0]
+    clock_req.title_len <- title.len
+    if not sys_window(&clock_req) then
+        sys_print("clock: no window; start it from a desktop session\n")
+        return 1
+    end
+    if not ui_init(&clock_ui, clock_pixels, w, h) then
+        sys_print("clock: no font\n")
+        return 2
+    end
+    ui_keys_reset(&clock_keys)
+    clock_layout(&clock_lay, w, h)
+    clock_place_buttons()
+    sys_resizable(clock_max_w, clock_max_h)
+    clock_read_zone()
+    clock_draw_static(&clock_ui)
+    clock_log_time()
+    loop
+        while sys_event(&clock_ev, false) do clock_event(&clock_ev) end
+        if ui_keys_flush(&clock_keys, &clock_cur_key) then clock_on_key(&clock_cur_key) end
+        if clock_quit then return 0 end
+        if sys_uptime_ms() - clock_zone_at >= CLOCK_ZONE_EVERY_MS then
+            clock_read_zone()
+            clock_shown_second <- 0xFFFFFFFFFFFFFFFF
+        end
+        local = sys_time(TIME_LOCAL)
+        if local != clock_shown_second then
+            clock_shown_second <- local
+            clock_draw_time(&clock_ui, local, sys_time(TIME_UTC))
+        end
+        tenth = clock_elapsed() / 100
+        if tenth != clock_shown_tenth then
+            clock_shown_tenth <- tenth
+            clock_draw_watch(&clock_ui)
+        end
+        ui_flush(&clock_ui)
+        sys_sleep(CLOCK_SLEEP_MS)
+    end
+    return 0
+end

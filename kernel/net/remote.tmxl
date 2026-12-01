@@ -1,0 +1,961 @@
+-- Remote desktop server: HTTP on port 80 and HTTPS on port 443 serve the viewer page and upgrade /ws to the tile protocol, for up to four viewers at once that log in first.
+
+use "config.tmxl"
+use "sock.tmxl"
+use "http.tmxl"
+use "websocket.tmxl"
+use "../fb.tmxl"
+use "../deskcore.tmxl"
+use "../users.tmxl"
+use "../keys.tmxl"
+use "../tlskeys.tmxl"
+use "../crypto/sha2.tmxl"
+use "../ssh/random.tmxl"
+use "../ssh/wire.tmxl"
+use "../progress.tmxl"
+
+const REMOTE_PORT: u16 = 80
+const REMOTE_STATE_IDLE: u64 = 0
+const REMOTE_STATE_HTTP: u64 = 1
+const REMOTE_STATE_WS: u64 = 2
+const REMOTE_STATE_CLOSING: u64 = 3
+const REMOTE_STATE_RAW: u64 = 4
+-- The viewer page is larger than the output buffer, so it goes out in pieces in this state.
+const REMOTE_STATE_PAGE: u64 = 5
+const REMOTE_RAW_PORT: u16 = 5900
+const REMOTE_TLS_PORT: u16 = 443
+const REMOTE_RAW_MAX: u64 = 65535
+const REMOTE_MAX_VIEWERS: u64 = 4
+const REMOTE_TILE_SLOTS: u64 = 3072
+const REMOTE_IN_CAP: u64 = 8192
+const REMOTE_OUT_CAP: u64 = 16384
+const REMOTE_MSG_INFO: u8 = 1
+const REMOTE_MSG_TILE: u8 = 2
+const REMOTE_MSG_CURSOR: u8 = 3
+const REMOTE_MSG_LOGIN_CHALLENGE: u8 = 4
+const REMOTE_MSG_LOGIN_OK: u8 = 5
+const REMOTE_MSG_LOGIN_FAIL: u8 = 6
+const REMOTE_MSG_KEY: u8 = 0x10
+const REMOTE_MSG_MOUSE: u8 = 0x11
+const REMOTE_MSG_REFRESH: u8 = 0x12
+const REMOTE_MSG_LOGIN_USER: u8 = 0x13
+const REMOTE_MSG_LOGIN_PROOF: u8 = 0x14
+const REMOTE_MSG_WHEEL: u8 = 0x15
+-- A viewer's paste, UTF-8 text (M65), and the clipboard sent to the viewers.
+const REMOTE_MSG_PASTE: u8 = 0x16
+const REMOTE_MSG_CLIP: u8 = 0x17
+-- The page's screen (M66): width and height in logical pixels for a phone's screen, both 0 for the device's.
+const REMOTE_MSG_VIEW: u8 = 0x18
+-- Sound for the page (0.60.0): a start with the rate as a big-endian u32 and the channels, a stop, and pieces of interleaved little-endian 16-bit samples.
+const REMOTE_MSG_AUDIO_START: u8 = 0x19
+const REMOTE_MSG_AUDIO_STOP: u8 = 0x1A
+const REMOTE_MSG_AUDIO: u8 = 0x1B
+-- M77: a key's scan code of set 1 as u16 (0x100 for an E0 prefix) and 1 for a press or 0 for a release.
+const REMOTE_MSG_KEYCODE: u8 = 0x1C
+-- M79: a locked pointer's travel from the viewer (dx and dy as big-endian i16, the buttons), and whether a program has the mouse, to the viewer (one byte).
+const REMOTE_MSG_MOUSE_REL: u8 = 0x1D
+const REMOTE_MSG_CAPTURE: u8 = 0x1E
+const REMOTE_AUDIO_CAP: u64 = 262144
+const REMOTE_AUDIO_PIECE: u64 = 4096
+const REMOTE_AUDIO_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+-- The bytes of a paste or a clipboard message.
+const REMOTE_CLIP_CAP: u64 = 4096
+-- A connection has this long to log in before its slot is taken back (0.56.1), since a page whose browser went away before the login would hold the slot for ever; and a logged-in WebSocket viewer gets a ping this often, so a dead one is found by the retransmits.
+const REMOTE_LOGIN_TICKS: u64 = 6000
+const REMOTE_PING_TICKS: u64 = 3000
+const WS_OP_TEXT: u8 = 1
+const WS_OP_BINARY: u8 = 2
+const WS_OP_CLOSE: u8 = 8
+const WS_OP_PING: u8 = 9
+const WS_OP_PONG: u8 = 10
+
+-- Login states of a viewer: waiting for LOGIN_USER, waiting for LOGIN_PROOF, logged in.
+const REMOTE_AUTH_NONE: u64 = 0
+const REMOTE_AUTH_CHALLENGED: u64 = 1
+const REMOTE_AUTH_OK: u64 = 2
+-- Reason bytes of LOGIN_FAIL: wrong user or password, the desktop belongs to another user, or (sent after LOGIN_OK just before the server closes the viewer) logout ended the session, so the viewer must forget its key and not log in again by itself.
+const REMOTE_LOGIN_DENIED: u8 = 1
+const REMOTE_LOGIN_BUSY: u8 = 2
+const REMOTE_LOGIN_ENDED: u8 = 3
+-- The local login took the desktop (0.67.0).
+const REMOTE_LOGIN_TAKEN: u8 = 4
+const REMOTE_LOGIN_TRIES: u64 = 3
+const REMOTE_NAME_MAX: u64 = 16
+const REMOTE_SALT_LEN: u64 = 16
+const REMOTE_NONCE_LEN: u64 = 16
+const REMOTE_PROOF_LEN: u64 = 32
+const REMOTE_CHALLENGE_LEN: u64 = 37
+const REMOTE_LOGIN_LABEL: str = "tamxos-desktop-login"
+const REMOTE_FAKE_LABEL: str = "tamxos-desktop-fake-salt"
+
+-- One client slot: connection, transport state, byte buffers, the next tile to look at, the tile generation last sent per tile and the login state; a slot on port 443 has a TLS socket of the domain net (ADR 0071), which takes and gives plaintext like a TCP connection.
+record RemoteViewer
+    state     : u64
+    conn      : u64
+    in_len    : u64
+    out_len   : u64
+    next_tile : u64
+    page_pos  : u64
+    inbuf     : [u8; 8192]
+    out       : [u8; 16384]
+    sent      : [u32; 3072]
+    auth      : u64
+    uid       : u32
+    real      : bool
+    failures  : u64
+    name_len  : u64
+    name      : [u8; 16]
+    expect    : [secret u8; 32]
+    tls       : bool
+    -- The clipboard change the viewer has (M65).
+    clip_sent : u64
+    -- The tick by which the viewer must have logged in, and the tick of the next ping (0.56.1).
+    deadline  : u64
+    ping_at   : u64
+    -- Appended (M66): the screen's size count the viewer's last INFO showed.
+    geom      : u64
+    -- Appended (0.60.0): the sound's count of starts and stops the viewer was told, and the sound bytes it has.
+    audio_gen : u64
+    audio_pos : u64
+    -- Appended (M67, 0.62.0), for viewers: tiles sent and rounds the tiles stopped for room, sound pieces sent and rounds a piece waited for room, skips of a viewer far behind, and the most bytes it was behind.
+    tiles_n    : u64
+    tiles_held : u64
+    audio_n    : u64
+    audio_held : u64
+    audio_skips : u64
+    audio_behind_max : u64
+    -- Appended (M79): whether the viewer was told that a program has the mouse.
+    capture : bool
+end
+
+static remote_page : str = embed "../../clients/web/index.html"
+static remote_slots : [RemoteViewer; 4]
+static remote_tile : [u8; 6144]
+static remote_frame : [u8; 8192]
+static remote_viewers : u64
+static remote_requests : u64
+static remote_tiles_sent : u64
+static remote_keys : u64
+static remote_wheels : u64
+static remote_bad_frames : u64
+static remote_refused : u64
+-- The clipboard as the viewers get it (M65): the text with the message kind in front, and a count of changes that each viewer follows.
+static remote_clip_msg : [u8; 4097]
+static remote_clip_len : u64
+static remote_clip_gen : u64
+static remote_pastes : u64
+-- Key codes with press and release from logged-in viewers (M77), relative travels and capture messages (M79).
+static remote_keycodes : u64
+static remote_mouse_rels : u64
+static remote_captures_sent : u64
+-- The sound for the WebSocket viewers (0.60.0): the last bytes by position, the bytes written in all, the count of starts and stops, whether it plays, its rate and channels, and the pieces sent.
+static remote_audio : [u8; 262144]
+static remote_audio_msg : [u8; 4097]
+static remote_audio_w : u64
+static remote_audio_from : u64
+static remote_audio_gen : u64
+static remote_audio_on : bool
+static remote_audio_rate : u64
+static remote_audio_ch : u64
+static remote_audio_pieces : u64
+static remote_views : u64
+static remote_clips_sent : u64
+static remote_logins : u64
+static remote_login_failures : u64
+-- Viewers that came in over TLS.
+static remote_tls_sessions : u64
+-- Key of the HMAC that turns an unknown name into its fake salt, derived from the host key seed by remote_login_keys.
+static remote_login_secret : [secret u8; 32]
+-- The user database as seen by the login; host tests replace these with stand-ins.
+static remote_find_user : proc(@u8, u64) -> u32 = remote_find_user_fs
+
+-- users_find inside the domain fs.
+proc remote_find_user_fs(a0: @u8, a1: u64) -> u32 in any
+    var r: u32 = 0
+    enter fs do
+        r <- users_find(a0, a1)
+    end
+    return r
+end
+static remote_user_hash : proc(u32, @u64, @u8, @u8) -> bool = remote_user_hash_fs
+
+
+-- users_hash inside the domain fs.
+proc remote_user_hash_fs(a0: u32, a1: @u64, a2: @u8, a3: @u8) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- users_hash(a0, a1, a2, a3)
+    end
+    return r
+end
+
+-- Derives the fake-salt key from the host key seed, so fake salts stay the same across reboots like the salts of real users.
+proc remote_login_keys() in any
+    hmac_sha256(&keys_host_seed[0], KEYS_LEN, &REMOTE_FAKE_LABEL.bytes[0], REMOTE_FAKE_LABEL.len, &remote_login_secret[0])
+end
+
+-- Takes a change of the clipboard for the viewers (M65), cut at REMOTE_CLIP_CAP.
+proc remote_clip_set(p: @u8, n: u64) in any
+    var count = n
+    if count > REMOTE_CLIP_CAP then count <- REMOTE_CLIP_CAP end
+    remote_clip_msg[0] <- REMOTE_MSG_CLIP
+    mem.copy(&remote_clip_msg[1], p, count)
+    remote_clip_len <- count
+    remote_clip_gen <- remote_clip_gen + 1
+end
+
+-- Sends the clipboard to a logged-in viewer that has not got its latest change, once it fits.
+proc remote_send_clip(v: @RemoteViewer) in any
+    if v.clip_sent == remote_clip_gen then return end
+    if remote_send_message(v, &remote_clip_msg[0], remote_clip_len + 1) then
+        v.clip_sent <- remote_clip_gen
+        remote_clips_sent <- remote_clips_sent + 1
+    end
+end
+
+-- Takes a program's sound (0.60.0): a start or stop counts up the generation the viewers follow, a piece goes into the ring by position.
+proc remote_audio_hook(op: u64, p: @u8, a: u64, b: u64) in any
+    if op == PROC_AUDIO_START then
+        remote_audio_on <- b & PROC_AUDIO_SPEAKERS == 0 or b & PROC_AUDIO_VIEWERS != 0
+        remote_audio_rate <- a
+        remote_audio_ch <- b & 0xFF
+        remote_audio_from <- remote_audio_w
+        remote_audio_gen <- remote_audio_gen + 1
+    elif op == PROC_AUDIO_STOP then
+        remote_audio_on <- false
+        remote_audio_gen <- remote_audio_gen + 1
+    elif op == PROC_AUDIO_PUT and remote_audio_on then
+        var done: u64 = 0
+        while done < a do
+            at = (remote_audio_w + done) % REMOTE_AUDIO_CAP
+            var n = a - done
+            if n > REMOTE_AUDIO_CAP - at then n <- REMOTE_AUDIO_CAP - at end
+            mem.copy(&remote_audio[at], &p[done], n)
+            done <- done + n
+        end
+        remote_audio_w <- remote_audio_w + a
+    end
+end
+
+-- Tells a viewer of a start or stop and sends the sound it lacks while its buffer has room; a viewer far behind skips to half a ring before the end.
+proc remote_send_audio(v: @RemoteViewer) in any
+    if v.audio_gen != remote_audio_gen then
+        var msg: [u8; 6]
+        var len: u64 = 1
+        if remote_audio_on then
+            msg[0] <- REMOTE_MSG_AUDIO_START
+            msg[1] <- (remote_audio_rate >> 24) as u8
+            msg[2] <- (remote_audio_rate >> 16) as u8
+            msg[3] <- (remote_audio_rate >> 8) as u8
+            msg[4] <- remote_audio_rate as u8
+            msg[5] <- remote_audio_ch as u8
+            len <- 6
+        else
+            msg[0] <- REMOTE_MSG_AUDIO_STOP
+        end
+        if not remote_send_message(v, &msg[0], len) then return end
+        v.audio_gen <- remote_audio_gen
+        v.audio_pos <- remote_audio_from
+    end
+    if not remote_audio_on then return end
+    behind = remote_audio_w - v.audio_pos
+    if behind > v.audio_behind_max then v.audio_behind_max <- behind end
+    if behind > REMOTE_AUDIO_CAP - REMOTE_AUDIO_PIECE then
+        v.audio_pos <- (remote_audio_w - REMOTE_AUDIO_CAP / 2) & ~3
+        v.audio_skips <- v.audio_skips + 1
+    end
+    while v.audio_pos < remote_audio_w do
+        if v.out_len + REMOTE_AUDIO_PIECE + 64 > REMOTE_OUT_CAP then
+            v.audio_held <- v.audio_held + 1
+            return
+        end
+        at = v.audio_pos % REMOTE_AUDIO_CAP
+        var n = remote_audio_w - v.audio_pos
+        if n > REMOTE_AUDIO_PIECE then n <- REMOTE_AUDIO_PIECE end
+        if n > REMOTE_AUDIO_CAP - at then n <- REMOTE_AUDIO_CAP - at end
+        remote_audio_msg[0] <- REMOTE_MSG_AUDIO
+        mem.copy(&remote_audio_msg[1], &remote_audio[at], n)
+        if not remote_send_message(v, &remote_audio_msg[0], n + 1) then return end
+        v.audio_pos <- v.audio_pos + n
+        v.audio_n <- v.audio_n + 1
+        remote_audio_pieces <- remote_audio_pieces + 1
+    end
+end
+
+-- Runs after keys_load has chosen the host key.
+proc remote_init() in boot
+    remote_login_keys()
+    desk_ended_remote <- remote_session_ended
+    desk_taken_remote <- remote_viewers_taken
+    proc_clip_hook <- remote_clip_set
+    proc_audio_hook <- remote_audio_hook
+    -- Whether the ports listen is /etc/access's business (access_apply).
+    for i in 0 .. REMOTE_MAX_VIEWERS do
+        remote_slots[i].state <- REMOTE_STATE_IDLE
+    end
+end
+
+proc remote_queue(v: @RemoteViewer, data: @u8, len: u64) -> bool in any
+    if v.out_len + len > REMOTE_OUT_CAP then return false end
+    mem.copy(&v.out[v.out_len], data, len)
+    v.out_len <- v.out_len + len
+    return true
+end
+
+proc remote_flush(v: @RemoteViewer) in any
+    if v.out_len == 0 then return end
+    n = sock_send(v.conn, &v.out[0], v.out_len)
+    if n == 0 then return end
+    if n >= v.out_len then
+        v.out_len <- 0
+        return
+    end
+    mem.copy(&v.out[0], &v.out[n], v.out_len - n)
+    v.out_len <- v.out_len - n
+end
+
+proc remote_consume(v: @RemoteViewer, n: u64) in any
+    if n >= v.in_len then
+        v.in_len <- 0
+        return
+    end
+    mem.copy(&v.inbuf[0], &v.inbuf[n], v.in_len - n)
+    v.in_len <- v.in_len - n
+end
+
+-- Counts the viewers on the tile protocol that have logged in.
+proc remote_logged_in() -> u64 in any
+    var n: u64 = 0
+    for i in 0 .. REMOTE_MAX_VIEWERS do
+        st = remote_slots[i].state
+        if (st == REMOTE_STATE_WS or st == REMOTE_STATE_RAW) and remote_slots[i].auth == REMOTE_AUTH_OK then
+            n <- n + 1
+        end
+    end
+    return n
+end
+
+-- Clears the login state of a slot.
+proc remote_auth_reset(v: @RemoteViewer) in any
+    v.auth <- REMOTE_AUTH_NONE
+    v.uid <- USERS_NONE
+    v.real <- false
+    v.failures <- 0
+    v.name_len <- 0
+    mem.set(&v.expect[0], 0, REMOTE_PROOF_LEN)
+end
+
+-- Frees the slot; a logged-in viewer leaves the desktop session, which ends with its last participant.
+proc remote_release(v: @RemoteViewer) in thread
+    was_in = v.auth == REMOTE_AUTH_OK
+    v.state <- REMOTE_STATE_IDLE
+    v.in_len <- 0
+    v.out_len <- 0
+    remote_auth_reset(v)
+    v.tls <- false
+    if was_in then desk_remote_leave() end
+end
+
+-- The desktop's hook after logout: every logged-in viewer gets LOGIN_FAIL with REMOTE_LOGIN_ENDED and is closed once that is out, without leaving the session again.
+proc remote_session_ended() in thread
+    remote_viewers_out(REMOTE_LOGIN_ENDED)
+end
+
+-- The desktop's hook when the local login took the desktop (0.67.0): the same with REMOTE_LOGIN_TAKEN.
+proc remote_viewers_taken() in thread
+    remote_viewers_out(REMOTE_LOGIN_TAKEN)
+end
+
+-- Logs every viewer out with the reason and closes it once that is out.
+proc remote_viewers_out(reason: u8) in thread
+    var msg: [u8; 2]
+    msg[0] <- REMOTE_MSG_LOGIN_FAIL
+    msg[1] <- reason
+    for i in 0 .. REMOTE_MAX_VIEWERS do
+        v = &remote_slots[i]
+        if (v.state == REMOTE_STATE_WS or v.state == REMOTE_STATE_RAW) and v.auth == REMOTE_AUTH_OK then
+            remote_send_message(v, &msg[0], 2)
+            remote_auth_reset(v)
+            v.state <- REMOTE_STATE_CLOSING
+        end
+    end
+end
+
+proc remote_close(v: @RemoteViewer) in thread
+    sock_close(v.conn)
+    remote_release(v)
+end
+
+-- Forgets which tiles the viewer has, so every tile is sent again.
+proc remote_reset_sent(v: @RemoteViewer) in any
+    for i in 0 .. REMOTE_TILE_SLOTS do
+        v.sent[i] <- 0xFFFFFFFF
+    end
+    v.next_tile <- 0
+end
+
+-- Queues one WebSocket frame built from `payload`.
+proc remote_send_ws(v: @RemoteViewer, opcode: u8, payload: @u8, len: u64) -> bool in any
+    n = ws_build_frame(&remote_frame[0], 8192, opcode, payload, len)
+    if n == 0 then return false end
+    return remote_queue(v, &remote_frame[0], n)
+end
+
+-- Sends one protocol message in the framing of the viewer's transport.
+proc remote_send_message(v: @RemoteViewer, payload: @u8, len: u64) -> bool in any
+    if v.state == REMOTE_STATE_WS then
+        return remote_send_ws(v, WS_OP_BINARY, payload, len)
+    end
+    if v.state != REMOTE_STATE_RAW or v.out_len + 4 + len > REMOTE_OUT_CAP then
+        return false
+    end
+    var head: [u8; 4]
+    head[0] <- (len >> 24) as u8
+    head[1] <- (len >> 16) as u8
+    head[2] <- (len >> 8) as u8
+    head[3] <- len as u8
+    remote_queue(v, &head[0], 4)
+    return remote_queue(v, payload, len)
+end
+
+proc remote_send_info(v: @RemoteViewer) in any
+    var fbi: FbInfo
+    fb_info(&fbi)
+    v.geom <- fbi.geom_gen
+    var msg: [u8; 5]
+    msg[0] <- REMOTE_MSG_INFO
+    msg[1] <- (fbi.width >> 8) as u8
+    msg[2] <- fbi.width as u8
+    msg[3] <- (fbi.height >> 8) as u8
+    msg[4] <- fbi.height as u8
+    remote_send_message(v, &msg[0], 5)
+end
+
+-- Login
+
+-- Writes the proof for a challenge: HMAC-SHA256 under the 32-byte PBKDF2 hash over the nonce and REMOTE_LOGIN_LABEL.
+proc remote_proof(hash: @u8, nonce: @u8, out: @u8) in any
+    var data: [u8; 36]
+    mem.copy(&data[0], nonce, REMOTE_NONCE_LEN)
+    mem.copy(&data[16], &REMOTE_LOGIN_LABEL.bytes[0], REMOTE_LOGIN_LABEL.len)
+    hmac_sha256(hash, 32, &data[0], REMOTE_NONCE_LEN + REMOTE_LOGIN_LABEL.len, out)
+end
+
+-- Writes the salt of the fake challenge for a name: the first 16 bytes of an HMAC under the boot secret.
+proc remote_fake_salt(name: @u8, len: u64, out: @u8) in any
+    var mac: [u8; 32]
+    hmac_sha256(&remote_login_secret[0], 32, name, len, &mac[0])
+    mem.copy(out, &mac[0], REMOTE_SALT_LEN)
+end
+
+-- Compares the proof with the expected one in constant time.
+proc remote_proof_matches(expect: secret@u8, proof: @u8) -> bool in any
+    var diff: secret u8 = 0
+    for i in 0 .. REMOTE_PROOF_LEN do
+        diff <- diff | (expect[i] xor proof[i])
+    end
+    return (trust u8 diff) == 0
+end
+
+-- Answers LOGIN_FAIL; the third failure on one connection closes it once the answer is out.
+proc remote_login_fail(v: @RemoteViewer, reason: u8) in any
+    v.auth <- REMOTE_AUTH_NONE
+    v.real <- false
+    mem.set(&v.expect[0], 0, REMOTE_PROOF_LEN)
+    v.failures <- v.failures + 1
+    remote_login_failures <- remote_login_failures + 1
+    var msg: [u8; 2]
+    msg[0] <- REMOTE_MSG_LOGIN_FAIL
+    msg[1] <- reason
+    remote_send_message(v, &msg[0], 2)
+    if v.failures >= REMOTE_LOGIN_TRIES then
+        v.state <- REMOTE_STATE_CLOSING
+    end
+end
+
+-- Answers LOGIN_USER with a challenge: a known user with a password gets the salt and iteration count of the stored hash, any other name a fake challenge whose proof never matches.
+proc remote_login_user(v: @RemoteViewer, name: @u8, len: u64) in any
+    -- A new name while a challenge is open counts as a failed try, so challenges are not free.
+    if v.auth == REMOTE_AUTH_CHALLENGED then
+        v.failures <- v.failures + 1
+        if v.failures >= REMOTE_LOGIN_TRIES then
+            v.state <- REMOTE_STATE_CLOSING
+            return
+        end
+    end
+    if len == 0 or len > REMOTE_NAME_MAX then
+        remote_login_fail(v, REMOTE_LOGIN_DENIED)
+        return
+    end
+    var hash: [u8; 32]
+    var salt: [u8; 16]
+    var iterations: u64 = 0
+    uid = remote_find_user(name, len)
+    var real = false
+    if uid != USERS_NONE then
+        real <- remote_user_hash(uid, &iterations, &salt[0], &hash[0])
+    end
+    if iterations == 0 or iterations > 0xFFFFFFFF then real <- false end
+    if not real then
+        iterations <- USERS_ITERATIONS
+        remote_fake_salt(name, len, &salt[0])
+        random_bytes(&hash[0], 32)
+    end
+    var msg: [u8; 37]
+    msg[0] <- REMOTE_MSG_LOGIN_CHALLENGE
+    msg[1] <- (iterations >> 24) as u8
+    msg[2] <- (iterations >> 16) as u8
+    msg[3] <- (iterations >> 8) as u8
+    msg[4] <- iterations as u8
+    mem.copy(&msg[5], &salt[0], REMOTE_SALT_LEN)
+    random_bytes(&msg[21], REMOTE_NONCE_LEN)
+    remote_proof(&hash[0], &msg[21], &v.expect[0])
+    mem.set(&hash[0], 0, 32)
+    v.uid <- uid
+    v.real <- real
+    v.name_len <- len
+    mem.copy(&v.name[0], name, len)
+    v.auth <- REMOTE_AUTH_CHALLENGED
+    remote_send_message(v, &msg[0], REMOTE_CHALLENGE_LEN)
+end
+
+-- Checks LOGIN_PROOF and joins the desktop session, whose policy lets the first login own it and later ones in only as its user or an admin.
+proc remote_login_proof(v: @RemoteViewer, proof: @u8, len: u64) in thread
+    if v.auth != REMOTE_AUTH_CHALLENGED or len != REMOTE_PROOF_LEN then
+        remote_login_fail(v, REMOTE_LOGIN_DENIED)
+        return
+    end
+    matches = remote_proof_matches(&v.expect[0], proof)
+    if not matches or not v.real then
+        remote_login_fail(v, REMOTE_LOGIN_DENIED)
+        return
+    end
+    if desk_remote_join(v.uid) != DESKTOP_JOIN_OK then
+        remote_login_fail(v, REMOTE_LOGIN_BUSY)
+        return
+    end
+    mem.set(&v.expect[0], 0, REMOTE_PROOF_LEN)
+    v.auth <- REMOTE_AUTH_OK
+    remote_logins <- remote_logins + 1
+    var msg: [u8; 17]
+    msg[0] <- REMOTE_MSG_LOGIN_OK
+    mem.copy(&msg[1], &v.name[0], v.name_len)
+    remote_send_message(v, &msg[0], 1 + v.name_len)
+    remote_reset_sent(v)
+    v.audio_gen <- REMOTE_AUDIO_NONE
+end
+
+-- Encodes one tile as RLE runs into t and returns the message length; it reads the screen, so it runs inside the domain desk.
+proc remote_encode_tile(t: @u8, tx: u64, ty: u64) -> u64 in desk
+    x0 = (tx * FB_TILE) as u32
+    y0 = (ty * FB_TILE) as u32
+    var w = FB_TILE as u32
+    var h = FB_TILE as u32
+    if x0 + w > fb_width then w <- fb_width - x0 end
+    if y0 + h > fb_height then h <- fb_height - y0 end
+    t[0] <- REMOTE_MSG_TILE
+    t[1] <- (x0 >> 8) as u8
+    t[2] <- x0 as u8
+    t[3] <- (y0 >> 8) as u8
+    t[4] <- y0 as u8
+    t[5] <- (w >> 8) as u8
+    t[6] <- w as u8
+    t[7] <- (h >> 8) as u8
+    t[8] <- h as u8
+    var pos: u64 = 9
+    var run_color: u32 = 0
+    var run_len: u64 = 0
+    for yy in 0 .. h as u64 do
+        for xx in 0 .. w as u64 do
+            c = fb_read(x0 + xx as u32, y0 + yy as u32)
+            if run_len == 0 then
+                run_color <- c
+                run_len <- 1
+            elif c == run_color and run_len < 65535 then
+                run_len <- run_len + 1
+            else
+                t[pos] <- (run_len >> 8) as u8
+                t[pos + 1] <- run_len as u8
+                t[pos + 2] <- (run_color >> 16) as u8
+                t[pos + 3] <- (run_color >> 8) as u8
+                t[pos + 4] <- run_color as u8
+                pos <- pos + 5
+                run_color <- c
+                run_len <- 1
+            end
+        end
+    end
+    if run_len > 0 then
+        t[pos] <- (run_len >> 8) as u8
+        t[pos + 1] <- run_len as u8
+        t[pos + 2] <- (run_color >> 16) as u8
+        t[pos + 3] <- (run_color >> 8) as u8
+        t[pos + 4] <- run_color as u8
+        pos <- pos + 5
+    end
+    return pos
+end
+
+-- Sends the tiles whose generation differs from what the viewer has, while its output buffer has room, continuing round-robin across polls.
+proc remote_send_tiles(v: @RemoteViewer) in any
+    var tiles_x: u64 = 0
+    var tiles_y: u64 = 0
+    enter desk do
+        tiles_x <- fb_tiles_x()
+        tiles_y <- fb_tiles_y()
+    end
+    tiles = tiles_x * tiles_y
+    if tiles == 0 then return end
+    t = &remote_tile[0]
+    var budget: u64 = 48
+    var visited: u64 = 0
+    while visited < tiles and budget > 0 do
+        idx = v.next_tile % tiles
+        tx = idx % tiles_x
+        ty = idx / tiles_x
+        slot = ty * FB_TILES_X_MAX + tx
+        var gen: u32 = 0
+        enter desk do
+            gen <- fb_tile_gen(tx, ty)
+        end
+        if slot < REMOTE_TILE_SLOTS and v.sent[slot] != gen then
+            if v.out_len + 6200 > REMOTE_OUT_CAP then
+                v.tiles_held <- v.tiles_held + 1
+                return
+            end
+            var n: u64 = 0
+            enter desk do
+                gen <- fb_tile_gen(tx, ty)
+                n <- remote_encode_tile(t, tx, ty)
+            end
+            if not remote_send_message(v, t, n) then return end
+            v.sent[slot] <- gen
+            v.tiles_n <- v.tiles_n + 1
+            remote_tiles_sent <- remote_tiles_sent + 1
+            budget <- budget - 1
+        end
+        v.next_tile <- v.next_tile + 1
+        visited <- visited + 1
+    end
+end
+
+-- Handles one client message; before LOGIN_OK only the two login messages are looked at.
+proc remote_handle_message(v: @RemoteViewer, payload: @u8, len: u64) in thread
+    if len == 0 then return end
+    if v.state != REMOTE_STATE_WS and v.state != REMOTE_STATE_RAW then return end
+    kind = payload[0]
+    if v.auth != REMOTE_AUTH_OK then
+        if kind == REMOTE_MSG_LOGIN_USER then
+            remote_login_user(v, &payload[1], len - 1)
+        elif kind == REMOTE_MSG_LOGIN_PROOF then
+            remote_login_proof(v, &payload[1], len - 1)
+        end
+        return
+    end
+    if kind == REMOTE_MSG_KEY and len >= 2 then
+        desk_remote_key(payload[1])
+        remote_keys <- remote_keys + 1
+    elif kind == REMOTE_MSG_KEYCODE and len >= 4 then
+        desk_remote_keycode((payload[1] as u64 << 8 | payload[2] as u64) & 0x17F, payload[3] != 0)
+        remote_keycodes <- remote_keycodes + 1
+    elif kind == REMOTE_MSG_MOUSE_REL and len >= 6 then
+        var dx = (payload[1] as i64) << 8 | payload[2] as i64
+        var dy = (payload[3] as i64) << 8 | payload[4] as i64
+        if dx >= 32768 then dx <- dx - 65536 end
+        if dy >= 32768 then dy <- dy - 65536 end
+        desk_remote_mouse_rel(dx, dy, payload[5])
+        remote_mouse_rels <- remote_mouse_rels + 1
+    elif kind == REMOTE_MSG_MOUSE and len >= 6 then
+        x = payload[1] as u32 << 8 | payload[2] as u32
+        y = payload[3] as u32 << 8 | payload[4] as u32
+        desk_remote_mouse(x, y, payload[5])
+    elif kind == REMOTE_MSG_WHEEL and len >= 2 then
+        -- One signed byte of wheel notches, positive towards the user.
+        var d = payload[1] as i64
+        if d >= 128 then d <- d - 256 end
+        desk_remote_wheel(d)
+        remote_wheels <- remote_wheels + 1
+    elif kind == REMOTE_MSG_REFRESH then
+        remote_reset_sent(v)
+    elif kind == REMOTE_MSG_VIEW and len >= 5 then
+        w = payload[1] as u32 << 8 | payload[2] as u32
+        h = payload[3] as u32 << 8 | payload[4] as u32
+        desk_remote_view(w, h)
+        remote_views <- remote_views + 1
+    elif kind == REMOTE_MSG_PASTE and len >= 2 then
+        var n = len - 1
+        if n > REMOTE_CLIP_CAP then n <- REMOTE_CLIP_CAP end
+        desk_remote_paste(&payload[1], n)
+        remote_pastes <- remote_pastes + 1
+    end
+end
+
+proc remote_handle_ws(v: @RemoteViewer) in thread
+    var guard: u64 = 0
+    while guard < 32 do
+        var frame: WsFrame
+        n = ws_parse_frame(&v.inbuf[0], v.in_len, &frame)
+        if n == 0 then
+            if v.in_len >= REMOTE_IN_CAP or ws_frame_bad(&v.inbuf[0], v.in_len, REMOTE_IN_CAP) then
+                remote_bad_frames <- remote_bad_frames + 1
+                v.state <- REMOTE_STATE_CLOSING
+            end
+            return
+        end
+        if frame.opcode == WS_OP_BINARY or frame.opcode == WS_OP_TEXT then
+            remote_handle_message(v, &v.inbuf[frame.payload], frame.len)
+        elif frame.opcode == WS_OP_PING then
+            remote_send_ws(v, WS_OP_PONG, &v.inbuf[frame.payload], frame.len)
+        elif frame.opcode == WS_OP_CLOSE then
+            remote_send_ws(v, WS_OP_CLOSE, &v.inbuf[frame.payload], frame.len)
+            v.state <- REMOTE_STATE_CLOSING
+        end
+        remote_consume(v, n)
+        guard <- guard + 1
+    end
+end
+
+-- Raw transport: u32 big-endian length before every message.
+proc remote_handle_raw(v: @RemoteViewer) in thread
+    var guard: u64 = 0
+    while guard < 32 and v.in_len >= 4 do
+        len = v.inbuf[0] as u64 << 24 | v.inbuf[1] as u64 << 16 | v.inbuf[2] as u64 << 8 | v.inbuf[3] as u64
+        -- A message that cannot fit the input buffer would never complete and hold the slot.
+        if len > REMOTE_RAW_MAX or 4 + len > REMOTE_IN_CAP then
+            remote_bad_frames <- remote_bad_frames + 1
+            v.state <- REMOTE_STATE_CLOSING
+            return
+        end
+        if v.in_len < 4 + len then return end
+        remote_handle_message(v, &v.inbuf[4], len)
+        remote_consume(v, 4 + len)
+        guard <- guard + 1
+    end
+end
+
+proc remote_handle_http(v: @RemoteViewer) in any
+    var req: HttpRequest
+    if not http_parse_request(&v.inbuf[0], v.in_len, &req) then
+        if v.in_len >= REMOTE_IN_CAP then
+            v.state <- REMOTE_STATE_CLOSING
+        end
+        return
+    end
+    remote_requests <- remote_requests + 1
+    buf = &v.inbuf[0]
+    is_get = str_equal_bytes("GET", &buf[req.method_start], req.method_len)
+    if is_get and str_equal_bytes("/ws", &buf[req.path_start], req.path_len) and http_header_contains(buf, &req, "upgrade", "websocket") then
+        var key_start: u64 = 0
+        key_len = http_header(buf, &req, "sec-websocket-key", &key_start)
+        if key_len == 0 then
+            n = http_response(&v.out[0], REMOTE_OUT_CAP, "400 Bad Request", "text/plain", &remote_page.bytes[0], 0)
+            v.out_len <- n
+            v.state <- REMOTE_STATE_CLOSING
+            return
+        end
+        var accept: [u8; 32]
+        accept_len = ws_accept_key(&buf[key_start], key_len, &accept[0])
+        n = http_response_switching(&v.out[0], REMOTE_OUT_CAP, &accept[0], accept_len)
+        v.out_len <- n
+        remote_consume(v, req.total_len)
+        v.state <- REMOTE_STATE_WS
+        remote_auth_reset(v)
+        remote_viewers <- remote_viewers + 1
+        remote_reset_sent(v)
+        remote_send_info(v)
+        return
+    end
+    is_page = is_get and str_equal_bytes("/", &buf[req.path_start], req.path_len)
+    is_cert = is_get and str_equal_bytes("/tamxos.crt", &buf[req.path_start], req.path_len)
+    remote_consume(v, req.total_len)
+    if is_cert and tls_keys_ready() then
+        v.out_len <- http_response(&v.out[0], REMOTE_OUT_CAP, "200 OK", "application/x-x509-ca-cert", &tls_keys_cert[0], tls_keys_cert_len)
+        v.state <- REMOTE_STATE_CLOSING
+        return
+    end
+    if is_page then
+        remote_page_header(v)
+        return
+    end
+    n = http_response(&v.out[0], REMOTE_OUT_CAP, "404 Not Found", "text/plain", &remote_page.bytes[0], 0)
+    v.out_len <- n
+    v.state <- REMOTE_STATE_CLOSING
+end
+
+-- Queues the response header of the viewer page; remote_page_pump sends the body behind it.
+proc remote_page_header(v: @RemoteViewer) in any
+    var w: WireWriter
+    wire_writer_init(&w, &v.out[0], REMOTE_OUT_CAP)
+    http_put(&w, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ")
+    http_put_decimal(&w, remote_page.len)
+    http_put(&w, "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    v.out_len <- w.pos
+    v.page_pos <- 0
+    v.state <- REMOTE_STATE_PAGE
+end
+
+-- Copies as much of the rest of the page as fits into the output buffer and closes once all of it is queued.
+proc remote_page_pump(v: @RemoteViewer) in any
+    var n = remote_page.len - v.page_pos
+    if n > REMOTE_OUT_CAP - v.out_len then n <- REMOTE_OUT_CAP - v.out_len end
+    if n > 0 then
+        mem.copy(&v.out[v.out_len], &remote_page.bytes[v.page_pos], n)
+        v.out_len <- v.out_len + n
+        v.page_pos <- v.page_pos + n
+    end
+    if v.page_pos >= remote_page.len then v.state <- REMOTE_STATE_CLOSING end
+end
+
+-- Returns the index of an idle slot, or REMOTE_MAX_VIEWERS when all are taken.
+proc remote_free_slot() -> u64 in any
+    for i in 0 .. REMOTE_MAX_VIEWERS do
+        if remote_slots[i].state == REMOTE_STATE_IDLE then return i end
+    end
+    return REMOTE_MAX_VIEWERS
+end
+
+-- Puts a fresh connection into a slot; a raw viewer gets its INFO at once, a WebSocket one after the upgrade.
+proc remote_attach(v: @RemoteViewer, conn: u64, state: u64) in any
+    v.conn <- conn
+    v.in_len <- 0
+    v.out_len <- 0
+    v.state <- state
+    v.tls <- false
+    v.tiles_n <- 0
+    v.tiles_held <- 0
+    v.audio_n <- 0
+    v.audio_held <- 0
+    v.audio_skips <- 0
+    v.audio_behind_max <- 0
+    -- A viewer gets the clipboard's changes from its login on, not what was copied before.
+    v.clip_sent <- remote_clip_gen
+    v.capture <- false
+    v.deadline <- pit_ticks() + REMOTE_LOGIN_TICKS
+    v.ping_at <- pit_ticks() + REMOTE_PING_TICKS
+    remote_auth_reset(v)
+    if state == REMOTE_STATE_RAW then
+        remote_viewers <- remote_viewers + 1
+        remote_reset_sent(v)
+        remote_send_info(v)
+    end
+end
+
+-- Puts a fresh connection on port 443 into a slot: HTTP behind a TLS socket that has not shaken hands yet.
+proc remote_attach_tls(v: @RemoteViewer, conn: u64) in any
+    remote_attach(v, conn, REMOTE_STATE_HTTP)
+    v.tls <- true
+    remote_tls_sessions <- remote_tls_sessions + 1
+end
+
+-- Takes every pending connection on `port` into a free slot, behind TLS when `tls` is set; with no slot free the connection is closed at once.
+proc remote_accept(port: u16, state: u64, tls: bool) in any
+    for guard in 0 .. 8 do
+        slot = remote_free_slot()
+        var conn = SOCK_NONE
+        if tls then conn <- sock_accept_tls(port) else conn <- sock_accept(port) end
+        if conn == SOCK_NONE then return end
+        if slot >= REMOTE_MAX_VIEWERS then
+            sock_close(conn)
+            remote_refused <- remote_refused + 1
+        elif tls then
+            remote_attach_tls(&remote_slots[slot], conn)
+        else
+            remote_attach(&remote_slots[slot], conn, state)
+        end
+    end
+end
+
+-- Handles the buffered input of one viewer and sends tiles once it has logged in.
+proc remote_serve(v: @RemoteViewer) in thread
+    if v.state == REMOTE_STATE_HTTP then
+        remote_handle_http(v)
+    elif v.state == REMOTE_STATE_PAGE then
+        remote_page_pump(v)
+    elif v.state == REMOTE_STATE_WS then
+        remote_handle_ws(v)
+    elif v.state == REMOTE_STATE_RAW then
+        remote_handle_raw(v)
+    end
+    now = pit_ticks()
+    if (v.state == REMOTE_STATE_WS or v.state == REMOTE_STATE_RAW) and v.auth == REMOTE_AUTH_OK then
+        var g: u64 = 0
+        var captured = false
+        enter desk do
+            g <- fb_geom()
+            captured <- desktop_captured()
+        end
+        -- A program took the mouse or let it go: the page locks or frees its pointer.
+        if captured != v.capture then
+            var cmsg: [u8; 2]
+            cmsg[0] <- REMOTE_MSG_CAPTURE
+            cmsg[1] <- 0
+            if captured then cmsg[1] <- 1 end
+            if remote_send_message(v, &cmsg[0], 2) then
+                v.capture <- captured
+                remote_captures_sent <- remote_captures_sent + 1
+            end
+        end
+        -- The screen changed its size: a new INFO, then every tile again.
+        if g != v.geom then
+            remote_send_info(v)
+            remote_reset_sent(v)
+        end
+        remote_send_audio(v)
+        remote_send_tiles(v)
+        remote_send_clip(v)
+        if v.state == REMOTE_STATE_WS and now >= v.ping_at then
+            var none: u8 = 0
+            if remote_send_ws(v, WS_OP_PING, &none, 0) then v.ping_at <- now + REMOTE_PING_TICKS end
+        end
+    elif v.state != REMOTE_STATE_IDLE and v.state != REMOTE_STATE_CLOSING and now >= v.deadline then
+        -- No login in time: the slot goes back, as an SSH session's does.
+        remote_refused <- remote_refused + 1
+        v.state <- REMOTE_STATE_CLOSING
+    end
+end
+
+-- Moves one viewer's bytes: reads input, handles it, sends tiles and closes finished connections.
+proc remote_step(v: @RemoteViewer) in thread
+    if sock_state(v.conn) == TCP_CLOSED then
+        remote_release(v)
+        return
+    end
+    if v.in_len < REMOTE_IN_CAP then
+        got = sock_recv(v.conn, &v.inbuf[v.in_len], REMOTE_IN_CAP - v.in_len)
+        io_progress_add(got)
+        v.in_len <- v.in_len + got
+    end
+    remote_serve(v)
+    remote_flush(v)
+    if v.state == REMOTE_STATE_CLOSING and v.out_len == 0 then
+        remote_close(v)
+        return
+    end
+    if sock_peer_closed(v.conn) and v.in_len == 0 and v.out_len == 0 then
+        remote_close(v)
+    end
+end
+
+proc remote_poll() in thread
+    remote_accept(REMOTE_PORT, REMOTE_STATE_HTTP, false)
+    remote_accept(REMOTE_RAW_PORT, REMOTE_STATE_RAW, false)
+    if tls_keys_ready() then remote_accept(REMOTE_TLS_PORT, REMOTE_STATE_HTTP, true) end
+    for i in 0 .. REMOTE_MAX_VIEWERS do
+        if remote_slots[i].state != REMOTE_STATE_IDLE then
+            remote_step(&remote_slots[i])
+        end
+    end
+end
+
+-- True while at least one viewer is on the tile protocol.
+proc remote_viewer_connected() -> bool in any
+    for i in 0 .. REMOTE_MAX_VIEWERS do
+        st = remote_slots[i].state
+        if st == REMOTE_STATE_WS or st == REMOTE_STATE_RAW then return true end
+    end
+    return false
+end
+
+proc remote_selftest() -> bool in any
+    return remote_page.len > 100 and (not sock_listening(REMOTE_PORT) or not tls_keys_ready() or sock_listening(REMOTE_TLS_PORT))
+end

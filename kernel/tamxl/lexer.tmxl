@@ -1,0 +1,606 @@
+-- Lexer of TamXL: turns one source file into the token arena, a port of seed/src/lang/lexer.rs with parse_number and read_quoted from seed/src/asm/lexer.rs.
+
+use "token.tmxl"
+use "strings.tmxl"
+use "diag.tmxl"
+use "float.tmxl"
+
+-- Results of lex_quoted: index after the closing quote, number of bytes and the first byte.
+static lex_q_next : u64 in compile
+static lex_q_count : u64 in compile
+static lex_q_first : u8 in compile
+
+-- Results of lex_asm_body: index after the closing end line, lines consumed and the body reference.
+static lex_asm_next : u64 in compile
+static lex_asm_lines : u64 in compile
+static lex_asm_ref : u64 in compile
+
+proc lex_is_digit(c: u8) -> bool in any
+    return c >= '0' and c <= '9'
+end
+
+proc lex_is_alpha(c: u8) -> bool in any
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+end
+
+proc lex_is_alnum(c: u8) -> bool in any
+    return lex_is_digit(c) or lex_is_alpha(c)
+end
+
+proc lex_is_space(c: u8) -> bool in any
+    return c == ' ' or (c >= 9 and c <= 13)
+end
+
+-- Returns the value of a digit or letter in bases up to 36, 99 for anything else.
+proc lex_digit_value(c: u8) -> u64 in any
+    if c >= '0' and c <= '9' then
+        return (c - '0') as u64
+    end
+    if c >= 'a' and c <= 'z' then
+        return (c - 'a') as u64 + 10
+    end
+    if c >= 'A' and c <= 'Z' then
+        return (c - 'A') as u64 + 10
+    end
+    return 99
+end
+
+-- Writes v in lowercase hex without leading zeros to the diagnostic.
+proc lex_diag_hex(v: u64) in any
+    var digits: [u8; 16]
+    var n = v
+    var i: u64 = 16
+    loop
+        i <- i - 1
+        d = n & 15
+        if d < 10 then
+            digits[i] <- ('0' as u64 + d) as u8
+        else
+            digits[i] <- ('a' as u64 + d - 10) as u8
+        end
+        n <- n >> 4
+        if n == 0 then break end
+    end
+    diag_bytes(&digits[i], 16 - i)
+end
+
+-- Writes a byte as the character U+0000..U+00FF in UTF-8, like Rust's `c as char` in a message.
+proc lex_diag_latin1(c: u8) in any
+    if c < 0x80 then
+        diag_byte(c)
+    else
+        diag_byte(0xC0 | (c >> 6))
+        diag_byte(0x80 | (c & 0x3F))
+    end
+end
+
+-- Writes a byte quoted and escaped the way Rust's Debug prints `c as char`.
+proc lex_diag_char(c: u8) in any
+    diag_byte('\'')
+    if c == 0 then
+        diag_text("\\0")
+    elif c == '\t' then
+        diag_text("\\t")
+    elif c == '\r' then
+        diag_text("\\r")
+    elif c == '\n' then
+        diag_text("\\n")
+    elif c == '\\' then
+        diag_text("\\\\")
+    elif c == '\'' then
+        diag_text("\\'")
+    elif c >= 0x20 and c < 0x7F then
+        diag_byte(c)
+    elif c >= 0xA1 and c != 0xAD then
+        lex_diag_latin1(c)
+    else
+        diag_text("\\u{")
+        lex_diag_hex(c as u64)
+        diag_byte('}')
+    end
+    diag_byte('\'')
+end
+
+proc lex_push(kind: u64, line: u64, val: u64, file: u64) -> bool in any
+    if not tok_push(kind, line, val) then
+        return diag_error(file, line, "too many tokens")
+    end
+    return true
+end
+
+-- Parses decimal, hex (0x) and binary (0b) literals with optional _ separators; false for empty digits, bad digits or overflow.
+proc lex_parse_number(p: @u8, n: u64, out: @u64) -> bool in any
+    var radix: u64 = 10
+    var start: u64 = 0
+    if n > 0 and p[0] == '0' then
+        var j: u64 = 1
+        while j < n and p[j] == '_' do
+            j <- j + 1
+        end
+        if j < n and p[j] == 'x' then
+            radix <- 16
+            start <- j + 1
+        elif j < n and p[j] == 'b' then
+            radix <- 2
+            start <- j + 1
+        end
+    end
+    var v: u64 = 0
+    var count: u64 = 0
+    for k in start .. n do
+        c = p[k]
+        if c != '_' then
+            d = lex_digit_value(c)
+            if d >= radix then
+                return false
+            end
+            if v > (0xFFFFFFFFFFFFFFFF - d) / radix then
+                return false
+            end
+            v <- v * radix + d
+            count <- count + 1
+        end
+    end
+    if count == 0 then
+        return false
+    end
+    out^ <- v
+    return true
+end
+
+-- Value of the two bytes after \x, 256 when they are not hex; a leading + is accepted like Rust's from_str_radix does.
+proc lex_hex_pair(a: u8, b: u8) -> u64 in any
+    lo = lex_digit_value(b)
+    if lo >= 16 then
+        return 256
+    end
+    if a == '+' then
+        return lo
+    end
+    hi = lex_digit_value(a)
+    if hi >= 16 then
+        return 256
+    end
+    return hi * 16 + lo
+end
+
+-- Reads a quoted literal starting at src[i]; with store set its bytes go to the string arena.
+proc lex_quoted(src: @u8, len: u64, i: u64, quote: u8, store: bool, line: u64, file: u64) -> bool in compile
+    var j = i + 1
+    var count: u64 = 0
+    loop
+        if j >= len or src[j] == '\n' then
+            return diag_error(file, line, "unterminated literal")
+        end
+        c = src[j]
+        if c == quote then
+            lex_q_next <- j + 1
+            lex_q_count <- count
+            return true
+        end
+        var b: u8 = c
+        if c == '\\' then
+            j <- j + 1
+            if j >= len then
+                return diag_error(file, line, "unterminated escape")
+            end
+            e = src[j]
+            if e == 'n' then
+                b <- '\n'
+            elif e == 'r' then
+                b <- '\r'
+            elif e == 't' then
+                b <- '\t'
+            elif e == '0' then
+                b <- 0
+            elif e == '\\' then
+                b <- '\\'
+            elif e == '\'' then
+                b <- '\''
+            elif e == '"' then
+                b <- '"'
+            elif e == 'x' then
+                if j + 2 >= len then
+                    return diag_error(file, line, "bad \\x escape")
+                end
+                v = lex_hex_pair(src[j + 1], src[j + 2])
+                if v > 255 then
+                    return diag_error(file, line, "bad \\x escape")
+                end
+                b <- v as u8
+                j <- j + 2
+            else
+                diag_begin(file, line)
+                diag_text("unknown escape \\")
+                lex_diag_latin1(e)
+                return diag_end()
+            end
+        end
+        if count == 0 then
+            lex_q_first <- b
+        end
+        if store then
+            if not str_add_byte(b) then
+                return diag_error(file, line, "string arena is full")
+            end
+        end
+        count <- count + 1
+        j <- j + 1
+    end
+end
+
+-- True when the bytes are exactly end after trimming whitespace on both sides.
+proc lex_is_end_line(src: @u8, from: u64, to: u64) -> bool in any
+    var a = from
+    var b = to
+    while a < b and lex_is_space(src[a]) do
+        a <- a + 1
+    end
+    while b > a and lex_is_space(src[b - 1]) do
+        b <- b - 1
+    end
+    return b - a == 3 and src[a] == 'e' and src[a + 1] == 'n' and src[a + 2] == 'd'
+end
+
+proc lex_at(src: @u8, len: u64, j: u64) -> u8 in any
+    if j < len then
+        return src[j]
+    end
+    return 0
+end
+
+proc lex_is_hex(c: u8) -> bool in any
+    return lex_is_digit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+end
+
+-- The end of a floating-point literal at src[i], or 0 when the number there is an integer, as the seed's float_end.
+proc lex_float_end(src: @u8, len: u64, i: u64) -> u64 in any
+    if lex_at(src, len, i) == '0' and lex_at(src, len, i + 1) == 'x' then
+        var j = i + 2
+        while lex_is_hex(lex_at(src, len, j)) or lex_at(src, len, j) == '_' do
+            j <- j + 1
+        end
+        var hexf = false
+        if lex_at(src, len, j) == '.' and lex_is_hex(lex_at(src, len, j + 1)) then
+            j <- j + 1
+            while lex_is_hex(lex_at(src, len, j)) or lex_at(src, len, j) == '_' do
+                j <- j + 1
+            end
+            hexf <- true
+        end
+        if lex_at(src, len, j) == 'p' or lex_at(src, len, j) == 'P' then
+            j <- j + 1
+            if lex_at(src, len, j) == '+' or lex_at(src, len, j) == '-' then
+                j <- j + 1
+            end
+            while lex_is_digit(lex_at(src, len, j)) do
+                j <- j + 1
+            end
+            return j
+        end
+        if hexf then
+            return j
+        end
+        return 0
+    end
+    var j = i
+    while lex_is_digit(lex_at(src, len, j)) or lex_at(src, len, j) == '_' do
+        j <- j + 1
+    end
+    var isf = false
+    if lex_at(src, len, j) == '.' and lex_is_digit(lex_at(src, len, j + 1)) then
+        j <- j + 1
+        while lex_is_digit(lex_at(src, len, j)) or lex_at(src, len, j) == '_' do
+            j <- j + 1
+        end
+        isf <- true
+    end
+    e = lex_at(src, len, j)
+    s = lex_at(src, len, j + 1)
+    sign = s == '+' or s == '-'
+    if (e == 'e' or e == 'E') and (lex_is_digit(s) or (sign and lex_is_digit(lex_at(src, len, j + 2)))) then
+        if sign then
+            j <- j + 2
+        else
+            j <- j + 1
+        end
+        while lex_is_digit(lex_at(src, len, j)) do
+            j <- j + 1
+        end
+        isf <- true
+    end
+    if isf then
+        return j
+    end
+    return 0
+end
+
+proc lex_bad_number(src: @u8, start: u64, stop: u64, line: u64, file: u64) -> bool in any
+    diag_begin(file, line)
+    diag_text("bad number ")
+    diag_bytes(&src[start], stop - start)
+    return diag_end()
+end
+
+-- Whether a hexadecimal literal without underscores has a digit before its point and digits in its exponent.
+proc lex_hex_well_formed(p: str_arena@u8, n: u64) -> bool in compile
+    var j: u64 = 2
+    var digits: u64 = 0
+    while j < n and lex_is_hex(p[j]) do
+        j <- j + 1
+        digits <- digits + 1
+    end
+    if digits == 0 then
+        return false
+    end
+    if j < n and p[j] == '.' then
+        j <- j + 1
+        while j < n and lex_is_hex(p[j]) do
+            j <- j + 1
+        end
+    end
+    if j >= n or (p[j] != 'p' and p[j] != 'P') then
+        return false
+    end
+    j <- j + 1
+    if j < n and (p[j] == '+' or p[j] == '-') then
+        j <- j + 1
+    end
+    if j >= n then
+        return false
+    end
+    while j < n do
+        if not lex_is_digit(p[j]) then
+            return false
+        end
+        j <- j + 1
+    end
+    return true
+end
+
+-- Lexes the floating-point literal src[start .. stop] as the seed does and pushes TOK_FLOAT with both formats; sets lex_q_next.
+proc lex_float(src: @u8, len: u64, start: u64, stop: u64, line: u64, file: u64) -> bool in compile
+    var i = stop
+    if i < len and (lex_is_alnum(src[i]) or src[i] == '_') then
+        while i < len and (lex_is_alnum(src[i]) or src[i] == '_') do
+            i <- i + 1
+        end
+        return lex_bad_number(src, start, i, line, file)
+    end
+    mark = str_mark()
+    for k in start .. stop do
+        if src[k] != '_' and not str_add_byte(src[k]) then
+            return diag_error(file, line, "string arena is full")
+        end
+    end
+    text = str_since(mark)
+    p = str_ptr(text)
+    n = str_len(text)
+    if n >= 2 and p[0] == '0' and p[1] == 'x' then
+        var has_p = false
+        for k in 0 .. n do
+            if p[k] == 'p' or p[k] == 'P' then
+                has_p <- true
+            end
+        end
+        if not has_p then
+            return diag_error(file, line, "a hexadecimal floating-point literal needs an exponent p")
+        end
+        if not lex_hex_well_formed(p, n) then
+            return lex_bad_number(src, start, stop, line, file)
+        end
+    end
+    var b64: u64 = 0
+    var b32: u64 = 0
+    var flags: u64 = 0
+    if not fl_literal(p, n, FL_F64, &b64) then
+        flags <- flags | 1
+    end
+    if not fl_literal(p, n, FL_F32, &b32) then
+        flags <- flags | 2
+    end
+    bits = str_mark()
+    for k in 0 .. 8 do
+        if not str_add_byte((b64 >> (8 * k)) as u8) then
+            return diag_error(file, line, "string arena is full")
+        end
+    end
+    w2 = (b32 & 0xFFFFFFFF) | (flags << 32)
+    for k in 0 .. 8 do
+        if not str_add_byte((w2 >> (8 * k)) as u8) then
+            return diag_error(file, line, "string arena is full")
+        end
+    end
+    if not lex_push(TOK_FLOAT, line, str_since(bits), file) then
+        return false
+    end
+    lex_q_next <- stop
+    return true
+end
+
+-- Collects raw lines starting at byte from until a line that is exactly end; line is the header line for the error.
+proc lex_asm_body(src: @u8, len: u64, from: u64, line: u64, file: u64) -> bool in compile
+    mark = str_mark()
+    var pos = from
+    var lines: u64 = 0
+    while pos <= len do
+        var e = pos
+        while e < len and src[e] != '\n' do
+            e <- e + 1
+        end
+        var consumed = e - pos
+        if e < len then
+            consumed <- consumed + 1
+        end
+        lines <- lines + 1
+        if lex_is_end_line(src, pos, e) then
+            lex_asm_ref <- str_since(mark)
+            lex_asm_next <- pos + consumed
+            lex_asm_lines <- lines
+            return true
+        end
+        for k in pos .. e do
+            if not str_add_byte(src[k]) then
+                return diag_error(file, line, "string arena is full")
+            end
+        end
+        if not str_add_byte('\n') then
+            return diag_error(file, line, "string arena is full")
+        end
+        if consumed == 0 then
+            break
+        end
+        pos <- pos + consumed
+    end
+    return diag_error(file, line, "asm proc without a closing 'end' line")
+end
+
+-- Tokenizes src into the token arena, ending with TOK_NEWLINE and TOK_EOF; false after recording an error.
+proc lex_file(src: @u8, len: u64, file: u64) -> bool in compile
+    tok_reset()
+    var i: u64 = 0
+    var line: u64 = 1
+    -- Nesting of ( and [; it wraps below zero like the seed's signed counter goes negative.
+    var depth: u64 = 0
+    var at_line_start = true
+    var asm_header = false
+    while i < len do
+        c = src[i]
+        if c == '\n' then
+            if asm_header then
+                if not lex_asm_body(src, len, i + 1, line, file) then
+                    return false
+                end
+                if not lex_push(TOK_NEWLINE, line, 0, file) then
+                    return false
+                end
+                if not lex_push(TOK_ASM, line + 1, lex_asm_ref, file) then
+                    return false
+                end
+                line <- line + lex_asm_lines
+                if not lex_push(TOK_KW, line, KW_END, file) then
+                    return false
+                end
+                if not lex_push(TOK_NEWLINE, line, 0, file) then
+                    return false
+                end
+                -- The line feed that closes the end line was consumed with the body, so it counts here.
+                if src[lex_asm_next - 1] == '\n' then
+                    line <- line + 1
+                end
+                i <- lex_asm_next
+                asm_header <- false
+                at_line_start <- true
+                continue
+            end
+            if depth == 0 then
+                if not lex_push(TOK_NEWLINE, line, 0, file) then
+                    return false
+                end
+            end
+            line <- line + 1
+            i <- i + 1
+            at_line_start <- true
+            continue
+        end
+        if c == ' ' or c == '\t' or c == '\r' then
+            i <- i + 1
+            continue
+        end
+        if c == '-' and i + 1 < len and src[i + 1] == '-' then
+            while i < len and src[i] != '\n' do
+                i <- i + 1
+            end
+            continue
+        end
+        was_line_start = at_line_start
+        at_line_start <- false
+        if lex_is_digit(c) then
+            start = i
+            fend = lex_float_end(src, len, i)
+            if fend != 0 then
+                if not lex_float(src, len, start, fend, line, file) then
+                    return false
+                end
+                i <- lex_q_next
+                continue
+            end
+            while i < len and (lex_is_alnum(src[i]) or src[i] == '_') do
+                i <- i + 1
+            end
+            var v: u64 = 0
+            if not lex_parse_number(&src[start], i - start, &v) then
+                diag_begin(file, line)
+                diag_text("bad number ")
+                diag_bytes(&src[start], i - start)
+                return diag_end()
+            end
+            if not lex_push(TOK_INT, line, v, file) then
+                return false
+            end
+        elif lex_is_alpha(c) or c == '_' then
+            start = i
+            while i < len and (lex_is_alnum(src[i]) or src[i] == '_') do
+                i <- i + 1
+            end
+            kw = kw_lookup(&src[start], i - start)
+            if kw != 0 then
+                if kw == KW_ASM and was_line_start then
+                    asm_header <- true
+                end
+                if not lex_push(TOK_KW, line, kw, file) then
+                    return false
+                end
+            else
+                id = name_intern(&src[start], i - start)
+                if id == 0 then
+                    return diag_error(file, line, "too many names")
+                end
+                if not lex_push(TOK_IDENT, line, id, file) then
+                    return false
+                end
+            end
+        elif c == '\'' then
+            if not lex_quoted(src, len, i, '\'', false, line, file) then
+                return false
+            end
+            if lex_q_count != 1 then
+                return diag_error(file, line, "character literal must hold one byte")
+            end
+            if not lex_push(TOK_CHAR, line, lex_q_first as u64, file) then
+                return false
+            end
+            i <- lex_q_next
+        elif c == '"' then
+            mark = str_mark()
+            if not lex_quoted(src, len, i, '"', true, line, file) then
+                return false
+            end
+            if not lex_push(TOK_STR, line, str_since(mark), file) then
+                return false
+            end
+            i <- lex_q_next
+        else
+            p = punct_lookup(&src[i], len - i)
+            if p == 0 then
+                diag_begin(file, line)
+                diag_text("unexpected character ")
+                lex_diag_char(c)
+                return diag_end()
+            end
+            if p == P_LPAREN or p == P_LBRACKET then
+                depth <- depth + 1
+            elif p == P_RPAREN or p == P_RBRACKET then
+                depth <- depth - 1
+            end
+            if not lex_push(TOK_PUNCT, line, p, file) then
+                return false
+            end
+            i <- i + punct_text(p).len
+        end
+    end
+    if not lex_push(TOK_NEWLINE, line, 0, file) then
+        return false
+    end
+    return lex_push(TOK_EOF, line, 0, file)
+end

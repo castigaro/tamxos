@@ -1,0 +1,578 @@
+-- Host fuzz test of the desktop's parsers: mutated HTTP requests, WebSocket frames, base64 text and remote-desktop messages from a fixed xorshift64 seed, checking bounds, guard bytes and states; TLS records are fuzz_tls_test's.
+
+use "../remote.tmxl"
+use "../../tests/desk_outside.tmxl"
+
+const FZ_SEED: u64 = 0x9E3779B97F4A7C15
+const FZ_GUARD: u8 = 0xA5
+const FZ_GUARD_LEN: u64 = 64
+const FZ_FIELDS_MAX: u64 = 8
+const FZ_HTTP_CAP: u64 = 4096
+const FZ_MSG_CAP: u64 = 256
+-- Input bytes kept in the viewer's inbuf, so the guard after them still lies inside it.
+const FZ_STREAM_CAP: u64 = 8128
+const FZ_FB: u32 = 64
+const FZ_ANN: u32 = 2
+
+const FZ_UPGRADE: str = "GET /ws HTTP/1.1\r\nHost: 10.0.2.15\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+-- The upgrade request a browser sends for the desktop's /ws.
+const FZ_BROWSER: str = "GET /ws HTTP/1.1\r\nHost: 198.51.100.180:8080\r\nConnection: Upgrade\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\nUpgrade: websocket\r\nOrigin: http://198.51.100.180:8080\r\nSec-WebSocket-Version: 13\r\nAccept-Encoding: gzip, deflate\r\nAccept-Language: de-DE,de;q=0.9\r\nSec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
+const FZ_PAGE: str = "GET / HTTP/1.1\r\nHost: tamxos\r\n\r\n"
+const FZ_POST: str = "POST /form HTTP/1.0\nContent-Length: 42\nConnection: Close , upgrade\nX-Pad: \t a, b ,c \t\n\n"
+
+static fz_rng : u64
+static fz_work : [u8; 66112]
+static fz_fpos : [u64; 8]
+static fz_fwidth : [u64; 8]
+static fz_fcount : u64
+static fz_interesting : [u8; 12] = [0x00, 0xFF, 0x0D, 0x0A, 0x20, 0x3A, 0x2C, 0x3D, 0x7F, 0x80, 0x7E, 0x09]
+static fz_payload : [u8; 65536]
+
+static fz_ws_sizes : [u64; 8] = [0, 1, 124, 125, 126, 127, 65534, 65535]
+static fz_ws_caps : [u64; 6] = [0, 1, 2, 125, 8192, 65600]
+static fz_ws_ops : [u8; 5] = [0x82, 0x81, 0x89, 0x88, 0x8A]
+
+static fz_b64_out : [u8; 68]
+static fz_b64_raw : [u8; 8]
+static fz_b64_enc : [u8; 16]
+
+static fz_pixels : [u32; 4096]
+static fz_hash : [u8; 32]
+static fz_msg : [u8; 320]
+static fz_one : [u8; 320]
+static fz_nonce : [u8; 16]
+
+-- Random numbers and mutations
+
+-- One step of xorshift64.
+proc fz_next() -> u64 in any
+    var x = fz_rng
+    x <- x xor (x << 13)
+    x <- x xor (x >> 7)
+    x <- x xor (x << 17)
+    fz_rng <- x
+    return x
+end
+
+proc fz_below(n: u64) -> u64 in any
+    if n == 0 then return 0 end
+    return fz_next() % n
+end
+
+proc fz_guard_set(p: @u8) in any
+    mem.set(p, FZ_GUARD, FZ_GUARD_LEN)
+end
+
+proc fz_guard_ok(p: @u8) -> bool in any
+    for i in 0 .. FZ_GUARD_LEN do
+        if p[i] != FZ_GUARD then return false end
+    end
+    return true
+end
+
+proc fz_fields_clear() in any
+    fz_fcount <- 0
+end
+
+-- Remembers a length field of the seed at pos, width bytes big-endian, for the boundary pokes.
+proc fz_field(pos: u64, width: u64) in any
+    if fz_fcount >= FZ_FIELDS_MAX then return end
+    fz_fpos[fz_fcount] <- pos
+    fz_fwidth[fz_fcount] <- width
+    fz_fcount <- fz_fcount + 1
+end
+
+-- A boundary value for a length field followed by rest bytes: 0, 1, 125, 126, 127, 65535, all ones, rest - 1, rest or rest + 1.
+proc fz_boundary(rest: u64) -> u64 in any
+    k = fz_below(10)
+    if k == 0 then return 0 end
+    if k == 1 then return 1 end
+    if k == 2 then return 125 end
+    if k == 3 then return 126 end
+    if k == 4 then return 127 end
+    if k == 5 then return 65535 end
+    if k == 6 then return 0xFFFFFFFFFFFFFFFF end
+    if k == 7 then return rest - 1 end
+    if k == 8 then return rest end
+    return rest + 1
+end
+
+-- Writes v big-endian into width bytes at buf[pos], keeping its low bytes.
+proc fz_put(buf: @u8, pos: u64, width: u64, v: u64) in any
+    for i in 0 .. width do
+        buf[pos + i] <- (v >> (8 * (width - 1 - i))) as u8
+    end
+end
+
+-- Applies one to four random mutations to buf[0..len], never growing it past max, and returns the new length.
+proc fz_mutate(buf: @u8, len: u64, max: u64) -> u64 in any
+    var n = len
+    rounds = 1 + fz_below(4)
+    for r in 0 .. rounds do
+        op = fz_below(6)
+        if op == 0 then
+            if n > 0 then
+                p = fz_below(n)
+                var bit: u8 = 1
+                buf[p] <- buf[p] xor (bit << fz_below(8))
+            end
+        elif op == 1 then
+            if n > 0 then
+                p = fz_below(n)
+                if fz_below(2) == 0 then
+                    buf[p] <- fz_next() as u8
+                else
+                    buf[p] <- fz_interesting[fz_below(12)]
+                end
+            end
+        elif op == 2 then
+            k = fz_below(8)
+            if k < 3 then
+                if k < n then n <- k end
+            else
+                n <- fz_below(n + 1)
+            end
+        elif op == 3 then
+            var add = 1 + fz_below(64)
+            if n + add > max then add <- max - n end
+            for i in 0 .. add do
+                buf[n + i] <- fz_next() as u8
+            end
+            n <- n + add
+        elif op == 4 then
+            var pos: u64 = 0
+            var width: u64 = 1 + fz_below(2)
+            if fz_fcount > 0 and fz_below(4) != 0 then
+                f = fz_below(fz_fcount)
+                pos <- fz_fpos[f]
+                width <- fz_fwidth[f]
+            elif n > 0 then
+                pos <- fz_below(n)
+            end
+            if pos + width <= n then
+                fz_put(buf, pos, width, fz_boundary(n - pos - width))
+            end
+        else
+            if n > 0 then
+                p = fz_below(n)
+                var run = 1 + fz_below(8)
+                if p + run > n then run <- n - p end
+                mem.set(&buf[p], fz_interesting[fz_below(12)], run)
+            end
+        end
+    end
+    return n
+end
+
+-- True when [start, start + len) lies within [0, n).
+proc fz_within(start: u64, len: u64, n: u64) -> bool in any
+    return start <= n and len <= n - start
+end
+
+-- 1: HTTP requests
+
+proc fz_http_seed(k: u64) -> str in any
+    if k == 0 then return FZ_UPGRADE end
+    if k == 1 then return FZ_BROWSER end
+    if k == 2 then return FZ_PAGE end
+    return FZ_POST
+end
+
+-- Checks one header lookup: a value found lies inside the header block.
+proc fz_header_ok(buf: @u8, req: @HttpRequest, name: str) -> bool in any
+    var start: u64 = 0xDEAD
+    l = http_header(buf, req, name, &start)
+    if l == 0 then return true end
+    return start >= req.header_start and fz_within(start, l, req.header_start + req.header_len)
+end
+
+proc fz_http(iters: u64) -> u64 in any
+    var req: HttpRequest
+    w = &fz_work[0]
+    fz_fields_clear()
+    for it in 0 .. iters do
+        s = fz_http_seed(fz_below(4))
+        mem.copy(w, &s.bytes[0], s.len)
+        n = fz_mutate(w, s.len, FZ_HTTP_CAP)
+        fz_guard_set(&fz_work[n])
+        req.method_start <- 77
+        req.method_len <- 77
+        req.path_start <- 77
+        req.path_len <- 77
+        req.header_start <- 77
+        req.header_len <- 77
+        req.total_len <- 77
+        if http_parse_request(w, n, &req) then
+            if not fz_within(req.method_start, req.method_len, n) or req.method_len == 0 then return 101 end
+            if not fz_within(req.path_start, req.path_len, n) or req.path_len == 0 then return 102 end
+            if not fz_within(req.header_start, req.header_len, n) then return 103 end
+            if req.total_len > n or req.header_start + req.header_len > req.total_len then return 104 end
+            if not fz_header_ok(w, &req, "sec-websocket-key") or not fz_header_ok(w, &req, "host") then return 105 end
+            if not fz_header_ok(w, &req, "") or not fz_header_ok(w, &req, "connection") then return 105 end
+            http_header_contains(w, &req, "connection", "upgrade")
+            http_header_contains(w, &req, "upgrade", "websocket")
+            http_header_contains(w, &req, "x-pad", "b")
+        else
+            if req.method_start != 77 or req.path_len != 77 or req.header_len != 77 or req.total_len != 77 then return 106 end
+        end
+        if not fz_guard_ok(&fz_work[n]) then return 107 end
+    end
+    return 0
+end
+
+-- 2: WebSocket frames
+
+-- Builds a final frame with the opcode byte op and size payload bytes into fz_work, masked when asked, and records its length fields.
+proc fz_ws_build(size: u64, masked: bool, op: u8) -> u64 in any
+    b = &fz_work[0]
+    fz_fields_clear()
+    b[0] <- op
+    var pos: u64 = 2
+    var mbit: u8 = 0
+    if masked then mbit <- 0x80 end
+    fz_field(1, 1)
+    if size < 126 then
+        b[1] <- mbit | size as u8
+    else
+        b[1] <- mbit | 126
+        b[2] <- (size >> 8) as u8
+        b[3] <- size as u8
+        fz_field(2, 2)
+        pos <- 4
+    end
+    key = pos
+    if masked then
+        for i in 0 .. 4 do
+            b[pos + i] <- fz_next() as u8
+        end
+        pos <- pos + 4
+    end
+    for i in 0 .. size do
+        var c = fz_payload[i]
+        if masked then c <- c xor b[key + i % 4] end
+        b[pos + i] <- c
+    end
+    return pos + size
+end
+
+proc fz_ws(iters: u64) -> u64 in any
+    var f: WsFrame
+    var g: WsFrame
+    w = &fz_work[0]
+    for it in 0 .. iters do
+        size = fz_ws_sizes[fz_below(8)]
+        masked = fz_below(2) == 0
+        len = fz_ws_build(size, masked, fz_ws_ops[fz_below(5)])
+        var n = len
+        if it % 8 != 0 then n <- fz_mutate(w, len, len + 64) end
+        fz_guard_set(&fz_work[n])
+        r = ws_parse_frame(w, n, &f)
+        if r > n then return 201 end
+        if r != 0 then
+            if f.payload < 2 or f.payload > r or f.len > r - f.payload then return 202 end
+        elif f.payload != 0 or f.len != 0 then
+            return 202
+        end
+        if it % 8 == 0 and (r != len or f.len != size) then return 203 end
+        cap = fz_ws_caps[fz_below(6)]
+        bad = ws_frame_bad(w, n, cap)
+        -- A frame that parsed within cap can never be one that cannot be parsed.
+        if r != 0 and r <= cap and bad then return 204 end
+        r2 = ws_parse_frame(w, n, &g)
+        if r2 != r or g.payload != f.payload or g.len != f.len or g.opcode != f.opcode or g.fin != f.fin then return 205 end
+        if not fz_guard_ok(&fz_work[n]) then return 206 end
+    end
+    return 0
+end
+
+-- 3: base64
+
+-- Counts the '=' at the end of p[0..n].
+proc fz_pad(p: @u8, n: u64) -> u64 in any
+    var k: u64 = 0
+    while k < n and p[n - 1 - k] == '=' do
+        k <- k + 1
+    end
+    return k
+end
+
+proc fz_b64(iters: u64) -> u64 in any
+    w = &fz_work[0]
+    fz_fields_clear()
+    for it in 0 .. iters do
+        mode = fz_below(4)
+        var n: u64 = 0
+        if mode < 2 then
+            k = fz_below(7)
+            for i in 0 .. k do
+                fz_b64_raw[i] <- fz_next() as u8
+            end
+            n <- base64_encode(&fz_b64_raw[0], k, w)
+            if fz_below(2) == 0 then n <- n - fz_pad(w, n) end
+            if mode == 1 then n <- fz_mutate(w, n, 16) end
+        elif mode == 2 then
+            n <- fz_below(13)
+            for i in 0 .. n do
+                c = fz_below(65)
+                if c == 64 then
+                    w[i] <- '='
+                else
+                    w[i] <- BASE64_ALPHABET.bytes[c]
+                end
+            end
+        else
+            n <- fz_below(13)
+            for i in 0 .. n do
+                w[i] <- fz_next() as u8
+            end
+        end
+        cap = fz_below(5)
+        fz_guard_set(&fz_work[n])
+        mem.set(&fz_b64_out[0], 0, 4)
+        fz_guard_set(&fz_b64_out[cap])
+        r = base64_decode(w, n, &fz_b64_out[0], cap)
+        if r != BASE64_BAD and r > cap then return 301 end
+        if not fz_guard_ok(&fz_b64_out[cap]) then return 302 end
+        if not fz_guard_ok(&fz_work[n]) then return 303 end
+        if r != BASE64_BAD then
+            -- Decoded bytes encode back to the input, apart from the padding.
+            e = base64_encode(&fz_b64_out[0], r, &fz_b64_enc[0])
+            data = n - fz_pad(w, n)
+            if e != (r + 2) / 3 * 4 or e - fz_pad(&fz_b64_enc[0], e) != data then return 304 end
+            for i in 0 .. data do
+                if fz_b64_enc[i] != w[i] then return 304 end
+            end
+        end
+    end
+    return 0
+end
+
+-- 4: remote-desktop messages
+
+-- Stand-in user table: tam is 1 and an admin, ann 2, bob 3; all share fz_hash.
+proc fz_find(name: @u8, len: u64) -> u32 in any
+    if str_equal_bytes("tam", name, len) then return 1 end
+    if str_equal_bytes("ann", name, len) then return 2 end
+    if str_equal_bytes("bob", name, len) then return 3 end
+    return USERS_NONE
+end
+
+proc fz_user_hash(uid: u32, iterations: @u64, salt: @u8, hash: @u8) -> bool in any
+    if uid == 0 or uid > 3 then return false end
+    iterations^ <- 1000
+    for i in 0 .. 16 do
+        salt[i] <- i as u8
+    end
+    mem.copy(hash, &fz_hash[0], 32)
+    return true
+end
+
+proc fz_admin(uid: u32) -> bool in any
+    return uid == 1
+end
+
+proc fz_remote_setup() in boot
+    for i in 0 .. 32 do
+        fz_hash[i] <- (i * 7 + 3) as u8
+    end
+    desk_test_fb(&fz_pixels[0], FZ_FB * 4, FZ_FB, FZ_FB)
+    remote_find_user <- fz_find
+    remote_user_hash <- fz_user_hash
+    desk_test_admin(fz_admin)
+    for i in 0 .. 32 do
+        keys_host_seed[i] <- (i + 1) as u8
+    end
+    remote_login_keys()
+end
+
+-- Gives the slot a fresh connection on the transport and walks ann's login to the given state; false when that fails.
+proc fz_viewer(v: @RemoteViewer, state: u64, auth: u64) -> bool in thread
+    remote_release(v)
+    remote_attach(v, 0, state)
+    v.out_len <- 0
+    if auth == REMOTE_AUTH_NONE then return true end
+    var m: [u8; 33]
+    m[0] <- REMOTE_MSG_LOGIN_USER
+    m[1] <- 'a'
+    m[2] <- 'n'
+    m[3] <- 'n'
+    remote_handle_message(v, &m[0], 4)
+    var head: u64 = 4
+    if state == REMOTE_STATE_WS then head <- 2 end
+    if v.auth != REMOTE_AUTH_CHALLENGED or v.out_len < head + REMOTE_CHALLENGE_LEN or v.out[head] != REMOTE_MSG_LOGIN_CHALLENGE then return false end
+    mem.copy(&fz_nonce[0], &v.out[head + 21], REMOTE_NONCE_LEN)
+    v.out_len <- 0
+    if auth == REMOTE_AUTH_CHALLENGED then return true end
+    m[0] <- REMOTE_MSG_LOGIN_PROOF
+    remote_proof(&fz_hash[0], &fz_nonce[0], &m[1])
+    remote_handle_message(v, &m[0], 33)
+    v.out_len <- 0
+    return v.auth == REMOTE_AUTH_OK
+end
+
+-- Writes seed message k to out and returns its length: logins for ann, an unknown and a 16-byte name, a proof for the open challenge, a random proof, key, mouse and refresh.
+proc fz_remote_msg(k: u64, out: @u8) -> u64 in any
+    if k == 0 or k == 1 or k == 2 then
+        out[0] <- REMOTE_MSG_LOGIN_USER
+        var name = "ann"
+        if k == 1 then name <- "zed" end
+        if k == 2 then name <- "abcdefghijklmnop" end
+        mem.copy(&out[1], &name.bytes[0], name.len)
+        return 1 + name.len
+    end
+    if k == 3 then
+        out[0] <- REMOTE_MSG_LOGIN_PROOF
+        remote_proof(&fz_hash[0], &fz_nonce[0], &out[1])
+        return 33
+    end
+    if k == 4 then
+        out[0] <- REMOTE_MSG_LOGIN_PROOF
+        for i in 0 .. 32 do
+            out[1 + i] <- fz_next() as u8
+        end
+        return 33
+    end
+    if k == 5 then
+        out[0] <- REMOTE_MSG_KEY
+        out[1] <- 'x'
+        return 2
+    end
+    if k == 6 then
+        out[0] <- REMOTE_MSG_MOUSE
+        out[1] <- 0
+        out[2] <- 10
+        out[3] <- 0xFF
+        out[4] <- 20
+        out[5] <- 1
+        return 6
+    end
+    out[0] <- REMOTE_MSG_REFRESH
+    return 1
+end
+
+-- The viewer is on its transport or closing, its login fields are in range and only ann's own login ever succeeds.
+proc fz_viewer_ok(v: @RemoteViewer, state: u64) -> bool in any
+    if v.state != state and v.state != REMOTE_STATE_CLOSING then return false end
+    if v.auth > REMOTE_AUTH_OK or v.failures > REMOTE_LOGIN_TRIES or v.name_len > REMOTE_NAME_MAX then return false end
+    if v.in_len > REMOTE_IN_CAP or v.out_len > REMOTE_OUT_CAP then return false end
+    if v.auth == REMOTE_AUTH_OK and (v.uid != FZ_ANN or desk_test_user() != FZ_ANN) then return false end
+    return remote_logged_in() <= 1
+end
+
+-- Writes one framed message at v.inbuf[at] for the transport and returns the offset after it.
+proc fz_frame_into(v: @RemoteViewer, at: u64, state: u64, msg: @u8, len: u64) -> u64 in any
+    b = &v.inbuf[0]
+    if state == REMOTE_STATE_RAW then
+        fz_field(at, 4)
+        fz_put(b, at, 4, len)
+        mem.copy(&b[at + 4], msg, len)
+        return at + 4 + len
+    end
+    b[at] <- fz_ws_ops[fz_below(5)]
+    fz_field(at + 1, 1)
+    if fz_below(2) == 0 then
+        b[at + 1] <- len as u8
+        mem.copy(&b[at + 2], msg, len)
+        return at + 2 + len
+    end
+    b[at + 1] <- 0x80 | len as u8
+    for i in 0 .. 4 do
+        b[at + 2 + i] <- fz_next() as u8
+    end
+    for i in 0 .. len do
+        b[at + 6 + i] <- msg[i] xor b[at + 2 + i % 4]
+    end
+    return at + 6 + len
+end
+
+proc fz_remote(iters: u64) -> u64 in thread
+    v = &remote_slots[0]
+    for it in 0 .. iters do
+        var state = REMOTE_STATE_RAW
+        if fz_below(2) == 0 then state <- REMOTE_STATE_WS end
+        auth = fz_below(3)
+        if not fz_viewer(v, state, auth) then return 401 end
+        if fz_below(2) == 0 then
+            -- One message straight to the handler.
+            fz_fields_clear()
+            n0 = fz_remote_msg(fz_below(8), &fz_msg[0])
+            n = fz_mutate(&fz_msg[0], n0, FZ_MSG_CAP)
+            fz_guard_set(&fz_msg[n])
+            remote_handle_message(v, &fz_msg[0], n)
+            if not fz_guard_ok(&fz_msg[n]) then return 402 end
+            if not fz_viewer_ok(v, state) then return 403 end
+        else
+            -- One to three framed messages through the transport.
+            fz_fields_clear()
+            var at: u64 = 0
+            count = 1 + fz_below(3)
+            for j in 0 .. count do
+                m = fz_remote_msg(fz_below(8), &fz_one[0])
+                at <- fz_frame_into(v, at, state, &fz_one[0], m)
+            end
+            n = fz_mutate(&v.inbuf[0], at, FZ_STREAM_CAP)
+            v.in_len <- n
+            fz_guard_set(&v.inbuf[n])
+            if state == REMOTE_STATE_RAW then
+                remote_handle_raw(v)
+            else
+                remote_handle_ws(v)
+            end
+            if not fz_guard_ok(&v.inbuf[n]) then return 404 end
+            if not fz_viewer_ok(v, state) then return 405 end
+            if v.in_len > n then return 406 end
+        end
+    end
+    remote_release(v)
+    if desk_test_user() != USERS_NONE then return 407 end
+    return 0
+end
+
+-- Mutated requests through a viewer that waits for its HTTP request: it stays, upgrades, serves the page or closes, within its buffers.
+proc fz_remote_http(iters: u64) -> u64 in thread
+    v = &remote_slots[1]
+    fz_fields_clear()
+    for it in 0 .. iters do
+        remote_release(v)
+        remote_attach(v, 0, REMOTE_STATE_HTTP)
+        s = fz_http_seed(fz_below(4))
+        mem.copy(&v.inbuf[0], &s.bytes[0], s.len)
+        var n = s.len
+        if it % 8 != 0 then n <- fz_mutate(&v.inbuf[0], s.len, FZ_HTTP_CAP) end
+        v.in_len <- n
+        fz_guard_set(&v.inbuf[n])
+        remote_handle_http(v)
+        if not fz_guard_ok(&v.inbuf[n]) then return 411 end
+        st = v.state
+        if st != REMOTE_STATE_HTTP and st != REMOTE_STATE_WS and st != REMOTE_STATE_PAGE and st != REMOTE_STATE_CLOSING then return 412 end
+        if v.in_len > n or v.out_len > REMOTE_OUT_CAP or v.auth != REMOTE_AUTH_NONE then return 413 end
+        if it % 8 == 0 and st == REMOTE_STATE_HTTP then return 414 end
+    end
+    remote_release(v)
+    return 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    fz_rng <- FZ_SEED
+    random_init()
+    for i in 0 .. 65536 do
+        fz_payload[i] <- fz_next() as u8
+    end
+
+    -- 101-107: HTTP requests.
+    r1 = fz_http(5000)
+    if r1 != 0 then return r1 end
+    -- 201-206: WebSocket frames.
+    r2 = fz_ws(600)
+    if r2 != 0 then return r2 end
+    -- 301-304: base64 with small capacities.
+    r3 = fz_b64(6000)
+    if r3 != 0 then return r3 end
+    -- 401-414: remote-desktop messages over both transports in every login state, and the HTTP request of a viewer.
+    fz_remote_setup()
+    r4 = fz_remote(3000)
+    if r4 != 0 then return r4 end
+    r4h = fz_remote_http(1000)
+    if r4h != 0 then return r4h end
+    return 0
+end

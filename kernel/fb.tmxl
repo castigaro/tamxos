@@ -1,0 +1,552 @@
+-- Linear framebuffer drawing: pixels, rectangles and text with the 8x8 font, with dirty bits and write generations in 32x32 tiles; from a width of FB_SCALE_FROM every pixel is drawn as 2x2 (ADR 0056); the desktop can move into RAM in a phone's shape (M66) or while a viewer has it, the device then showing the local login screen drawn between fb_dev_begin and fb_dev_end (0.67.0, ADR 0104).
+
+use "boot_info.tmxl"
+use "font.tmxl"
+use "domain.tmxl"
+use "pmm.tmxl"
+use "memlevel.tmxl"
+
+const FB_TILE: u64 = 32
+const FB_TILE_SHIFT: u32 = 5
+const FB_TILES_X_MAX: u64 = 64
+const FB_TILES_Y_MAX: u64 = 48
+
+-- Screens beyond the dirty map (64x48 tiles) are clipped to its size.
+const FB_WIDTH_MAX: u32 = 2048
+const FB_HEIGHT_MAX: u32 = 1536
+-- Screens at least this wide are drawn at half their size, each pixel twice as large.
+const FB_SCALE_FROM: u32 = 1600
+
+static fb_base   : mmio@u32 in desk
+static fb_pitch  : u32 in desk
+static fb_stride : u32 in desk
+static fb_width  : u32 in desk
+static fb_height : u32 in desk
+-- The device's own size and how many of its pixels make one of fb_width by fb_height.
+static fb_phys_width  : u32 in desk
+static fb_phys_height : u32 in desk
+static fb_scale       : u32 in desk = 1
+
+-- One word per tile row; bit tx is set while tile (tx, ty) holds pixels nobody has fetched yet.
+static fb_dirty : [u64; 48] in desk
+-- Per tile (index ty * 64 + tx) a counter that grows with every pixel written into it; viewers compare it with what they sent.
+static fb_gen : [u32; 3072] in desk
+-- RAM copy of the screen so reads never touch the slow device memory: frames of the owner cache sized to the screen, given back at yellow (M56a).
+static fb_shadow : @u32 in desk
+static fb_shadow_frames : u64 in desk
+static fb_shadow_ok : bool in desk
+static fb_shadow_drops : u64 in desk
+-- A buffer of pixels host tests lend in place of frames, 0 for none.
+static fb_shadow_lent : @u32 in desk
+static fb_shadow_lent_px : u64 in desk
+-- The modes the firmware offered, copied from the BootInfo; screen lists them.
+static fb_modes : [u32; 32] in desk
+static fb_mode_count : u64 in desk
+-- Whether the screen went to a guest with its card (0.50.0), after which fb_base points at frames of RAM holding the picture, and how many.
+static fb_released : bool in desk
+static fb_released_frames : u64 in desk
+-- The desktop in frames of RAM (M66, 0.67.0): whether it is there, how many frames hold it, the device's own base, pitch and size meanwhile, whether the picture is a phone's shape and whether the device shows the local login screen while a viewer has the desktop.
+static fb_detached : bool in desk
+static fb_ram_frames : u64 in desk
+static fb_dev_base : mmio@u32 in desk
+static fb_dev_pitch : u32 in desk
+static fb_dev_width : u32 in desk
+static fb_dev_height : u32 in desk
+static fb_phone : bool in desk
+static fb_local : bool in desk
+-- The device surface (0.67.0): between fb_dev_begin and fb_dev_end the screen's fields point at the device, the desktop's kept here, and the pixels drawn grow a rectangle for the share job.
+static fb_on_dev : bool in desk
+static fb_sv_base : mmio@u32 in desk
+static fb_sv_pitch : u32 in desk
+static fb_sv_width : u32 in desk
+static fb_sv_height : u32 in desk
+static fb_sv_shadow_ok : bool in desk
+static fb_dev_dirty : bool in desk
+static fb_dev_dx0 : u32 in desk
+static fb_dev_dy0 : u32 in desk
+static fb_dev_dx1 : u32 in desk
+static fb_dev_dy1 : u32 in desk
+-- A buffer of pixels host tests lend in place of the RAM picture's frames, 0 for none.
+static fb_phone_lent : @u32 in desk
+static fb_phone_lent_px : u64 in desk
+-- Counts the changes of the screen's size, so viewers know when to ask for its picture anew.
+static fb_geom_gen : u64 in desk
+
+proc fb_init(info: @BootInfo) -> bool in desk
+    fb_mode_count <- info.mode_count as u64
+    if fb_mode_count > 32 then fb_mode_count <- 32 end
+    for i in 0 .. fb_mode_count do fb_modes[i] <- info.modes[i] end
+    if info.fb_addr == 0 or info.fb_bpp != 32 then
+        return false
+    end
+    fb_init_raw(trust mmio@u32 info.fb_addr, info.fb_pitch, info.fb_width, info.fb_height)
+    fb_shadow_take()
+    return true
+end
+
+-- Takes frames for the RAM copy of the screen; the copy holds nothing drawn before, so the caller repaints.
+proc fb_shadow_take() -> bool in desk
+    if fb_shadow_ok or fb_width == 0 or fb_phone then return fb_shadow_ok end
+    if fb_shadow_lent != 0 then
+        if fb_shadow_lent_px < fb_width as u64 * fb_height as u64 then return false end
+        fb_shadow <- fb_shadow_lent
+        fb_shadow_ok <- true
+        return true
+    end
+    pages = (fb_width as u64 * fb_height as u64 * 4 + FRAME_SIZE - 1) / FRAME_SIZE
+    a = pmm_alloc_contiguous_as(pages, PMM_OWN_CACHE)
+    if a == 0 then return false end
+    mem.set(trust @u8 a, 0, pages * FRAME_SIZE)
+    fb_shadow <- trust @u32 a
+    fb_shadow_frames <- pages
+    fb_shadow_ok <- true
+    return true
+end
+
+-- Gives the RAM copy back; reads go to the device until it is taken again.
+proc fb_shadow_give() in desk
+    if not fb_shadow_ok then return end
+    fb_shadow_ok <- false
+    fb_shadow_drops <- fb_shadow_drops + 1
+    if fb_shadow_lent != 0 then return end
+    for i in 0 .. fb_shadow_frames do
+        pmm_free_as(trust u64 fb_shadow + i * FRAME_SIZE, PMM_OWN_CACHE)
+    end
+    fb_shadow <- 0
+    fb_shadow_frames <- 0
+end
+
+-- Lends a buffer of px pixels for the RAM copy, for host tests, and takes it for the screen set up now.
+proc fb_shadow_lend(p: @u32, px: u64) -> bool in desk
+    fb_shadow_lent <- p
+    fb_shadow_lent_px <- px
+    return fb_shadow_take()
+end
+
+-- The bytes the RAM copy of a screen of width by height logical pixels takes.
+proc fb_shadow_bytes_for(width: u32, height: u32) -> u64 in any
+    return (width as u64 * height as u64 * 4 + FRAME_SIZE - 1) / FRAME_SIZE * FRAME_SIZE
+end
+
+-- The screen's fields for a framebuffer of the mode: base, pitch, stride, physical size, scale and logical size.
+proc fb_fields(base: mmio@u32, pitch: u32, width: u32, height: u32) in any
+    fb_base <- base
+    fb_pitch <- pitch
+    fb_stride <- pitch / 4
+    fb_phys_width <- width
+    fb_phys_height <- height
+    fb_scale <- 1
+    if width >= FB_SCALE_FROM then fb_scale <- 2 end
+    fb_width <- width / fb_scale
+    if fb_width > FB_WIDTH_MAX then fb_width <- FB_WIDTH_MAX end
+    fb_height <- height / fb_scale
+    if fb_height > FB_HEIGHT_MAX then fb_height <- FB_HEIGHT_MAX end
+end
+
+-- Points the screen at a framebuffer of the mode; fresh counts the size changes up for the viewers, false keeps their picture when only the memory moved.
+proc fb_set_raw(base: mmio@u32, pitch: u32, width: u32, height: u32, fresh: bool) in any
+    fb_fields(base, pitch, width, height)
+    fb_shadow_ok <- false
+    if fresh then fb_geom_gen <- fb_geom_gen + 1 end
+    fb_mark_all_dirty()
+end
+
+proc fb_init_raw(base: mmio@u32, pitch: u32, width: u32, height: u32) in any
+    fb_set_raw(base, pitch, width, height, true)
+end
+
+-- The smallest and largest phone screen in logical pixels.
+const FB_PHONE_MIN_W: u32 = 200
+const FB_PHONE_MIN_H: u32 = 240
+
+-- The logical size of a device of the physical width and height: halved from FB_SCALE_FROM, within the limits.
+proc fb_logical(width: u32, height: u32, w: @u32, h: @u32) in any
+    var s: u32 = 1
+    if width >= FB_SCALE_FROM then s <- 2 end
+    var lw = width / s
+    var lh = height / s
+    if lw > FB_WIDTH_MAX then lw <- FB_WIDTH_MAX end
+    if lh > FB_HEIGHT_MAX then lh <- FB_HEIGHT_MAX end
+    w^ <- lw
+    h^ <- lh
+end
+
+-- RAM for a picture of w x h pixels, zeroed: the buffer host tests lent when there is one (pages 0), else contiguous frames of the kernel's owner; 0 without.
+proc fb_ram_take(w: u32, h: u32, pages: @u64) -> u64 in desk
+    bytes = w as u64 * h as u64 * 4
+    if fb_phone_lent != 0 then
+        if fb_phone_lent_px < w as u64 * h as u64 then return 0 end
+        lent = trust u64 fb_phone_lent
+        mem.set(trust @u8 lent, 0, bytes)
+        pages^ <- 0
+        return lent
+    end
+    n = (bytes + FRAME_SIZE - 1) / FRAME_SIZE
+    a = pmm_alloc_contiguous_as(n, PMM_OWN_KERNEL)
+    if a == 0 then return 0 end
+    mem.set(trust @u8 a, 0, n * FRAME_SIZE)
+    pages^ <- n
+    return a
+end
+
+-- Gives the frames of the RAM picture back.
+proc fb_ram_free() in desk
+    for i in 0 .. fb_ram_frames do
+        pmm_free_as(trust u64 fb_base + i * FRAME_SIZE, PMM_OWN_KERNEL)
+    end
+    fb_ram_frames <- 0
+end
+
+-- Keeps the device's base, pitch and size before the desktop moves into RAM; the RAM copy of the device's pixels goes back, since fb_read reads RAM directly.
+proc fb_detach_dev() in desk
+    if fb_detached then return end
+    fb_shadow_give()
+    fb_dev_base <- fb_base
+    fb_dev_pitch <- fb_pitch
+    fb_dev_width <- fb_phys_width
+    fb_dev_height <- fb_phys_height
+    fb_detached <- true
+end
+
+-- Puts the desktop back onto the device in its own size; the caller repaints.
+proc fb_attach_dev(fresh: bool) in desk
+    if not fb_detached then return end
+    fb_ram_free()
+    fb_detached <- false
+    fb_set_raw(fb_dev_base, fb_dev_pitch, fb_dev_width, fb_dev_height, fresh)
+    fb_shadow_take()
+end
+
+-- Makes the screen a phone's of width x height logical pixels in RAM (M66); the device keeps its picture, or the login screen while a viewer has the desktop. False without a screen or frames, true at once when it has that shape.
+proc fb_phone_on(width: u32, height: u32) -> bool in desk
+    if fb_width == 0 then return false end
+    var w = width
+    var h = height
+    if w < FB_PHONE_MIN_W then w <- FB_PHONE_MIN_W end
+    if h < FB_PHONE_MIN_H then h <- FB_PHONE_MIN_H end
+    if w > FB_WIDTH_MAX then w <- FB_WIDTH_MAX end
+    if h > FB_HEIGHT_MAX then h <- FB_HEIGHT_MAX end
+    if fb_phone and w == fb_width and h == fb_height then return true end
+    var pages: u64 = 0
+    a = fb_ram_take(w, h, &pages)
+    if a == 0 then return false end
+    if fb_detached then fb_ram_free() else fb_detach_dev() end
+    fb_phone <- true
+    fb_ram_frames <- pages
+    fb_init_raw(trust mmio@u32 a, w * 4, w, h)
+    return true
+end
+
+-- Lends a buffer of px pixels for the RAM picture, for host tests.
+proc fb_phone_lend(p: @u32, px: u64) in desk
+    fb_phone_lent <- p
+    fb_phone_lent_px <- px
+end
+
+-- Ends the phone's shape: the desktop goes back onto the device in its own size, or, while the device shows the login screen, into RAM of the device's logical size; the caller repaints.
+proc fb_phone_off() in desk
+    if not fb_phone then return end
+    fb_phone <- false
+    if fb_local then
+        var w: u32 = 0
+        var h: u32 = 0
+        fb_logical(fb_dev_width, fb_dev_height, &w, &h)
+        var pages: u64 = 0
+        a = fb_ram_take(w, h, &pages)
+        if a != 0 then
+            fb_ram_free()
+            fb_ram_frames <- pages
+            fb_init_raw(trust mmio@u32 a, w * 4, w, h)
+            return
+        end
+        fb_local <- false
+    end
+    fb_attach_dev(true)
+end
+
+proc fb_phone_on_now() -> bool in desk
+    return fb_phone
+end
+
+proc fb_geom() -> u64 in desk
+    return fb_geom_gen
+end
+
+-- Gives the device to the local login screen while a viewer has the desktop (0.67.0): the desktop moves into RAM of its logical size with its picture, unchanged for the viewers, unless it is there already; the caller paints the login screen between fb_dev_begin and fb_dev_end. False without a screen or frames.
+proc fb_local_on() -> bool in desk
+    if fb_local then return true end
+    if fb_width == 0 then return false end
+    if not fb_detached then
+        w = fb_width
+        h = fb_height
+        var pages: u64 = 0
+        a = fb_ram_take(w, h, &pages)
+        if a == 0 then return false end
+        to = trust @u32 a
+        for y in 0 .. h as u64 do
+            for x in 0 .. w as u64 do
+                to[y * w as u64 + x] <- fb_read(x as u32, y as u32)
+            end
+        end
+        fb_detach_dev()
+        fb_ram_frames <- pages
+        fb_set_raw(trust mmio@u32 a, w * 4, w, h, false)
+    end
+    fb_local <- true
+    fb_dev_dirty <- false
+    return true
+end
+
+-- Takes the device back for the desktop (the caller repaints); a phone's shape stays in RAM, the device keeping its picture until screen phone off.
+proc fb_local_off() in desk
+    if not fb_local then return end
+    fb_local <- false
+    if fb_phone then return end
+    fb_attach_dev(false)
+end
+
+proc fb_local_now() -> bool in desk
+    return fb_local
+end
+
+-- Points the screen's fields at the device surface, so the painters draw there with the device's scale; nothing while the desktop is on the device.
+proc fb_dev_begin() in desk
+    if not fb_detached or fb_on_dev then return end
+    fb_sv_base <- fb_base
+    fb_sv_pitch <- fb_pitch
+    fb_sv_width <- fb_phys_width
+    fb_sv_height <- fb_phys_height
+    fb_sv_shadow_ok <- fb_shadow_ok
+    fb_fields(fb_dev_base, fb_dev_pitch, fb_dev_width, fb_dev_height)
+    fb_shadow_ok <- false
+    fb_on_dev <- true
+end
+
+-- Points the screen's fields back at the desktop in RAM.
+proc fb_dev_end() in desk
+    if not fb_on_dev then return end
+    fb_fields(fb_sv_base, fb_sv_pitch, fb_sv_width, fb_sv_height)
+    fb_shadow_ok <- fb_sv_shadow_ok
+    fb_on_dev <- false
+end
+
+proc fb_on_dev_now() -> bool in desk
+    return fb_on_dev
+end
+
+-- The rectangle of the device surface drawn into since the last call, in its logical cells, cleared; false when nothing was.
+proc fb_dev_dirty_take(x0: @u32, y0: @u32, x1: @u32, y1: @u32) -> bool in desk
+    if not fb_dev_dirty then return false end
+    x0^ <- fb_dev_dx0
+    y0^ <- fb_dev_dy0
+    x1^ <- fb_dev_dx1
+    y1^ <- fb_dev_dy1
+    fb_dev_dirty <- false
+    return true
+end
+
+-- The logical size the device gives the desktop: worked out from the device's mode while the desktop is in RAM, else the screen's.
+proc fb_dev_logical(w: @u32, h: @u32) in desk
+    if fb_detached then
+        fb_logical(fb_dev_width, fb_dev_height, w, h)
+    else
+        w^ <- fb_width
+        h^ <- fb_height
+    end
+end
+
+-- Gives the device's framebuffer up for a guest: frames of the kernel's owner for the mode's pitch times height, the device's picture copied into them and fb_base (or, with the desktop in RAM, the kept device base) pointed at them, so nothing of TamXOs touches the device's memory again; true when released already, false without a screen or frames.
+proc fb_release() -> bool in desk
+    if fb_released then return true end
+    if fb_width == 0 then return false end
+    var from = fb_base
+    var bytes = fb_pitch as u64 * fb_phys_height as u64
+    if fb_detached then
+        from <- fb_dev_base
+        bytes <- fb_dev_pitch as u64 * fb_dev_height as u64
+    end
+    pages = (bytes + FRAME_SIZE - 1) / FRAME_SIZE
+    a = pmm_alloc_contiguous_as(pages, PMM_OWN_KERNEL)
+    if a == 0 then return false end
+    to = trust @u32 a
+    for i in 0 .. bytes / 4 do to[i] <- from[i] end
+    if fb_detached then
+        fb_dev_base <- trust mmio@u32 a
+    else
+        fb_base <- trust mmio@u32 a
+    end
+    fb_released_frames <- pages
+    fb_released <- true
+    return true
+end
+
+proc fb_ready() -> bool in any
+    return fb_width != 0
+end
+
+-- The screen as code outside the domain desk sees it.
+record FbInfo
+    ready      : bool
+    width      : u32
+    height     : u32
+    phys_width : u32
+    phys_height: u32
+    scale      : u32
+    mode_count : u64
+    modes      : [u32; 32]
+    shadow     : u64
+    shadow_drops : u64
+    -- Appended (0.50.0): whether the screen went to a guest and TamXOs draws into RAM.
+    released   : bool
+    -- Appended (M66): whether the screen is a phone's in RAM, and the count of size changes.
+    phone      : bool
+    geom_gen   : u64
+    -- Appended (0.67.0): whether the device shows the local login screen while a viewer has the desktop, and the logical size the device gives the desktop.
+    local      : bool
+    dev_width  : u32
+    dev_height : u32
+end
+
+proc fb_info_in(out: @FbInfo) in desk
+    out.ready <- fb_width != 0
+    out.width <- fb_width
+    out.height <- fb_height
+    out.phys_width <- fb_phys_width
+    out.phys_height <- fb_phys_height
+    out.scale <- fb_scale
+    out.mode_count <- fb_mode_count
+    for i in 0 .. 32 do out.modes[i] <- fb_modes[i] end
+    out.shadow <- fb_shadow_frames * FRAME_SIZE
+    out.shadow_drops <- fb_shadow_drops
+    out.released <- fb_released
+    out.phone <- fb_phone
+    out.geom_gen <- fb_geom_gen
+    out.local <- fb_local
+    fb_dev_logical(&out.dev_width, &out.dev_height)
+end
+
+-- Copies the screen's size and modes out of the domain desk.
+proc fb_info(out: @FbInfo) in any
+    enter desk do
+        fb_info_in(out)
+    end
+end
+
+proc fb_pixel(x: u32, y: u32, rgb: u32) in any
+    if x >= fb_width or y >= fb_height then return end
+    if fb_scale == 1 then
+        fb_base[y * fb_stride + x] <- rgb
+    else
+        at = 2 * (y * fb_stride + x)
+        fb_base[at] <- rgb
+        fb_base[at + 1] <- rgb
+        fb_base[at + fb_stride] <- rgb
+        fb_base[at + fb_stride + 1] <- rgb
+    end
+    -- On the device surface the pixel grows the share job's rectangle and leaves the desktop's tiles alone.
+    if fb_on_dev then
+        if not fb_dev_dirty then
+            fb_dev_dirty <- true
+            fb_dev_dx0 <- x
+            fb_dev_dy0 <- y
+            fb_dev_dx1 <- x + 1
+            fb_dev_dy1 <- y + 1
+        else
+            if x < fb_dev_dx0 then fb_dev_dx0 <- x end
+            if y < fb_dev_dy0 then fb_dev_dy0 <- y end
+            if x + 1 > fb_dev_dx1 then fb_dev_dx1 <- x + 1 end
+            if y + 1 > fb_dev_dy1 then fb_dev_dy1 <- y + 1 end
+        end
+        return
+    end
+    if fb_shadow_ok then
+        fb_shadow[y * fb_width + x] <- rgb
+    end
+    ty = y >> FB_TILE_SHIFT
+    tx = x >> FB_TILE_SHIFT
+    fb_dirty[ty] <- fb_dirty[ty] | 1 << tx
+    gi = ty as u64 * FB_TILES_X_MAX + tx as u64
+    fb_gen[gi] <- fb_gen[gi] + 1
+end
+
+proc fb_read(x: u32, y: u32) -> u32 in any
+    if x >= fb_width or y >= fb_height then return 0 end
+    if fb_shadow_ok then
+        return fb_shadow[y * fb_width + x]
+    end
+    return fb_base[fb_scale * (y * fb_stride + x)]
+end
+
+proc fb_tiles_x() -> u64 in any
+    return (fb_width as u64 + FB_TILE - 1) / FB_TILE
+end
+
+proc fb_tiles_y() -> u64 in any
+    return (fb_height as u64 + FB_TILE - 1) / FB_TILE
+end
+
+proc fb_tile_dirty(tx: u64, ty: u64) -> bool in any
+    if tx >= FB_TILES_X_MAX or ty >= FB_TILES_Y_MAX then return false end
+    return (fb_dirty[ty] >> tx) & 1 != 0
+end
+
+-- Returns how many pixel writes tile (tx, ty) has seen; 0 outside the map.
+proc fb_tile_gen(tx: u64, ty: u64) -> u32 in any
+    if tx >= FB_TILES_X_MAX or ty >= FB_TILES_Y_MAX then return 0 end
+    return fb_gen[ty * FB_TILES_X_MAX + tx]
+end
+
+proc fb_tile_clear(tx: u64, ty: u64) in any
+    if tx >= FB_TILES_X_MAX or ty >= FB_TILES_Y_MAX then return end
+    fb_dirty[ty] <- fb_dirty[ty] & ~(1 << tx)
+end
+
+proc fb_mark_all_dirty() in any
+    tiles_x = fb_tiles_x()
+    tiles_y = fb_tiles_y()
+    var mask: u64 = 0xFFFFFFFFFFFFFFFF
+    if tiles_x < FB_TILES_X_MAX then
+        mask <- (1 << tiles_x) - 1
+    end
+    for ty in 0 .. FB_TILES_Y_MAX do
+        if ty < tiles_y then
+            fb_dirty[ty] <- mask
+        else
+            fb_dirty[ty] <- 0
+        end
+    end
+end
+
+proc fb_rect(x: u32, y: u32, w: u32, h: u32, rgb: u32) in any
+    for row in y .. y + h do
+        for col in x .. x + w do
+            fb_pixel(col, row, rgb)
+        end
+    end
+end
+
+proc fb_fill(rgb: u32) in any
+    fb_rect(0, 0, fb_width, fb_height, rgb)
+end
+
+proc fb_char(x: u32, y: u32, c: u8, fg: u32, bg: u32) in any
+    glyph = font_glyph(c)
+    for row in 0 .. 8 do
+        bits = font8x8[glyph + row] as u64
+        for col in 0 .. 8 do
+            if bits & (0x80 >> col) != 0 then
+                fb_pixel(x + col as u32, y + row as u32, fg)
+            else
+                fb_pixel(x + col as u32, y + row as u32, bg)
+            end
+        end
+    end
+end
+
+proc fb_text(x: u32, y: u32, s: str, fg: u32, bg: u32) in any
+    var cx = x
+    for i in 0 .. s.len do
+        fb_char(cx, y, s.bytes[i], fg, bg)
+        cx <- cx + 8
+    end
+end

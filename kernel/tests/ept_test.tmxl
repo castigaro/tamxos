@@ -1,0 +1,251 @@
+-- Host test of ept.tmxl: EPT tables built from a pmm over a static arena, their entry bits at every level, the host frames of guest pages, the EPTP, the frames counted and given back, builds that run out of frames, device pages beside the RAM, the leaves of a share that ept_free leaves alone, and RAM that continues at 4 GiB (M64a).
+use "../ept.tmxl"
+
+const T_FRAMES: u64 = 600
+const T_ARENA_SIZE: u64 = 2461696
+const T_TABLE_SIZE: u64 = 8192
+const T_MIB: u64 = 1048576
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+static t_start: u64
+-- One byte per frame of the arena, set when a build's walk met the frame.
+static t_seen: [u8; T_FRAMES]
+
+-- Gives the pmm the arena's first frames as its usable RAM.
+proc t_setup(frames: u64) -> bool in boot
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- t_start
+    t_info.e820[0].length <- frames * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    return pmm_init(&t_info, KERNEL_LOAD) and pmm_free_frames() == frames
+end
+
+proc t_in_arena(f: u64) -> bool in any
+    return f != 0 and f & (FRAME_SIZE - 1) == 0 and f >= t_start and f < t_start + T_FRAMES * FRAME_SIZE
+end
+
+-- Marks a frame of the arena met for the first time; false for one outside it or met before.
+proc t_mark(f: u64) -> bool in any
+    if not t_in_arena(f) then return false end
+    i = (f - t_start) / FRAME_SIZE
+    if i >= T_FRAMES or t_seen[i] != 0 then return false end
+    t_seen[i] <- 1
+    return true
+end
+
+proc t_clear() in any
+    for i in 0 .. T_FRAMES do t_seen[i] <- 0 end
+end
+
+proc t_entry(table: u64, i: u64) -> u64 in any
+    return (trust @u64 table)[i % EPT_ENTRIES]
+end
+
+proc t_low(e: u64) -> u64 in any
+    return e & 0xFFF
+end
+
+proc t_addr(e: u64) -> u64 in any
+    return e & EPT_ADDR
+end
+
+-- Walks every table under root, marks each table and page frame once and counts them; 0 when a frame lies outside the arena or appears twice.
+proc t_walk(root: u64) -> u64 in any
+    t_clear()
+    if not t_mark(root) then return 0 end
+    var n: u64 = 1
+    for i in 0 .. EPT_ENTRIES do
+        e4 = t_entry(root, i)
+        if e4 & EPT_RWX != 0 then
+            if not t_mark(t_addr(e4)) then return 0 end
+            n <- n + 1
+            for j in 0 .. EPT_ENTRIES do
+                e3 = t_entry(t_addr(e4), j)
+                if e3 & EPT_RWX != 0 then
+                    if not t_mark(t_addr(e3)) then return 0 end
+                    n <- n + 1
+                    for k in 0 .. EPT_ENTRIES do
+                        e2 = t_entry(t_addr(e3), k)
+                        if e2 & EPT_RWX != 0 then
+                            if not t_mark(t_addr(e2)) then return 0 end
+                            n <- n + 1
+                            for m in 0 .. EPT_ENTRIES do
+                                e1 = t_entry(t_addr(e2), m)
+                                if e1 & EPT_RWX != 0 then
+                                    if not t_mark(t_addr(e1)) then return 0 end
+                                    n <- n + 1
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return n
+end
+
+-- True while no frame is counted as the kernel's, a program's or a cache's.
+proc t_others_zero() -> bool in any
+    return pmm_kernel_frames() == 0 and pmm_peak_frames() == 0 and pmm_owned_frames(PMM_OWN_PROGRAM) == 0 and pmm_owned_frames(PMM_OWN_CACHE) == 0
+end
+
+proc kmain(info: u64) -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    t_start <- start
+    mem.set(&t_arena[0], 0x5A, T_ARENA_SIZE)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    -- 1: the pmm over the arena, nothing taken yet.
+    if not t_setup(T_FRAMES) or not t_others_zero() or pmm_owned_frames(PMM_OWN_GUEST) != 0 then return 1 end
+    -- 2: a MiB takes 256 pages and four tables, all of the guest's owner and none of the kernel's.
+    var n: u64 = 0
+    root = ept_build(T_MIB, &n)
+    if not t_in_arena(root) or n != 260 then return 2 end
+    if pmm_free_frames() != T_FRAMES - 260 or pmm_owned_frames(PMM_OWN_GUEST) != 260 or not t_others_zero() then return 2 end
+    -- 3: the entry bits at every level: tables with read, write and execute only, leaves with write-back and ignore PAT too.
+    e4 = t_entry(root, 0)
+    if t_low(e4) != EPT_RWX or not t_in_arena(t_addr(e4)) or t_entry(root, 1) != 0 or t_entry(root, 511) != 0 then return 3 end
+    pdpt = t_addr(e4)
+    e3 = t_entry(pdpt, 0)
+    if t_low(e3) != EPT_RWX or not t_in_arena(t_addr(e3)) or t_entry(pdpt, 1) != 0 then return 3 end
+    pd = t_addr(e3)
+    e2 = t_entry(pd, 0)
+    if t_low(e2) != EPT_RWX or not t_in_arena(t_addr(e2)) or t_entry(pd, 1) != 0 then return 3 end
+    pt = t_addr(e2)
+    first = t_entry(pt, 0)
+    last = t_entry(pt, 255)
+    if t_low(first) != EPT_LEAF or t_low(last) != EPT_LEAF or t_entry(pt, 256) != 0 or t_entry(pt, 511) != 0 then return 3 end
+    if first & EPT_MEM_WB != EPT_MEM_WB or first & EPT_IGNORE_PAT != 0 or first & EPT_EXEC == 0 or first & EPT_WRITE == 0 or first & EPT_READ == 0 then return 3 end
+    if first & 0xFFF0000000000000 != 0 or t_addr(first) == t_addr(last) then return 3 end
+    -- 4: every table and page is a frame of the arena met once, 260 in all.
+    if t_walk(root) != 260 then return 4 end
+    -- 5: the host frame of the first and the last page, aligned down, and none for pages beyond the MiB at every level.
+    if ept_host_frame(root, 0) != t_addr(first) or ept_host_frame(root, 0x123) != t_addr(first) then return 5 end
+    if ept_host_frame(root, 0xFFFFF) != t_addr(last) or ept_host_frame(root, 0xFF000) != t_addr(last) then return 5 end
+    if ept_host_frame(root, T_MIB) != 0 or ept_host_frame(root, 0x200000) != 0 or ept_host_frame(root, 0x40000000) != 0 then return 5 end
+    if ept_host_frame(root, 1 << 39) != 0 or ept_host_frame(root, EPT_SPAN) != 0 or ept_host_frame(0, 0) != 0 then return 5 end
+    -- 6: the pages are zeroed, and a write through one host frame reaches no other page.
+    p0 = trust @u64 (t_addr(first))
+    p1 = trust @u64 (ept_host_frame(root, VM_PAGE))
+    pl = trust @u64 (t_addr(last))
+    if p0[0] != 0 or p0[511] != 0 or p1[0] != 0 or pl[0] != 0 or pl[511] != 0 then return 6 end
+    p0[0] <- 0x54616D584F532D56
+    p0[511] <- 0x1122334455667788
+    if p0[0] != 0x54616D584F532D56 or p0[511] != 0x1122334455667788 or p1[0] != 0 or p1[511] != 0 or pl[0] != 0 then return 6 end
+    -- 7: the EPTP: the root with write-back and a four-level walk, no accessed and dirty flags.
+    eptp = ept_pointer(root)
+    if eptp != (root | 0x1E) or (eptp & ~0xFFF) != root or eptp & 7 != 6 or (eptp >> 3) & 7 != 3 or eptp & 0x40 != 0 then return 7 end
+    -- 8: freeing gives every frame back.
+    if ept_free(root) != 260 then return 8 end
+    if pmm_free_frames() != T_FRAMES or pmm_owned_frames(PMM_OWN_GUEST) != 0 or not t_others_zero() then return 8 end
+    -- 9: 2 MiB and a page cross into a second page table: 513 pages and five tables.
+    root2 = ept_build(2 * T_MIB + VM_PAGE, &n)
+    if not t_in_arena(root2) or n != 518 or pmm_free_frames() != T_FRAMES - 518 or pmm_owned_frames(PMM_OWN_GUEST) != 518 then return 9 end
+    pd2 = t_addr(t_entry(t_addr(t_entry(root2, 0)), 0))
+    d0 = t_entry(pd2, 0)
+    d1 = t_entry(pd2, 1)
+    if t_low(d0) != EPT_RWX or t_low(d1) != EPT_RWX or t_entry(pd2, 2) != 0 or t_addr(d0) == t_addr(d1) then return 9 end
+    l511 = t_entry(t_addr(d0), 511)
+    m0 = t_entry(t_addr(d1), 0)
+    if t_low(l511) != EPT_LEAF or t_low(m0) != EPT_LEAF or t_entry(t_addr(d1), 1) != 0 then return 9 end
+    if ept_host_frame(root2, 0x1FF000) != t_addr(l511) or ept_host_frame(root2, 0x200000) != t_addr(m0) or ept_host_frame(root2, 0x201000) != 0 then return 9 end
+    if t_walk(root2) != 518 then return 9 end
+    if ept_free(root2) != 518 or pmm_free_frames() != T_FRAMES or pmm_owned_frames(PMM_OWN_GUEST) != 0 then return 9 end
+    -- 10: no size, an odd size and more than a GiB are refused without taking a frame.
+    if ept_build(0, &n) != 0 or n != 0 or ept_build(T_MIB - 1, &n) != 0 or n != 0 then return 10 end
+    if ept_build(EPT_MAX_BYTES + VM_PAGE, &n) != 0 or n != 0 or pmm_free_frames() != T_FRAMES then return 10 end
+    if ept_free(0) != 0 then return 10 end
+    -- 11: exactly 260 frames are enough for a MiB and leave none.
+    if not t_setup(260) then return 11 end
+    root3 = ept_build(T_MIB, &n)
+    if not t_in_arena(root3) or n != 260 or pmm_free_frames() != 0 or t_walk(root3) != 260 then return 11 end
+    if ept_free(root3) != 260 or pmm_free_frames() != 260 then return 11 end
+    -- 12: one frame short, the last page fails and everything taken goes back.
+    if not t_setup(259) then return 12 end
+    if ept_build(T_MIB, &n) != 0 or n != 0 or pmm_free_frames() != 259 or pmm_owned_frames(PMM_OWN_GUEST) != 0 or not t_others_zero() then return 12 end
+    -- 13: eight frames hold the four tables and four pages before the fifth fails; two frames end at the page directory.
+    if not t_setup(8) then return 13 end
+    if ept_build(T_MIB, &n) != 0 or n != 0 or pmm_free_frames() != 8 or pmm_owned_frames(PMM_OWN_GUEST) != 0 then return 13 end
+    if not t_setup(2) then return 13 end
+    if ept_build(T_MIB, &n) != 0 or n != 0 or pmm_free_frames() != 2 or pmm_owned_frames(PMM_OWN_GUEST) != 0 then return 13 end
+    -- 14: one frame ends at the PDPT, and with none left the root itself fails.
+    if not t_setup(1) then return 14 end
+    if ept_build(VM_PAGE, &n) != 0 or n != 0 or pmm_free_frames() != 1 then return 14 end
+    held = pmm_alloc()
+    if held == 0 or pmm_free_frames() != 0 then return 14 end
+    if ept_build(VM_PAGE, &n) != 0 or n != 0 or pmm_free_frames() != 0 or pmm_owned_frames(PMM_OWN_GUEST) != 0 then return 14 end
+    pmm_free(held)
+    if pmm_free_frames() != 1 then return 14 end
+    -- 15: ept_map (M60a) puts a device page at 0xFEB00000 beside a guest of four pages, adding its page directory and page table, and ept_host_frame finds it.
+    if not t_setup(T_FRAMES) then return 15 end
+    root4 = ept_build(4 * VM_PAGE, &n)
+    if not t_in_arena(root4) or n != 8 then return 15 end
+    dev = ept_frame()
+    if not t_in_arena(dev) or pmm_owned_frames(PMM_OWN_GUEST) != 9 then return 15 end
+    var taken: u64 = 0
+    if not ept_map(root4, 0xFEB00000, dev, &taken) or taken != 2 then return 15 end
+    if ept_host_frame(root4, 0xFEB00000) != dev or ept_host_frame(root4, 0xFEB00804) != dev then return 15 end
+    if ept_host_frame(root4, 0xFEB01000) != 0 or ept_host_frame(root4, 0xFEAFF000) != 0 or ept_host_frame(root4, 0x3000) == 0 or ept_host_frame(root4, 0x4000) != 0 then return 15 end
+    pdpt4 = t_addr(t_entry(root4, 0))
+    pd4 = t_addr(t_entry(pdpt4, 3))
+    leaf = t_entry(t_addr(t_entry(pd4, 501)), 256)
+    if t_low(t_entry(pdpt4, 3)) != EPT_RWX or t_low(leaf) != EPT_LEAF or t_addr(leaf) != dev then return 15 end
+    if t_entry(t_addr(t_entry(pd4, 501)), 255) != 0 or t_entry(t_addr(t_entry(pd4, 501)), 257) != 0 or t_entry(pd4, 500) != 0 then return 15 end
+    if t_walk(root4) != 11 then return 15 end
+    -- 16: a second map of the same page is refused and leaves the first; a page in the guest's RAM, an unaligned page, a page beyond the span and no frame are refused too.
+    other = ept_frame()
+    if other == 0 then return 16 end
+    taken <- 0
+    if ept_map(root4, 0xFEB00000, other, &taken) or taken != 0 or ept_host_frame(root4, 0xFEB00000) != dev then return 16 end
+    if ept_map(root4, 0x1000, other, &taken) or ept_host_frame(root4, 0x1000) == other then return 16 end
+    if ept_map(root4, 0xFEB00800, other, &taken) or ept_map(root4, EPT_SPAN, other, &taken) or ept_map(root4, 0xFEB01000, 0, &taken) or ept_map(0, 0xFEB01000, other, &taken) then return 16 end
+    if taken != 0 or ept_host_frame(root4, 0xFEB01000) != 0 then return 16 end
+    -- 17: a second device page in the same page table adds no table.
+    if not ept_map(root4, 0xFEB01000, other, &taken) or taken != 0 or ept_host_frame(root4, 0xFEB01000) != other then return 17 end
+    if t_walk(root4) != 12 or pmm_owned_frames(PMM_OWN_GUEST) != 12 then return 17 end
+    -- 18: ept_free gives back the guest's pages, the device pages and every table.
+    if ept_free(root4) != 12 then return 18 end
+    if pmm_free_frames() != T_FRAMES or pmm_owned_frames(PMM_OWN_GUEST) != 0 or not t_others_zero() then return 18 end
+    -- 19: ept_map_shared (M61) maps frames of a share with EPT_SHARED, ept_unmap clears a leaf and returns its frame, and ept_free leaves the share's frames alone.
+    root5 = ept_build(4 * VM_PAGE, &n)
+    s0 = pmm_alloc_as(PMM_OWN_PROGRAM)
+    s1 = pmm_alloc_as(PMM_OWN_PROGRAM)
+    if root5 == 0 or s0 == 0 or s1 == 0 then return 19 end
+    taken <- 0
+    if not ept_map_shared(root5, 0xE0000000, s0, &taken) or not ept_map_shared(root5, 0xE0001000, s1, &taken) or taken != 2 then return 19 end
+    pd5 = t_addr(t_entry(t_addr(t_entry(root5, 0)), 3))
+    leaf5 = t_entry(t_addr(t_entry(pd5, 256)), 0)
+    if t_low(leaf5) != EPT_LEAF or leaf5 & EPT_SHARED == 0 or t_addr(leaf5) != s0 or ept_host_frame(root5, 0xE0001008) != s1 then return 19 end
+    if ept_unmap(root5, 0xE0001000) != s1 or ept_host_frame(root5, 0xE0001000) != 0 or ept_unmap(root5, 0xE0001000) != 0 or ept_unmap(root5, 0xE0400000) != 0 then return 19 end
+    if ept_free(root5) != n + 2 or pmm_owned_frames(PMM_OWN_GUEST) != 0 or pmm_owned_frames(PMM_OWN_PROGRAM) != 2 then return 19 end
+    pmm_free_as(s0, PMM_OWN_PROGRAM)
+    pmm_free_as(s1, PMM_OWN_PROGRAM)
+    if pmm_free_frames() != T_FRAMES then return 19 end
+    -- 20: RAM beyond the low range continues at 4 GiB (M64a): with the low range ending at 64 KiB, 80 KiB of RAM are 16 pages below it and 4 from VM_RAM_HIGH_BASE, nothing in the hole, with a second directory and page table under the PDPT's fifth entry.
+    if ept_ram_gpa(0x1000, VM_RAM_LOW_TOP) != 0x1000 or ept_ram_gpa(VM_RAM_LOW_TOP, VM_RAM_LOW_TOP) != 0x100000000 or ept_ram_gpa(VM_RAM_LOW_TOP + 0x5000, VM_RAM_LOW_TOP) != 0x100005000 then return 20 end
+    root6 = ept_build_split(20 * VM_PAGE, 16 * VM_PAGE, &n)
+    if root6 == 0 or n != 26 or t_walk(root6) != 26 or pmm_owned_frames(PMM_OWN_GUEST) != 26 then return 20 end
+    if ept_host_frame(root6, 0xF000) == 0 or ept_host_frame(root6, 0x10000) != 0 or ept_host_frame(root6, 0xC0000000) != 0 or ept_host_frame(root6, 0xFFFFF000) != 0 then return 20 end
+    if ept_host_frame(root6, 0x100000000) == 0 or ept_host_frame(root6, 0x100003FFF) == 0 or ept_host_frame(root6, 0x100004000) != 0 then return 20 end
+    pdpt6 = t_addr(t_entry(root6, 0))
+    if t_entry(pdpt6, 4) & EPT_RWX != EPT_RWX or t_entry(pdpt6, 1) != 0 or t_entry(pdpt6, 3) != 0 then return 20 end
+    leaf6 = t_entry(t_addr(t_entry(t_addr(t_entry(pdpt6, 4)), 0)), 3)
+    if t_low(leaf6) != EPT_LEAF or t_addr(leaf6) != ept_host_frame(root6, 0x100003000) then return 20 end
+    if ept_free(root6) != 26 or pmm_free_frames() != T_FRAMES or pmm_owned_frames(PMM_OWN_GUEST) != 0 then return 20 end
+    -- 21: a low range that is empty, not a whole number of pages or beyond 4 GiB is refused before any frame is taken; the limit is 16 GiB.
+    if ept_build_split(VM_PAGE, 0, &n) != 0 or ept_build_split(VM_PAGE, 0x800, &n) != 0 or ept_build_split(VM_PAGE, 0x100001000, &n) != 0 or n != 0 then return 21 end
+    if EPT_MAX_BYTES != 0x400000000 or pmm_free_frames() != T_FRAMES then return 21 end
+    return 0
+end

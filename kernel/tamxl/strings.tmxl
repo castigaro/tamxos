@@ -1,0 +1,196 @@
+-- String arena and name interning for the compiler: literals become (offset, length) references, identifiers become ids.
+
+use "../domain.tmxl"
+
+-- The compiler is the domain compile of domain.tmxl (ADR 0069): one core at a time runs it, and its lifetime compile is the domain's.
+
+const STR_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const NAME_HASH_MASK: u64 = 65535
+
+record NameEntry
+    offset : u64
+    len    : u64
+    hash   : u64
+end
+
+arena str_arena : [u8; 2097152] in compile
+arena name_table : [NameEntry; 32768] in compile
+-- Open-addressing table of name ids plus one; 0 marks an empty slot.
+arena name_hash : [u32; 65536] in compile
+
+-- Takes the whole hash table, zeroed, after the reset of the lifetime.
+proc str_reset() in compile
+    arena.new(name_hash, 65536)
+end
+
+proc str_make_ref(offset: u64, len: u64) -> u64 in any
+    return (offset << 32) | len
+end
+
+proc str_offset(r: u64) -> u64 in any
+    return r >> 32
+end
+
+proc str_len(r: u64) -> u64 in any
+    return r & 0xFFFFFFFF
+end
+
+proc str_ptr(r: u64) -> str_arena@u8 in compile
+    return &str_arena[r >> 32]
+end
+
+proc str_used_bytes() -> u64 in compile
+    return arena.used(str_arena)
+end
+
+-- Copies bytes into the arena and returns their reference, STR_NONE when the arena is full.
+proc str_add(data: @u8, len: u64) -> u64 in compile
+    off = arena.used(str_arena)
+    p = arena.new(str_arena, len)
+    if p == 0 then
+        return STR_NONE
+    end
+    if len > 0 then
+        mem.copy(p, data, len)
+    end
+    return str_make_ref(off, len)
+end
+
+proc str_add_lit(s: str) -> u64 in compile
+    return str_add(&s.bytes[0], s.len)
+end
+
+-- Appends one byte for callers that build a string piece by piece between str_mark and str_since.
+proc str_add_byte(c: u8) -> bool in compile
+    p = arena.new(str_arena)
+    if p == 0 then
+        return false
+    end
+    p^ <- c
+    return true
+end
+
+proc str_mark() -> u64 in compile
+    return arena.used(str_arena)
+end
+
+proc str_since(mark: u64) -> u64 in compile
+    return str_make_ref(mark, arena.used(str_arena) - mark)
+end
+
+proc str_ref_equal(r: u64, data: @u8, len: u64) -> bool in compile
+    if str_len(r) != len then
+        return false
+    end
+    p = str_ptr(r)
+    for i in 0 .. len do
+        if p[i] != data[i] then
+            return false
+        end
+    end
+    return true
+end
+
+proc str_equal(r: u64, s: str) -> bool in compile
+    return str_ref_equal(r, &s.bytes[0], s.len)
+end
+
+proc str_bytes_equal(a: @u8, alen: u64, b: @u8, blen: u64) -> bool in any
+    if alen != blen then
+        return false
+    end
+    for i in 0 .. alen do
+        if a[i] != b[i] then
+            return false
+        end
+    end
+    return true
+end
+
+proc bytes_equal_lit(a: @u8, alen: u64, s: str) -> bool in any
+    return str_bytes_equal(a, alen, &s.bytes[0], s.len)
+end
+
+-- FNV-1a over the bytes.
+proc str_hash(data: @u8, len: u64) -> u64 in any
+    var h: u64 = 0xCBF29CE484222325
+    for i in 0 .. len do
+        h <- (h xor (data[i] as u64)) * 0x100000001B3
+    end
+    return h
+end
+
+-- Returns the id of a name, 0 when it was never interned.
+proc name_find(data: @u8, len: u64) -> u64 in compile
+    h = str_hash(data, len)
+    var slot = h & NAME_HASH_MASK
+    loop
+        entry = name_hash[slot] as u64
+        if entry == 0 then
+            return 0
+        end
+        e = &name_table[entry - 1]
+        if e.hash == h and e.len == len and str_bytes_equal(&str_arena[e.offset], e.len, data, len) then
+            return entry
+        end
+        slot <- (slot + 1) & NAME_HASH_MASK
+    end
+end
+
+-- Returns the id of a name (1-based), interning it on first sight; 0 when the tables are full.
+proc name_intern(data: @u8, len: u64) -> u64 in compile
+    h = str_hash(data, len)
+    var slot = h & NAME_HASH_MASK
+    loop
+        entry = name_hash[slot] as u64
+        if entry == 0 then
+            id = arena.used(name_table) + 1
+            e = arena.new(name_table)
+            if e == 0 then
+                return 0
+            end
+            r = str_add(data, len)
+            if r == STR_NONE then
+                return 0
+            end
+            e.offset <- str_offset(r)
+            e.len <- len
+            e.hash <- h
+            name_hash[slot] <- id as u32
+            return id
+        end
+        e = &name_table[entry - 1]
+        if e.hash == h and e.len == len and str_bytes_equal(&str_arena[e.offset], e.len, data, len) then
+            return entry
+        end
+        slot <- (slot + 1) & NAME_HASH_MASK
+    end
+end
+
+proc name_intern_lit(s: str) -> u64 in compile
+    return name_intern(&s.bytes[0], s.len)
+end
+
+proc name_ptr(id: u64) -> str_arena@u8 in compile
+    return &str_arena[name_table[id - 1].offset]
+end
+
+proc name_len(id: u64) -> u64 in compile
+    return name_table[id - 1].len
+end
+
+proc name_ref(id: u64) -> u64 in compile
+    e = &name_table[id - 1]
+    return str_make_ref(e.offset, e.len)
+end
+
+proc name_is(id: u64, s: str) -> bool in compile
+    if id == 0 then
+        return false
+    end
+    return bytes_equal_lit(name_ptr(id), name_len(id), s)
+end
+
+proc name_total() -> u64 in compile
+    return arena.used(name_table)
+end

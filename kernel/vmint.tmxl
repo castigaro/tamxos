@@ -1,0 +1,74 @@
+-- The interrupts of a guest (M59b): vmint_poll samples the guest's devices into its 8259s and its local APIC, vmint_pending and vmint_take decide what the next entry injects, and vmint_due_tsc names the next moment a timer fires.
+
+use "guest.tmxl"
+use "vmserial.tmxl"
+use "vmpic.tmxl"
+use "vmapic.tmxl"
+use "vmdev.tmxl"
+use "vmpci.tmxl"
+use "vmnet.tmxl"
+use "vmvsock.tmxl"
+use "vmpass.tmxl"
+
+-- The answer of vmint_take when nothing is pending.
+const VMINT_NONE: u64 = 256
+-- LVT LINT0: the delivery mode in bits 10:8 with ExtINT, and the mask.
+const VMINT_LINT_MODE: u64 = 0x700
+const VMINT_LINT_EXTINT: u64 = 0x700
+const VMINT_LINT_MASK: u64 = 0x10000
+-- The lines of the 8254's channel 0 and of the serial port on the master 8259.
+const VMINT_IRQ_PIT: u64 = 0
+const VMINT_IRQ_SERIAL: u64 = 4
+
+-- True when LINT0 passes the 8259s' interrupts: ExtINT and unmasked.
+proc vmint_extint(g: @Guest) -> bool in any
+    l = g.apic.lvt_lint0
+    return l & VMINT_LINT_MODE == VMINT_LINT_EXTINT and l & VMINT_LINT_MASK == 0
+end
+
+-- Samples the devices at the TSC value now: the APIC timer into the APIC's requests, the rising edges of the 8254's channel 0 as one edge on IRQ 0, the serial port's line on IRQ 4, and since M60a the MSI-X entries whose mask cleared and every virtio device's INTx line, and since M60b the frames that wait for the guest's network card, and since M61 the packets the guest's vsock is owed; since M62 first the interrupts of handed-over devices.
+proc vmint_poll(g: @Guest, now: u64) in any
+    vmpass_poll(g)
+    vmnet_poll(g)
+    vmvsock_poll(g)
+    vmapic_fire(g, now)
+    if vmdev_pit_edges(g, 0, now) != 0 then
+        vmpic_set_line(g, VMINT_IRQ_PIT, true)
+        vmpic_set_line(g, VMINT_IRQ_PIT, false)
+    end
+    vmpic_set_line(g, VMINT_IRQ_SERIAL, vmserial_irq(g))
+    vmpci_msix_poll(g)
+    for n in 1 .. VM_PCI_DEVS do vmpci_intx_sync(g, vmpci_dev(g, n)) end
+end
+
+-- True when an interrupt is ready for delivery to the guest: one of the APIC's above its priority, or one of the 8259s' while LINT0 is ExtINT and unmasked.
+proc vmint_pending(g: @Guest) -> bool in any
+    if vmapic_pending_vector(g) != VMAPIC_NONE then return true end
+    return vmint_extint(g) and vmpic_pending(g) != VMPIC_NONE
+end
+
+-- The vector to inject at the next entry, acknowledged in its controller (the APIC before the 8259s), or VMINT_NONE.
+proc vmint_take(g: @Guest) -> u64 in any
+    var v = vmapic_take(g)
+    if v == VMAPIC_NONE then
+        if not vmint_extint(g) then return VMINT_NONE end
+        v <- vmpic_ack(g)
+        if v == VMPIC_NO_VECTOR then return VMINT_NONE end
+    end
+    g.injected <- g.injected + 1
+    return v
+end
+
+-- The TSC value at which the next timer event of the guest is due: the APIC timer's deadline while its LVT entry is unmasked, or the 8254's next rising edge on channel 0 while IRQ 0 is unmasked and LINT0 passes it, whichever is earlier, and never before now; now when something is pending already, 0 when nothing is armed.
+proc vmint_due_tsc(g: @Guest, now: u64) -> u64 in any
+    if vmint_pending(g) then return now end
+    var due: u64 = 0
+    a = &g.apic
+    if a.deadline != 0 and a.lvt_timer & VMAPIC_LVT_MASK == 0 then due <- a.deadline end
+    if vmint_extint(g) and g.pic.imr[0] & 1 == 0 then
+        edge = vmdev_pit_next_edge(g, 0, now)
+        if edge != 0 and (due == 0 or edge < due) then due <- edge end
+    end
+    if due != 0 and due < now then return now end
+    return due
+end

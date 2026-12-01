@@ -1,0 +1,575 @@
+-- The ext2, ext3 or ext4 volume a mount under /mnt reads, through its inodes, extent trees or block maps, and directories; mounts.tmxl switches it between mounts.
+
+use "blkdev.tmxl"
+use "crc32c.tmxl"
+use "fat.tmxl"
+
+const MNT_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const MNT_MAGIC: u64 = 0xEF53
+const MNT_ROOT_INO: u64 = 2
+const MNT_MAX_BLOCK: u64 = 65536
+const MNT_MAX_INODE: u64 = 1024
+const MNT_NAME_CAP: u64 = 255
+const MNT_DEPTH_MAX: u64 = 5
+const MNT_LINK_CAP: u64 = 4096
+
+-- Incompatible features the reader cannot follow: compression, an external journal, meta_bg and dirdata.
+const MNT_I_REFUSED: u64 = 0x1019
+const MNT_I_RECOVER: u64 = 0x4
+const MNT_I_64BIT: u64 = 0x80
+const MNT_I_SEED: u64 = 0x2000
+const MNT_R_CSUM: u64 = 0x400
+
+const MNT_F_EXTENTS: u64 = 0x80000
+const MNT_F_INLINE: u64 = 0x10000000
+const MNT_F_ENCRYPT: u64 = 0x800
+
+const MNT_S_TYPE: u64 = 0xF000
+const MNT_S_DIR: u64 = 0x4000
+const MNT_S_FILE: u64 = 0x8000
+const MNT_S_LINK: u64 = 0xA000
+
+-- What mnt_kind returns besides FAT_KIND_FILE and FAT_KIND_DIR.
+const MNT_KIND_LINK: u64 = 3
+const MNT_KIND_OTHER: u64 = 4
+
+-- Why mnt_mount refuses.
+const MNT_OK: u64 = 0
+const MNT_E_READ: u64 = 1
+const MNT_E_MAGIC: u64 = 2
+const MNT_E_FEATURE: u64 = 3
+const MNT_E_GEOMETRY: u64 = 4
+const MNT_E_ROOT: u64 = 5
+
+static mnt_on : bool in fs
+static mnt_dev : u64 in fs
+static mnt_first : u64 in fs
+static mnt_sectors : u64 in fs
+static mnt_bs : u64 in fs
+static mnt_spb : u64 in fs
+static mnt_blocks : u64 in fs
+static mnt_inodes : u64 in fs
+static mnt_ipg : u64 in fs
+static mnt_isize : u64 in fs
+static mnt_dsize : u64 in fs
+static mnt_first_data : u64 in fs
+static mnt_csum : bool in fs
+static mnt_seed : u32 in fs
+-- Set when the journal holds changes that are not in place yet; the reader then sees the state before them.
+static mnt_dirty : bool in fs
+-- Set by the shell before each command: everything under /mnt is for admins only.
+static mnt_allowed : bool in fs
+
+static mnt_sb : [u8; 1024] in fs
+static mnt_buf : [u8; 65536] in fs
+static mnt_gbuf : [u8; 65536] in fs
+static mnt_gbuf_blk : u64 in fs = 0xFFFFFFFFFFFFFFFF
+static mnt_ibuf : [u8; 65536] in fs
+static mnt_ibuf_blk : u64 in fs = 0xFFFFFFFFFFFFFFFF
+static mnt_xbuf : [u8; 65536] in fs
+static mnt_ino : [u8; 1024] in fs
+static mnt_ino_num : u64 in fs
+-- A copy of the inode a read or a link target works on, apart from the directory cursor's.
+static mnt_rino : [u8; 1024] in fs
+static mnt_zero : [u8; 4] in fs
+
+-- The last leaf extent the map found, so that a file read in order walks its tree once per extent.
+static mnt_hit_ino : u64 in fs
+static mnt_hit_lblk : u64 in fs
+static mnt_hit_len : u64 in fs
+static mnt_hit_phys : u64 in fs
+static mnt_hit_uninit : bool in fs
+
+-- The directory cursor of mnt_dir_open and mnt_dir_next.
+static mnt_dino : [u8; 1024] in fs
+static mnt_dino_num : u64 in fs
+static mnt_dsize_bytes : u64 in fs
+static mnt_dpos : u64 in fs
+static mnt_dbuf : [u8; 65536] in fs
+static mnt_dblk : u64 in fs = 0xFFFFFFFFFFFFFFFF
+static mnt_dent_name : [u8; 256] in fs
+static mnt_dent_len : u64 in fs
+static mnt_dent_ino : u64 in fs
+static mnt_dent_type : u64 in fs
+
+-- The path the last lookup found and its inode, so that a file read piece by piece is looked up once.
+static mnt_last_path : [u8; 256] in fs
+static mnt_last_len : u64 in fs
+static mnt_last_ino : u64 in fs
+
+-- Bytes
+
+proc mnt_r16(p: @u8, at: u64) -> u64 in fs
+    return p[at] as u64 | (p[at + 1] as u64 << 8)
+end
+
+proc mnt_r32(p: @u8, at: u64) -> u64 in fs
+    return mnt_r16(p, at) | (mnt_r16(p, at + 2) << 16)
+end
+
+proc mnt_fail(code: u64) -> bool in fs
+    return fat_fail(code)
+end
+
+-- Mounting
+
+proc mnt_mounted() -> bool in fs
+    return mnt_on
+end
+
+proc mnt_journal_pending() -> bool in fs
+    return mnt_dirty
+end
+
+proc mnt_on_partition(dev: u64, first: u64) -> bool in fs
+    return mnt_on and mnt_dev == dev and mnt_first == first
+end
+
+proc mnt_umount() in fs
+    mnt_on <- false
+    mnt_ino_num <- 0
+    mnt_gbuf_blk <- MNT_NONE
+    mnt_ibuf_blk <- MNT_NONE
+    mnt_dblk <- MNT_NONE
+    mnt_hit_ino <- 0
+    mnt_last_len <- 0
+end
+
+-- Forgets what the reader cached of the volume after the ext4 writer changed it.
+proc mnt_forget() in fs
+    mnt_ino_num <- 0
+    mnt_gbuf_blk <- MNT_NONE
+    mnt_ibuf_blk <- MNT_NONE
+    mnt_dblk <- MNT_NONE
+    mnt_hit_ino <- 0
+    mnt_last_len <- 0
+    mnt_dirty <- false
+end
+
+-- Takes the partition [first, first + sectors) of device dev as the volume to read after checking its superblock and root directory; MNT_OK or why not.
+proc mnt_mount(dev: u64, first: u64, sectors: u64) -> u64 in fs
+    mnt_umount()
+    if sectors < 8 or not blkdev_read(dev, first + 2, 2, &mnt_sb[0]) then return MNT_E_READ end
+    s = &mnt_sb[0]
+    if mnt_r16(s, 0x38) != MNT_MAGIC then return MNT_E_MAGIC end
+    incompat = mnt_r32(s, 0x60)
+    if incompat & MNT_I_REFUSED != 0 then return MNT_E_FEATURE end
+    log = mnt_r32(s, 0x18)
+    if log > 6 then return MNT_E_GEOMETRY end
+    mnt_bs <- 1024 << log as u32
+    mnt_spb <- mnt_bs / BLK_SECTOR
+    mnt_blocks <- mnt_r32(s, 0x4)
+    if incompat & MNT_I_64BIT != 0 then mnt_blocks <- mnt_blocks | (mnt_r32(s, 0x150) << 32) end
+    mnt_inodes <- mnt_r32(s, 0x0)
+    mnt_ipg <- mnt_r32(s, 0x28)
+    mnt_first_data <- mnt_r32(s, 0x14)
+    mnt_isize <- 128
+    if mnt_r32(s, 0x4C) >= 1 then mnt_isize <- mnt_r16(s, 0x58) end
+    mnt_dsize <- 32
+    if incompat & MNT_I_64BIT != 0 then mnt_dsize <- mnt_r16(s, 0xFE) end
+    if mnt_ipg == 0 or mnt_inodes == 0 or mnt_blocks == 0 then return MNT_E_GEOMETRY end
+    if mnt_isize < 128 or mnt_isize > MNT_MAX_INODE or mnt_isize & (mnt_isize - 1) != 0 then return MNT_E_GEOMETRY end
+    if mnt_dsize < 32 or mnt_dsize > mnt_bs or mnt_dsize & (mnt_dsize - 1) != 0 then return MNT_E_GEOMETRY end
+    if mnt_blocks > sectors / mnt_spb then return MNT_E_GEOMETRY end
+    mnt_csum <- mnt_r32(s, 0x64) & MNT_R_CSUM != 0
+    if incompat & MNT_I_SEED != 0 then
+        mnt_seed <- mnt_r32(s, 0x270) as u32
+    else
+        mnt_seed <- crc32c_add(0xFFFFFFFF, &s[0x68], 16)
+    end
+    mnt_dirty <- incompat & MNT_I_RECOVER != 0
+    mnt_dev <- dev
+    mnt_first <- first
+    mnt_sectors <- sectors
+    if not mnt_inode(MNT_ROOT_INO) or mnt_r16(&mnt_ino[0], 0) & MNT_S_TYPE != MNT_S_DIR then return MNT_E_ROOT end
+    mnt_on <- true
+    return MNT_OK
+end
+
+-- Makes the partition the volume to read unless it already is; false when it no longer mounts.
+proc mnt_use(dev: u64, first: u64, sectors: u64) -> bool in fs
+    if mnt_on and mnt_dev == dev and mnt_first == first and mnt_sectors == sectors then return true end
+    if mnt_mount(dev, first, sectors) == MNT_OK then return true end
+    return mnt_fail(FAT_E_DAMAGED)
+end
+
+
+-- Blocks and inodes
+
+proc mnt_block(b: u64, buf: @u8) -> bool in fs
+    if b >= mnt_blocks then return mnt_fail(FAT_E_DAMAGED) end
+    if not blkdev_read(mnt_dev, mnt_first + b * mnt_spb, mnt_spb, buf) then return mnt_fail(FAT_E_IO) end
+    return true
+end
+
+-- The checksum of an inode as ext4 computes it, with its checksum fields counted as zero.
+proc mnt_inode_csum(ino: u64, p: @u8) -> u64 in fs
+    var c = crc32c_u32(crc32c_u32(mnt_seed, ino), mnt_r32(p, 0x64))
+    c <- crc32c_add(c, p, 0x7C)
+    c <- crc32c_add(c, &mnt_zero[0], 2)
+    c <- crc32c_add(c, &p[0x7E], 2)
+    if mnt_isize > 128 then
+        c <- crc32c_add(c, &p[0x80], 2)
+        if mnt_r16(p, 0x80) >= 4 then
+            c <- crc32c_add(c, &mnt_zero[0], 2)
+            c <- crc32c_add(c, &p[0x84], mnt_isize - 0x84)
+        else
+            c <- crc32c_add(c, &p[0x82], mnt_isize - 0x82)
+        end
+    end
+    return c as u64
+end
+
+proc mnt_inode_ok(ino: u64, p: @u8) -> bool in fs
+    if not mnt_csum then return true end
+    c = mnt_inode_csum(ino, p)
+    if mnt_isize > 128 and mnt_r16(p, 0x80) >= 4 then return mnt_r16(p, 0x7C) | (mnt_r16(p, 0x82) << 16) == c end
+    return mnt_r16(p, 0x7C) == c & 0xFFFF
+end
+
+-- Reads inode ino into mnt_ino and checks its checksum.
+proc mnt_inode(ino: u64) -> bool in fs
+    if ino == 0 or ino > mnt_inodes then return mnt_fail(FAT_E_DAMAGED) end
+    if ino == mnt_ino_num then return true end
+    g = (ino - 1) / mnt_ipg
+    idx = (ino - 1) % mnt_ipg
+    gb = mnt_first_data + 1 + g * mnt_dsize / mnt_bs
+    if gb != mnt_gbuf_blk then
+        if not mnt_block(gb, &mnt_gbuf[0]) then return false end
+        mnt_gbuf_blk <- gb
+    end
+    d = &mnt_gbuf[g * mnt_dsize % mnt_bs]
+    var table = mnt_r32(d, 0x8)
+    if mnt_dsize >= 64 then table <- table | (mnt_r32(d, 0x28) << 32) end
+    at = idx * mnt_isize
+    ib = table + at / mnt_bs
+    if ib != mnt_ibuf_blk then
+        if not mnt_block(ib, &mnt_ibuf[0]) then return false end
+        mnt_ibuf_blk <- ib
+    end
+    mnt_ino_num <- 0
+    mem.copy(&mnt_ino[0], &mnt_ibuf[at % mnt_bs], mnt_isize)
+    if not mnt_inode_ok(ino, &mnt_ino[0]) then return mnt_fail(FAT_E_DAMAGED) end
+    mnt_ino_num <- ino
+    return true
+end
+
+proc mnt_size_of(p: @u8) -> u64 in fs
+    return mnt_r32(p, 0x4) | (mnt_r32(p, 0x6C) << 32)
+end
+
+-- The kind of the inode in p.
+proc mnt_kind_of(p: @u8) -> u64 in fs
+    t = mnt_r16(p, 0) & MNT_S_TYPE
+    if t == MNT_S_DIR then return FAT_KIND_DIR end
+    if t == MNT_S_FILE then return FAT_KIND_FILE end
+    if t == MNT_S_LINK then return MNT_KIND_LINK end
+    return MNT_KIND_OTHER
+end
+
+-- Mapping
+
+-- The physical block of logical block lblk of the inode in p (number ino) through its extent tree; 0 for a hole or an unwritten extent, MNT_NONE on an error.
+proc mnt_map_extents(ino: u64, p: @u8, lblk: u64) -> u64 in fs
+    if ino == mnt_hit_ino and lblk >= mnt_hit_lblk and lblk < mnt_hit_lblk + mnt_hit_len then
+        if mnt_hit_uninit then return 0 end
+        return mnt_hit_phys + (lblk - mnt_hit_lblk)
+    end
+    var node = &p[0x28]
+    var cap: u64 = 60
+    for level in 0 .. MNT_DEPTH_MAX + 1 do
+        if mnt_r16(node, 0) != 0xF30A then
+            mnt_fail(FAT_E_DAMAGED)
+            return MNT_NONE
+        end
+        count = mnt_r16(node, 2)
+        depth = mnt_r16(node, 6)
+        if 12 + 12 * count > cap then
+            mnt_fail(FAT_E_DAMAGED)
+            return MNT_NONE
+        end
+        if depth == 0 then
+            for k in 0 .. count do
+                e = &node[12 + 12 * k]
+                start = mnt_r32(e, 0)
+                var len = mnt_r16(e, 4)
+                var uninit = false
+                if len > 32768 then
+                    len <- len - 32768
+                    uninit <- true
+                end
+                if lblk >= start and lblk < start + len then
+                    mnt_hit_ino <- ino
+                    mnt_hit_lblk <- start
+                    mnt_hit_len <- len
+                    mnt_hit_phys <- mnt_r32(e, 8) | (mnt_r16(e, 6) << 32)
+                    mnt_hit_uninit <- uninit
+                    if uninit then return 0 end
+                    return mnt_hit_phys + (lblk - start)
+                end
+            end
+            return 0
+        end
+        var pick = MNT_NONE
+        for k in 0 .. count do
+            if mnt_r32(&node[12 + 12 * k], 0) <= lblk then pick <- k end
+        end
+        if pick == MNT_NONE then return 0 end
+        i = &node[12 + 12 * pick]
+        child = mnt_r32(i, 4) | (mnt_r16(i, 8) << 32)
+        if not mnt_block(child, &mnt_xbuf[0]) then return MNT_NONE end
+        node <- &mnt_xbuf[0]
+        cap <- mnt_bs
+    end
+    mnt_fail(FAT_E_DAMAGED)
+    return MNT_NONE
+end
+
+-- The entry at index k of the block of pointers b; MNT_NONE on an error.
+proc mnt_pointer(b: u64, k: u64) -> u64 in fs
+    if b == 0 then return 0 end
+    if not mnt_block(b, &mnt_xbuf[0]) then return MNT_NONE end
+    return mnt_r32(&mnt_xbuf[0], 4 * k)
+end
+
+-- The physical block of logical block lblk through the block map of ext2 and ext3: 12 direct blocks, then one, two and three levels of pointers.
+proc mnt_map_blocks(p: @u8, lblk: u64) -> u64 in fs
+    per = mnt_bs / 4
+    if lblk < 12 then return mnt_r32(p, 0x28 + 4 * lblk) end
+    var l = lblk - 12
+    if l < per then return mnt_pointer(mnt_r32(p, 0x28 + 48), l) end
+    l <- l - per
+    if l < per * per then
+        b = mnt_pointer(mnt_r32(p, 0x28 + 52), l / per)
+        if b == MNT_NONE then return MNT_NONE end
+        return mnt_pointer(b, l % per)
+    end
+    l <- l - per * per
+    if l >= per * per * per then return 0 end
+    b1 = mnt_pointer(mnt_r32(p, 0x28 + 56), l / (per * per))
+    if b1 == MNT_NONE then return MNT_NONE end
+    b2 = mnt_pointer(b1, l / per % per)
+    if b2 == MNT_NONE then return MNT_NONE end
+    return mnt_pointer(b2, l % per)
+end
+
+proc mnt_map(ino: u64, p: @u8, lblk: u64) -> u64 in fs
+    if mnt_r32(p, 0x20) & MNT_F_EXTENTS != 0 then return mnt_map_extents(ino, p, lblk) end
+    return mnt_map_blocks(p, lblk)
+end
+
+-- Reading
+
+-- Copies up to cap bytes of the inode in p (number ino) from offset on into buf; the bytes read, or FAT_NONE on an error.
+proc mnt_read_inode(ino: u64, p: @u8, offset: u64, buf: @u8, cap: u64) -> u64 in fs
+    flags = mnt_r32(p, 0x20)
+    if flags & MNT_F_INLINE != 0 or flags & MNT_F_ENCRYPT != 0 then
+        fat_fail(FAT_E_UNSUPPORTED)
+        return FAT_NONE
+    end
+    size = mnt_size_of(p)
+    if offset >= size then return 0 end
+    var n = size - offset
+    if n > cap then n <- cap end
+    var done: u64 = 0
+    while done < n do
+        pos = offset + done
+        lblk = pos / mnt_bs
+        boff = pos % mnt_bs
+        var part = mnt_bs - boff
+        if part > n - done then part <- n - done end
+        phys = mnt_map(ino, p, lblk)
+        if phys == MNT_NONE then return FAT_NONE end
+        if phys == 0 then
+            mem.set(&buf[done], 0, part)
+        else
+            if not mnt_block(phys, &mnt_buf[0]) then return FAT_NONE end
+            mem.copy(&buf[done], &mnt_buf[boff], part)
+        end
+        done <- done + part
+    end
+    return n
+end
+
+-- The target of the symbolic link in mnt_ino (number ino) into out; its length, or FAT_NONE.
+proc mnt_link_target(ino: u64, out: @u8, cap: u64) -> u64 in fs
+    p = &mnt_ino[0]
+    size = mnt_size_of(p)
+    var n = size
+    if n > cap then n <- cap end
+    -- A short target sits in the inode itself, where the block map would be.
+    if size < 60 and mnt_r32(p, 0x20) & MNT_F_EXTENTS == 0 and mnt_r32(p, 0x1C) == 0 then
+        mem.copy(out, &p[0x28], n)
+        return n
+    end
+    mem.copy(&mnt_rino[0], p, mnt_isize)
+    return mnt_read_inode(ino, &mnt_rino[0], 0, out, n)
+end
+
+-- Directories
+
+-- Starts reading the directory with inode ino; false when it is not one.
+proc mnt_dir_start(ino: u64) -> bool in fs
+    if not mnt_inode(ino) then return false end
+    if mnt_kind_of(&mnt_ino[0]) != FAT_KIND_DIR then return mnt_fail(FAT_E_NOT_DIR) end
+    mem.copy(&mnt_dino[0], &mnt_ino[0], mnt_isize)
+    mnt_dino_num <- ino
+    mnt_dsize_bytes <- mnt_size_of(&mnt_dino[0])
+    mnt_dpos <- 0
+    mnt_dblk <- MNT_NONE
+    return true
+end
+
+-- Moves to the next entry other than . and ..; false at the end or on an error, which fat_error then tells.
+proc mnt_dir_step() -> bool in fs
+    fat_fail(FAT_E_NONE)
+    while mnt_dpos < mnt_dsize_bytes do
+        lblk = mnt_dpos / mnt_bs
+        off = mnt_dpos % mnt_bs
+        if lblk != mnt_dblk then
+            if mnt_r32(&mnt_dino[0], 0x20) & MNT_F_INLINE != 0 then return mnt_fail(FAT_E_UNSUPPORTED) end
+            phys = mnt_map(mnt_dino_num, &mnt_dino[0], lblk)
+            if phys == MNT_NONE then return false end
+            if phys == 0 then
+                mnt_dpos <- (lblk + 1) * mnt_bs
+                continue
+            end
+            if not mnt_block(phys, &mnt_dbuf[0]) then return false end
+            mnt_dblk <- lblk
+        end
+        e = &mnt_dbuf[off]
+        if off + 8 > mnt_bs then return mnt_fail(FAT_E_DAMAGED) end
+        ino = mnt_r32(e, 0)
+        rec = mnt_r16(e, 4)
+        len = e[6] as u64
+        if rec < 8 or off + rec > mnt_bs or len + 8 > rec then return mnt_fail(FAT_E_DAMAGED) end
+        mnt_dpos <- mnt_dpos + rec
+        if ino == 0 then continue end
+        if len == 1 and e[8] == '.' then continue end
+        if len == 2 and e[8] == '.' and e[9] == '.' then continue end
+        mem.copy(&mnt_dent_name[0], &e[8], len)
+        mnt_dent_len <- len
+        mnt_dent_ino <- ino
+        mnt_dent_type <- e[7] as u64
+        return true
+    end
+    return false
+end
+
+-- Looks up the path below /mnt (components separated by slashes, no . or ..) and leaves its inode in mnt_ino; false when it is missing.
+proc mnt_lookup(path: @u8, n: u64) -> bool in fs
+    if n > 0 and n == mnt_last_len then
+        var hit = true
+        for k in 0 .. n do
+            if path[k] != mnt_last_path[k] then hit <- false end
+        end
+        if hit then return mnt_inode(mnt_last_ino) end
+    end
+    var ino = MNT_ROOT_INO
+    var i: u64 = 0
+    while i < n and path[i] == '/' do i <- i + 1 end
+    while i < n do
+        var j = i
+        while j < n and path[j] != '/' do j <- j + 1 end
+        len = j - i
+        if not mnt_dir_start(ino) then return false end
+        var found = MNT_NONE
+        while found == MNT_NONE and mnt_dir_step() do
+            if mnt_dent_len == len then
+                var same = true
+                for k in 0 .. len do
+                    if mnt_dent_name[k] != path[i + k] then same <- false end
+                end
+                if same then found <- mnt_dent_ino end
+            end
+        end
+        if found == MNT_NONE then
+            if fat_error() == FAT_E_NONE then return mnt_fail(FAT_E_NOT_FOUND) end
+            return false
+        end
+        ino <- found
+        i <- j
+        while i < n and path[i] == '/' do i <- i + 1 end
+    end
+    if not mnt_inode(ino) then return false end
+    if n <= 256 then
+        mem.copy(&mnt_last_path[0], path, n)
+        mnt_last_len <- n
+        mnt_last_ino <- ino
+    end
+    return true
+end
+
+-- The calls of the path layer
+
+proc mnt_ready() -> bool in fs
+    if not mnt_on then return mnt_fail(FAT_E_NO_MOUNT) end
+    if not mnt_allowed then return mnt_fail(FAT_E_DENIED) end
+    return true
+end
+
+-- FAT_KIND_FILE, FAT_KIND_DIR, MNT_KIND_LINK, MNT_KIND_OTHER, or FAT_KIND_NONE when the path is missing.
+proc mnt_kind(path: @u8, n: u64) -> u64 in fs
+    if not mnt_ready() or not mnt_lookup(path, n) then return FAT_KIND_NONE end
+    return mnt_kind_of(&mnt_ino[0])
+end
+
+proc mnt_size(path: @u8, n: u64) -> u64 in fs
+    if not mnt_ready() or not mnt_lookup(path, n) then return FAT_NONE end
+    k = mnt_kind_of(&mnt_ino[0])
+    if k == FAT_KIND_DIR then
+        fat_fail(FAT_E_IS_DIR)
+        return FAT_NONE
+    end
+    if k != FAT_KIND_FILE then
+        fat_fail(FAT_E_NOT_FILE)
+        return FAT_NONE
+    end
+    return mnt_size_of(&mnt_ino[0])
+end
+
+proc mnt_read(path: @u8, n: u64, offset: u64, buf: @u8, cap: u64) -> u64 in fs
+    if mnt_size(path, n) == FAT_NONE then return FAT_NONE end
+    ino = mnt_ino_num
+    mem.copy(&mnt_rino[0], &mnt_ino[0], mnt_isize)
+    return mnt_read_inode(ino, &mnt_rino[0], offset, buf, cap)
+end
+
+static mnt_list_count : u64 in fs
+
+-- Opens a directory for mnt_list_next; false when the path is missing or no directory.
+proc mnt_list_open(path: @u8, n: u64) -> bool in fs
+    mnt_list_count <- 0
+    if not mnt_ready() or not mnt_lookup(path, n) then return false end
+    return mnt_dir_start(mnt_ino_num)
+end
+
+-- Writes the next entry of the open directory as a line into out: "name size", "name/", "name -> target" or "name ?" for a device or pipe; its length, 0 at the end, FAT_NONE on an error.
+proc mnt_list_next(out: @u8, cap: u64) -> u64 in fs
+    if not mnt_dir_step() then
+        if fat_error() != FAT_E_NONE then return FAT_NONE end
+        return 0
+    end
+    -- The entry's inode is read into mnt_ino, which the cursor does not use.
+    name_len = mnt_dent_len
+    var p = blkdev_put_bytes(out, cap, 0, &mnt_dent_name[0], name_len)
+    if not mnt_inode(mnt_dent_ino) then return FAT_NONE end
+    k = mnt_kind_of(&mnt_ino[0])
+    if k == FAT_KIND_DIR then
+        p <- blkdev_put_str(out, cap, p, "/")
+    elif k == FAT_KIND_FILE then
+        p <- blkdev_put_str(out, cap, p, " ")
+        p <- blkdev_put_dec(out, cap, p, mnt_size_of(&mnt_ino[0]))
+    elif k == MNT_KIND_LINK then
+        p <- blkdev_put_str(out, cap, p, " -> ")
+        var target: [u8; 256]
+        t = mnt_link_target(mnt_dent_ino, &target[0], 256)
+        if t == FAT_NONE then return FAT_NONE end
+        p <- blkdev_put_bytes(out, cap, p, &target[0], t)
+    else
+        p <- blkdev_put_str(out, cap, p, " ?")
+    end
+    p <- blkdev_put_str(out, cap, p, "\n")
+    mnt_list_count <- mnt_list_count + 1
+    return p
+end

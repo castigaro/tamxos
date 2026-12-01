@@ -1,0 +1,554 @@
+-- Guests of the hypervisor (M58, ADR 0083; M59a): the records that vmx.tmxl (VMX on a core, the VMCS, entry and exit), ept.tmxl (the guest's memory and its EPT tables), vmexit.tmxl (what an exit means), vmcpuid.tmxl and vmmsr.tmxl (what the guest sees of the processor), vmdev.tmxl and vmserial.tmxl (the guest's devices) and vmboot.tmxl (the Linux boot protocol) share, and the table of guests.
+
+-- How many guests there can be, and the marker for none.
+const VM_SLOTS: u64 = 4
+const VM_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const VM_PAGE: u64 = 4096
+-- The first guest: its memory from guest physical 0, where its code is put and where its stack starts.
+const VM_HELLO_MEM: u64 = 1048576
+const VM_HELLO_LOAD: u64 = 0x1000
+const VM_HELLO_STACK: u64 = 0x7000
+-- A Linux guest's RAM (M64a): guest physical [0, VM_RAM_LOW_TOP) and the rest from VM_RAM_HIGH_BASE on, so that the devices' window from VM_PASS_MMIO_BASE to 4 GiB stays free.
+const VM_RAM_LOW_TOP: u64 = 0xC0000000
+const VM_RAM_HIGH_BASE: u64 = 0x100000000
+-- Bytes a guest can leave in out between two exits.
+const VM_OUT_CAP: u64 = 256
+-- Bytes the console ring of a guest keeps (M59a): what it printed through its serial port, the oldest dropped first.
+const VM_CON_CAP: u64 = 65536
+-- Bytes the serial port's receive FIFO holds, from the host side.
+const VM_RX_CAP: u64 = 256
+
+-- What vmexit_handle asks for after an exit: go on with the next entry, end the slice with the guest still ready, the guest ended by halting, or the guest ended with a fault whose message it left in out.
+const VM_ACT_RUN: u64 = 0
+const VM_ACT_SLICE: u64 = 1
+const VM_ACT_HALT: u64 = 2
+const VM_ACT_FAULT: u64 = 3
+
+-- The kinds of guest (M59a): the hello program of M58, or a Linux kernel started by its boot protocol.
+const VM_KIND_HELLO: u64 = 0
+const VM_KIND_LINUX: u64 = 1
+-- The mode a guest starts in: real mode as in M58, or 32-bit protected mode without paging with flat segments (the Linux 32-bit boot protocol entry).
+const VM_MODE_REAL: u64 = 0
+const VM_MODE_PROT: u64 = 1
+
+-- Basic exit reasons, bits 15:0 of the VMCS field; bit 31 of the field marks a failed entry.
+const VM_EXIT_EXCEPTION: u64 = 0
+const VM_EXIT_INTERRUPT: u64 = 1
+const VM_EXIT_TRIPLE: u64 = 2
+const VM_EXIT_INIT: u64 = 3
+const VM_EXIT_SIPI: u64 = 4
+const VM_EXIT_INTR_WINDOW: u64 = 7
+const VM_EXIT_TASK_SWITCH: u64 = 9
+const VM_EXIT_CPUID: u64 = 10
+const VM_EXIT_HLT: u64 = 12
+const VM_EXIT_INVD: u64 = 13
+const VM_EXIT_INVLPG: u64 = 14
+const VM_EXIT_RDPMC: u64 = 15
+const VM_EXIT_RDTSC: u64 = 16
+const VM_EXIT_VMCALL: u64 = 18
+const VM_EXIT_CR: u64 = 28
+const VM_EXIT_DR: u64 = 29
+const VM_EXIT_IO: u64 = 30
+const VM_EXIT_RDMSR: u64 = 31
+const VM_EXIT_WRMSR: u64 = 32
+const VM_EXIT_ENTRY_STATE: u64 = 33
+const VM_EXIT_ENTRY_MSR: u64 = 34
+const VM_EXIT_MWAIT: u64 = 36
+const VM_EXIT_MONITOR: u64 = 39
+const VM_EXIT_PAUSE: u64 = 40
+const VM_EXIT_ENTRY_MCHECK: u64 = 41
+const VM_EXIT_TPR_BELOW: u64 = 43
+const VM_EXIT_APIC_ACCESS: u64 = 44
+const VM_EXIT_EPT_VIOLATION: u64 = 48
+const VM_EXIT_EPT_MISCONFIG: u64 = 49
+const VM_EXIT_WBINVD: u64 = 54
+const VM_EXIT_XSETBV: u64 = 55
+const VM_EXIT_FAILED: u64 = 0x80000000
+
+-- The port of the guest's serial output, a 16550 whose data register takes bytes and whose line status always says empty.
+const VM_PORT_SERIAL: u64 = 0x3F8
+-- The PM1 event block (status, then enable, two bytes each) and control block of the guest's ACPI (0.61.0).
+const VM_PORT_PM1_EVT: u64 = 0x600
+const VM_PORT_PM1_CNT: u64 = 0x604
+
+-- The general registers of a virtual CPU between entries, in the order the asm entry and exit use as offsets 0 to 112, so the order stays; rip, rsp and rflags live in the VMCS and in Guest.
+record VmRegs
+    rax : u64
+    rbx : u64
+    rcx : u64
+    rdx : u64
+    rsi : u64
+    rdi : u64
+    rbp : u64
+    r8  : u64
+    r9  : u64
+    r10 : u64
+    r11 : u64
+    r12 : u64
+    r13 : u64
+    r14 : u64
+    r15 : u64
+end
+
+-- What the last exit said: the whole exit reason field, the exit qualification, the length of the instruction that exited, the guest physical address of an EPT violation, the interruption information, the VM-instruction error after a failed entry, and for a CPUID exit the eax, ebx, ecx and edx the processor itself answers for the guest's leaf, filled before vmexit_handle runs.
+record VmExit
+    reason : u64
+    qual   : u64
+    len    : u64
+    gpa    : u64
+    intr   : u64
+    error  : u64
+    raw    : [u64; 4]
+end
+
+-- How a guest starts (M59a), filled by its loader before vmx_vcpu_make: the mode, rip and rsp, and for protected mode the GDT in guest memory (base and limit) with the code and data selectors the flat segments use; the registers come from Guest.regs.
+record VmBoot
+    mode      : u64
+    rip       : u64
+    rsp       : u64
+    gdt_base  : u64
+    gdt_limit : u64
+    cs        : u64
+    ds        : u64
+end
+
+-- The MSRs a guest owns that no VMCS field holds (M59a): the syscall MSRs and KERNEL_GS_BASE, loaded before every slice and read back after it, and the values vmmsr.tmxl keeps for the MSRs it emulates; vmmsr.tmxl may add fields at the end.
+record VmMsrs
+    kgs_base     : u64
+    star         : u64
+    lstar        : u64
+    cstar        : u64
+    sfmask       : u64
+    apic_base    : u64
+    tsc_deadline : u64
+    pat          : u64
+    misc_enable  : u64
+    debugctl     : u64
+    unknown      : u64
+    -- Appended by vmmsr.tmxl and vmcpuid.tmxl: whether the reset values were set, and the processor's highest basic CPUID leaf from the guest's leaf 0 (0 until then).
+    ready        : bool
+    cpuid_max    : u64
+end
+
+-- The registers of the guest's local APIC in x2APIC mode (M59a a register file, M59b the model): vmmsr.tmxl and later vmapic.tmxl own it and may add fields at the end.
+record VmApic
+    id        : u64
+    version   : u64
+    tpr       : u64
+    spiv      : u64
+    esr       : u64
+    icr       : u64
+    lvt_timer : u64
+    lvt_lint0 : u64
+    lvt_lint1 : u64
+    lvt_error : u64
+    lvt_pmc   : u64
+    lvt_therm : u64
+    timer_icr : u64
+    timer_dcr : u64
+    ldr       : u64
+    dfr       : u64
+    -- M59b (vmapic.tmxl owns the rest and may append fields): the in-service and request bitmaps of 256 vectors, the TSC value at which the timer fires (0 while it is not armed), its period in TSC ticks for the periodic mode, and the TSC value its count started from.
+    isr         : [u64; 4]
+    irr         : [u64; 4]
+    deadline    : u64
+    period      : u64
+    timer_start : u64
+end
+
+-- The 16550 of a guest (M59a): its registers as the guest wrote them, the divisor, and the receive FIFO the host side fills; what the guest transmits goes to the console ring of the Guest; vmserial.tmxl owns it and may add fields at the end.
+record VmSerial
+    ier     : u64
+    lcr     : u64
+    mcr     : u64
+    fcr     : u64
+    scr     : u64
+    dll     : u64
+    dlm     : u64
+    rx      : [u8; 256]
+    -- M59b: the FIFO as two counters that only grow, the head the guest's reads advance and the tail the host side's pushes advance (atomically, since another core fills it), and whether the transmitter's empty interrupt is pending; vmserial.tmxl may append fields.
+    rx_head : u64
+    rx_tail : u64
+    thr_pending : u64
+end
+
+-- The pair of 8259s of a guest (M59b, vmpic.tmxl owns it and may append fields): per chip (0 the master, 1 the slave) the step of its initialization, whether ICW4 follows, the vector base, the mask, the request and in-service registers, auto EOI, whether a read of the command port gives the in-service register, and the last level of every line for the edge detection.
+record VmPic
+    icw_step : [u64; 2]
+    icw4     : [u64; 2]
+    base     : [u64; 2]
+    imr      : [u64; 2]
+    irr      : [u64; 2]
+    isr      : [u64; 2]
+    auto_eoi : [u64; 2]
+    read_isr : [u64; 2]
+    lines    : [u64; 2]
+    -- Appended by vmpic.tmxl: whether ICW1 named a single chip, so that no ICW3 follows.
+    single   : [u64; 2]
+end
+
+-- The legacy ports of a guest (M59a): the CMOS index, the masks of the two 8259s, port 0x61 with its refresh toggle, and the three channels of the 8254, whose counts are derived from the TSC; vmdev.tmxl owns it and may add fields at the end.
+record VmDev
+    -- Appended by vmdev.tmxl: the other legacy ports, the CMOS index, the masks of both 8259s, the speaker gate port 0x61 with its refresh toggle, and the three 8254 channels (reload, start TSC, mode, access, latched count and whether latched, the read and write byte toggles, a written low byte, whether a count was loaded).
+    cmos_index  : u64
+    pic_mask1   : u64
+    pic_mask2   : u64
+    port61      : u64
+    refresh     : u64
+    pit_reload  : [u64; 3]
+    pit_start   : [u64; 3]
+    pit_mode    : [u64; 3]
+    pit_access  : [u64; 3]
+    pit_latch   : [u64; 3]
+    pit_latched : [u64; 3]
+    pit_read_hi : [u64; 3]
+    pit_write_hi: [u64; 3]
+    pit_lsb     : [u64; 3]
+    pit_armed   : [u64; 3]
+    -- M59b: the input ticks at which every channel's output was last sampled for its rising edges.
+    pit_seen    : [u64; 3]
+end
+
+-- The guest's PCI bus (M60a, ADR 0086): how many devices it holds (the host bridge first, then virtio devices), the virtqueues a device has, and the marker for no MSI-X entry.
+const VM_PCI_DEVS: u64 = 9
+const VM_VQ_PER_DEV: u64 = 3
+const VM_PCI_NONE: u64 = 0xFFFF
+-- The kinds of virtio device: none (the host bridge or an empty slot), a block device, a console, a network card.
+const VM_VIRTIO_NONE: u64 = 0
+const VM_VIRTIO_BLK: u64 = 1
+const VM_VIRTIO_CONSOLE: u64 = 2
+const VM_VIRTIO_NET: u64 = 3
+-- The vsock of M61 (ADR 0088): a transitional device of its own, since QEMU never made one.
+const VM_VIRTIO_VSOCK: u64 = 4
+-- The shared memory of M61: a plain PCI device with the ids of ivshmem, its BAR2 backed by a share's frames.
+const VM_PCI_SHM: u64 = 5
+-- A device of the machine handed over to the guest (M62, ADR 0089): its configuration proxied, its memory BARs mapped, its I/O BAR forwarded.
+const VM_PCI_PASS: u64 = 6
+-- At most three handed-over devices per guest (two before 0.60.0); their memory BARs and expansion ROMs from VM_PASS_MMIO_BASE (since 0.50.0) up to VM_SHM_BASE, above every guest's RAM below 4 GiB, their I/O BARs VM_PASS_IO_STEP ports each from VM_PASS_IO_BASE, right after the virtio devices' ports.
+const VM_PASS_MAX: u64 = 3
+const VM_PASS_MMIO_BASE: u64 = 0xC0000000
+const VM_PASS_IO_BASE: u64 = 0xC200
+const VM_PASS_IO_STEP: u64 = 0x100
+-- The host vector of device j of the guest in slot k is VM_PASS_VECTOR_FIRST + k * VM_PASS_MAX + j (since 0.60.0 vectors 53 to 64).
+const VM_PASS_VECTOR_FIRST: u64 = 53
+const VM_PASS_VECTORS: u64 = 12
+-- The largest expansion ROM a handed-over device's shadow copies.
+const VM_PASS_ROM_MAX: u64 = 0x200000
+-- The 8259 lines a handed-over device shows the guest for the legacy fallback of its driver.
+const VM_PASS_LINE_FIRST: u64 = 5
+const VM_PASS_LINE_SECOND: u64 = 7
+const VM_PASS_LINE_THIRD: u64 = 3
+-- Where device n's registers lie: BAR0 is I/O at VM_PCI_IO_BASE + n * VM_PCI_IO_STEP, BAR1 one page of memory at VM_PCI_MEM_BASE + n * VM_PAGE with the MSI-X table at its start and the pending bits at VM_PCI_PBA; the INTx lines start at VM_PCI_LINE_FIRST on the 8259s.
+const VM_PCI_IO_BASE: u64 = 0xC000
+const VM_PCI_IO_STEP: u64 = 0x40
+const VM_PCI_MEM_BASE: u64 = 0xFEB00000
+const VM_PCI_PBA: u64 = 0x800
+const VM_PCI_MSIX_ENTRIES: u64 = 4
+const VM_PCI_LINE_FIRST: u64 = 10
+-- Where the shared memory's BAR2 lies in the guest, and its largest size: below the MSI-X pages and above every guest's RAM.
+const VM_SHM_BASE: u64 = 0xE0000000
+const VM_SHM_MAX: u64 = 67108864
+-- The vsock of M61: TamXOs is CID 2, a guest is 3 plus its slot; a connection keeps what the guest sent and the message on its way to the guest.
+const VM_VSOCK_HOST_CID: u64 = 2
+const VM_VSOCK_CONNS: u64 = 8
+const VM_VSOCK_IN: u64 = 16384
+const VM_VSOCK_OUT: u64 = 4096
+const VM_VSOCK_FREE: u64 = 0
+const VM_VSOCK_CONNECTING: u64 = 1
+const VM_VSOCK_OPEN: u64 = 2
+const VM_VSOCK_CLOSED: u64 = 3
+const VM_VSOCK_REFUSED: u64 = 4
+
+-- A virtqueue of a device as the legacy interface sets it up: the entries the device offers, the guest page frame of its ring (0 while unset), its MSI-X entry (VM_PCI_NONE for none), the available index taken and the used index published so far, and the counts of notifications and interrupts.
+record VmVirtq
+    size       : u64
+    pfn        : u64
+    vector     : u64
+    last_avail : u64
+    used_idx   : u64
+    kicks      : u64
+    interrupts : u64
+end
+
+-- A device on the guest's PCI bus: its kind, whether the slot is in use, the command register, the MSI-X message control (enable in bit 15, function mask in bit 14), the host frame of BAR1's page (0 while unmapped), the entries whose interrupt waits for its mask to clear, the INTx line and its level, and the legacy virtio registers (features offered and taken, status, ISR status, the selected queue, the configuration vector) with the queues.
+record VmPciDev
+    kind           : u64
+    present        : bool
+    command        : u64
+    msix_ctrl      : u64
+    msix_frame     : u64
+    msix_pending   : u64
+    line           : u64
+    intx           : bool
+    features       : u64
+    guest_features : u64
+    status         : u64
+    isr            : u64
+    queue_sel      : u64
+    config_vector  : u64
+    vq             : [VmVirtq; 3]
+    -- Appended by vmpci.tmxl: BAR0 and BAR1 as the guest last wrote them byte by byte (all ones asks for the size mask, anything else reads the fixed base), and the interrupt line register the guest may overwrite.
+    bar_written    : [u64; 2]
+    irq_reg        : u64
+    -- Appended by vmpci.tmxl (M61): BAR2 of the shared memory as the guest last wrote it.
+    bar2_written   : u64
+    -- Appended by vmpass.tmxl (M62): the device's index in pci_devices plus one, the guest's BAR values (a 64-bit BAR whole in its lower index), the dwords the guest last wrote to each BAR register, every BAR's size (0 for none), the MSI capability the guest programs (address, data, enable) and the first port of the I/O BAR.
+    host           : u64
+    pass_bar       : [u64; 6]
+    pass_written   : [u64; 6]
+    pass_size      : [u64; 6]
+    pass_msi_addr  : u64
+    pass_msi_data  : u64
+    pass_msi_on    : bool
+    pass_io_base   : u64
+    -- The real device's header 0 to 0x3F read at the hand-over, its BARs' host addresses (the port for an I/O BAR), the MSI-X table's and pending bits' pages left out of the EPT, the real MSI and MSI-X capabilities, the pages mapped, and the MSI control bits the guest wrote.
+    pass_hdr       : [u32; 16]
+    pass_host_bar  : [u64; 6]
+    pass_hole_lo   : u64
+    pass_hole_hi   : u64
+    pass_cap_msi   : u64
+    pass_cap_msix  : u64
+    pass_pages     : u64
+    pass_msi_ctrl  : u64
+    -- Appended (0.49.1): a bit per byte of the configuration space the model answers itself (the header, its MSI capability, every capability of the real function), and the ECAM address of the real function's configuration space, through which the guest reads and writes the other bytes (0 without ECAM: they read zero then).
+    pass_own       : [u64; 4]
+    pass_ecam      : u64
+    -- Appended (0.50.0): the expansion ROM's size (0 for none), its host address, its fixed guest address, the dword the guest last wrote to register 0x30 and the shadow's frames mapped there; the device's host vector less VM_PASS_VECTOR_FIRST, and the flag its interrupt handler sets for vmpass_poll.
+    pass_rom_size  : u64
+    pass_rom_host  : u64
+    pass_rom_bar   : u64
+    pass_rom_written : u64
+    pass_rom_pages : u64
+    pass_vec       : u64
+    pass_pending   : u64
+end
+
+-- The guest's PCI bus: the address register 0xCF8 and the devices.
+record VmPci
+    addr : u64
+    devs : [VmPciDev; 9]
+end
+
+-- The guest's virtio-net (M60b, ADR 0087): its MAC address, the tap it is bridged through (the tap's index plus one, 0 while none), and the counts of frames received and sent and of frames dropped on each way.
+record VmNet
+    mac        : [u8; 6]
+    tap        : u64
+    rx_frames  : u64
+    tx_frames  : u64
+    rx_dropped : u64
+    tx_dropped : u64
+end
+
+-- The disk image behind a guest's virtio-blk: its sectors of 512 bytes (0 without a disk), the path of the image on TamFS, and the counts of reads, writes and failed requests.
+-- One vsock connection of a guest (M61): its state, the ports, the bytes the guest sent (in_buf, by position like the console ring), the message waiting for the guest (out_buf with its operation), and the credit of both sides; fields are only appended.
+record VmVsockConn
+    state          : u64
+    local_port     : u64
+    peer_port      : u64
+    in_buf         : [u8; 16384]
+    in_head        : u64
+    in_tail        : u64
+    out_buf        : [u8; 4096]
+    out_n          : u64
+    out_op         : u64
+    tx_cnt         : u64
+    fwd_cnt        : u64
+    peer_buf_alloc : u64
+    peer_fwd_cnt   : u64
+    -- Appended by vmvsock.tmxl: the packets owed to the guest (VMVSOCK_PEND_*), the fwd_cnt the guest was last told, and the SHUTDOWN flags the guest sent.
+    pending        : u64
+    fwd_told       : u64
+    peer_shut      : u64
+end
+
+-- The guest's vsock device (M61): its CID, the lock the device model on the guest's core and the services on the first core take with atomic.cas, the connections and the counts; fields are only appended.
+record VmVsock
+    cid        : u64
+    lock       : u64
+    conns      : [VmVsockConn; 8]
+    rx_packets : u64
+    tx_packets : u64
+    dropped    : u64
+    -- Appended by vmvsock.tmxl: the RSTs owed to the guest outside a connection (host port in the low half, guest port in the high half), how many wait, and the counter the local ports are taken from.
+    rst        : [u64; 8]
+    rst_n      : u64
+    next_port  : u64
+end
+
+-- The guest's shared memory (M61): the share's index plus one in share_table, 0 while none, and its pages mapped at VM_SHM_BASE; fields are only appended.
+record VmShm
+    share : u64
+    pages : u64
+end
+
+record VmBlk
+    sectors  : u64
+    path     : [u8; 64]
+    path_len : u64
+    reads    : u64
+    writes   : u64
+    errors   : u64
+end
+
+-- One guest: its slot, the process entry that schedules it, its VMCS frame, the root of its EPT tables, its memory in bytes from guest physical 0 and the frames that memory and the tables take, its registers between slices, true until the first slice wrote its state into the VMCS, its last exit and how many there were, and the bytes it printed or its fault message since the last exit.
+-- M59a adds: the kind, how it starts, the control registers as the VMCS holds them and as the guest reads them with EFER, which of them vmx_slice must write, the frame of its FPU save area, its MSRs, its local APIC, its serial port and its legacy ports, the TSC rate it is told, and the console ring with what it printed; M59b the 8259s, the halt, the interrupt window, the injections and the clock.
+record Guest
+    used       : bool
+    entry      : u64
+    vmcs       : u64
+    ept        : u64
+    mem        : u64
+    frames     : u64
+    regs       : VmRegs
+    rip        : u64
+    rsp        : u64
+    rflags     : u64
+    fresh      : bool
+    exit       : VmExit
+    exits      : u64
+    out        : [u8; 256]
+    out_n      : u64
+    kind       : u64
+    boot       : VmBoot
+    cr0        : u64
+    cr0_shadow : u64
+    cr4        : u64
+    cr4_shadow : u64
+    efer       : u64
+    cr_dirty   : bool
+    efer_dirty : bool
+    state      : u64
+    msrs       : VmMsrs
+    apic       : VmApic
+    serial     : VmSerial
+    dev        : VmDev
+    tsc_hz     : u64
+    con        : [u8; 65536]
+    con_total  : u64
+    -- M59b: the 8259 pair, whether the guest waits in hlt for an interrupt, whether interrupt-window exiting is on in its VMCS, how many interrupts were injected, and the wall clock at its start (seconds since 1970 in UTC with the TSC value then) from which its CMOS clock counts.
+    pic         : VmPic
+    halted      : bool
+    intr_window : bool
+    injected    : u64
+    rtc_unix    : u64
+    rtc_tsc     : u64
+    -- M60a: the PCI bus with its virtio devices, the disk image behind virtio-blk, and the owner whose rights the devices use.
+    pci         : VmPci
+    blk         : VmBlk
+    uid         : u32
+    admin       : bool
+    -- M60b: the network card.
+    net         : VmNet
+    vsock       : VmVsock
+    shm         : VmShm
+    -- M62: set by the handed-over devices' interrupt handler and cleared by vmpass_poll through atomics (since 0.50.0 a summary of the devices' own flags), the guest's vector from its last MSI data, the next free guest address for a handed-over device's memory BARs, and for vm.tmxl the devices given (pci_devices index plus one) and whether each was TamXOs' NVMe.
+    pass_pending   : u64
+    pass_vector    : u64
+    pass_mmio_next : u64
+    pass_host      : [u64; 3]
+    pass_was_nvme  : [bool; 3]
+    pass_irqs      : u64
+    pass_injected  : u64
+    -- Appended (0.50.0): the guest wrote PAT, so vmx_sync writes g.msrs.pat into the VMCS before the next entry.
+    pat_dirty      : bool
+    -- Appended (M64a): the name vm start took, for guest_find.
+    name           : [u8; 32]
+    name_len       : u64
+    -- Appended (0.61.0): the PM1 enable register of the guest's ACPI, kept so that what the guest enables reads back.
+    pm1_en         : u64
+    -- Appended (0.68.1): the first core's watch on a guest that makes no exit (the exits last seen, since when, the wakes sent), and what its core found when a wake came: asked and answered as atomics, the slice timer's count and entry, the in-service and requested bits of vectors 32 to 63 and the processor priority.
+    watch_exits    : u64
+    watch_tick     : u64
+    kicks          : u64
+    kick_ask       : u64
+    kick_seen      : u64
+    kick_count     : u64
+    kick_lvt       : u64
+    kick_isr       : u64
+    kick_irr       : u64
+    kick_ppr       : u64
+end
+
+-- The guests, by slot; the first core makes and frees them, the core that runs one reads and writes it meanwhile.
+static vm_guests : [Guest; 4] in core
+
+-- Appends a byte to the guest's output when there is room.
+proc vm_out_byte(g: @Guest, c: u8) in any
+    if g.out_n < VM_OUT_CAP then
+        g.out[g.out_n % VM_OUT_CAP] <- c
+        g.out_n <- g.out_n + 1
+    end
+end
+
+proc vm_out_str(g: @Guest, s: str) in any
+    for i in 0 .. s.len do vm_out_byte(g, s.bytes[i]) end
+end
+
+proc vm_out_dec(g: @Guest, v: u64) in any
+    var digits: [u8; 20]
+    var n = v
+    var i: u64 = 20
+    loop
+        i <- i - 1
+        digits[i] <- (n % 10) as u8 + '0'
+        n <- n / 10
+        if n == 0 then break end
+    end
+    for k in i .. 20 do vm_out_byte(g, digits[k]) end
+end
+
+-- 0x and the hex digits of v without leading zeros.
+proc vm_out_hex(g: @Guest, v: u64) in any
+    var digits: u64 = 1
+    while digits < 16 and (v >> (digits * 4)) != 0 do
+        digits <- digits + 1
+    end
+    vm_out_str(g, "0x")
+    for i in 0 .. digits do
+        nibble = (v >> ((digits - 1 - i) * 4)) & 0xF
+        if nibble < 10 then
+            vm_out_byte(g, ('0' as u64 + nibble) as u8)
+        else
+            vm_out_byte(g, ('a' as u64 + nibble - 10) as u8)
+        end
+    end
+end
+
+-- Appends a byte the guest sent through its serial port to the console ring: byte number con_total lies at con_total % VM_CON_CAP, so the ring keeps the last VM_CON_CAP bytes and a reader on another core follows con_total (the byte is written before the count).
+proc vm_con_put(g: @Guest, c: u8) in any
+    g.con[g.con_total % VM_CON_CAP] <- c
+    g.con_total <- g.con_total + 1
+end
+
+-- The byte number k of everything the guest printed; only the last VM_CON_CAP are still in the ring.
+proc vm_con_at(g: @Guest, k: u64) -> u8 in any
+    return g.con[k % VM_CON_CAP]
+end
+
+-- How many bytes the ring still holds.
+proc vm_con_len(g: @Guest) -> u64 in any
+    if g.con_total > VM_CON_CAP then return VM_CON_CAP end
+    return g.con_total
+end
+
+-- The number of the oldest byte still in the ring.
+proc vm_con_first(g: @Guest) -> u64 in any
+    return g.con_total - vm_con_len(g)
+end
+
+-- A free guest slot, VM_NONE when every one is used.
+proc vm_take() -> u64 in any
+    for k in 0 .. VM_SLOTS do
+        if not vm_guests[k].used then return k end
+    end
+    return VM_NONE
+end
+
+-- Clears a guest record for a new guest in slot k.
+proc vm_reset(k: u64) in any
+    g = &vm_guests[k % VM_SLOTS]
+    mem.set(trust @u8 g, 0, sizeof(Guest))
+    g.entry <- VM_NONE
+    g.fresh <- true
+    g.rflags <- 2
+end

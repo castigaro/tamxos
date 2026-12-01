@@ -1,0 +1,1053 @@
+-- Host test of setup.tmxl and the shell's install-disk: a RAM root with a GPT, a TamFS and an ESP is cloned onto sparse RAM disks, plain, encrypted and from a live stick onto the whole target, with every refusal and the root held during the copy.
+
+use "../shell.tmxl"
+
+-- Four sparse RAM disks of up to 409600 sectors share a pool of 64 KiB chunks; unwritten chunks read as zeros and zeros written to them allocate nothing.
+const CHUNK_SECTORS: u64 = 128
+const CHUNK_BYTES: u64 = 65536
+const POOL_CHUNKS: u64 = 400
+const MAP_CHUNKS: u64 = 3200
+const DISKS: u64 = 4
+const ROOT: u64 = 0
+const SD0: u64 = 1
+const SD1: u64 = 2
+const NVME0: u64 = 3
+const ROOT_SECTORS: u64 = 90145
+const BIG_SECTORS: u64 = 100000
+const SMALL_SECTORS: u64 = 90144
+-- A target several times the stick: the ESP moves to (400000 - 33 - 73728) rounded down to 2048, the TamFS partition fills the rest.
+const FRESH_SECTORS: u64 = 400000
+const FRESH_ESP: u64 = 325632
+const ESP_START: u64 = 16384
+const ESP_END: u64 = 90112
+const PASS: str = "correct horse battery staple"
+const TEXT: str = "a file that must reach the other disk"
+const OTHER: str = "a second file"
+const LOADER: str = "MZ a loader stand-in"
+const LOADER_PATH: str = "/boot/EFI/BOOT/BOOTX64.EFI"
+const STAGE1_MSG: str = "TamXOs: stage 2 read failed"
+const CAP_MAX: u64 = 4096
+const LOG_CAP: u64 = 2048
+
+static pool : [u8; 26214400]
+static pool_used : u64
+static chunk_map : [u64; 12800]
+static disk_size : [u64; 4]
+static disk_writes : [u64; 4]
+static disk_flushes : [u64; 4]
+static sec : [u8; 512]
+static sec2 : [u8; 512]
+static arr : [u8; 16384]
+static root_hdr : [u8; 512]
+static root_arr : [u8; 16384]
+static fbuf : [u8; 4096]
+static scan : [u8; 65536]
+static rnd_seq : u64
+static clock_now : u64
+static cap_buf : [u8; 4096]
+static cap_len : u64
+static log_text : [u8; 2048]
+static log_len : u64
+static test_shell : Shell
+static other_shell : Shell
+static other_cap : [u8; 256]
+static other_len : u64
+
+proc ram_read(d: u64, sector: u64, count: u64, buf: @u8) -> bool in any
+    if d >= DISKS or sector + count > disk_size[d] then return false end
+    for i in 0 .. count do
+        s = sector + i
+        c = chunk_map[d * MAP_CHUNKS + s / CHUNK_SECTORS]
+        if c == 0 then
+            mem.set(&buf[i * BLK_SECTOR], 0, BLK_SECTOR)
+        else
+            mem.copy(&buf[i * BLK_SECTOR], &pool[(c - 1) * CHUNK_BYTES + (s % CHUNK_SECTORS) * BLK_SECTOR], BLK_SECTOR)
+        end
+    end
+    return true
+end
+
+proc all_zero(p: @u8, n: u64) -> bool in any
+    for i in 0 .. n do
+        if p[i] != 0 then return false end
+    end
+    return true
+end
+
+proc ram_write(d: u64, sector: u64, count: u64, buf: @u8) -> bool in any
+    if d >= DISKS or sector + count > disk_size[d] then return false end
+    disk_writes[d] <- disk_writes[d] + 1
+    for i in 0 .. count do
+        s = sector + i
+        k = d * MAP_CHUNKS + s / CHUNK_SECTORS
+        p = &buf[i * BLK_SECTOR]
+        if chunk_map[k] == 0 and not all_zero(p, BLK_SECTOR) then
+            if pool_used == POOL_CHUNKS then return false end
+            mem.set(&pool[pool_used * CHUNK_BYTES], 0, CHUNK_BYTES)
+            pool_used <- pool_used + 1
+            chunk_map[k] <- pool_used
+        end
+        c = chunk_map[k]
+        if c != 0 then mem.copy(&pool[(c - 1) * CHUNK_BYTES + (s % CHUNK_SECTORS) * BLK_SECTOR], p, BLK_SECTOR) end
+    end
+    return true
+end
+
+proc ram_flush(d: u64) -> bool in any
+    if d >= DISKS then return false end
+    disk_flushes[d] <- disk_flushes[d] + 1
+    return true
+end
+
+proc ram_sectors(d: u64) -> u64 in any
+    if d >= DISKS then return 0 end
+    return disk_size[d]
+end
+
+proc root_read(sector: u64, count: u64, buf: @u8) -> bool in any
+    return ram_read(ROOT, sector, count, buf)
+end
+
+proc root_write(sector: u64, count: u64, buf: @u8) -> bool in any
+    return ram_write(ROOT, sector, count, buf)
+end
+
+-- The device whose sectors the blk hooks reach while a copy is inspected.
+static view : u64
+
+proc view_read(sector: u64, count: u64, buf: @u8) -> bool in any
+    return ram_read(view, sector, count, buf)
+end
+
+proc view_write(sector: u64, count: u64, buf: @u8) -> bool in any
+    return ram_write(view, sector, count, buf)
+end
+
+proc fake_root() -> u64 in any
+    return ROOT
+end
+
+proc dev_name(d: u64) -> str in any
+    if d == ROOT then return "vd0" end
+    if d == SD0 then return "sd0" end
+    if d == SD1 then return "sd1" end
+    return "nvme0"
+end
+
+proc fake_find(name: @u8, len: u64) -> u64 in any
+    for d in 0 .. DISKS do
+        n = dev_name(d)
+        if n.len == len then
+            var same = true
+            for i in 0 .. len do
+                if name[i] != n.bytes[i] then same <- false end
+            end
+            if same then return d end
+        end
+    end
+    return BLKDEV_NONE
+end
+
+proc fake_name(d: u64, out: @u8, cap: u64) -> u64 in any
+    n = dev_name(d)
+    mem.copy(out, &n.bytes[0], n.len)
+    return n.len
+end
+
+-- Blank as `disks` defines it: the first and the last MiB read as zeros.
+proc fake_blank(d: u64) -> bool in any
+    size = disk_size[d]
+    var n: u64 = 2048
+    if n > size then n <- size end
+    var at: u64 = 0
+    while at < n do
+        if not ram_read(d, at, 128, &scan[0]) or not all_zero(&scan[0], 65536) then return false end
+        if not ram_read(d, size - n + at, 128, &scan[0]) or not all_zero(&scan[0], 65536) then return false end
+        at <- at + 128
+    end
+    return true
+end
+
+proc fake_clock() -> u64 in any
+    return clock_now
+end
+
+-- Fixed bytes in place of the random pool, never all zero and never repeating within a test.
+proc fake_random(out: @u8, len: u64) in any
+    for i in 0 .. len do
+        rnd_seq <- rnd_seq + 1
+        out[i] <- (rnd_seq * 37 + rnd_seq / 251 + 11) as u8
+    end
+end
+
+proc cap_write(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if cap_len < CAP_MAX then
+            cap_buf[cap_len] <- p[i]
+            cap_len <- cap_len + 1
+        end
+    end
+end
+
+proc other_write(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if other_len < 256 then
+            other_cap[other_len] <- p[i]
+            other_len <- other_len + 1
+        end
+    end
+end
+
+proc capture_log(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if log_len < LOG_CAP then
+            log_text[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < LOG_CAP then
+        log_text[log_len] <- 10
+        log_len <- log_len + 1
+    end
+end
+
+proc bytes_at(p: @u8, len: u64, pos: u64, s: str) -> bool in any
+    if pos + s.len > len then return false end
+    for i in 0 .. s.len do
+        if p[pos + i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc bytes_have(p: @u8, len: u64, s: str) -> bool in any
+    if s.len > len then return false end
+    for pos in 0 .. len - s.len + 1 do
+        if bytes_at(p, len, pos, s) then return true end
+    end
+    return false
+end
+
+proc cap_is(s: str) -> bool in any
+    return cap_len == s.len and bytes_at(&cap_buf[0], cap_len, 0, s)
+end
+
+proc cap_has(s: str) -> bool in any
+    return bytes_have(&cap_buf[0], cap_len, s)
+end
+
+proc cap_ends(s: str) -> bool in any
+    return cap_len >= s.len and bytes_at(&cap_buf[0], cap_len, cap_len - s.len, s)
+end
+
+proc cap_count(s: str) -> u64 in any
+    var n: u64 = 0
+    if s.len > cap_len then return 0 end
+    for pos in 0 .. cap_len - s.len + 1 do
+        if bytes_at(&cap_buf[0], cap_len, pos, s) then n <- n + 1 end
+    end
+    return n
+end
+
+proc log_has(s: str) -> bool in any
+    return bytes_have(&log_text[0], log_len, s)
+end
+
+proc run_line(s: str) in thread
+    cap_len <- 0
+    for i in 0 .. s.len do
+        shell_feed(&test_shell, s.bytes[i])
+    end
+end
+
+proc other_line(s: str) in thread
+    other_len <- 0
+    for i in 0 .. s.len do
+        shell_feed(&other_shell, s.bytes[i])
+    end
+end
+
+proc get32(p: @u8) -> u64 in any
+    return p[0] as u64 | (p[1] as u64 << 8) | (p[2] as u64 << 16) | (p[3] as u64 << 24)
+end
+
+proc get64(p: @u8) -> u64 in any
+    return get32(p) | (get32(&p[4]) << 32)
+end
+
+proc mem_eq(a: @u8, b: @u8, n: u64) -> bool in any
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+proc writes() -> u64 in any
+    var n: u64 = 0
+    for d in 0 .. DISKS do n <- n + disk_writes[d] end
+    return n
+end
+
+proc put_file(name: str, data: str) -> bool in any
+    return t_fs_write(&name.bytes[0], name.len, 0, &data.bytes[0], data.len)
+end
+
+proc file_is(name: str, data: str) -> bool in any
+    got = t_fs_read(&name.bytes[0], name.len, 0, &fbuf[0], 4096)
+    return got == data.len and mem_eq(&fbuf[0], &data.bytes[0], data.len)
+end
+
+-- FNV-1a over the names and sizes in the root directory.
+proc listing() -> u64 in any
+    var h: u64 = 0xCBF29CE484222325
+    var e: FsEntry
+    var i: u64 = 0
+    while t_fs_list(&"/".bytes[0], 1, i, &e) do
+        for k in 0 .. e.name_len do h <- (h xor e.name[k] as u64) * 0x100000001B3 end
+        h <- (h xor e.size) * 0x100000001B3
+        i <- i + 1
+    end
+    return h xor i
+end
+
+proc stage1_sector(out: @u8) in any
+    mem.set(out, 0, BLK_SECTOR)
+    out[0] <- 0xFA
+    mem.copy(&out[0x40], &STAGE1_MSG.bytes[0], STAGE1_MSG.len)
+    out[0x1B0] <- 0x20
+    out[0x1B4] <- 0x08
+    out[510] <- 0x55
+    out[511] <- 0xAA
+end
+
+-- Points the blk hooks at device d through the root's write wrapper when d is the root.
+proc attach(d: u64) in any
+    t_crypt_lock()
+    t_fat_unmount()
+    view <- d
+    enter fs do
+        blk_read <- trust proc(u64, u64, @u8) -> bool in fs view_read
+    end
+    if d == ROOT then
+        enter fs do
+            blk_write <- setup_root_write
+        end
+    else
+        enter fs do
+            blk_write <- trust proc(u64, u64, @u8) -> bool in fs view_write
+        end
+    end
+    size = disk_size[d]
+    enter fs do
+        blk_device_sectors <- size
+        blk_sectors <- size
+    end
+    t_fs_set_base(GPT_FS_FIRST)
+end
+
+-- Reads the GPT of the attached device, unlocks and mounts its TamFS and mounts its ESP.
+proc mount_all(encrypted: bool) -> bool in boot
+    t_gpt_init()
+    t_gpt_window()
+    if encrypted then
+        if t_crypt_detect() != CRYPT_LOCKED or not t_crypt_unlock(&PASS.bytes[0], PASS.len) then return false end
+    elif t_crypt_detect() != CRYPT_NONE then
+        return false
+    end
+    if not t_fs_mount() then return false end
+    return t_fat_mount(g_gpt_esp_start(), g_gpt_esp_sectors())
+end
+
+-- Empty disks: the root of ROOT_SECTORS with stage 1, sd0 and nvme0 large, sd1 one sector too small, nvme0 with old data.
+proc power_on() in any
+    t_crypt_lock()
+    t_fat_unmount()
+    mem.set(trust @u8 &chunk_map[0], 0, DISKS * MAP_CHUNKS * 8)
+    pool_used <- 0
+    disk_size[ROOT] <- ROOT_SECTORS
+    disk_size[SD0] <- BIG_SECTORS
+    disk_size[SD1] <- SMALL_SECTORS
+    disk_size[NVME0] <- BIG_SECTORS
+    stage1_sector(&sec[0])
+    ram_write(ROOT, 0, 1, &sec[0])
+    mem.set(&sec[0], 0xA5, BLK_SECTOR)
+    ram_write(NVME0, 3000, 1, &sec[0])
+    ram_write(NVME0, 99000, 1, &sec[0])
+    attach(ROOT)
+    log_len <- 0
+end
+
+-- Builds the root: the GPT, a TamFS with two files, plain or encrypted, and the ESP with the loader.
+proc make_root(encrypted: bool) -> bool in boot
+    power_on()
+    t_gpt_init()
+    t_gpt_setup()
+    t_gpt_window()
+    if not g_gpt_present() or g_gpt_pending() or g_gpt_esp_start() != ESP_START then return false end
+    if encrypted and not t_crypt_create(&PASS.bytes[0], PASS.len) then return false end
+    if not t_fs_format(t_crypt_volume_sectors()) then return false end
+    if not put_file("keep.txt", TEXT) or not put_file("other.txt", OTHER) then return false end
+    t_esp_init()
+    if not t_fat_mounted() then return false end
+    return t_boot_write_file(&LOADER_PATH.bytes[0], LOADER_PATH.len, &LOADER.bytes[0], LOADER.len)
+end
+
+-- Checks the copy on device d: both GPT copies valid with the root's partitions and new GUIDs, the volume, the files and the loader; leaves the root mounted again.
+proc target_ok(d: u64, encrypted: bool) -> u64 in boot
+    if not ram_read(ROOT, 1, 1, &root_hdr[0]) or not ram_read(ROOT, 2, 32, &root_arr[0]) then return 1 end
+    root_list = listing()
+    root_count = t_fs_count()
+    attach(d)
+    size = disk_size[d]
+    w = disk_writes[d]
+    log_len <- 0
+    t_gpt_init()
+    if not g_gpt_present() or g_gpt_pending() or log_has("gpt: primary damaged") then return 2 end
+    if disk_writes[d] != w then return 3 end
+    if g_gpt_alternate() != size - 1 or not t_gpt_backup_ok() then return 4 end
+    if g_gpt_fs_start() != GPT_FS_FIRST or g_gpt_fs_sectors() != ESP_START - GPT_FS_FIRST or g_gpt_esp_start() != ESP_START or g_gpt_esp_sectors() != ESP_END - ESP_START then return 5 end
+    h = t_gpt_header()
+    if h.last_usable != size - 34 or h.first_usable != 34 then return 6 end
+    if t_gpt_same16(&h.disk_guid[0], &root_hdr[56]) then return 7 end
+    ram_read(d, 2, 32, &arr[0])
+    for i in 0 .. 3 do
+        if not mem_eq(&arr[i * 128], &root_arr[i * 128], 16) or t_gpt_same16(&arr[i * 128 + 16], &root_arr[i * 128 + 16]) then return 8 end
+        if not mem_eq(&arr[i * 128 + 32], &root_arr[i * 128 + 32], 96) then return 8 end
+    end
+    if not all_zero(&arr[384], 16384 - 384) then return 8 end
+    -- The protective MBR covers the target and stage 1 kept its code.
+    ram_read(d, 0, 1, &sec[0])
+    ram_read(ROOT, 0, 1, &sec2[0])
+    if not mem_eq(&sec[0], &sec2[0], 0x1B8) or get32(&sec[0x1B8]) == 0 or get32(&sec[0x1B8]) == get32(&sec2[0x1B8]) then return 9 end
+    if sec[0x1C2] != 0xEE or get32(&sec[0x1CA]) != size - 1 or sec[510] != 0x55 then return 9 end
+    -- The old tables of the last MiB are gone.
+    ram_read(d, 99000, 1, &sec[0])
+    if size == BIG_SECTORS and not all_zero(&sec[0], BLK_SECTOR) then return 10 end
+    if not mount_all(encrypted) then return 11 end
+    if t_fs_count() != root_count or listing() != root_list then return 12 end
+    if not file_is("keep.txt", TEXT) or not file_is("other.txt", OTHER) then return 12 end
+    got = t_boot_read(&LOADER_PATH.bytes[0], LOADER_PATH.len, 0, &fbuf[0], 4096)
+    if got != LOADER.len or not mem_eq(&fbuf[0], &LOADER.bytes[0], LOADER.len) then return 13 end
+    attach(ROOT)
+    if not mount_all(encrypted) or listing() != root_list then return 14 end
+    return 0
+end
+
+-- 1-9: every refusal answers with one line and writes nothing.
+proc test_refusals() -> u64 in boot
+    sh = &test_shell
+    if not make_root(false) then return 1 end
+    before = writes()
+    sh.admin <- false
+    run_line("install-disk sd0\r")
+    if not cap_is("install-disk sd0\r\ninstall-disk: permission denied: for admins only\r\ntamxos:/$ ") then return 2 end
+    sh.admin <- true
+    run_line("install-disk\r")
+    if not cap_is("install-disk\r\nusage: install-disk <dev> [erase]\r\ntamxos:/# ") then return 3 end
+    run_line("install-disk sd0 now\r")
+    if not cap_is("install-disk sd0 now\r\nusage: install-disk <dev> [erase]\r\ntamxos:/# ") then return 3 end
+    run_line("install-disk sd9\r")
+    if not cap_is("install-disk sd9\r\ninstall-disk: sd9: no such device\r\ntamxos:/# ") then return 4 end
+    run_line("install-disk vd0 erase\r")
+    if not cap_is("install-disk vd0 erase\r\ninstall-disk: vd0 is the root disk\r\ntamxos:/# ") then return 5 end
+    run_line("install-disk nvme0\r")
+    if not cap_is("install-disk nvme0\r\ninstall-disk: nvme0 is not blank; add erase to overwrite it\r\ntamxos:/# ") then return 6 end
+    run_line("install-disk sd1\r")
+    if not cap_is("install-disk sd1\r\ninstall-disk: sd1 is too small; it needs 90145 sectors\r\ntamxos:/# ") then return 7 end
+    enter fs do
+        gpt_pending <- true
+    end
+    run_line("install-disk sd0\r")
+    enter fs do
+        gpt_pending <- false
+    end
+    if not cap_is("install-disk sd0\r\ninstall-disk: the root disk has no complete GPT with an ESP\r\ntamxos:/# ") then return 8 end
+    enter fs do
+        gpt_present <- false
+    end
+    run_line("install-disk sd0\r")
+    enter fs do
+        gpt_present <- true
+    end
+    if not cap_has("install-disk: the root disk has no complete GPT with an ESP\r\n") then return 8 end
+    if writes() != before or g_setup_copying() or shell_busy(sh) then return 9 end
+    return 0
+end
+
+-- 20-29: a stepped copy onto a blank disk holds the root's writes, answers busy elsewhere and leaves a disk that mounts.
+proc test_plain() -> u64 in boot
+    sh = &test_shell
+    if not make_root(false) then return 20 end
+    shell_set_pumped(sh, true)
+    run_line("install-disk sd0\r")
+    if not cap_is("install-disk sd0\r\ninstall-disk: copying 44 MiB to sd0\r\n") or not shell_busy(sh) or not g_setup_copying() then return 21 end
+    if disk_writes[SD0] != 0 then return 21 end
+    cap_len <- 0
+    if not shell_pump(sh) or not shell_pump(sh) or not shell_pump(sh) then return 22 end
+    -- The root takes no write while the copy runs, through TamFS, the ESP and the raw hooks alike.
+    root_w = disk_writes[ROOT]
+    if put_file("late.txt", TEXT) or t_fs_error() != FS_E_IO then return 23 end
+    if t_boot_write_file(&"/boot/late.txt".bytes[0], 14, &TEXT.bytes[0], TEXT.len) then return 23 end
+    if t_blk_write_raw(0, 1, &sec[0]) or disk_writes[ROOT] != root_w then return 23 end
+    other_line("echo hi\r")
+    if not bytes_at(&other_cap[0], other_len, 0, "echo hi\r\nbusy\r\ntamxos:/# ") then return 24 end
+    run_line("echo hi\r")
+    if cap_len != 0 then return 24 end
+    while shell_pump(sh) do end
+    if not cap_ends("install-disk: 90 %\r\ninstall-disk: 100 %\r\ninstall-disk: sd0 holds TamXOs; it boots from the BIOS and from UEFI\r\ntamxos:/# ") then return 25 end
+    if cap_count(" %\r\n") != 10 or shell_busy(sh) or g_setup_copying() or disk_flushes[SD0] != 1 then return 25 end
+    if not file_is("keep.txt", TEXT) or t_fs_size(&"late.txt".bytes[0], 8) != FS_NONE then return 26 end
+    r = target_ok(SD0, false)
+    if r != 0 then return 27 end
+    -- The root takes writes again.
+    if not put_file("late.txt", TEXT) then return 28 end
+    run_line("echo ok\r")
+    if not cap_is("echo ok\r\nok\r\ntamxos:/# ") then return 29 end
+    return 0
+end
+
+-- 30-35: erase onto a disk with old data from a shell that does not pump, then a copy whose shell stopped stepping it.
+proc test_erase() -> u64 in boot
+    sh = &test_shell
+    shell_set_pumped(sh, false)
+    run_line("install-disk nvme0 erase\r")
+    if not cap_has("install-disk nvme0 erase\r\ninstall-disk: copying 44 MiB to nvme0\r\n") then return 30 end
+    if not cap_ends("install-disk: nvme0 holds TamXOs; it boots from the BIOS and from UEFI\r\ntamxos:/# ") or shell_busy(sh) then return 30 end
+    r = target_ok(NVME0, false)
+    if r != 0 then return 31 end
+    -- A TamXOs disk is not blank any more.
+    run_line("install-disk nvme0\r")
+    if not cap_has("install-disk: nvme0 is not blank; add erase to overwrite it\r\n") then return 32 end
+    shell_set_pumped(sh, true)
+    run_line("install-disk sd0 erase\r")
+    if not shell_pump(sh) or not g_setup_copying() then return 33 end
+    clock_now <- clock_now + 100
+    t_setup_poll()
+    if not g_setup_copying() then return 33 end
+    clock_now <- clock_now + 300
+    log_len <- 0
+    t_setup_poll()
+    if g_setup_copying() or not log_has("install-disk: finished without its shell; the disk holds TamXOs") then return 34 end
+    cap_len <- 0
+    if shell_pump(sh) or not cap_ends("install-disk: sd0 holds TamXOs; it boots from the BIOS and from UEFI\r\ntamxos:/# ") then return 34 end
+    if target_ok(SD0, false) != 0 then return 35 end
+    return 0
+end
+
+-- 40-43: an encrypted root is copied as ciphertext with its header and unlocks with the same passphrase.
+proc test_encrypted() -> u64 in boot
+    sh = &test_shell
+    if not make_root(true) then return 40 end
+    shell_set_pumped(sh, true)
+    run_line("install-disk sd0 erase\r")
+    if not shell_busy(sh) then return 41 end
+    if put_file("late.txt", TEXT) then return 41 end
+    while shell_pump(sh) do end
+    if not cap_ends("install-disk: sd0 holds TamXOs; it boots from the BIOS and from UEFI\r\ntamxos:/# ") then return 41 end
+    -- No plain text of the file reaches the target.
+    var plain = false
+    for s in GPT_FS_FIRST / CHUNK_SECTORS .. ESP_START / CHUNK_SECTORS do
+        c = chunk_map[SD0 * MAP_CHUNKS + s]
+        if c != 0 and bytes_have(&pool[(c - 1) * CHUNK_BYTES], CHUNK_BYTES, TEXT) then plain <- true end
+    end
+    if plain then return 42 end
+    r = target_ok(SD0, true)
+    if r != 0 then return 43 end
+    return 0
+end
+
+-- Makes the root a live stick with an owner for the next install, as the boot and install-user leave it.
+proc make_stick() -> bool in boot
+    if not make_root(false) then return false end
+    mem.set(&sec[0], 0, BLK_SECTOR)
+    tag = "TAMXOS-STICK live"
+    mem.copy(&sec[0], &tag.bytes[0], tag.len)
+    if not ram_write(ROOT, LIVE_MODE_SECTOR, 1, &sec[0]) then return false end
+    var ok = false
+    enter fs do
+        live_mode <- live_read_mode()
+        ok <- live_mode == LIVE_LIVE and setupblock_set(&"testuser".bytes[0], 8, &"*".bytes[0], 1, false, 1)
+    end
+    return ok
+end
+
+proc stick_off() in any
+    enter fs do
+        live_mode <- LIVE_NONE
+        setupblock_ready <- false
+    end
+end
+
+-- Checks a fresh install on device d: the TamFS partition up to esp, the root's ESP moved there whole, a blank TamFS area with the setup block, no stick tag, then a TamFS that formats and mounts.
+proc fresh_ok(d: u64, esp: u64) -> u64 in boot
+    size = disk_size[d]
+    attach(d)
+    t_gpt_init()
+    if not g_gpt_present() or g_gpt_pending() or g_gpt_alternate() != size - 1 or not t_gpt_backup_ok() then return 1 end
+    if g_gpt_fs_start() != GPT_FS_FIRST or g_gpt_fs_sectors() != esp - GPT_FS_FIRST then return 2 end
+    if g_gpt_esp_start() != esp or g_gpt_esp_sectors() != ESP_END - ESP_START then return 2 end
+    h = t_gpt_header()
+    if h.last_usable != size - 34 or esp + ESP_END - ESP_START - 1 > h.last_usable then return 3 end
+    -- The BIOS boot partition stays where it was.
+    ram_read(d, 2, 32, &arr[0])
+    if get64(&arr[32]) != GPT_BIOS_FIRST or get64(&arr[40]) != GPT_FS_FIRST - 1 then return 3 end
+    -- Every sector of the ESP arrived at its new place.
+    for k in 0 .. ESP_END - ESP_START do
+        if not ram_read(ROOT, ESP_START + k, 1, &sec[0]) or not ram_read(d, esp + k, 1, &sec2[0]) then return 4 end
+        if not mem_eq(&sec[0], &sec2[0], BLK_SECTOR) then return 4 end
+    end
+    -- The TamFS area is blank at both ends, holds the setup block and none of the stick's files, and the stick tag is gone.
+    ram_read(d, GPT_FS_FIRST, 1, &sec[0])
+    if not all_zero(&sec[0], BLK_SECTOR) then return 5 end
+    for k in 0 .. 8 do
+        ram_read(d, esp - 8 + k, 1, &sec[0])
+        if not all_zero(&sec[0], BLK_SECTOR) then return 5 end
+    end
+    ram_read(d, LIVE_MODE_SECTOR, 1, &sec[0])
+    if not all_zero(&sec[0], BLK_SECTOR) then return 5 end
+    ram_read(d, GPT_FS_FIRST + 8, 1, &sec[0])
+    if not bytes_at(&sec[0], BLK_SECTOR, 0, "TAMXOS-SETUP 1\nuser testuser\nhash *\n") then return 6 end
+    for s in GPT_FS_FIRST / CHUNK_SECTORS .. esp / CHUNK_SECTORS do
+        c = chunk_map[d * MAP_CHUNKS + s]
+        if c != 0 and bytes_have(&pool[(c - 1) * CHUNK_BYTES], CHUNK_BYTES, TEXT) then return 7 end
+    end
+    -- The moved ESP mounts with the loader, and the new TamFS takes the whole partition.
+    t_gpt_window()
+    if t_crypt_detect() != CRYPT_NONE or not t_fat_mount(esp, ESP_END - ESP_START) then return 8 end
+    got = t_boot_read(&LOADER_PATH.bytes[0], LOADER_PATH.len, 0, &fbuf[0], 4096)
+    if got != LOADER.len or not mem_eq(&fbuf[0], &LOADER.bytes[0], LOADER.len) then return 8 end
+    if t_crypt_volume_sectors() != esp - GPT_FS_FIRST then return 9 end
+    if not t_fs_format(t_crypt_volume_sectors()) or not put_file("new.txt", OTHER) or not file_is("new.txt", OTHER) then return 9 end
+    attach(ROOT)
+    if not mount_all(false) or not file_is("keep.txt", TEXT) then return 10 end
+    return 0
+end
+
+-- 50-56, 101-130: from a live stick install-disk lays the target out for its whole size, and a target of the stick's size keeps the stick's layout.
+proc test_fresh() -> u64 in boot
+    sh = &test_shell
+    shell_set_pumped(sh, false)
+    if not make_stick() then return 50 end
+    disk_size[NVME0] <- FRESH_SECTORS
+    -- Old data at both ends of the new TamFS area, which the install must clear.
+    mem.set(&sec[0], 0xA5, BLK_SECTOR)
+    ram_write(NVME0, GPT_FS_FIRST, 1, &sec[0])
+    ram_write(NVME0, FRESH_ESP - 4, 1, &sec[0])
+    run_line("install-disk nvme0 erase\r")
+    if not cap_has("install-disk nvme0 erase\r\ninstall-disk: copying 44 MiB to nvme0\r\n") then return 51 end
+    if not cap_ends("install-disk: 100 %\r\ninstall-disk: the new TamFS partition has 155 MiB\r\ninstall-disk: nvme0 holds TamXOs; it boots from the BIOS and from UEFI\r\ntamxos:/# ") then return 51 end
+    -- The stick itself is unchanged.
+    ram_read(ROOT, LIVE_MODE_SECTOR, 1, &sec[0])
+    if not bytes_at(&sec[0], BLK_SECTOR, 0, "TAMXOS-STICK live") then return 52 end
+    r = fresh_ok(NVME0, FRESH_ESP)
+    if r != 0 then return 100 + r end
+    -- A target of exactly the stick's size gives no room: the ESP stays and the TamFS keeps its size.
+    disk_size[SD0] <- ROOT_SECTORS
+    run_line("install-disk sd0 erase\r")
+    if not cap_ends("install-disk: the new TamFS partition has 4 MiB\r\ninstall-disk: sd0 holds TamXOs; it boots from the BIOS and from UEFI\r\ntamxos:/# ") then return 54 end
+    r2 = fresh_ok(SD0, ESP_START)
+    if r2 != 0 then return 120 + r2 end
+    stick_off()
+    -- Without the stick the copy is the plain one again.
+    disk_size[SD0] <- BIG_SECTORS
+    run_line("install-disk sd0 erase\r")
+    if not cap_ends("install-disk: 100 %\r\ninstall-disk: sd0 holds TamXOs; it boots from the BIOS and from UEFI\r\ntamxos:/# ") then return 56 end
+    if target_ok(SD0, false) != 0 then return 56 end
+    return 0
+end
+
+-- Microsoft's basic data type, as Windows gives an exFAT partition of guest sets.
+static basic_data : [u8; 16] = [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7]
+const FOREIGN_FIRST: u64 = 92160
+const FOREIGN_LAST: u64 = 108543
+const FOREIGN_GROW: u64 = 20480
+
+-- Grows the stick by FOREIGN_GROW sectors and puts a basic data partition with a marker behind its ESP, as write-stick.ps1 -GuestsFrom leaves it.
+proc add_foreign() -> bool in boot
+    disk_size[ROOT] <- ROOT_SECTORS + FOREIGN_GROW
+    mem.set(&sec[0], 0xA5, BLK_SECTOR)
+    mem.copy(&sec[0], &TEXT.bytes[0], TEXT.len)
+    if not ram_write(ROOT, FOREIGN_FIRST, 1, &sec[0]) then return false end
+    attach(ROOT)
+    alt = disk_size[ROOT] - 1
+    kind = &basic_data[0]
+    var ok = false
+    enter fs do
+        gpt_put_entry(3, kind, FOREIGN_FIRST, FOREIGN_LAST, "TAMXGUEST")
+        gpt_build_header(&gpt_hdr[0], &gpt_entries[0], alt)
+        gpt_alternate <- alt
+        ok <- gpt_write_backup() and blk_write_raw(2, GPT_ARRAY_SECTORS, &gpt_entries[0]) and blk_write_raw(1, 1, &gpt_hdr[0]) and gpt_protect()
+    end
+    if not ok then return false end
+    t_gpt_init()
+    return g_gpt_present() and not g_gpt_pending() and g_gpt_alternate() == alt
+end
+
+-- 57-59, 131-140: from a stick with a partition of guest sets the install leaves that partition out and still lays the target out for its whole size (M76).
+proc test_foreign() -> u64 in boot
+    sh = &test_shell
+    shell_set_pumped(sh, false)
+    if not make_stick() or not add_foreign() then return 57 end
+    disk_size[NVME0] <- FRESH_SECTORS
+    run_line("install-disk nvme0 erase\r")
+    if not cap_has("install-disk nvme0 erase\r\ninstall-disk: copying 44 MiB to nvme0\r\n") then return 58 end
+    if not cap_ends("install-disk: the new TamFS partition has 155 MiB\r\ninstall-disk: nvme0 holds TamXOs; it boots from the BIOS and from UEFI\r\ntamxos:/# ") then return 58 end
+    -- Neither the entry nor the partition's data reached the target.
+    ram_read(NVME0, 2, 32, &arr[0])
+    if not all_zero(&arr[3 * GPT_ENTRY_SIZE], GPT_ENTRY_SIZE) then return 59 end
+    ram_read(NVME0, FOREIGN_FIRST, 1, &sec[0])
+    if not all_zero(&sec[0], BLK_SECTOR) then return 59 end
+    r = fresh_ok(NVME0, FRESH_ESP)
+    if r != 0 then return 130 + r end
+    return 0
+end
+
+-- The kernel procedures the test calls, each through the domain fs.
+proc t_blk_write_raw(sector: u64, count: u64, buf: @u8) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- blk_write_raw(sector, count, buf)
+    end
+    return r
+end
+
+proc t_boot_read(path: @u8, len: u64, offset: u64, buf: @u8, cap: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- boot_read(path, len, offset, buf, cap)
+    end
+    return r
+end
+
+proc t_boot_write_file(path: @u8, len: u64, data: @u8, n: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- boot_write_file(path, len, data, n)
+    end
+    return r
+end
+
+proc t_crypt_create(pass: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- crypt_create(pass, len)
+    end
+    return r
+end
+
+proc t_crypt_detect() -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- crypt_detect()
+    end
+    return r
+end
+
+proc t_crypt_lock() in any
+    enter fs do
+        crypt_lock()
+    end
+end
+
+proc t_crypt_unlock(pass: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- crypt_unlock(pass, len)
+    end
+    return r
+end
+
+proc t_crypt_volume_sectors() -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- crypt_volume_sectors()
+    end
+    return r
+end
+
+proc t_esp_init() in any
+    enter fs do
+        esp_init()
+    end
+end
+
+proc t_fat_mount(start: u64, sectors: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fat_mount(start, sectors)
+    end
+    return r
+end
+
+proc t_fat_mounted() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fat_mounted()
+    end
+    return r
+end
+
+proc t_fat_unmount() in any
+    enter fs do
+        fat_unmount()
+    end
+end
+
+proc t_fs_count() -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_count()
+    end
+    return r
+end
+
+proc t_fs_error() -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_error()
+    end
+    return r
+end
+
+proc t_fs_format(sectors: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_format(sectors)
+    end
+    return r
+end
+
+proc t_fs_list(path: @u8, len: u64, index: u64, out: @FsEntry) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_list(path, len, index, out)
+    end
+    return r
+end
+
+proc t_fs_mount() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_mount()
+    end
+    return r
+end
+
+proc t_fs_read(name: @u8, len: u64, offset: u64, buf: @u8, max: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_read(name, len, offset, buf, max)
+    end
+    return r
+end
+
+proc t_fs_set_base(sectors: u64) in any
+    enter fs do
+        fs_set_base(sectors)
+    end
+end
+
+proc t_fs_size(name: @u8, len: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_size(name, len)
+    end
+    return r
+end
+
+proc t_fs_write(name: @u8, len: u64, offset: u64, data: @u8, n: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_write(name, len, offset, data, n)
+    end
+    return r
+end
+
+proc t_gpt_backup_ok() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- gpt_backup_ok()
+    end
+    return r
+end
+
+proc t_gpt_header() -> @GptHeader in any
+    var r: @GptHeader = trust @GptHeader 0
+    enter fs do
+        r <- gpt_header()
+    end
+    return r
+end
+
+proc t_gpt_init() in any
+    enter fs do
+        gpt_init()
+    end
+end
+
+proc t_gpt_reset() in any
+    enter fs do
+        gpt_reset()
+    end
+end
+
+proc t_gpt_same16(a: @u8, b: @u8) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- gpt_same16(a, b)
+    end
+    return r
+end
+
+proc t_gpt_setup() in any
+    enter fs do
+        gpt_setup()
+    end
+end
+
+proc t_gpt_window() in any
+    enter fs do
+        gpt_window()
+    end
+end
+
+proc t_setup_poll() in any
+    enter fs do
+        setup_poll()
+    end
+end
+
+-- The domain's statics the test reads, each through the domain.
+proc g_gpt_esp_start() -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- gpt_esp_start
+    end
+    return r
+end
+
+proc g_gpt_present() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- gpt_present
+    end
+    return r
+end
+
+proc g_setup_copying() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- setup_copying
+    end
+    return r
+end
+
+-- The domain's statics the test reads, each through the domain.
+proc g_gpt_esp_sectors() -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- gpt_esp_sectors
+    end
+    return r
+end
+
+proc g_gpt_pending() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- gpt_pending
+    end
+    return r
+end
+
+-- The domain's statics the test reads, each through the domain.
+proc g_gpt_alternate() -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- gpt_alternate
+    end
+    return r
+end
+
+-- The domain's statics the test reads, each through the domain.
+proc g_gpt_fs_start() -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- gpt_fs_start
+    end
+    return r
+end
+
+-- The domain's statics the test reads, each through the domain.
+proc g_gpt_fs_sectors() -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- gpt_fs_sectors
+    end
+    return r
+end
+
+proc kmain(u: u64) -> u64 in boot
+    enter fs do
+        crypt_iterations <- 3
+        gpt_random <- trust proc(@u8, u64) in fs fake_random
+        gpt_log <- trust proc(@u8, u64) in fs capture_log
+        fs_log <- trust proc(@u8, u64) in fs capture_log
+        setup_log <- trust proc(@u8, u64) in fs capture_log
+        setup_dev_root <- trust proc() -> u64 in fs fake_root
+        setup_dev_find <- trust proc(@u8, u64) -> u64 in fs fake_find
+        setup_dev_sectors <- trust proc(u64) -> u64 in fs ram_sectors
+        setup_dev_blank <- trust proc(u64) -> bool in fs fake_blank
+        setup_dev_read <- trust proc(u64, u64, u64, @u8) -> bool in fs ram_read
+        setup_dev_write <- trust proc(u64, u64, u64, @u8) -> bool in fs ram_write
+        setup_dev_flush <- trust proc(u64) -> bool in fs ram_flush
+        setup_dev_name <- trust proc(u64, @u8, u64) -> u64 in fs fake_name
+        setup_clock <- trust proc() -> u64 in fs fake_clock
+        setup_root_next <- trust proc(u64, u64, @u8) -> bool in fs root_write
+    end
+    sh = &test_shell
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    sh.admin <- true
+    shell_new(&other_shell, other_write)
+    shell_set_user(&other_shell, USERS_TAM)
+    var r = test_refusals()
+    if r == 0 then r <- test_plain() end
+    if r == 0 then r <- test_erase() end
+    if r == 0 then r <- test_encrypted() end
+    if r == 0 then r <- test_fresh() end
+    if r == 0 then
+        stick_off()
+        r <- test_foreign()
+    end
+    stick_off()
+    shell_set_pumped(sh, false)
+    enter fs do
+        setup_copying <- false
+        setup_state <- SETUP_IDLE
+    end
+    t_crypt_lock()
+    t_fat_unmount()
+    t_fs_set_base(GPT_FS_FIRST)
+    t_gpt_reset()
+    enter fs do
+        blk_read <- blk_read_unset
+        blk_write <- blk_write_unset
+        blk_sectors <- 0
+        blk_device_sectors <- 0
+        crypt_iterations <- CRYPT_ITERATIONS
+        fs_log <- fs_klog
+        gpt_random <- fs_random
+        gpt_log <- gpt_log_unset
+        setup_log <- setup_log_unset
+        setup_dev_root <- blkdev_root
+        setup_dev_find <- blkdev_find
+        setup_dev_sectors <- blkdev_sectors
+        setup_dev_blank <- blkdev_blank
+        setup_dev_read <- blkdev_read
+        setup_dev_write <- blkdev_write
+        setup_dev_flush <- blkdev_flush
+        setup_dev_name <- blkdev_name
+        setup_clock <- fs_ticks
+        setup_root_next <- blk_write_unset
+    end
+    return r
+end

@@ -1,0 +1,188 @@
+-- IPv4 without options or fragmentation: validates and dispatches received packets, builds and routes outgoing ones.
+
+use "config.tmxl"
+use "checksum.tmxl"
+use "eth.tmxl"
+use "arp.tmxl"
+use "icmp.tmxl"
+use "udp.tmxl"
+
+record IpHeader
+    ver_ihl    : u8
+    tos        : u8
+    total_len  : u16be
+    id         : u16be
+    flags_frag : u16be
+    ttl        : u8
+    proto      : u8
+    checksum   : u16be
+    src        : u32be
+    dst        : u32be
+end
+
+const IP_PROTO_ICMP: u8 = 1
+const IP_PROTO_TCP: u8 = 6
+const IP_PROTO_UDP: u8 = 17
+const IP_HEADER_LEN: u64 = 20
+const IP_PAYLOAD_MAX: u64 = ETH_MTU - IP_HEADER_LEN
+const IP_VER_IHL: u8 = 0x45
+const IP_TTL: u8 = 64
+const IP_FLAG_DF: u16 = 0x4000
+-- More-fragments flag and fragment offset; any bit set marks a fragment.
+const IP_FRAG_MASK: u16 = 0x3FFF
+const IP_BROADCAST: u32 = 0xFFFFFFFF
+
+static ip_tx_buffer : [u8; ETH_MTU] in net
+static ip_next_id : u16 in net = 1
+static ip_stat_rx : u64 in net
+static ip_stat_tx : u64 in net
+static ip_stat_dropped : u64 in net
+static ip_stat_unresolved : u64 in net
+static ip_stat_tcp_unhandled : u64 in net
+-- Dropped packets by reason: bad version or length, bad header checksum, fragment, not addressed to us, unknown protocol.
+static ip_stat_bad_len : u64 in net
+static ip_stat_bad_sum : u64 in net
+static ip_stat_frag : u64 in net
+static ip_stat_not_us : u64 in net
+static ip_stat_proto : u64 in net
+-- Set while DHCP has no lease: UDP to any destination is delivered, since a server may send its offer to the offered address.
+static ip_dhcp_open : bool in net
+
+-- Default TCP hook until net_init connects tcp_input; it only counts the segment.
+proc ip_tcp_unset(src: u32, dst: u32, seg: @u8, len: u64) in net
+    ip_stat_tcp_unhandled <- ip_stat_tcp_unhandled + 1
+end
+
+-- Receives TCP segments as (src ip, dst ip, segment, length).
+static ip_tcp_input : proc(u32, u32, @u8, u64) in net in net = ip_tcp_unset
+
+proc ip_subnet_broadcast() -> u32 in net
+    return net_ip | ~net_netmask
+end
+
+-- True for our address and the broadcast addresses, and for any UDP while DHCP has no lease.
+proc ip_for_us(dst: u32, proto: u8) -> bool in net
+    if dst == net_ip or dst == IP_BROADCAST or dst == ip_subnet_broadcast() then return true end
+    return ip_dhcp_open and proto == IP_PROTO_UDP
+end
+
+-- Checks version, header length, checksum, fragmentation and destination, then dispatches by protocol.
+proc ip_input(pkt: @u8, len: u64) in net
+    ip_stat_rx <- ip_stat_rx + 1
+    if len < IP_HEADER_LEN then
+        ip_stat_bad_len <- ip_stat_bad_len + 1
+        ip_stat_dropped <- ip_stat_dropped + 1
+        return
+    end
+    h = trust @IpHeader pkt
+    ihl = (h.ver_ihl & 0x0F) as u64 * 4
+    total = h.total_len as u64
+    if h.ver_ihl >> 4 != 4 or ihl < IP_HEADER_LEN or total < ihl or total > len then
+        ip_stat_bad_len <- ip_stat_bad_len + 1
+        ip_stat_dropped <- ip_stat_dropped + 1
+        return
+    end
+    if checksum(pkt, ihl) != 0 then
+        ip_stat_bad_sum <- ip_stat_bad_sum + 1
+        ip_stat_dropped <- ip_stat_dropped + 1
+        return
+    end
+    if h.flags_frag & IP_FRAG_MASK != 0 then
+        ip_stat_frag <- ip_stat_frag + 1
+        ip_stat_dropped <- ip_stat_dropped + 1
+        return
+    end
+    dst = h.dst
+    if not ip_for_us(dst, h.proto) then
+        ip_stat_not_us <- ip_stat_not_us + 1
+        ip_stat_dropped <- ip_stat_dropped + 1
+        return
+    end
+    src = h.src
+    proto = h.proto
+    payload = &pkt[ihl]
+    n = total - ihl
+    if proto == IP_PROTO_ICMP then
+        icmp_input(src, dst, payload, n)
+    elif proto == IP_PROTO_UDP then
+        udp_input(src, dst, payload, n)
+    elif proto == IP_PROTO_TCP then
+        ip_tcp_input(src, dst, payload, n)
+    else
+        ip_stat_proto <- ip_stat_proto + 1
+        ip_stat_dropped <- ip_stat_dropped + 1
+    end
+end
+
+-- Sends payload to dst through the next hop; false when the payload is too long or the hop's MAC is not cached yet.
+proc ip_send(dst: u32, proto: u8, payload: @u8, len: u64) -> bool in net
+    if len > IP_PAYLOAD_MAX then
+        ip_stat_dropped <- ip_stat_dropped + 1
+        return false
+    end
+    var hop = net_gateway
+    if ip_in_subnet(dst) then hop <- dst end
+    var mac: [u8; 6]
+    if not arp_resolve(hop, &mac[0]) then
+        ip_stat_unresolved <- ip_stat_unresolved + 1
+        return false
+    end
+    return ip_send_frame(&mac[0], net_ip, dst, proto, payload, len)
+end
+
+-- Sends payload from src to the IP and Ethernet broadcast addresses without routing or ARP, which DHCP needs before it has an address.
+proc ip_send_broadcast(src: u32, proto: u8, payload: @u8, len: u64) -> bool in net
+    if len > IP_PAYLOAD_MAX then
+        ip_stat_dropped <- ip_stat_dropped + 1
+        return false
+    end
+    return ip_send_frame(&mac_broadcast[0], src, IP_BROADCAST, proto, payload, len)
+end
+
+-- Builds the IPv4 header around payload and sends the packet to the Ethernet address mac.
+proc ip_send_frame(mac: @u8, src: u32, dst: u32, proto: u8, payload: @u8, len: u64) -> bool in net
+    h = trust @IpHeader &ip_tx_buffer[0]
+    h.ver_ihl <- IP_VER_IHL
+    h.tos <- 0
+    h.total_len <- (IP_HEADER_LEN + len) as u16
+    h.id <- ip_next_id
+    ip_next_id <- ip_next_id + 1
+    h.flags_frag <- IP_FLAG_DF
+    h.ttl <- IP_TTL
+    h.proto <- proto
+    h.checksum <- 0
+    h.src <- src
+    h.dst <- dst
+    h.checksum <- checksum(&ip_tx_buffer[0], IP_HEADER_LEN)
+    mem.copy(&ip_tx_buffer[IP_HEADER_LEN], payload, len)
+    ok = eth_send(mac, ETHERTYPE_IPV4, &ip_tx_buffer[0], IP_HEADER_LEN + len)
+    if ok then ip_stat_tx <- ip_stat_tx + 1 end
+    return ok
+end
+
+-- Target of tcp_output: sends a finished TCP segment to dst.
+proc ip_send_tcp(dst: u32, seg: @u8, len: u64) -> bool in net
+    return ip_send(dst, IP_PROTO_TCP, seg, len)
+end
+
+proc ip_rx_count() -> u64 in net
+    return ip_stat_rx
+end
+
+proc ip_tx_count() -> u64 in net
+    return ip_stat_tx
+end
+
+proc ip_dropped() -> u64 in net
+    return ip_stat_dropped
+end
+
+-- Sends that failed because the next hop was not in the ARP cache.
+proc ip_unresolved_count() -> u64 in net
+    return ip_stat_unresolved
+end
+
+-- Segments the default TCP hook swallowed.
+proc ip_tcp_unhandled_count() -> u64 in net
+    return ip_stat_tcp_unhandled
+end

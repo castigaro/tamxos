@@ -1,0 +1,133 @@
+-- UDP with pseudo-header checksums: sends datagrams, echoes those sent to port 7 and hands port 68 to DHCP.
+
+use "config.tmxl"
+use "checksum.tmxl"
+use "ip.tmxl"
+
+record UdpHeader
+    src_port : u16be
+    dst_port : u16be
+    len      : u16be
+    checksum : u16be
+end
+
+const UDP_HEADER_LEN: u64 = 8
+const UDP_PAYLOAD_MAX: u64 = IP_PAYLOAD_MAX - UDP_HEADER_LEN
+const UDP_ECHO_PORT: u16 = 7
+-- Whether the echo answers; /etc/access decides (M40).
+static udp_echo_on : bool in net
+const UDP_DHCP_CLIENT_PORT: u16 = 68
+
+static udp_tx_buffer : [u8; IP_PAYLOAD_MAX] in net
+static udp_stat_rx : u64 in net
+static udp_stat_tx : u64 in net
+static udp_stat_dropped : u64 in net
+static udp_stat_echo : u64 in net
+-- Dropped datagrams by reason: bad length, bad checksum, no listener on the port.
+static udp_stat_bad_len : u64 in net
+static udp_stat_bad_sum : u64 in net
+static udp_stat_no_port : u64 in net
+
+-- Default DHCP hook until dhcp_init connects the client; it counts the datagram as dropped.
+proc udp_dhcp_unset(msg: @u8, len: u64) in net
+    udp_stat_dropped <- udp_stat_dropped + 1
+end
+
+-- Receives the payload of datagrams for port 68.
+static udp_dhcp_input : proc(@u8, u64) in net in net = udp_dhcp_unset
+
+-- Checksum over the pseudo-header and len bytes of datagram; 0 when a received datagram verifies.
+proc udp_checksum(src: u32, dst: u32, pkt: @u8, len: u64) -> u16 in net
+    return checksum_finish(checksum_sum(checksum_pseudo(0, src, dst, IP_PROTO_UDP, len), pkt, len))
+end
+
+-- Builds a datagram from src to dst in udp_tx_buffer and returns its length, or 0 when the payload is too long.
+proc udp_build(src: u32, dst: u32, src_port: u16, dst_port: u16, payload: @u8, len: u64) -> u64 in net
+    if len > UDP_PAYLOAD_MAX then
+        udp_stat_dropped <- udp_stat_dropped + 1
+        return 0
+    end
+    n = UDP_HEADER_LEN + len
+    h = trust @UdpHeader &udp_tx_buffer[0]
+    h.src_port <- src_port
+    h.dst_port <- dst_port
+    h.len <- n as u16
+    h.checksum <- 0
+    mem.copy(&udp_tx_buffer[UDP_HEADER_LEN], payload, len)
+    var sum = udp_checksum(src, dst, &udp_tx_buffer[0], n)
+    if sum == 0 then sum <- 0xFFFF end
+    h.checksum <- sum
+    return n
+end
+
+-- Sends a datagram from net_ip; false when the payload is too long or IP could not send it.
+proc udp_send(dst: u32, src_port: u16, dst_port: u16, payload: @u8, len: u64) -> bool in net
+    n = udp_build(net_ip, dst, src_port, dst_port, payload, len)
+    if n == 0 then return false end
+    ok = ip_send(dst, IP_PROTO_UDP, &udp_tx_buffer[0], n)
+    if ok then udp_stat_tx <- udp_stat_tx + 1 end
+    return ok
+end
+
+-- Sends a datagram from src to the broadcast address without routing or ARP.
+proc udp_send_broadcast(src: u32, src_port: u16, dst_port: u16, payload: @u8, len: u64) -> bool in net
+    n = udp_build(src, IP_BROADCAST, src_port, dst_port, payload, len)
+    if n == 0 then return false end
+    ok = ip_send_broadcast(src, IP_PROTO_UDP, &udp_tx_buffer[0], n)
+    if ok then udp_stat_tx <- udp_stat_tx + 1 end
+    return ok
+end
+
+-- Verifies length and checksum (unless it is 0) and echoes datagrams for port 7 with swapped ports.
+proc udp_input(src: u32, dst: u32, pkt: @u8, len: u64) in net
+    udp_stat_rx <- udp_stat_rx + 1
+    if len < UDP_HEADER_LEN then
+        udp_stat_bad_len <- udp_stat_bad_len + 1
+        udp_stat_dropped <- udp_stat_dropped + 1
+        return
+    end
+    h = trust @UdpHeader pkt
+    n = h.len as u64
+    if n < UDP_HEADER_LEN or n > len then
+        udp_stat_bad_len <- udp_stat_bad_len + 1
+        udp_stat_dropped <- udp_stat_dropped + 1
+        return
+    end
+    if h.checksum != 0 and udp_checksum(src, dst, pkt, n) != 0 then
+        udp_stat_bad_sum <- udp_stat_bad_sum + 1
+        udp_stat_dropped <- udp_stat_dropped + 1
+        return
+    end
+    src_port = h.src_port
+    dst_port = h.dst_port
+    -- The echo answers only datagrams to this host, so a broadcast cannot turn it into an amplifier.
+    if dst_port == UDP_ECHO_PORT and (dst != net_ip or not udp_echo_on) then
+        udp_stat_dropped <- udp_stat_dropped + 1
+    elif dst_port == UDP_ECHO_PORT then
+        if udp_send(src, dst_port, src_port, &pkt[UDP_HEADER_LEN], n - UDP_HEADER_LEN) then
+            udp_stat_echo <- udp_stat_echo + 1
+        end
+    elif dst_port == UDP_DHCP_CLIENT_PORT then
+        udp_dhcp_input(&pkt[UDP_HEADER_LEN], n - UDP_HEADER_LEN)
+    else
+        udp_stat_no_port <- udp_stat_no_port + 1
+        udp_stat_dropped <- udp_stat_dropped + 1
+    end
+end
+
+proc udp_rx_count() -> u64 in net
+    return udp_stat_rx
+end
+
+proc udp_tx_count() -> u64 in net
+    return udp_stat_tx
+end
+
+proc udp_dropped() -> u64 in net
+    return udp_stat_dropped
+end
+
+-- Datagrams echoed on port 7.
+proc udp_echo_count() -> u64 in net
+    return udp_stat_echo
+end

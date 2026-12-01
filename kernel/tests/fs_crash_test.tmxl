@@ -1,0 +1,142 @@
+-- Host test of the TamFS 3 journal under crashes: a write of a new file, a write that creates its directories, an append, a rename across directories, a mkdir, a delete and a truncate are crashed after every number of writes with every tear, and the write again at journal positions around the end of the journal where it wraps.
+
+use "fs_crash.tmxl"
+
+const BUF_SIZE: u64 = 65536
+const NEW_LEN: u64 = 20000
+const APPEND_LEN: u64 = 9000
+const OLD_LEN: u64 = 30000
+const BIG_LEN: u64 = 40000
+const OP_WRITE: u64 = 0
+const OP_CREATE_PATH: u64 = 1
+const OP_APPEND: u64 = 2
+const OP_RENAME: u64 = 3
+const OP_MKDIR: u64 = 4
+const OP_DELETE: u64 = 5
+const OP_TRUNCATE: u64 = 6
+const OPS: u64 = 7
+const JOURNAL: u64 = 64
+
+static src : [u8; BUF_SIZE] in fs
+static dst : [u8; BUF_SIZE] in fs
+static base_free : u64 in fs
+static base_count : u64 in fs
+
+proc pattern(i: u64) -> u8 in fs
+    return (i * 29 + (i >> 11) * 7 + 3) as u8
+end
+
+proc w(name: str, offset: u64, from: u64, n: u64) -> bool in fs
+    return fs_write(&name.bytes[0], name.len, offset, &src[from], n)
+end
+
+-- True when the file holds n bytes equal to src from offset from on.
+proc holds(name: str, n: u64, from: u64) -> bool in fs
+    if fs_size(&name.bytes[0], name.len) != n then return false end
+    if fs_read(&name.bytes[0], name.len, 0, &dst[0], BUF_SIZE) != n then return false end
+    for i in 0 .. n do
+        if dst[i] != src[from + i] then return false end
+    end
+    return true
+end
+
+proc exists(name: str) -> bool in fs
+    return fs_exists(&name.bytes[0], name.len)
+end
+
+proc is_dir(name: str) -> bool in fs
+    var st: FsStat
+    return fs_stat(&name.bytes[0], name.len, &st) and st.kind == FS_KIND_DIR
+end
+
+proc run_op(op: u64) -> bool in fs
+    if op == OP_WRITE then return w("d/new.bin", 0, 7, NEW_LEN) end
+    if op == OP_CREATE_PATH then return w("x/y/new.bin", 0, 9, 5000) end
+    if op == OP_APPEND then return w("old.bin", OLD_LEN, OLD_LEN, APPEND_LEN) end
+    if op == OP_RENAME then return fs_rename(&"d/a.txt".bytes[0], 7, &"e/b.txt".bytes[0], 7) end
+    if op == OP_MKDIR then return fs_mkdir(&"d/sub".bytes[0], 5) end
+    if op == OP_DELETE then return fs_delete(&"big.bin".bytes[0], 7) end
+    return fs_truncate(&"big.bin".bytes[0], 7, 5000)
+end
+
+-- OLD when the mounted file system shows the base state, NEW when it shows the state after op, else BROKEN; OLD also needs the base's free blocks, so nothing leaked.
+proc op_state(op: u64) -> u64 in fs
+    if op != OP_RENAME and not holds("d/a.txt", 3000, 100) then return BROKEN end
+    if op != OP_APPEND and not holds("old.bin", OLD_LEN, 0) then return BROKEN end
+    same_free = fs_free_blocks() == base_free
+    if op == OP_WRITE then
+        if not exists("d/new.bin") and same_free then return OLD end
+        if holds("d/new.bin", NEW_LEN, 7) then return NEW end
+    elif op == OP_CREATE_PATH then
+        if not exists("x") and not is_dir("x") and same_free then return OLD end
+        if holds("x/y/new.bin", 5000, 9) then return NEW end
+    elif op == OP_APPEND then
+        if holds("old.bin", OLD_LEN, 0) and same_free then return OLD end
+        if holds("old.bin", OLD_LEN + APPEND_LEN, 0) then return NEW end
+    elif op == OP_RENAME then
+        if holds("d/a.txt", 3000, 100) and not exists("e/b.txt") and same_free then return OLD end
+        if holds("e/b.txt", 3000, 100) and not exists("d/a.txt") then return NEW end
+    elif op == OP_MKDIR then
+        if not is_dir("d/sub") and same_free then return OLD end
+        if is_dir("d/sub") then return NEW end
+    elif op == OP_DELETE then
+        if holds("big.bin", BIG_LEN, 500) and same_free then return OLD end
+        if not exists("big.bin") and fs_count() == base_count - 1 then return NEW end
+    else
+        if holds("big.bin", BIG_LEN, 500) and same_free then return OLD end
+        if holds("big.bin", 5000, 500) then return NEW end
+    end
+    return BROKEN
+end
+
+-- Saves the mounted disk as the base image of the next crash runs.
+proc take_base() in fs
+    base_free <- fs_free_blocks()
+    base_count <- fs_count()
+    mem.copy(&base[0], &disk[0], DISK_SIZE)
+end
+
+proc t_main(u: u64) -> u64 in fs
+    crash_setup()
+    crash_run <- run_op
+    crash_state <- op_state
+    for i in 0 .. BUF_SIZE do
+        src[i] <- pattern(i)
+    end
+
+    -- 1: the base: a directory d with a.txt, an empty directory e, old.bin and big.bin, clean and with a journal of 64 blocks.
+    if not fs_format(DISK_SECTORS) then return 1 end
+    if not w("d/a.txt", 0, 100, 3000) or not fs_mkdir(&"e".bytes[0], 1) then return 1 end
+    if not w("old.bin", 0, 0, OLD_LEN) or not w("big.bin", 0, 500, BIG_LEN) then return 1 end
+    var c: FsCheck
+    if not fs_check(&c) or c.faults != 0 or c.files != 3 or c.dirs != 3 or fs_journal_blocks() != JOURNAL then return 1 end
+    take_base()
+
+    -- 2 to 8: every operation, crashed after every number of writes with every tear and then crashed during the recovery.
+    for op in 0 .. OPS do
+        r = crash_op(op, 2)
+        if r != 0 then return 10 * (op + 2) + r end
+    end
+
+    -- 9: the write again with the journal head moved to each position near the end, so its record wraps to the start or just fits.
+    for p in JOURNAL - 12 .. JOURNAL do
+        mem.copy(&disk[0], &base[0], DISK_SIZE)
+        sb = trust @TamSuper &disk[0]
+        sb.journal_head <- p
+        sb.journal_seq <- 1000 + p
+        if not fs_mount() then return 90 end
+        take_base()
+        r = crash_op(OP_WRITE, 1)
+        if r != 0 then return 90 + r end
+    end
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

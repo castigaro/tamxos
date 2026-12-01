@@ -1,0 +1,398 @@
+-- Host test of crypt.tmxl on a RAM disk with a crash hook: layout, round trips, pass-through, tampering, crashes between tag and block, passphrases, the file system on top and in-place conversion with crashes.
+
+use "../crypt.tmxl"
+
+const BASE: u64 = 64
+const AREA_BLOCKS: u64 = 1024
+const TAG_BLOCKS: u64 = 16
+const VOLUME_BLOCKS: u64 = 1007
+const DISK_SECTORS: u64 = BASE + AREA_BLOCKS * 8
+const DISK_SIZE: u64 = DISK_SECTORS * 512
+const VOLUME_SIZE: u64 = VOLUME_BLOCKS * 4096
+const NO_CRASH: u64 = 0xFFFFFFFFFFFFFFFF
+const PASS: str = "correct horse battery staple"
+const PASS2: str = "another passphrase"
+const WRONG: str = "correct horse battery stapler"
+const BIG_LEN: u64 = 70000
+const LOG_CAP: u64 = 96
+
+static disk : [u8; DISK_SIZE] in fs
+static snapshot : [u8; VOLUME_SIZE] in fs
+-- Writes still allowed before the simulated power loss; NO_CRASH lets every write through.
+static writes_left : u64 in fs = 0xFFFFFFFFFFFFFFFF
+static buf : [u8; 8192] in fs
+static buf2 : [u8; 8192] in fs
+static big : [u8; 70000] in fs
+static big2 : [u8; 70000] in fs
+static log_text : [u8; 96] in fs
+static log_len : u64 in fs
+static tail_asked : u64 in fs
+static tail_answer : bool in fs
+static info : CryptInfo in fs
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > DISK_SECTORS then return false end
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+-- Write hook: after writes_left writes every further write fails without touching the disk, like a power loss.
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > DISK_SECTORS then return false end
+    if writes_left == 0 then return false end
+    if writes_left != NO_CRASH then writes_left <- writes_left - 1 end
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+proc capture_log(p: @u8, n: u64) in fs
+    var m = n
+    if m > LOG_CAP then m <- LOG_CAP end
+    mem.copy(&log_text[0], p, m)
+    log_len <- m
+end
+
+proc test_tail_free(blocks: u64) -> bool in fs
+    tail_asked <- blocks
+    return tail_answer
+end
+
+proc mem_eq(a: @u8, b: @u8, n: u64) -> bool in fs
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+proc text_is(p: @u8, n: u64, s: str) -> bool in fs
+    return n == s.len and mem_eq(p, &s.bytes[0], n)
+end
+
+proc fill(p: @u8, n: u64, seed: u64) in fs
+    for i in 0 .. n do
+        p[i] <- (i * 13 + seed * 101 + (i >> 8)) as u8
+    end
+end
+
+-- Byte offset on the RAM disk of block b of the area.
+proc area_at(b: u64) -> u64 in fs
+    return (BASE + b * 8) * BLK_SECTOR
+end
+
+proc header_at() -> u64 in fs
+    return area_at(AREA_BLOCKS - 1)
+end
+
+proc entry_at(n: u64) -> u64 in fs
+    return area_at(VOLUME_BLOCKS + n / 64) + (n % 64) * 64
+end
+
+-- A fresh machine: the device hooks on the RAM disk, the file system behind BASE sectors.
+proc power_on() in fs
+    crypt_lock()
+    writes_left <- NO_CRASH
+    blk_read <- ram_read
+    blk_write <- ram_write
+    blk_sectors <- DISK_SECTORS
+    fs_set_base(BASE)
+end
+
+proc unlock(s: str) -> bool in fs
+    return crypt_unlock(&s.bytes[0], s.len)
+end
+
+proc vread(n: u64, count: u64, out: @u8) -> bool in fs
+    return blk_read_sectors(BASE + n * 8, count * 8, out)
+end
+
+proc vwrite(n: u64, count: u64, data: @u8) -> bool in fs
+    return blk_write_sectors(BASE + n * 8, count * 8, data)
+end
+
+-- Block n of the volume reads back as the pattern of seed.
+proc block_is(n: u64, seed: u64) -> bool in fs
+    fill(&buf2[0], 4096, seed)
+    return vread(n, 1, &buf[0]) and mem_eq(&buf[0], &buf2[0], 4096)
+end
+
+proc put_block(n: u64, seed: u64) -> bool in fs
+    fill(&buf[0], 4096, seed)
+    return vwrite(n, 1, &buf[0])
+end
+
+proc flip(at: u64, bit: u8) in fs
+    disk[at] <- disk[at] xor bit
+end
+
+proc nw(name: str, data: @u8, n: u64) -> bool in fs
+    return fs_write(&name.bytes[0], name.len, 0, data, n)
+end
+
+proc file_is(name: str, data: @u8, n: u64) -> bool in fs
+    mem.set(&big2[0], 0, BIG_LEN)
+    got = fs_read(&name.bytes[0], name.len, 0, &big2[0], BIG_LEN)
+    return got == n and mem_eq(&big2[0], data, n)
+end
+
+proc small_files_ok() -> bool in fs
+    return file_is("a.txt", &PASS.bytes[0], PASS.len) and file_is("dir/b.txt", &WRONG.bytes[0], WRONG.len)
+end
+
+proc make_files() -> bool in fs
+    fill(&big[0], BIG_LEN, 7)
+    d = "dir"
+    return nw("a.txt", &PASS.bytes[0], PASS.len) and fs_mkdir(&d.bytes[0], d.len) and nw("dir/b.txt", &WRONG.bytes[0], WRONG.len) and nw("big.bin", &big[0], BIG_LEN)
+end
+
+proc files_ok() -> bool in fs
+    return small_files_ok() and file_is("big.bin", &big[0], BIG_LEN)
+end
+
+-- Header flip at byte i of the header: unlock refuses with the expected error, the restored header unlocks again.
+proc header_flip_refused(i: u64, want: u64) -> bool in fs
+    power_on()
+    flip(header_at() + i, 0x01)
+    ok = not unlock(PASS) and crypt_error() == want and crypt_detect() == CRYPT_LOCKED
+    flip(header_at() + i, 0x01)
+    power_on()
+    return ok and unlock(PASS)
+end
+
+-- Runs a conversion to the end with a power loss after each of the given write budgets, remounting after each.
+proc convert_with_crashes(budgets: @u64, count: u64) -> bool in fs
+    var last: u64 = 0
+    for i in 0 .. count do
+        writes_left <- budgets[i]
+        r = crypt_convert_step(VOLUME_BLOCKS)
+        if r != CRYPT_STEP_FAILED and r != 0 then return false end
+        power_on()
+        if not unlock(PASS) then return false end
+        crypt_info(&info)
+        if info.progress < last then return false end
+        last <- info.progress
+    end
+    return crypt_convert_step(VOLUME_BLOCKS) == 0
+end
+
+static budgets_a : [u64; 8] in fs = [5, 1, 0, 600, 2, 37, 513, 3]
+static budgets_b : [u64; 4] in fs = [4, 0, 1, 250]
+
+proc t_main(u: u64) -> u64 in fs
+    crypt_iterations <- 3
+    fs_log <- capture_log
+    power_on()
+
+    -- 1: a blank area has no header; the whole area is offered to the file system.
+    if crypt_detect() != CRYPT_NONE then return 1 end
+    if crypt_volume_sectors() != AREA_BLOCKS * 8 then return 1 end
+    crypt_info(&info)
+    if info.state != CRYPT_NONE or info.volume_blocks != 0 then return 1 end
+
+    -- 2: a fresh volume over garbage: the layout, the header fields and the info.
+    for i in 0 .. DISK_SIZE do
+        disk[i] <- 0xA5
+    end
+    if not crypt_create(&PASS.bytes[0], PASS.len) then return 2 end
+    if crypt_detect() != CRYPT_OPEN then return 2 end
+    if crypt_volume_sectors() != VOLUME_BLOCKS * 8 or blk_sectors != BASE + VOLUME_BLOCKS * 8 then return 2 end
+    crypt_info(&info)
+    if info.state != CRYPT_OPEN or info.cipher != 1 or info.kdf != 1 or info.iterations != 3 then return 2 end
+    if info.volume_blocks != VOLUME_BLOCKS or info.tag_blocks != TAG_BLOCKS or info.progress != VOLUME_BLOCKS then return 2 end
+    if not text_is(&disk[header_at()], 8, CRYPT_MAGIC) then return 2 end
+    for i in 0 .. TAG_BLOCKS * 4096 do
+        if disk[area_at(VOLUME_BLOCKS) + i] != 0 then return 2 end
+    end
+
+    -- 3: a block never written reads as zeros although the disk holds garbage.
+    if not vread(5, 1, &buf[0]) then return 3 end
+    for i in 0 .. 4096 do
+        if buf[i] != 0 then return 3 end
+    end
+
+    -- 4: round trips at the edges of tag blocks and of the volume; the disk holds ciphertext.
+    if not put_block(0, 1) or not put_block(63, 2) or not put_block(64, 3) or not put_block(VOLUME_BLOCKS - 1, 4) then return 4 end
+    if not block_is(0, 1) or not block_is(63, 2) or not block_is(64, 3) or not block_is(VOLUME_BLOCKS - 1, 4) then return 4 end
+    fill(&buf2[0], 4096, 1)
+    if mem_eq(&disk[area_at(0)], &buf2[0], 64) then return 4 end
+
+    -- 5: rewriting the same data gives new ciphertext, the counter moves on and the old version becomes previous.
+    mem.copy(&buf2[0], &disk[area_at(0)], 4096)
+    if not put_block(0, 1) or not block_is(0, 1) then return 5 end
+    if mem_eq(&disk[area_at(0)], &buf2[0], 64) then return 5 end
+    e = trust @CryptEntry &disk[entry_at(0)]
+    if e.counter != 2 or e.prev_counter != 1 then return 5 end
+
+    -- 6: two blocks in one request, and requests that are misaligned, partial or past the volume are refused.
+    fill(&buf[0], 8192, 9)
+    if not vwrite(10, 2, &buf[0]) then return 6 end
+    mem.set(&buf2[0], 0, 8192)
+    if not vread(10, 2, &buf2[0]) or not mem_eq(&buf[0], &buf2[0], 8192) then return 6 end
+    if blk_read_sectors(BASE + 1, 8, &buf[0]) or blk_read_sectors(BASE, 4, &buf[0]) or blk_write_sectors(BASE + 8, 7, &buf[0]) then return 6 end
+    if vread(VOLUME_BLOCKS, 1, &buf[0]) or blk_read_sectors(BASE - 8, 16, &buf[0]) then return 6 end
+
+    -- 7: the boot area below BASE passes through unchanged.
+    fill(&buf[0], 4096, 11)
+    if not blk_write_sectors(0, 8, &buf[0]) or not mem_eq(&disk[0], &buf[0], 4096) then return 7 end
+    mem.set(&buf2[0], 0, 4096)
+    if not blk_read_sectors(0, 8, &buf2[0]) or not mem_eq(&buf2[0], &buf[0], 4096) then return 7 end
+
+    -- 8: a flipped bit in a block is an I/O error with a message; restored, it reads again.
+    flip(area_at(64) + 1000, 0x04)
+    log_len <- 0
+    failures = crypt_auth_failures()
+    if vread(64, 1, &buf[0]) then return 8 end
+    if not text_is(&log_text[0], log_len, "fs: block 64 failed authentication") or crypt_auth_failures() != failures + 1 then return 8 end
+    flip(area_at(64) + 1000, 0x04)
+    if not block_is(64, 3) then return 8 end
+
+    -- 9: a flipped bit in the tag or the counter of an entry is an I/O error too.
+    power_on()
+    if not unlock(PASS) then return 9 end
+    flip(entry_at(63) + 5, 0x80)
+    if vread(63, 1, &buf[0]) then return 9 end
+    flip(entry_at(63) + 5, 0x80)
+    power_on()
+    if not unlock(PASS) then return 9 end
+    flip(entry_at(63) + 16, 0x01)
+    if vread(63, 1, &buf[0]) then return 9 end
+    flip(entry_at(63) + 16, 0x01)
+    power_on()
+    if not unlock(PASS) or not block_is(63, 2) then return 9 end
+
+    -- 10: flipped bits in the header: the key fields, the progress, the sequence number, the MAC and the zero rest.
+    if not header_flip_refused(24, CRYPT_E_PASS) then return 10 end
+    if not header_flip_refused(32, CRYPT_E_HEADER) then return 10 end
+    if not header_flip_refused(64, CRYPT_E_PASS) then return 10 end
+    if not header_flip_refused(100, CRYPT_E_PASS) then return 10 end
+    if not header_flip_refused(144, CRYPT_E_TAMPERED) then return 10 end
+    if not header_flip_refused(152, CRYPT_E_TAMPERED) then return 10 end
+    if not header_flip_refused(170, CRYPT_E_TAMPERED) then return 10 end
+    if not header_flip_refused(300, CRYPT_E_HEADER) then return 10 end
+    power_on()
+    flip(header_at(), 0x01)
+    if crypt_detect() != CRYPT_NONE or unlock(PASS) or crypt_error() != CRYPT_E_HEADER then return 10 end
+    flip(header_at(), 0x01)
+
+    -- 11: a wrong passphrase leaves the volume locked and the device hooks in place.
+    power_on()
+    if crypt_detect() != CRYPT_LOCKED then return 11 end
+    crypt_info(&info)
+    if info.state != CRYPT_LOCKED or info.volume_blocks != VOLUME_BLOCKS then return 11 end
+    if unlock(WRONG) or crypt_error() != CRYPT_E_PASS or crypt_detect() != CRYPT_LOCKED then return 11 end
+    if not blk_read_sectors(BASE, 8, &buf[0]) or not mem_eq(&buf[0], &disk[area_at(0)], 4096) then return 11 end
+    if crypt_volume_sectors() != AREA_BLOCKS * 8 then return 11 end
+    if not unlock(PASS) or not block_is(0, 1) then return 11 end
+    if unlock(PASS) or crypt_error() != CRYPT_E_STATE then return 11 end
+
+    -- 12: a power loss after the tag write keeps the old block, also across a reboot and a second loss.
+    writes_left <- 1
+    if put_block(64, 20) then return 12 end
+    writes_left <- NO_CRASH
+    if not block_is(64, 3) then return 12 end
+    power_on()
+    if not unlock(PASS) or not block_is(64, 3) then return 12 end
+    writes_left <- 1
+    if put_block(64, 21) then return 12 end
+    power_on()
+    if not unlock(PASS) or not block_is(64, 3) then return 12 end
+    if not put_block(64, 22) or not block_is(64, 22) then return 12 end
+    power_on()
+    if not unlock(PASS) or not block_is(64, 22) then return 12 end
+
+    -- 13: a power loss before the tag write keeps the old block; one during the first write of a block makes it an I/O error until the next write.
+    writes_left <- 0
+    if put_block(64, 23) then return 13 end
+    writes_left <- NO_CRASH
+    if not block_is(64, 22) then return 13 end
+    writes_left <- 1
+    if put_block(20, 24) then return 13 end
+    power_on()
+    if not unlock(PASS) or vread(20, 1, &buf[0]) then return 13 end
+    if not put_block(20, 25) or not block_is(20, 25) then return 13 end
+    e20 = trust @CryptEntry &disk[entry_at(20)]
+    if e20.counter != 2 or e20.prev_counter != 1 then return 13 end
+
+    -- 14: changing the passphrase needs the old one, works open and locked and leaves the data alone.
+    before = crypt_auth_failures()
+    if crypt_change_pass(&WRONG.bytes[0], WRONG.len, &PASS2.bytes[0], PASS2.len) or crypt_error() != CRYPT_E_PASS then return 14 end
+    if not crypt_change_pass(&PASS.bytes[0], PASS.len, &PASS2.bytes[0], PASS2.len) then return 14 end
+    if not block_is(64, 22) then return 14 end
+    power_on()
+    if unlock(PASS) or not unlock(PASS2) or not block_is(64, 22) or not block_is(20, 25) then return 14 end
+    power_on()
+    if not crypt_change_pass(&PASS2.bytes[0], PASS2.len, &PASS.bytes[0], PASS.len) or crypt_detect() != CRYPT_LOCKED then return 14 end
+    if unlock(PASS2) or not unlock(PASS) or not block_is(0, 1) or crypt_auth_failures() != before then return 14 end
+
+    -- 15: TamFS on the volume: format, files, a reboot, a wrong and a right passphrase, the files again.
+    if not fs_format(crypt_volume_sectors()) then return 15 end
+    if not make_files() or not files_ok() then return 15 end
+    power_on()
+    if fs_mount() then return 15 end
+    if not unlock(PASS) or not fs_mount() or not files_ok() then return 15 end
+
+    -- 16: a flipped bit in the superblock stops the mount with a message instead of reading garbage.
+    power_on()
+    flip(area_at(0) + 9, 0x10)
+    if not unlock(PASS) or fs_mount() then return 16 end
+    if not text_is(&log_text[0], log_len, "fs: block 0 failed authentication") then return 16 end
+    flip(area_at(0) + 9, 0x10)
+    power_on()
+    if not unlock(PASS) or not fs_mount() or not files_ok() then return 16 end
+
+    -- 17: conversion needs the tail from the file system and refuses an area that already has a header.
+    if crypt_convert_begin(&PASS.bytes[0], PASS.len) != CRYPT_E_STATE then return 17 end
+    power_on()
+    if crypt_convert_begin(&PASS.bytes[0], PASS.len) != CRYPT_E_STATE then return 17 end
+    for i in 0 .. DISK_SIZE do
+        disk[i] <- 0
+    end
+    if not fs_format(VOLUME_BLOCKS * 8) or not make_files() then return 17 end
+    crypt_tail_free <- test_tail_free
+    tail_answer <- false
+    if crypt_convert_begin(&PASS.bytes[0], PASS.len) != CRYPT_E_SPACE then return 17 end
+    if tail_asked != TAG_BLOCKS + 1 or crypt_detect() != CRYPT_NONE then return 17 end
+
+    -- 18: an in-place conversion with power losses at many points ends with every block and file as before.
+    mem.copy(&snapshot[0], &disk[area_at(0)], VOLUME_SIZE)
+    tail_answer <- true
+    if crypt_convert_begin(&PASS.bytes[0], PASS.len) != CRYPT_E_NONE then return 18 end
+    crypt_info(&info)
+    if info.state != CRYPT_OPEN or info.progress != 0 then return 18 end
+    if not files_ok() then return 18 end
+    if not convert_with_crashes(&budgets_a[0], 8) then return 18 end
+    power_on()
+    if not unlock(PASS) then return 18 end
+    crypt_info(&info)
+    if info.progress != VOLUME_BLOCKS then return 18 end
+    for n in 0 .. VOLUME_BLOCKS do
+        if not vread(n, 1, &buf[0]) or not mem_eq(&buf[0], &snapshot[n * 4096], 4096) then return 18 end
+    end
+    if mem_eq(&disk[area_at(0)], &snapshot[0], 4096) then return 18 end
+    if not fs_mount() or not files_ok() then return 18 end
+
+    -- 19: a conversion during which the file system keeps writing, below and above the progress point.
+    power_on()
+    for i in 0 .. DISK_SIZE do
+        disk[i] <- 0
+    end
+    if not fs_format(VOLUME_BLOCKS * 8) or not make_files() then return 19 end
+    if crypt_convert_begin(&PASS.bytes[0], PASS.len) != CRYPT_E_NONE then return 19 end
+    if crypt_convert_step(12) != VOLUME_BLOCKS - 12 then return 19 end
+    fill(&big[0], BIG_LEN, 8)
+    if not nw("big.bin", &big[0], BIG_LEN) or not nw("c.txt", &PASS2.bytes[0], PASS2.len) then return 19 end
+    if not convert_with_crashes(&budgets_b[0], 4) then return 19 end
+    power_on()
+    if not unlock(PASS) or not fs_mount() then return 19 end
+    if not file_is("c.txt", &PASS2.bytes[0], PASS2.len) or not small_files_ok() or not file_is("big.bin", &big[0], BIG_LEN) or not file_is("dir/b.txt", &WRONG.bytes[0], WRONG.len) then return 19 end
+    crypt_lock()
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

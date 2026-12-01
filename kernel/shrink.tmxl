@@ -1,0 +1,1103 @@
+-- The shrink of an ext4 partition (M24b): copies what lies past the new end into free places, rewrites the metadata through an undo log, checks the result and shortens the partition.
+
+use "ext4.tmxl"
+use "mbr.tmxl"
+use "crc32.tmxl"
+use "gpt.tmxl"
+
+-- The stages of a shrink after its check and plan.
+const SH_IDLE: u64 = 0
+const SH_CHECK: u64 = 1
+const SH_COPY: u64 = 2
+const SH_WRITE: u64 = 3
+const SH_RECHECK: u64 = 4
+const SH_DONE: u64 = 5
+const SH_FAILED: u64 = 6
+const SH_UNDONE: u64 = 7
+
+-- The parts of the rewrite, in this order.
+const SH_W_OPEN: u64 = 0
+const SH_W_ZERO: u64 = 1
+const SH_W_DIRS: u64 = 2
+const SH_W_INODES: u64 = 3
+const SH_W_MOVED: u64 = 4
+const SH_W_PREP: u64 = 5
+const SH_W_BITMAPS: u64 = 6
+const SH_W_GDT: u64 = 7
+const SH_W_RESIZE: u64 = 8
+const SH_W_SUPER: u64 = 9
+const SH_W_END: u64 = 10
+
+-- The phases a log header records.
+const SH_LOG_PLANNED: u64 = 1
+const SH_LOG_WRITING: u64 = 2
+const SH_LOG_COMPLETE: u64 = 3
+const SH_LOG_UNDONE: u64 = 4
+const SH_LOG_MAGIC: str = "JXSHRINK"
+const SH_REC_MAGIC: str = "TXUR"
+const SH_LOG_HEAD: u64 = 512
+const SH_LOG_FIRST: u64 = 4096
+const SH_REC_HEAD: u64 = 32
+
+const SH_BATCH: u64 = 64
+const SH_COPY_BLOCKS: u64 = 64
+const SH_STEP_ITEMS: u64 = 32
+const SH_UNDO_MAX: u64 = 1048576
+
+-- Where the undo log lives; the kernel points these at a file on the stick, tests at memory.
+static shrink_log_put : proc(u64, @u8, u64) -> bool in fs in fs = shrink_log_none_put
+static shrink_log_get : proc(u64, @u8, u64) -> u64 in fs in fs = shrink_log_none_get
+static shrink_log_reset : proc() -> bool in fs in fs = shrink_log_none_reset
+-- Called after that many batches of the rewrite when not 0, to test a crash in the middle.
+static shrink_stop_after : u64 in fs
+static shrink_stop : proc() in fs in fs = shrink_stop_none
+
+-- The request.
+static sh_stage : u64 in fs
+static sh_dev : u64 in fs
+static sh_number : u64 in fs
+static sh_first : u64 in fs
+static sh_sectors : u64 in fs
+static sh_new_sectors : u64 in fs
+static sh_signature : u64 in fs
+-- The partition is an entry of a GPT, not of sector 0's MBR; the caller sets it before shrink_begin.
+static sh_gpt : bool in fs
+static sh_gh : [u8; 512] in fs
+static sh_gb : [u8; 512] in fs
+static sh_groups : u64 in fs
+static sh_new_blocks : u64 in fs
+static sh_old_blocks : u64 in fs
+static sh_nd : u64 in fs
+static sh_nr : u64 in fs
+
+-- Progress of a stage.
+static sh_w : u64 in fs
+static sh_i : u64 in fs
+static sh_j : u64 in fs
+static sh_done : u64 in fs
+static sh_batches : u64 in fs
+
+-- The batch of block writes waiting for their undo records.
+static sh_q_block : [u64; 64] in fs
+static sh_q_log : [u64; 64] in fs
+static sh_q_data : [u8; 262144] in fs
+static sh_nq : u64 in fs
+static sh_log_off : u64 in fs
+static sh_rec : [u8; 4128] in fs
+static sh_head : [u8; 512] in fs
+
+static sh_buf : [u8; 4096] in fs
+-- The flush reads old contents here, since callers hand sh_put their own buffers.
+static sh_old : [u8; 4096] in fs
+static sh_logbuf : [u8; 264192] in fs
+static sh_ino : [u8; 1024] in fs
+static sh_nodes : [u8; 24576] in fs
+static sh_orig : [u8; 24576] in fs
+static sh_copy : [u8; 262144] in fs
+static sh_back : [u8; 262144] in fs
+static sh_sb : [u8; 1024] in fs
+static sh_gdt : @u8 in fs
+static sh_ibcs : @u64 in fs
+static sh_bbcs : @u64 in fs
+static sh_sector : [u8; 512] in fs
+static sh_why_keep : [u8; 192] in fs
+static sh_leaf_buf : [u8; 4096] in fs
+
+proc shrink_log_none_put(at: u64, p: @u8, n: u64) -> bool in fs
+    return false
+end
+
+proc shrink_log_none_get(at: u64, p: @u8, n: u64) -> u64 in fs
+    return 0
+end
+
+proc shrink_log_none_reset() -> bool in fs
+    return false
+end
+
+proc shrink_stop_none() in fs
+end
+
+-- The log
+
+proc sh_put64(p: @u8, at: u64, v: u64) in fs
+    e4_w32(p, at, v & 0xFFFFFFFF)
+    e4_w32(p, at + 4, v >> 32)
+end
+
+proc sh_get64(p: @u8, at: u64) -> u64 in fs
+    return e4_r32(p, at) | (e4_r32(p, at + 4) << 32)
+end
+
+proc sh_same(p: @u8, s: str) -> bool in fs
+    for i in 0 .. s.len do
+        if p[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- Writes the log header with the request and phase; flushed by the store before it returns.
+proc sh_log_header(phase: u64) -> bool in fs
+    h = &sh_head[0]
+    mem.set(h, 0, SH_LOG_HEAD)
+    mem.copy(h, &SH_LOG_MAGIC.bytes[0], 8)
+    e4_w32(h, 8, 1)
+    e4_w32(h, 12, phase)
+    e4_w32(h, 16, sh_signature)
+    e4_w32(h, 20, sh_number)
+    sh_put64(h, 24, sh_first)
+    sh_put64(h, 32, sh_sectors)
+    sh_put64(h, 40, sh_new_sectors)
+    sh_put64(h, 48, sh_old_blocks)
+    sh_put64(h, 56, sh_new_blocks)
+    e4_w32(h, SH_LOG_HEAD - 4, crc32(h, SH_LOG_HEAD - 4) as u64)
+    return shrink_log_put(0, h, SH_LOG_HEAD)
+end
+
+-- Empties the log and writes its header for the planned shrink, before anything on the disk changes.
+proc shrink_log_planned() -> bool in fs
+    if not shrink_log_reset() then return false end
+    return sh_log_header(SH_LOG_PLANNED)
+end
+
+-- Reads the log header into sh_head; false when there is none or it is damaged.
+proc shrink_log_read_header() -> bool in fs
+    if shrink_log_get(0, &sh_head[0], SH_LOG_HEAD) != SH_LOG_HEAD then return false end
+    h = &sh_head[0]
+    if not sh_same(h, SH_LOG_MAGIC) or e4_r32(h, 8) != 1 then return false end
+    return e4_r32(h, SH_LOG_HEAD - 4) == crc32(h, SH_LOG_HEAD - 4) as u64
+end
+
+proc shrink_log_phase() -> u64 in fs
+    return e4_r32(&sh_head[0], 12)
+end
+
+proc shrink_log_signature() -> u64 in fs
+    return e4_r32(&sh_head[0], 16)
+end
+
+proc shrink_log_number() -> u64 in fs
+    return e4_r32(&sh_head[0], 20)
+end
+
+proc shrink_log_first() -> u64 in fs
+    return sh_get64(&sh_head[0], 24)
+end
+
+-- Appends the old contents of count sectors at sector of the disk as one record.
+-- Builds the record at r and returns its length.
+proc sh_record_at(r: @u8, sector: u64, count: u64, old: @u8) -> u64 in fs
+    mem.set(r, 0, SH_REC_HEAD)
+    mem.copy(r, &SH_REC_MAGIC.bytes[0], 4)
+    e4_w32(r, 4, count)
+    sh_put64(r, 8, sector)
+    e4_w32(r, 16, crc32(old, count * BLK_SECTOR) as u64)
+    e4_w32(r, 20, crc32(r, 20) as u64)
+    mem.copy(&r[SH_REC_HEAD], old, count * BLK_SECTOR)
+    return SH_REC_HEAD + count * BLK_SECTOR
+end
+
+proc sh_record(sector: u64, count: u64, old: @u8) -> bool in fs
+    n = sh_record_at(&sh_rec[0], sector, count, old)
+    if not shrink_log_put(sh_log_off, &sh_rec[0], n) then return false end
+    sh_log_off <- sh_log_off + n
+    return true
+end
+
+-- The batch
+
+proc sh_q_find(b: u64) -> u64 in fs
+    for k in 0 .. sh_nq do
+        if sh_q_block[k] == b then return k end
+    end
+    return E4_NONE
+end
+
+-- Reads block b as the rewrite left it so far.
+proc sh_get(b: u64, buf: @u8) -> bool in fs
+    k = sh_q_find(b)
+    if k != E4_NONE then
+        mem.copy(buf, &sh_q_data[k * E4_BLOCK], E4_BLOCK)
+        return true
+    end
+    return e4_read(b, 1, buf)
+end
+
+-- Logs the old contents of every queued block that the old file system used, then writes the batch and flushes the disk.
+proc sh_flush() -> bool in fs
+    if sh_nq == 0 then return true end
+    -- The records of the whole batch go into the log in one write.
+    var n: u64 = 0
+    for k in 0 .. sh_nq do
+        if sh_q_log[k] != 0 then
+            b = sh_q_block[k]
+            if not e4_read(b, 1, &sh_old[0]) then return e4_bad_n("block ", b, ": read error") end
+            n <- n + sh_record_at(&sh_logbuf[n], e4_base + b * E4_SPB, E4_SPB, &sh_old[0])
+        end
+    end
+    if n != 0 then
+        if not shrink_log_put(sh_log_off, &sh_logbuf[0], n) then return e4_bad("cannot write the undo log") end
+        sh_log_off <- sh_log_off + n
+    end
+    for k in 0 .. sh_nq do
+        if not e4_write(sh_q_block[k], 1, &sh_q_data[k * E4_BLOCK]) then return e4_bad_n("block ", sh_q_block[k], ": write error") end
+    end
+    if not blkdev_flush(sh_dev) then return e4_bad("cannot flush the disk") end
+    sh_nq <- 0
+    sh_batches <- sh_batches + 1
+    if shrink_stop_after != 0 and sh_batches == shrink_stop_after then shrink_stop() end
+    return true
+end
+
+-- Queues the new contents of block b; log says the old file system used it, so its old contents go into the undo log first.
+proc sh_put(b: u64, data: @u8, log: bool) -> bool in fs
+    var k = sh_q_find(b)
+    if k == E4_NONE then
+        if sh_nq == SH_BATCH and not sh_flush() then return false end
+        k <- sh_nq
+        sh_q_block[k] <- b
+        sh_q_log[k] <- 0
+        sh_nq <- sh_nq + 1
+    end
+    if log then sh_q_log[k] <- 1 end
+    mem.copy(&sh_q_data[k * E4_BLOCK], data, E4_BLOCK)
+    return true
+end
+
+-- Rewriting inodes
+
+-- Where inode ino lies: its table block and the offset in it.
+proc sh_inode_block(ino: u64) -> u64 in fs
+    g = (ino - 1) / e4_ipg
+    return e4_itable(g) + (ino - 1) % e4_ipg * e4_isize / E4_BLOCK
+end
+
+proc sh_inode_at(ino: u64) -> u64 in fs
+    return (ino - 1) % e4_ipg * e4_isize % E4_BLOCK
+end
+
+proc sh_read_inode(ino: u64) -> bool in fs
+    if not sh_get(sh_inode_block(ino), &sh_buf[0]) then return e4_bad_n("inode ", ino, ": read error") end
+    mem.copy(&sh_ino[0], &sh_buf[sh_inode_at(ino)], e4_isize)
+    return true
+end
+
+-- Puts sh_ino into the slot of inode ino with its checksum for that number.
+proc sh_write_inode(ino: u64) -> bool in fs
+    e4_inode_csum_set(ino, &sh_ino[0])
+    b = sh_inode_block(ino)
+    if not sh_get(b, &sh_buf[0]) then return e4_bad_n("inode ", ino, ": read error") end
+    mem.copy(&sh_buf[sh_inode_at(ino)], &sh_ino[0], e4_isize)
+    return sh_put(b, &sh_buf[0], true)
+end
+
+-- Gives a moved block of the orphan file the checksum for its new place.
+proc sh_orphan_block(ino: u64, gen: u64, b: u64) -> bool in fs
+    if not e4_read(b, 1, &sh_buf[0]) then return e4_bad_n("block ", b, ": read error") end
+    e4_w32(&sh_buf[0], E4_BLOCK - 4, e4_orphan_csum(ino, gen, b, &sh_buf[0]))
+    return sh_put(b, &sh_buf[0], false)
+end
+
+-- Writes one extent entry at e.
+proc sh_ext_entry(e: @u8, lblk: u64, len: u64, uninit: bool, start: u64) in fs
+    e4_w32(e, 0, lblk)
+    var l = len
+    if uninit then l <- l + E4_UNINIT_LEN end
+    e4_w16(e, 4, l)
+    e4_w16(e, 6, start >> 32)
+    e4_w32(e, 8, start & 0xFFFFFFFF)
+end
+
+-- Rewrites the extents of the leaf at p with their new places, an extent moved in pieces as one entry per piece.
+proc sh_leaf(p: @u8, ino: u64, gen: u64, orphan: bool) -> bool in fs
+    entries = e4_r16(p, 2)
+    max = e4_r16(p, 4)
+    out = &sh_leaf_buf[0]
+    var n: u64 = 0
+    for k in 0 .. entries do
+        e = &p[12 + k * 12]
+        lblk = e4_r32(e, 0)
+        var len = e4_r16(e, 4)
+        uninit = len > E4_UNINIT_LEN
+        if uninit then len <- len - E4_UNINIT_LEN end
+        start = (e4_r16(e, 6) << 32) | e4_r32(e, 8)
+        var off: u64 = 0
+        while off < len do
+            r = e4_run_at(start + off)
+            var piece = len - off
+            var at = start + off
+            if r != E4_NONE then
+                q = &e4_runs[r * 3]
+                left = q[0] + q[2] - (start + off)
+                if left < piece then piece <- left end
+                at <- q[1] + (start + off - q[0])
+                if orphan then
+                    for j in 0 .. piece do
+                        if not sh_orphan_block(ino, gen, at + j) then return false end
+                    end
+                end
+            elif off != 0 then
+                return e4_bad_n("inode ", ino, ": an extent moved only in part")
+            end
+            if n == max then return e4_bad_n("inode ", ino, ": no room for the pieces of an extent") end
+            sh_ext_entry(&out[n * 12], lblk + off, piece, uninit, at)
+            n <- n + 1
+            off <- off + piece
+        end
+    end
+    mem.copy(&p[12], out, n * 12)
+    e4_w16(p, 2, n)
+    return true
+end
+
+-- Points the entries of the extent node at p to the new places of their blocks, rewriting each child node at its new place for inode ino.
+proc sh_tree(p: @u8, level: u64, ino: u64, gen: u64, orphan: bool) -> bool in fs
+    entries = e4_r16(p, 2)
+    depth = e4_r16(p, 6)
+    if depth == 0 then return sh_leaf(p, ino, gen, orphan) end
+    for k in 0 .. entries do
+        e = &p[12 + k * 12]
+        child = (e4_r16(e, 8) << 32) | e4_r32(e, 4)
+        nc = e4_map(child)
+        b = &sh_nodes[level * E4_BLOCK]
+        o = &sh_orig[level * E4_BLOCK]
+        if not sh_get(child, b) then return e4_bad_n("block ", child, ": read error") end
+        mem.copy(o, b, E4_BLOCK)
+        if not sh_tree(b, level + 1, ino, gen, orphan) then return false end
+        m = e4_r16(b, 4)
+        e4_w32(b, 12 + m * 12, e4_ext_csum(ino, gen, b))
+        var same = nc == child
+        if same then
+            for j in 0 .. E4_BLOCK do
+                if b[j] != o[j] then
+                    same <- false
+                    break
+                end
+            end
+        end
+        if not same and not sh_put(nc, b, nc == child) then return false end
+        if nc != child then
+            e4_w32(e, 4, nc & 0xFFFFFFFF)
+            e4_w16(e, 8, nc >> 32)
+        end
+    end
+    return true
+end
+
+-- Rewrites inode old at its new number with its tree, attribute block and journal copy pointing at the new places.
+proc sh_inode(old: u64) -> bool in fs
+    var ino = e4_moved(old)
+    if ino == 0 then ino <- old end
+    if not sh_read_inode(old) then return false end
+    p = &sh_ino[0]
+    gen = e4_r32(p, 0x64)
+    if e4_r32(p, 0x20) & E4_F_EXTENTS != 0 and not e4_fast_link(p) then
+        if not sh_tree(&p[0x28], 0, ino, gen, old == e4_orphan_ino and e4_orphan_ino != 0) then return false end
+    end
+    acl = e4_inode_acl(p)
+    if acl != 0 then
+        na = e4_map(acl)
+        if na != acl then
+            s = e4_xa_slot(acl, false)
+            if s == E4_NONE then return e4_bad("attribute block lost") end
+            if e4_xa[s * 4 + 3] & (1 << 63) == 0 then
+                if not e4_read(acl, 1, &sh_buf[0]) then return e4_bad_n("block ", acl, ": read error") end
+                e4_w32(&sh_buf[0], 0x10, e4_xattr_csum(na, &sh_buf[0]))
+                if not sh_put(na, &sh_buf[0], false) then return false end
+                e4_xa[s * 4 + 3] <- e4_xa[s * 4 + 3] | (1 << 63)
+            end
+            e4_w32(p, 0x68, na & 0xFFFFFFFF)
+            if e4_64 then e4_w16(p, 0x76, na >> 32) end
+        end
+    end
+    if old == E4_JOURNAL_INO then mem.copy(&e4_jnl_iblock[0], &p[0x28], 60) end
+    return sh_write_inode(ino)
+end
+
+-- True when ino is in the sorted list of inodes with blocks past the end.
+proc sh_in_big(ino: u64) -> bool in fs
+    var lo: u64 = 0
+    var hi = e4_nbig
+    while lo < hi do
+        mid = (lo + hi) / 2
+        v = e4_big[mid]
+        if v == ino then return true end
+        if v < ino then lo <- mid + 1 else hi <- mid end
+    end
+    return false
+end
+
+-- Rewriting directories
+
+-- Renumbers the entries in [0, lim) of a directory block that name moved inodes.
+proc sh_dir_entries(b: @u8, lim: u64) in fs
+    var o: u64 = 0
+    while o < lim do
+        ino = e4_r32(b, o)
+        rl = e4_r16(b, o + 4)
+        if ino != 0 then
+            n = e4_moved(ino)
+            if n != 0 then e4_w32(b, o, n) end
+        end
+        if rl < 8 then return end
+        o <- o + rl
+    end
+end
+
+static sh_dir_new : u64 in fs
+
+-- Rewrites each block of an extent of the directory with renumbered entries and the checksum of its new number.
+proc sh_dir_ext(lblk: u64, start: u64, len: u64) -> bool in fs
+    ino = sh_dir_new
+    gen = e4_walk_gen
+    for k in 0 .. len do
+        b = start + k
+        if not e4_read(b, 1, &sh_buf[0]) then return e4_bad_n("block ", b, ": read error") end
+        d = &sh_buf[0]
+        if e4_dir_tail(d) then
+            sh_dir_entries(d, E4_BLOCK - 12)
+            e4_w32(d, E4_BLOCK - 4, e4_leaf_csum(ino, gen, d))
+        else
+            coff = e4_dx_off(d)
+            if coff == 0 then return e4_bad_n("directory inode ", e4_walk_ino, ": block without checksum") end
+            sh_dir_entries(d, E4_BLOCK)
+            limit = e4_r16(d, coff)
+            e4_w32(d, coff + limit * 8 + 4, e4_dx_csum(ino, gen, d, coff))
+        end
+        nb = e4_map(b)
+        if not sh_put(nb, d, nb == b) then return false end
+    end
+    return true
+end
+
+proc sh_dir(old: u64) -> bool in fs
+    if not e4_read_inode(old) then return false end
+    p = &e4_ino_buf[0]
+    e4_walk_ino <- old
+    e4_walk_gen <- e4_r32(p, 0x64)
+    sh_dir_new <- e4_moved(old)
+    if sh_dir_new == 0 then sh_dir_new <- old end
+    e4_on_node <- e4_node_nop
+    e4_on_ext <- sh_dir_ext
+    return e4_walk(&p[0x28], true, 0, 0)
+end
+
+-- Bitmaps, descriptors, resize inode and superblocks
+
+proc sh_mark(b: u64) in fs
+    e4_gchanged[b / e4_bpg] <- e4_gchanged[b / e4_bpg] | 2
+end
+
+-- Frees what the smaller file system no longer uses below its end and marks every group whose block bitmap changes.
+proc sh_prep() in fs
+    -- The last group must have its block bitmap set up, as e2fsck demands.
+    last = sh_groups - 1
+    if e4_gflags(last) & E4_G_BLOCK_UNINIT != 0 then e4_gchanged[last] <- e4_gchanged[last] | 2 end
+    od = e4_desc_blocks + e4_rsv
+    nw = sh_nd + sh_nr
+    for g in 0 .. sh_groups do
+        if e4_has_super(g) and nw < od then
+            for k in 1 + nw .. 1 + od do
+                e4_clr(e4_owner, g * e4_bpg + k)
+                sh_mark(g * e4_bpg + k)
+            end
+        end
+    end
+    for g in sh_groups .. e4_groups do
+        b1 = e4_bbitmap(g)
+        b2 = e4_ibitmap(g)
+        t = e4_itable(g)
+        if b1 < e4_end then
+            e4_clr(e4_owner, b1)
+            sh_mark(b1)
+        end
+        if b2 < e4_end then
+            e4_clr(e4_owner, b2)
+            sh_mark(b2)
+        end
+        for k in t .. t + e4_itb do
+            if k < e4_end then
+                e4_clr(e4_owner, k)
+                sh_mark(k)
+            end
+        end
+    end
+    for f in 0 .. e4_nfrees do
+        s = e4_frees[f * 2]
+        for k in s .. s + e4_frees[f * 2 + 1] do
+            e4_clr(e4_owner, k)
+            sh_mark(k)
+        end
+    end
+    for r in 0 .. e4_nruns do
+        n = e4_runs[r * 3 + 1]
+        len = e4_runs[r * 3 + 2]
+        sh_mark(n)
+        sh_mark(n + len - 1)
+        for g in n / e4_bpg .. (n + len - 1) / e4_bpg + 1 do
+            e4_gchanged[g] <- e4_gchanged[g] | 2
+        end
+    end
+end
+
+-- Writes the new bitmaps of kept group g that changed and keeps their checksums for the descriptor.
+proc sh_bitmaps(g: u64) -> bool in fs
+    flags = e4_gflags(g)
+    ch = e4_gchanged[g]
+    if ch & 2 != 0 then
+        b = e4_bbitmap(g)
+        if flags & E4_G_BLOCK_UNINIT != 0 then
+            mem.set(&sh_buf[0], 0xFF, E4_BLOCK)
+        elif not sh_get(b, &sh_buf[0]) then
+            return e4_bad_n("block ", b, ": read error")
+        end
+        start = g * e4_bpg
+        for k in 0 .. e4_bpg do
+            if e4_bit(e4_owner, start + k) then e4_set(&sh_buf[0], k) else e4_clr(&sh_buf[0], k) end
+        end
+        sh_bbcs[g] <- e4_map_csum(&sh_buf[0], e4_bpg / 8)
+        if not sh_put(b, &sh_buf[0], true) then return false end
+    end
+    if ch & 1 != 0 then
+        b = e4_ibitmap(g)
+        if flags & E4_G_INODE_UNINIT != 0 then
+            mem.set(&sh_buf[0], 0xFF, E4_BLOCK)
+        elif not sh_get(b, &sh_buf[0]) then
+            return e4_bad_n("block ", b, ": read error")
+        end
+        for k in 0 .. e4_ipg do
+            if e4_bit(e4_iused, g * e4_ipg + k) then e4_set(&sh_buf[0], k) else e4_clr(&sh_buf[0], k) end
+        end
+        sh_ibcs[g] <- e4_map_csum(&sh_buf[0], e4_ipg / 8)
+        if not sh_put(b, &sh_buf[0], true) then return false end
+    end
+    return true
+end
+
+proc sh_set_csum(d: @u8, lo: u64, hi: u64, c: u64) in fs
+    e4_w16(d, lo, c & 0xFFFF)
+    if e4_dsize >= 64 then e4_w16(d, hi, c >> 16) end
+end
+
+-- Builds the descriptors of the kept groups with their new counts, flags and checksums.
+proc sh_build_gdt() in fs
+    mem.copy(sh_gdt, e4_gdt, sh_groups * e4_dsize)
+    for g in 0 .. sh_groups do
+        d = &sh_gdt[g * e4_dsize]
+        ch = e4_gchanged[g]
+        var flags = e4_gflags(g)
+        if ch & 2 != 0 then
+            flags <- flags & ~E4_G_BLOCK_UNINIT
+            sh_set_csum(d, 0x18, 0x38, sh_bbcs[g])
+        end
+        if ch & 1 != 0 then
+            flags <- flags & ~E4_G_INODE_UNINIT
+            sh_set_csum(d, 0x1A, 0x3A, sh_ibcs[g])
+            e4_set_d16(d, 0x1C, 0x32, e4_new_unused[g])
+        end
+        e4_w16(d, 0x12, flags)
+        e4_set_d16(d, 0xC, 0x2C, e4_bpg - e4_group_used(g))
+        var used: u64 = 0
+        for k in 0 .. e4_ipg do
+            if e4_bit(e4_iused, g * e4_ipg + k) then used <- used + 1 end
+        end
+        e4_set_d16(d, 0xE, 0x2E, e4_ipg - used)
+        e4_set_d16(d, 0x10, 0x30, e4_gdirs_seen[g])
+        e4_w16(d, 0x1E, e4_desc_csum(g, d))
+    end
+end
+
+proc sh_free_blocks() -> u64 in fs
+    var n: u64 = 0
+    for g in 0 .. sh_groups do n <- n + e4_r16(&sh_gdt[g * e4_dsize], 0xC) end
+    if e4_dsize >= 64 then
+        for g in 0 .. sh_groups do n <- n + (e4_r16(&sh_gdt[g * e4_dsize], 0x2C) << 16) end
+    end
+    return n
+end
+
+proc sh_free_inodes() -> u64 in fs
+    var n: u64 = 0
+    for g in 0 .. sh_groups do
+        d = &sh_gdt[g * e4_dsize]
+        n <- n + e4_r16(d, 0xE)
+        if e4_dsize >= 64 then n <- n + (e4_r16(d, 0x2E) << 16) end
+    end
+    return n
+end
+
+-- Writes descriptor block k of the new table into group g's copy.
+proc sh_gdt_block(g: u64, k: u64) -> bool in fs
+    return sh_put(g * e4_bpg + 1 + k, &sh_gdt[k * E4_BLOCK], true)
+end
+
+-- Points the resize inode at the reserved descriptor blocks of the kept groups.
+proc sh_resize() -> bool in fs
+    if not e4_has_resize then return true end
+    mem.set(&sh_nodes[0], 0, E4_BLOCK)
+    for i in 0 .. sh_nr do
+        pblk = 1 + sh_nd + i
+        e4_w32(&sh_nodes[0], (sh_nd + i) % E4_PER_BLOCK * 4, pblk)
+        mem.set(&sh_buf[0], 0, E4_BLOCK)
+        var idx: u64 = 0
+        for j in 1 .. sh_groups do
+            if e4_has_super(j) then
+                e4_w32(&sh_buf[0], idx * 4, pblk + j * e4_bpg)
+                idx <- idx + 1
+            end
+        end
+        if not sh_put(pblk, &sh_buf[0], true) then return false end
+    end
+    if not sh_put(e4_rsz_dind, &sh_nodes[0], true) then return false end
+    if not sh_read_inode(E4_RESIZE_INO) then return false end
+    n = (1 + sh_nr + sh_nr * e4_backups(sh_groups)) * E4_SPB
+    e4_w32(&sh_ino[0], 0x1C, n & 0xFFFFFFFF)
+    e4_w16(&sh_ino[0], 0x74, n >> 32)
+    return sh_write_inode(E4_RESIZE_INO)
+end
+
+-- Builds the new superblock in sh_sb from the old one.
+proc sh_build_super() in fs
+    s = &sh_sb[0]
+    mem.copy(s, &e4_sb[0], 1024)
+    nb = sh_new_blocks
+    e4_w32(s, 0x4, nb & 0xFFFFFFFF)
+    if e4_64 then e4_w32(s, 0x150, nb >> 32) end
+    var r = e4_r32(s, 0x8)
+    if e4_64 then r <- r | (e4_r32(s, 0x154) << 32) end
+    r <- r * nb / sh_old_blocks
+    e4_w32(s, 0x8, r & 0xFFFFFFFF)
+    if e4_64 then e4_w32(s, 0x154, r >> 32) end
+    f = sh_free_blocks()
+    e4_w32(s, 0xC, f & 0xFFFFFFFF)
+    if e4_64 then e4_w32(s, 0x158, f >> 32) end
+    e4_w32(s, 0x0, sh_groups * e4_ipg)
+    e4_w32(s, 0x10, sh_free_inodes())
+    if e4_has_resize then e4_w16(s, 0xCE, sh_nr) end
+    if e4_has_journal and s[0xFD] == 1 then mem.copy(&s[0x10C], &e4_jnl_iblock[0], 60) end
+    e4_w32(s, 0x248, 0)
+end
+
+-- Writes the superblock copy of group g, the primary in block 0 after the boot sector.
+proc sh_super(g: u64) -> bool in fs
+    s = &sh_sb[0]
+    e4_w16(s, 0x5A, g)
+    e4_w32(s, 0x3FC, e4_sb_csum(s))
+    b = g * e4_bpg
+    if not sh_get(b, &sh_buf[0]) then return e4_bad_n("block ", b, ": read error") end
+    var at: u64 = 0
+    if g == 0 then at <- 1024 end
+    mem.copy(&sh_buf[at], s, 1024)
+    return sh_put(b, &sh_buf[0], true)
+end
+
+-- Zeroes the inode slots of kept group g that come into use for the first time.
+proc sh_zero_slots(g: u64) -> bool in fs
+    old = e4_ginit(g)
+    new = e4_ipg - e4_new_unused[g]
+    if new <= old then return true end
+    per = E4_BLOCK / e4_isize
+    var b = old / per
+    while b * per < new do
+        blk = e4_itable(g) + b
+        if not sh_get(blk, &sh_buf[0]) then return e4_bad_n("block ", blk, ": read error") end
+        for s in b * per .. b * per + per do
+            if s >= old and s < new then mem.set(&sh_buf[(s - b * per) * e4_isize], 0, e4_isize) end
+        end
+        if not sh_put(blk, &sh_buf[0], true) then return false end
+        b <- b + 1
+    end
+    return true
+end
+
+-- The stages
+
+-- Does the next share of the rewrite; false once it is done or has failed.
+proc sh_write_step() -> bool in fs
+    w = sh_w
+    var n: u64 = 0
+    if w == SH_W_OPEN then
+        sh_log_off <- SH_LOG_FIRST
+        sh_nq <- 0
+        sh_batches <- 0
+        if not sh_log_header(SH_LOG_WRITING) then return e4_bad("cannot write the undo log") end
+        sh_w <- SH_W_ZERO
+        sh_i <- 0
+    elif w == SH_W_ZERO then
+        while sh_i < sh_groups and n < SH_STEP_ITEMS do
+            if not sh_zero_slots(sh_i) then return false end
+            sh_i <- sh_i + 1
+            n <- n + 1
+        end
+        if sh_i == sh_groups then
+            sh_w <- SH_W_DIRS
+            sh_i <- 0
+        end
+    elif w == SH_W_DIRS then
+        while sh_i < e4_nrw and n < SH_STEP_ITEMS do
+            if not sh_dir(e4_rw[sh_i]) then return false end
+            sh_i <- sh_i + 1
+            n <- n + 1
+        end
+        if sh_i == e4_nrw then
+            sh_w <- SH_W_INODES
+            sh_i <- 0
+        end
+    elif w == SH_W_INODES then
+        while sh_i < e4_nbig and n < SH_STEP_ITEMS do
+            if not sh_inode(e4_big[sh_i]) then return false end
+            sh_i <- sh_i + 1
+            n <- n + 1
+        end
+        if sh_i == e4_nbig then
+            sh_w <- SH_W_MOVED
+            sh_i <- 0
+        end
+    elif w == SH_W_MOVED then
+        while sh_i < e4_nmv and n < SH_STEP_ITEMS do
+            old = e4_mv_old[sh_i] & 0xFFFFFFFF
+            if not sh_in_big(old) and not sh_inode(old) then return false end
+            sh_i <- sh_i + 1
+            n <- n + 1
+        end
+        if sh_i == e4_nmv then sh_w <- SH_W_PREP end
+    elif w == SH_W_PREP then
+        sh_prep()
+        sh_w <- SH_W_BITMAPS
+        sh_i <- 0
+    elif w == SH_W_BITMAPS then
+        while sh_i < sh_groups and n < SH_STEP_ITEMS do
+            if not sh_bitmaps(sh_i) then return false end
+            sh_i <- sh_i + 1
+            n <- n + 1
+        end
+        if sh_i == sh_groups then
+            sh_build_gdt()
+            sh_w <- SH_W_GDT
+            sh_i <- 0
+        end
+    elif w == SH_W_GDT then
+        while sh_i < sh_groups and n < SH_STEP_ITEMS do
+            if e4_has_super(sh_i) then
+                for k in 0 .. sh_nd do
+                    if not sh_gdt_block(sh_i, k) then return false end
+                end
+            end
+            sh_i <- sh_i + 1
+            n <- n + 1
+        end
+        if sh_i == sh_groups then sh_w <- SH_W_RESIZE end
+    elif w == SH_W_RESIZE then
+        if not sh_resize() then return false end
+        sh_build_super()
+        sh_w <- SH_W_SUPER
+        sh_i <- 0
+    elif w == SH_W_SUPER then
+        -- The backups first, the primary last.
+        while sh_i < sh_groups and n < SH_STEP_ITEMS do
+            g = sh_groups - 1 - sh_i
+            if e4_has_super(g) and not sh_super(g) then return false end
+            sh_i <- sh_i + 1
+            n <- n + 1
+        end
+        if sh_i == sh_groups then
+            if not sh_flush() then return false end
+            sh_w <- SH_W_END
+        end
+    end
+    return sh_w != SH_W_END
+end
+
+-- Copies the next share of the moved blocks into their new places and reads them back.
+proc sh_copy_step() -> bool in fs
+    while sh_i < e4_nruns do
+        r = &e4_runs[sh_i * 3]
+        len = r[2]
+        if sh_j < len then
+            var n = len - sh_j
+            if n > SH_COPY_BLOCKS then n <- SH_COPY_BLOCKS end
+            if not e4_read(r[0] + sh_j, n, &sh_copy[0]) then return e4_bad_n("block ", r[0] + sh_j, ": read error") end
+            if not e4_write(r[1] + sh_j, n, &sh_copy[0]) then return e4_bad_n("block ", r[1] + sh_j, ": write error") end
+            if not e4_read(r[1] + sh_j, n, &sh_back[0]) then return e4_bad_n("block ", r[1] + sh_j, ": read error") end
+            for k in 0 .. n * E4_BLOCK do
+                if sh_back[k] != sh_copy[k] then return e4_bad_n("block ", r[1] + sh_j + k / E4_BLOCK, ": reads back differently") end
+            end
+            sh_j <- sh_j + n
+            sh_done <- sh_done + n
+            return true
+        end
+        sh_i <- sh_i + 1
+        sh_j <- 0
+    end
+    if not blkdev_flush(sh_dev) then return e4_bad("cannot flush the disk") end
+    return false
+end
+
+-- The entry of the partition in sector 0, MBR_TABLE + slot offset, or 0 when it is gone.
+proc sh_entry_at() -> u64 in fs
+    if sh_number < 1 or sh_number > MBR_SLOTS then return 0 end
+    e = MBR_TABLE + (sh_number - 1) * 16
+    if mbr_u32(&sh_sector[0], e + 8) != sh_first then return 0 end
+    return e
+end
+
+-- Logs count sectors from sector on, eight at a time, as the record buffer takes them.
+proc sh_record_run(sector: u64, count: u64, old: @u8) -> bool in fs
+    var done: u64 = 0
+    while done < count do
+        var n = count - done
+        if n > 8 then n <- 8 end
+        if not sh_record(sector + done, n, &old[done * BLK_SECTOR]) then return false end
+        done <- done + n
+    end
+    return true
+end
+
+-- Reads the entry array of the header into out and checks its CRC; false for an array that does not fit 128 entries.
+proc sh_gpt_array(h: @GptHeader, out: @u8) -> bool in fs
+    bytes = h.entry_count as u64 * GPT_ENTRY_SIZE
+    sectors = (bytes + BLK_SECTOR - 1) / BLK_SECTOR
+    if h.entries_lba < 2 or not blkdev_read(sh_dev, h.entries_lba, sectors, out) then return false end
+    return crc32(out, bytes) == h.entries_crc
+end
+
+-- Sets the last sector of the partition's entry in the array to the new end; false when the entry is not the shrunk partition.
+proc sh_gpt_cut(a: @u8) -> bool in fs
+    e = trust @GptEntry &a[(sh_number - 1) * GPT_ENTRY_SIZE]
+    if e.first != sh_first or e.last != sh_first + sh_sectors - 1 then return false end
+    e.last <- sh_first + sh_new_sectors - 1
+    return true
+end
+
+proc sh_gpt_seal(p: @u8, c: u32) in fs
+    h = trust @GptHeader p
+    h.entries_crc <- c
+    h.header_crc <- 0
+    h.header_crc <- crc32(p, h.header_size as u64)
+end
+
+-- Shortens the partition's entry in the backup GPT and then in the primary one, every changed sector logged first.
+proc sh_shorten_gpt() -> bool in fs
+    if not blkdev_read(sh_dev, 1, 1, &sh_gh[0]) or not gpt_header_ok(&sh_gh[0], 1) then return e4_bad("the primary GPT is not sound") end
+    h = trust @GptHeader &sh_gh[0]
+    alt = h.alternate
+    if alt >= blkdev_sectors(sh_dev) or not blkdev_read(sh_dev, alt, 1, &sh_gb[0]) or not gpt_header_ok(&sh_gb[0], alt) then return e4_bad("the backup GPT is not sound") end
+    b = trust @GptHeader &sh_gb[0]
+    if b.entry_count != h.entry_count or b.entries_crc != h.entries_crc then return e4_bad("the two GPT copies differ") end
+    if sh_number < 1 or sh_number > h.entry_count as u64 then return e4_bad("the partition table changed") end
+    if not sh_gpt_array(h, &sh_copy[0]) or not sh_gpt_array(b, &sh_back[0]) then return e4_bad("cannot read the GPT entries") end
+    bytes = h.entry_count as u64 * GPT_ENTRY_SIZE
+    sectors = (bytes + BLK_SECTOR - 1) / BLK_SECTOR
+    if not sh_record_run(b.entries_lba, sectors, &sh_back[0]) or not sh_record(alt, 1, &sh_gb[0]) then return e4_bad("cannot write the undo log") end
+    if not sh_record_run(h.entries_lba, sectors, &sh_copy[0]) or not sh_record(1, 1, &sh_gh[0]) then return e4_bad("cannot write the undo log") end
+    if not sh_gpt_cut(&sh_copy[0]) or not sh_gpt_cut(&sh_back[0]) then return e4_bad("the partition table changed") end
+    c = crc32(&sh_copy[0], bytes)
+    if crc32(&sh_back[0], bytes) != c then return e4_bad("the two GPT copies differ") end
+    sh_gpt_seal(&sh_gh[0], c)
+    sh_gpt_seal(&sh_gb[0], c)
+    if not blkdev_write(sh_dev, b.entries_lba, sectors, &sh_back[0]) or not blkdev_write(sh_dev, alt, 1, &sh_gb[0]) or not blkdev_flush(sh_dev) then return e4_bad("cannot write the backup GPT") end
+    if not blkdev_write(sh_dev, h.entries_lba, sectors, &sh_copy[0]) or not blkdev_write(sh_dev, 1, 1, &sh_gh[0]) or not blkdev_flush(sh_dev) then return e4_bad("cannot write the primary GPT") end
+    return true
+end
+
+-- Shortens the partition's entry in sector 0, or in both GPT copies, to the new size, logged like the rest.
+proc sh_shorten() -> bool in fs
+    if sh_gpt then return sh_shorten_gpt() end
+    if not blkdev_read(sh_dev, 0, 1, &sh_sector[0]) then return e4_bad("cannot read sector 0") end
+    e = sh_entry_at()
+    if e == 0 or mbr_u32(&sh_sector[0], e + 12) != sh_sectors then return e4_bad("the partition table changed") end
+    if not sh_record(0, 1, &sh_sector[0]) then return e4_bad("cannot write the undo log") end
+    mbr_put32(&sh_sector[0], e + 12, sh_new_sectors)
+    if not blkdev_write(sh_dev, 0, 1, &sh_sector[0]) or not blkdev_flush(sh_dev) then return e4_bad("cannot write sector 0") end
+    return true
+end
+
+-- Starting
+
+-- Checks the request and starts the check and plan of a shrink of the primary MBR partition number of disk dev to at most new_sectors.
+proc shrink_begin(dev: u64, number: u64, first: u64, sectors: u64, signature: u64, new_sectors: u64) -> bool in fs
+    sh_stage <- SH_FAILED
+    if not e4_open_super(dev, first, sectors) or not e4_open_geometry() then return false end
+    groups = ext4_groups_for(new_sectors)
+    if groups == 0 then return e4_bad("the new size is smaller than one flex group") end
+    if groups >= e4_groups then return e4_bad("the new size is not smaller than the file system") end
+    sh_dev <- dev
+    sh_number <- number
+    sh_first <- first
+    sh_sectors <- sectors
+    sh_signature <- signature
+    sh_groups <- groups
+    sh_old_blocks <- e4_blocks
+    sh_new_blocks <- groups * e4_bpg
+    sh_new_sectors <- sh_new_blocks * E4_SPB
+    if not ext4_begin(dev, first, sectors, groups) then return false end
+    sh_nd <- e4_desc_blocks_for(groups)
+    sh_nr <- e4_rsv_for(groups)
+    sh_stage <- SH_CHECK
+    return true
+end
+
+-- Does the next share of the shrink; false once it has ended, which shrink_stage tells.
+proc shrink_step() -> bool in fs
+    st = sh_stage
+    if st == SH_CHECK then
+        if ext4_step() then return true end
+        if e4_phase != E4_P_DONE then
+            sh_stage <- SH_FAILED
+            return false
+        end
+        if e4_refusal_len != 0 then
+            e4_why_len <- blkdev_put_bytes(&e4_why[0], E4_WHY_CAP, 0, &e4_refusal[0], e4_refusal_len)
+            sh_stage <- SH_FAILED
+            return false
+        end
+        if sh_groups < e4_min_groups then
+            var len = blkdev_put_str(&e4_why[0], E4_WHY_CAP, 0, "the smallest size is ")
+            len <- blkdev_put_dec(&e4_why[0], E4_WHY_CAP, len, e4_min_groups * e4_bpg / 256)
+            e4_why_len <- blkdev_put_str(&e4_why[0], E4_WHY_CAP, len, " MiB")
+            sh_stage <- SH_FAILED
+            return false
+        end
+        gd = e4_take(sh_nd * E4_BLOCK + E4_BLOCK)
+        ib = e4_take(e4_groups * 8)
+        bb = e4_take(e4_groups * 8)
+        if gd == 0 or ib == 0 or bb == 0 then
+            e4_bad("out of memory")
+            sh_stage <- SH_FAILED
+            return false
+        end
+        sh_gdt <- trust @u8 gd
+        sh_ibcs <- trust @u64 ib
+        sh_bbcs <- trust @u64 bb
+        sh_i <- 0
+        sh_j <- 0
+        sh_done <- 0
+        sh_stage <- SH_COPY
+        return true
+    end
+    if st == SH_COPY then
+        if sh_copy_step() then return true end
+        if e4_why_len != 0 then
+            sh_stage <- SH_FAILED
+            return false
+        end
+        sh_w <- SH_W_OPEN
+        sh_stage <- SH_WRITE
+        return true
+    end
+    if st == SH_WRITE then
+        if sh_write_step() then return true end
+        if sh_w != SH_W_END then
+            sh_stage <- SH_FAILED
+            return false
+        end
+        if not ext4_begin(sh_dev, sh_first, sh_sectors, 0) then
+            shrink_after_bad_check()
+            return false
+        end
+        sh_stage <- SH_RECHECK
+        return true
+    end
+    if st == SH_RECHECK then
+        if ext4_step() then return true end
+        if e4_phase != E4_P_DONE or e4_blocks != sh_new_blocks or e4_refusal_len != 0 then
+            shrink_after_bad_check()
+            return false
+        end
+        if not sh_shorten() or not sh_log_header(SH_LOG_COMPLETE) then
+            sh_stage <- SH_FAILED
+            return false
+        end
+        e4_release()
+        sh_stage <- SH_DONE
+        return false
+    end
+    return false
+end
+
+-- The new file system did not check out: the undo log puts the old one back.
+proc shrink_after_bad_check() in fs
+    keep = e4_why_len
+    mem.copy(&sh_why_keep[0], &e4_why[0], keep)
+    if shrink_undo(sh_dev) then
+        var len = blkdev_put_str(&e4_why[0], E4_WHY_CAP, 0, "the result did not check out (")
+        len <- blkdev_put_bytes(&e4_why[0], E4_WHY_CAP, len, &sh_why_keep[0], keep)
+        e4_why_len <- blkdev_put_str(&e4_why[0], E4_WHY_CAP, len, "); the old file system is back")
+        sh_stage <- SH_UNDONE
+    else
+        sh_stage <- SH_FAILED
+    end
+end
+
+proc shrink_stage() -> u64 in fs
+    return sh_stage
+end
+
+-- How far the copy is, in percent.
+proc shrink_copy_percent() -> u64 in fs
+    if e4_moved_blocks == 0 then return 100 end
+    return sh_done * 100 / e4_moved_blocks
+end
+
+proc shrink_new_sectors() -> u64 in fs
+    return sh_new_sectors
+end
+
+-- Undo
+
+-- Walks the valid records of the log from its start and returns how many there are, keeping up to cap offsets in offs; E4_NONE past SH_UNDO_MAX.
+proc sh_scan_log(offs: @u64, cap: u64) -> u64 in fs
+    var n: u64 = 0
+    var at = SH_LOG_FIRST
+    r = &sh_rec[0]
+    loop
+        if shrink_log_get(at, r, SH_REC_HEAD) != SH_REC_HEAD then break end
+        if not sh_same(r, SH_REC_MAGIC) or e4_r32(r, 20) != crc32(r, 20) as u64 then break end
+        count = e4_r32(r, 4)
+        if count == 0 or count > E4_SPB then break end
+        if shrink_log_get(at + SH_REC_HEAD, &r[SH_REC_HEAD], count * BLK_SECTOR) != count * BLK_SECTOR then break end
+        if e4_r32(r, 16) != crc32(&r[SH_REC_HEAD], count * BLK_SECTOR) as u64 then break end
+        if n == SH_UNDO_MAX then return E4_NONE end
+        if n < cap then offs[n] <- at end
+        n <- n + 1
+        at <- at + SH_REC_HEAD + count * BLK_SECTOR
+    end
+    return n
+end
+
+-- Puts back the old contents from the log of disk dev, the newest record first; the log must say it is unfinished.
+proc shrink_undo(dev: u64) -> bool in fs
+    if not shrink_log_read_header() then return e4_bad("no undo log") end
+    if shrink_log_phase() != SH_LOG_WRITING then return e4_bad("the undo log is not unfinished") end
+    e4_release()
+    total = sh_scan_log(trust @u64 &sh_rec[0], 0)
+    if total == E4_NONE then return e4_bad("the undo log is too long") end
+    a = e4_take(total * 8 + 8)
+    if a == 0 then return e4_bad("out of memory") end
+    offs = trust @u64 a
+    n = sh_scan_log(offs, total)
+    r = &sh_rec[0]
+    var k = n
+    while k > 0 do
+        k <- k - 1
+        o = offs[k]
+        shrink_log_get(o, r, SH_REC_HEAD)
+        count = e4_r32(r, 4)
+        sector = sh_get64(r, 8)
+        if shrink_log_get(o + SH_REC_HEAD, &r[SH_REC_HEAD], count * BLK_SECTOR) != count * BLK_SECTOR then
+            e4_release()
+            return e4_bad("cannot read the undo log")
+        end
+        if not blkdev_write(dev, sector, count, &r[SH_REC_HEAD]) then
+            e4_release()
+            return e4_bad("write error while undoing")
+        end
+    end
+    e4_release()
+    if not blkdev_flush(dev) then return e4_bad("cannot flush the disk") end
+    h = &sh_head[0]
+    e4_w32(h, 12, SH_LOG_UNDONE)
+    e4_w32(h, SH_LOG_HEAD - 4, crc32(h, SH_LOG_HEAD - 4) as u64)
+    if not shrink_log_put(0, h, SH_LOG_HEAD) then return e4_bad("cannot write the undo log") end
+    return true
+end

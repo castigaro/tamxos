@@ -1,0 +1,177 @@
+-- Directory helpers for the shell and SFTP over TamFS 2: path normalization, kind tests, snapshots of a directory and removal of whole trees.
+
+use "fs.tmxl"
+
+const FSDIR_ENTRY_CAP: u64 = 256
+const FSDIR_NAMES_CAP: u64 = 16384
+const FSDIR_PATH_MAX: u64 = 255
+const FSDIR_BAD: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- One child of a listed directory; the name lies in FsDirList.names, relative to the directory.
+record FsDirEntry
+    name_start : u32
+    name_len   : u32
+    is_dir     : bool
+    size       : u64
+end
+
+-- Snapshot of a directory: directories first in name order, then files in directory order.
+record FsDirList
+    count   : u64
+    entries : [FsDirEntry; 256]
+    names   : [u8; 16384]
+end
+
+-- Scratch path for the directory walked by fsdir_remove_tree.
+static fsdir_a : [u8; 256] in fs
+static fsdir_stat : FsStat in fs
+static fsdir_ent : FsEntry in fs
+-- Entries that fsdir_remove_tree could not remove, per directory level.
+static fsdir_skip : [u64; 129] in fs
+
+-- Normalizes a path into out (room for cap bytes); returns the length or FSDIR_BAD for a path that is invalid or climbs above the root.
+proc fsdir_normalize(path: @u8, len: u64, out: @u8, cap: u64) -> u64 in fs
+    return fs_normalize(path, len, out, cap)
+end
+
+proc fsdir_is_dir(p: @u8, len: u64) -> bool in fs
+    if not fs_mounted() then return fs_normalize(p, len, &fsdir_a[0], FS_PATH_CAP) == 0 end
+    return fs_stat(p, len, &fsdir_stat) and fsdir_stat.kind == FS_KIND_DIR
+end
+
+proc fsdir_is_file(p: @u8, len: u64) -> bool in fs
+    if not fs_mounted() then return false end
+    return fs_stat(p, len, &fsdir_stat) and fsdir_stat.kind == FS_KIND_FILE
+end
+
+-- Appends one child to the listing; false when the entry or name capacity is used up.
+proc fsdir_add(out: @FsDirList, src: @u8, n: u64, is_dir: bool, size: u64, used: u64) -> bool in fs
+    if out.count >= FSDIR_ENTRY_CAP or used + n > FSDIR_NAMES_CAP then return false end
+    c = out.count
+    for k in 0 .. n do
+        out.names[used + k] <- src[k]
+    end
+    out.entries[c].name_start <- used as u32
+    out.entries[c].name_len <- n as u32
+    out.entries[c].is_dir <- is_dir
+    out.entries[c].size <- size
+    out.count <- c + 1
+    return true
+end
+
+-- True when the n bytes at src sort before the name of listing entry e.
+proc fsdir_before(out: @FsDirList, e: u64, src: @u8, n: u64) -> bool in fs
+    start = out.entries[e].name_start as u64
+    len = out.entries[e].name_len as u64
+    var k: u64 = 0
+    while k < n and k < len do
+        a = src[k]
+        b = out.names[start + k]
+        if a != b then return a < b end
+        k <- k + 1
+    end
+    return n < len
+end
+
+-- Moves the last listing entry to position at, shifting the ones from there on back.
+proc fsdir_move_last(out: @FsDirList, at: u64) in fs
+    last = out.count - 1
+    if at >= last then return end
+    start = out.entries[last].name_start
+    len = out.entries[last].name_len
+    is_dir = out.entries[last].is_dir
+    size = out.entries[last].size
+    var k = last
+    while k > at do
+        out.entries[k].name_start <- out.entries[k - 1].name_start
+        out.entries[k].name_len <- out.entries[k - 1].name_len
+        out.entries[k].is_dir <- out.entries[k - 1].is_dir
+        out.entries[k].size <- out.entries[k - 1].size
+        k <- k - 1
+    end
+    out.entries[at].name_start <- start
+    out.entries[at].name_len <- len
+    out.entries[at].is_dir <- is_dir
+    out.entries[at].size <- size
+end
+
+proc fsdir_list(p: @u8, len: u64, out: @FsDirList) -> bool in fs
+    out.count <- 0
+    if not fs_mounted() then return fs_normalize(p, len, &fsdir_a[0], FS_PATH_CAP) == 0 end
+    var used: u64 = 0
+    var i: u64 = 0
+    while fs_list(p, len, i, &fsdir_ent) do
+        if fsdir_ent.kind == FS_KIND_DIR then
+            n = fsdir_ent.name_len
+            if fsdir_add(out, &fsdir_ent.name[0], n, true, 0, used) then
+                used <- used + n
+                var at: u64 = 0
+                while at + 1 < out.count and not fsdir_before(out, at, &fsdir_ent.name[0], n) do at <- at + 1 end
+                fsdir_move_last(out, at)
+            end
+        end
+        i <- i + 1
+    end
+    if fs_error() != FS_E_NONE then return false end
+    i <- 0
+    while fs_list(p, len, i, &fsdir_ent) do
+        if fsdir_ent.kind == FS_KIND_FILE then
+            n = fsdir_ent.name_len
+            if fsdir_add(out, &fsdir_ent.name[0], n, false, fsdir_ent.size, used) then used <- used + n end
+        end
+        i <- i + 1
+    end
+    return fs_error() == FS_E_NONE
+end
+
+proc fsdir_mkdir(p: @u8, len: u64) -> bool in fs
+    return fs_mkdir(p, len)
+end
+
+proc fsdir_rmdir(p: @u8, len: u64) -> bool in fs
+    return fs_rmdir(p, len)
+end
+
+proc fsdir_rename(old: @u8, old_len: u64, new: @u8, new_len: u64) -> bool in fs
+    return fs_rename(old, old_len, new, new_len)
+end
+
+-- Deletes every file below a directory and the directories themselves, as far as the permissions allow; returns the number of files deleted, 0 for the root and for anything that is not a directory.
+proc fsdir_remove_tree(p: @u8, len: u64) -> u64 in fs
+    if not fs_mounted() then return 0 end
+    var plen = fs_normalize(p, len, &fsdir_a[0], FS_PATH_CAP)
+    if plen == FSDIR_BAD or plen == 0 then return 0 end
+    if not fs_stat(&fsdir_a[0], plen, &fsdir_stat) or fsdir_stat.kind != FS_KIND_DIR then return 0 end
+    var count: u64 = 0
+    var depth: u64 = 0
+    fsdir_skip[0] <- 0
+    loop
+        if fs_list(&fsdir_a[0], plen, fsdir_skip[depth], &fsdir_ent) then
+            n = fsdir_ent.name_len
+            if plen + 1 + n > FSDIR_PATH_MAX then
+                fsdir_skip[depth] <- fsdir_skip[depth] + 1
+            else
+                fsdir_a[plen] <- '/'
+                mem.copy(&fsdir_a[plen + 1], &fsdir_ent.name[0], n)
+                clen = plen + 1 + n
+                if fsdir_ent.kind == FS_KIND_FILE then
+                    if fs_delete(&fsdir_a[0], clen) then count <- count + 1 else fsdir_skip[depth] <- fsdir_skip[depth] + 1 end
+                elif depth + 1 < 129 then
+                    depth <- depth + 1
+                    fsdir_skip[depth] <- 0
+                    plen <- clen
+                else
+                    fsdir_skip[depth] <- fsdir_skip[depth] + 1
+                end
+            end
+        else
+            removed = fs_rmdir(&fsdir_a[0], plen)
+            if depth == 0 then return count end
+            depth <- depth - 1
+            while plen > 0 and fsdir_a[plen - 1] != '/' do plen <- plen - 1 end
+            plen <- plen - 1
+            if not removed then fsdir_skip[depth] <- fsdir_skip[depth] + 1 end
+        end
+    end
+    return count
+end

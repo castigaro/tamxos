@@ -1,0 +1,208 @@
+-- MBR partition tables: the four primary entries, the logical partitions of the extended chain and the free gaps between the primaries, read from any device.
+
+use "blk.tmxl"
+
+const MBR_MAX: u64 = 16
+const MBR_SLOTS: u64 = 4
+const MBR_TABLE: u64 = 0x1BE
+const MBR_SIGNATURE: u64 = 0x1B8
+-- Partitions start on whole MiB; the sectors before the first MiB belong to the boot loader.
+const MBR_ALIGN: u64 = 2048
+const MBR_EBR_MAX: u64 = 12
+const MBR_GAPS: u64 = 5
+const MBR_TYPE_TAMXOS: u64 = 0x7F
+const MBR_TYPE_PROTECTIVE: u64 = 0xEE
+-- The first logical partition is number 5, as Linux counts them.
+const MBR_FIRST_LOGICAL: u64 = 5
+
+-- What mbr_scan found.
+const MBR_OK: u64 = 0
+-- No boot signature, or a protective entry: the disk has no MBR partition table of its own.
+const MBR_NONE: u64 = 1
+const MBR_READ: u64 = 2
+-- An entry outside the disk, two that overlap, or a broken extended chain.
+const MBR_BAD: u64 = 3
+
+record MbrPart
+    number  : u64
+    kind    : u64
+    active  : u64
+    first   : u64
+    sectors : u64
+end
+
+static mbr_parts : [MbrPart; 16] in fs
+static mbr_count : u64 in fs
+static mbr_disk_signature : u64 in fs
+static mbr_gap_first : [u64; 5] in fs
+static mbr_gap_sectors : [u64; 5] in fs
+static mbr_gaps : u64 in fs
+static mbr_sector : [u8; 512] in fs
+static mbr_ebr : [u8; 512] in fs
+
+proc mbr_u32(p: @u8, at: u64) -> u64 in fs
+    return p[at] as u64 | (p[at + 1] as u64 << 8) | (p[at + 2] as u64 << 16) | (p[at + 3] as u64 << 24)
+end
+
+proc mbr_put32(p: @u8, at: u64, v: u64) in fs
+    p[at] <- (v & 0xFF) as u8
+    p[at + 1] <- (v >> 8 & 0xFF) as u8
+    p[at + 2] <- (v >> 16 & 0xFF) as u8
+    p[at + 3] <- (v >> 24 & 0xFF) as u8
+end
+
+proc mbr_is_extended(kind: u64) -> bool in fs
+    return kind == 0x05 or kind == 0x0F or kind == 0x85
+end
+
+proc mbr_add(number: u64, kind: u64, active: bool, first: u64, sectors: u64) -> bool in fs
+    if mbr_count == MBR_MAX then return false end
+    e = &mbr_parts[mbr_count]
+    e.number <- number
+    e.kind <- kind
+    e.active <- 0
+    if active then e.active <- 1 end
+    e.first <- first
+    e.sectors <- sectors
+    mbr_count <- mbr_count + 1
+    return true
+end
+
+-- True when two partitions share a sector; the extended container holds its logical partitions and is not counted against them.
+proc mbr_overlap() -> bool in fs
+    for a in 0 .. mbr_count do
+        for b in a + 1 .. mbr_count do
+            x = &mbr_parts[a]
+            y = &mbr_parts[b]
+            holds = (mbr_is_extended(x.kind) and y.number >= MBR_FIRST_LOGICAL) or (mbr_is_extended(y.kind) and x.number >= MBR_FIRST_LOGICAL)
+            if not holds and x.first < y.first + y.sectors and y.first < x.first + x.sectors then return true end
+        end
+    end
+    return false
+end
+
+-- Reads the table of device dev with sectors sectors through rd into mbr_parts, the logical partitions after the primaries.
+proc mbr_scan(rd: proc(u64, u64, u64, @u8) -> bool in fs, dev: u64, sectors: u64) -> u64 in fs
+    mbr_count <- 0
+    mbr_disk_signature <- 0
+    mbr_gaps <- 0
+    if not rd(dev, 0, 1, &mbr_sector[0]) then return MBR_READ end
+    p = &mbr_sector[0]
+    if p[510] != 0x55 or p[511] != 0xAA then return MBR_NONE end
+    for i in 0 .. MBR_SLOTS do
+        if p[MBR_TABLE + i * 16 + 4] as u64 == MBR_TYPE_PROTECTIVE then return MBR_NONE end
+    end
+    mbr_disk_signature <- mbr_u32(p, MBR_SIGNATURE)
+    var ext_first: u64 = 0
+    var ext_sectors: u64 = 0
+    for i in 0 .. MBR_SLOTS do
+        e = MBR_TABLE + i * 16
+        kind = p[e + 4] as u64
+        if kind != 0 then
+            first = mbr_u32(p, e + 8)
+            count = mbr_u32(p, e + 12)
+            if first == 0 or count == 0 or first + count > sectors then return MBR_BAD end
+            if not mbr_add(i + 1, kind, p[e] == 0x80, first, count) then return MBR_BAD end
+            if mbr_is_extended(kind) then
+                if ext_sectors != 0 then return MBR_BAD end
+                ext_first <- first
+                ext_sectors <- count
+            end
+        end
+    end
+    if ext_sectors != 0 then
+        ext_end = ext_first + ext_sectors
+        var ebr = ext_first
+        var number = MBR_FIRST_LOGICAL
+        for step in 0 .. MBR_EBR_MAX do
+            if not rd(dev, ebr, 1, &mbr_ebr[0]) then return MBR_READ end
+            q = &mbr_ebr[0]
+            if q[510] != 0x55 or q[511] != 0xAA then return MBR_BAD end
+            kind = q[MBR_TABLE + 4] as u64
+            if kind != 0 then
+                first = ebr + mbr_u32(q, MBR_TABLE + 8)
+                count = mbr_u32(q, MBR_TABLE + 12)
+                if count == 0 or first <= ebr or first + count > ext_end then return MBR_BAD end
+                if not mbr_add(number, kind, false, first, count) then return MBR_BAD end
+                number <- number + 1
+            end
+            next_kind = q[MBR_TABLE + 20] as u64
+            if next_kind == 0 then break end
+            if not mbr_is_extended(next_kind) then return MBR_BAD end
+            next = ext_first + mbr_u32(q, MBR_TABLE + 24)
+            if next <= ebr or next >= ext_end then return MBR_BAD end
+            ebr <- next
+        end
+    end
+    if mbr_overlap() then return MBR_BAD end
+    mbr_find_gaps(sectors)
+    return MBR_OK
+end
+
+-- Fills the free stretches between the primaries from the first MiB to the end, each aligned to whole MiB and at least one MiB long.
+proc mbr_find_gaps(sectors: u64) in fs
+    mbr_gaps <- 0
+    var pos = MBR_ALIGN
+    while pos < sectors do
+        var next = sectors
+        var covered = false
+        for k in 0 .. mbr_count do
+            e = &mbr_parts[k]
+            if e.number <= MBR_SLOTS then
+                fin = e.first + e.sectors
+                if e.first <= pos and pos < fin then
+                    pos <- fin
+                    covered <- true
+                    break
+                end
+                if e.first > pos and e.first < next then next <- e.first end
+            end
+        end
+        if not covered then
+            a = (pos + MBR_ALIGN - 1) / MBR_ALIGN * MBR_ALIGN
+            b = next / MBR_ALIGN * MBR_ALIGN
+            if b > a and b - a >= MBR_ALIGN and mbr_gaps < MBR_GAPS then
+                mbr_gap_first[mbr_gaps] <- a
+                mbr_gap_sectors[mbr_gaps] <- b - a
+                mbr_gaps <- mbr_gaps + 1
+            end
+            pos <- next
+        end
+    end
+end
+
+-- The first primary slot (1 to 4) without an entry, 0 when all four are taken.
+proc mbr_free_slot() -> u64 in fs
+    for slot in 1 .. MBR_SLOTS + 1 do
+        var used = false
+        for k in 0 .. mbr_count do
+            if mbr_parts[k].number == slot then used <- true end
+        end
+        if not used then return slot end
+    end
+    return 0
+end
+
+-- The index in mbr_parts of the TamXOs partition that starts at first, MBR_MAX when there is none.
+proc mbr_tamxos_at(first: u64) -> u64 in fs
+    for k in 0 .. mbr_count do
+        e = &mbr_parts[k]
+        if e.kind == MBR_TYPE_TAMXOS and e.first == first then return k end
+    end
+    return MBR_MAX
+end
+
+-- A short name for an MBR type id, empty for an unknown one.
+proc mbr_kind_name(kind: u64) -> str in fs
+    if kind == 0x83 then return "linux" end
+    if kind == 0x82 then return "swap" end
+    if mbr_is_extended(kind) then return "extended" end
+    if kind == 0xEF then return "esp" end
+    if kind == 0x8E then return "lvm" end
+    if kind == 0xFD then return "raid" end
+    if kind == 0x07 then return "ntfs" end
+    if kind == 0x0B or kind == 0x0C or kind == 0x0E or kind == 0x06 then return "fat" end
+    if kind == 0x27 then return "recovery" end
+    if kind == MBR_TYPE_TAMXOS then return "tamxos" end
+    return ""
+end

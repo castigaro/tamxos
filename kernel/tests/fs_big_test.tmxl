@@ -1,0 +1,156 @@
+-- Host test of large files in TamFS 2: a file over 4 MiB in one extent, extents that spill into the indirect block, the limit of 349 extents, merging, sparse files up to 1 GiB and beyond, and the consistency of the image after each step.
+
+use "fs_check.tmxl"
+
+const DISK_SIZE: u64 = 8388608
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+const CHUNK: u64 = 32768
+const BIG: u64 = 5 * 1048576 + 1234
+const GIB: u64 = 1073741824
+
+static disk : [u8; DISK_SIZE] in fs
+static buf : [u8; CHUNK] in fs
+static back : [u8; CHUNK] in fs
+static one : [u8; 4096] in fs
+
+proc ram_read(sector: u64, count: u64, b: @u8) -> bool in fs
+    mem.copy(b, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, b: @u8) -> bool in fs
+    mem.copy(&disk[sector * BLK_SECTOR], b, count * BLK_SECTOR)
+    return true
+end
+
+-- Byte i of file f's pattern.
+proc pat(f: u64, i: u64) -> u8 in fs
+    return (i * 31 + (i >> 12) * 7 + f * 101 + (i >> 20)) as u8
+end
+
+-- Fills buf with the pattern of file f from offset on.
+proc fill(f: u64, offset: u64, n: u64) in fs
+    for i in 0 .. n do
+        buf[i] <- pat(f, offset + i)
+    end
+end
+
+-- True when the n bytes of file name from offset match its pattern.
+proc check(name: str, f: u64, offset: u64, n: u64) -> bool in fs
+    var done: u64 = 0
+    while done < n do
+        var k = CHUNK
+        if k > n - done then k <- n - done end
+        if fs_read(&name.bytes[0], name.len, offset + done, &back[0], k) != k then return false end
+        for i in 0 .. k do
+            if back[i] != pat(f, offset + done + i) then return false end
+        end
+        done <- done + k
+    end
+    return true
+end
+
+-- Writes block j of file f, whose pattern starts at its own block offset.
+proc put_block(name: str, f: u64, j: u64) -> bool in fs
+    for i in 0 .. FS_BLOCK do
+        one[i] <- pat(f, j * FS_BLOCK + i)
+    end
+    return fs_write(&name.bytes[0], name.len, j * FS_BLOCK, &one[0], FS_BLOCK)
+end
+
+proc inode_of(name: str) -> @TamInode in fs
+    var st: FsStat
+    if not fs_stat(&name.bytes[0], name.len, &st) then return 0 end
+    for n in 2 .. 64 do
+        p = fsck_inode(n)
+        if p.kind as u64 == FS_KIND_FILE and p.size == st.size and p.stamp == st.stamp then return p end
+    end
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in fs
+    blk_sectors <- DISK_SECTORS
+    blk_read <- ram_read
+    blk_write <- ram_write
+    if not fs_format(DISK_SECTORS) then return 100 end
+    fsck_img <- &disk[0]
+    free0 = fs_free_blocks()
+
+    -- 1: a file of 5 MiB written in 32 KiB pieces lies in one extent and reads back.
+    var pos: u64 = 0
+    while pos < BIG do
+        var k = CHUNK
+        if k > BIG - pos then k <- BIG - pos end
+        fill(1, pos, k)
+        if not fs_write(&"big.bin".bytes[0], 7, pos, &buf[0], k) then return 1 end
+        pos <- pos + k
+    end
+    blocks = (BIG + FS_BLOCK - 1) / FS_BLOCK
+    if fs_size(&"big.bin".bytes[0], 7) != BIG or fs_free_blocks() != free0 - 1 - blocks then return 1 end
+    big = fsck_inode(2)
+    if big.extents != 1 or big.ext[0].count as u64 != blocks or big.indirect != 0 then return 1 end
+    if not check("big.bin", 1, 0, BIG) or fsck(&disk[0]) != FSCK_OK then return 1 end
+
+    -- 2: reads at odd offsets beyond the old 4 MiB limit, and a remount.
+    if not check("big.bin", 1, 4194304 - 7, 70000) or not check("big.bin", 1, BIG - 100, 100) then return 2 end
+    if not fs_mount() or not check("big.bin", 1, 5000000, 200000) then return 2 end
+
+    -- 3: truncating past 4 MiB keeps the head and frees the tail; deleting the last file empties the root directory again.
+    if not fs_truncate(&"big.bin".bytes[0], 7, 4194305) or fs_free_blocks() != free0 - 1 - 1025 then return 3 end
+    if not check("big.bin", 1, 4194304 - 100, 101) or fsck(&disk[0]) != FSCK_OK then return 3 end
+    if not fs_delete(&"big.bin".bytes[0], 7) or fs_free_blocks() != free0 then return 3 end
+
+    -- 4: two files written block by block in turn get one extent per block and spill into their indirect blocks.
+    for j in 0 .. 100 do
+        if not put_block("p", 2, j) or not put_block("q", 3, j) then return 4 end
+    end
+    p = fsck_inode(2)
+    q = fsck_inode(3)
+    if p.extents != 100 or q.extents != 100 or p.indirect == 0 or q.indirect == 0 then return 4 end
+    if not check("p", 2, 0, 100 * FS_BLOCK) or not check("q", 3, 0, 100 * FS_BLOCK) or fsck(&disk[0]) != FSCK_OK then return 4 end
+
+    -- 5: shrinking into the inode's eight extents gives the indirect block back.
+    if not fs_truncate(&"p".bytes[0], 1, 8 * FS_BLOCK) or fsck_inode(2).extents != 8 or fsck_inode(2).indirect != 0 then return 5 end
+    if not check("p", 2, 0, 8 * FS_BLOCK) or fsck(&disk[0]) != FSCK_OK then return 5 end
+
+    -- 6: a file reaches 349 extents and the next one is refused without harm.
+    var j: u64 = 100
+    loop
+        if not put_block("q", 3, j) then break end
+        if not put_block("p", 2, j - 92) then return 6 end
+        j <- j + 1
+        if j > 400 then return 6 end
+    end
+    if fs_error() != FS_E_NO_SPACE or fsck_inode(3).extents as u64 != FS_EXT_MAX then return 6 end
+    if fs_size(&"q".bytes[0], 1) != j * FS_BLOCK or not check("q", 3, 0, j * FS_BLOCK) or not check("p", 2, 0, (j - 92) * FS_BLOCK) then return 6 end
+    if fsck(&disk[0]) != FSCK_OK then return 6 end
+
+    -- 7: writes into the file's existing blocks still work at the limit.
+    if not put_block("q", 3, 0) or not put_block("q", 3, j - 1) or not check("q", 3, 0, j * FS_BLOCK) then return 7 end
+    if not fs_delete(&"q".bytes[0], 1) or not fs_delete(&"p".bytes[0], 1) or fs_free_blocks() != free0 or fsck(&disk[0]) != FSCK_OK then return 7 end
+
+    -- 8: filling the hole between two extents joins them.
+    if not put_block("m", 4, 0) or not put_block("m", 4, 2) or fsck_inode(2).extents != 2 then return 8 end
+    if not put_block("m", 4, 1) or fsck_inode(2).extents != 1 or fsck_inode(2).ext[0].count != 3 or not check("m", 4, 0, 3 * FS_BLOCK) then return 8 end
+    if not fs_delete(&"m".bytes[0], 1) then return 8 end
+
+    -- 9: sparse files reach past 1 GiB with a few blocks; holes read as zeros.
+    if FS_MAX_SIZE < GIB then return 9 end
+    if not put_block("s", 5, GIB / FS_BLOCK - 1) or not put_block("s", 5, 3 * GIB / FS_BLOCK) or not put_block("s", 5, 7) then return 9 end
+    if fs_size(&"s".bytes[0], 1) != 3 * GIB + FS_BLOCK or fs_free_blocks() != free0 - 4 then return 9 end
+    if not check("s", 5, GIB - FS_BLOCK, FS_BLOCK) or not check("s", 5, 3 * GIB, FS_BLOCK) or not check("s", 5, 7 * FS_BLOCK, FS_BLOCK) then return 9 end
+    if fs_read(&"s".bytes[0], 1, GIB / 2, &back[0], 100) != 100 or back[0] != 0 or back[99] != 0 then return 9 end
+    if fsck_inode(2).extents != 3 or fsck(&disk[0]) != FSCK_OK then return 9 end
+    if not fs_truncate(&"s".bytes[0], 1, GIB) or fs_free_blocks() != free0 - 3 or not check("s", 5, GIB - FS_BLOCK, FS_BLOCK) then return 9 end
+    if not fs_delete(&"s".bytes[0], 1) or fs_free_blocks() != free0 or fsck(&disk[0]) != FSCK_OK then return 9 end
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

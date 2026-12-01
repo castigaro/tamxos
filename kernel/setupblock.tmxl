@@ -1,0 +1,225 @@
+-- The setup block of an install from a stick (M52b, ADR 0068): the first admin's name and hash string, whether to encrypt, the ways of remote access and the session's settings, written into the second 4 KiB block of the new TamFS area, read and wiped by the first boot, which then needs no dialog.
+
+use "fs.tmxl"
+use "keys.tmxl"
+use "users.tmxl"
+
+-- The file whose presence shows the desktop's icon for guest sets (M76b); an install from a stick writes it.
+const SETUPBLOCK_GUESTS_ICON: str = "/etc/guests-icon"
+const SETUPBLOCK_MAGIC: str = "TAMXOS-SETUP 1"
+-- The block sits 8 sectors into the TamFS area, which the blank test of its first and last block does not look at.
+const SETUPBLOCK_OFFSET: u64 = 8
+const SETUPBLOCK_SECTORS: u64 = 8
+const SETUPBLOCK_BYTES: u64 = 4096
+
+-- What install-user chose for the next install: the name, the hash string, encryption and the ways of remote access.
+static setupblock_ready : bool in fs
+static setupblock_name : [u8; 16] in fs
+static setupblock_name_len : u64 in fs
+static setupblock_hash : [u8; 128] in fs
+static setupblock_hash_len : u64 in fs
+static setupblock_encrypt : bool in fs
+static setupblock_access : u64 in fs
+
+-- The block as built for an install, or as read at boot.
+static setupblock_buf : [u8; 4096] in fs
+static setupblock_len : u64 in fs
+-- True when the boot found a block, which kmain applies after formatting.
+static setupblock_found : bool in fs
+
+-- The files of /etc an install takes over from the session.
+const SETUPBLOCK_FILES: u64 = 4
+
+proc setupblock_file(k: u64) -> str in fs
+    if k == 0 then return "/etc/keymap" end
+    if k == 1 then return "/etc/timezone" end
+    if k == 2 then return "/etc/hostname" end
+    return "/etc/screen"
+end
+
+-- Keeps the owner of the next install; false for an invalid name or hash string.
+proc setupblock_set(name: @u8, len: u64, hash: @u8, hash_len: u64, encrypt: bool, access: u64) -> bool in fs
+    if not users_name_ok(name, len) or hash_len > 128 or not users_hash_ok(hash, hash_len) then return false end
+    mem.copy(&setupblock_name[0], name, len)
+    setupblock_name_len <- len
+    mem.copy(&setupblock_hash[0], hash, hash_len)
+    setupblock_hash_len <- hash_len
+    setupblock_encrypt <- encrypt
+    setupblock_access <- access
+    setupblock_ready <- true
+    return true
+end
+
+proc setupblock_put(at: u64, p: @u8, n: u64) -> u64 in fs
+    if at + n > SETUPBLOCK_BYTES then return at end
+    mem.copy(&setupblock_buf[at], p, n)
+    return at + n
+end
+
+proc setupblock_put_str(at: u64, s: str) -> u64 in fs
+    return setupblock_put(at, &s.bytes[0], s.len)
+end
+
+proc setupblock_put_dec(at: u64, v: u64) -> u64 in fs
+    var digits: [u8; 20]
+    var n: u64 = 0
+    var x = v
+    loop
+        digits[n] <- (x % 10) as u8 + '0'
+        n <- n + 1
+        x <- x / 10
+        if x == 0 then break end
+    end
+    var p = at
+    var i = n
+    while i > 0 do
+        i <- i - 1
+        p <- setupblock_put(p, &digits[i], 1)
+    end
+    return p
+end
+
+-- Builds the block from the owner and the session's files into setupblock_buf; its length, 0 without an owner.
+proc setupblock_build() -> u64 in fs
+    if not setupblock_ready then return 0 end
+    mem.set(&setupblock_buf[0], 0, SETUPBLOCK_BYTES)
+    var at = setupblock_put_str(0, SETUPBLOCK_MAGIC)
+    at <- setupblock_put_str(at, "\nuser ")
+    at <- setupblock_put(at, &setupblock_name[0], setupblock_name_len)
+    at <- setupblock_put_str(at, "\nhash ")
+    at <- setupblock_put(at, &setupblock_hash[0], setupblock_hash_len)
+    at <- setupblock_put_str(at, "\nencrypt ")
+    if setupblock_encrypt then at <- setupblock_put_str(at, "yes") else at <- setupblock_put_str(at, "no") end
+    at <- setupblock_put_str(at, "\naccess ")
+    at <- setupblock_put_dec(at, setupblock_access)
+    at <- setupblock_put_str(at, "\n")
+    var file: [u8; 256]
+    for k in 0 .. SETUPBLOCK_FILES do
+        path = setupblock_file(k)
+        users_sys_begin()
+        got = fs_read(&path.bytes[0], path.len, 0, &file[0], 256)
+        users_sys_end()
+        if got > 0 and got < 256 and at + path.len + got + 32 < SETUPBLOCK_BYTES then
+            at <- setupblock_put_str(at, "file ")
+            at <- setupblock_put_str(at, path)
+            at <- setupblock_put_str(at, " ")
+            at <- setupblock_put_dec(at, got)
+            at <- setupblock_put_str(at, "\n")
+            at <- setupblock_put(at, &file[0], got)
+            at <- setupblock_put_str(at, "\n")
+        end
+    end
+    setupblock_len <- at
+    return at
+end
+
+-- Reads the block 8 sectors into the TamFS area that starts at sector base, before anything is mounted, and wipes it on the disk; true when there was one.
+proc setupblock_take(base: u64) -> bool in fs
+    setupblock_found <- false
+    if not blk_read_raw(base + SETUPBLOCK_OFFSET, SETUPBLOCK_SECTORS, &setupblock_buf[0]) then return false end
+    m = SETUPBLOCK_MAGIC
+    for i in 0 .. m.len do
+        if setupblock_buf[i] != m.bytes[i] then return false end
+    end
+    var zero: [u8; 512]
+    mem.set(&zero[0], 0, 512)
+    for k in 0 .. SETUPBLOCK_SECTORS do blk_write_raw(base + SETUPBLOCK_OFFSET + k, 1, &zero[0]) end
+    setupblock_found <- setupblock_parse()
+    return setupblock_found
+end
+
+-- The position after the next line feed at or after at, and the line's end in le^.
+proc setupblock_line(at: u64, le: @u64) -> u64 in fs
+    var e = at
+    while e < SETUPBLOCK_BYTES and setupblock_buf[e] != 0x0A and setupblock_buf[e] != 0 do e <- e + 1 end
+    le^ <- e
+    if e < SETUPBLOCK_BYTES and setupblock_buf[e] == 0x0A then return e + 1 end
+    return e
+end
+
+-- True when the line [at, e) starts with the word key and a space.
+proc setupblock_key(at: u64, e: u64, key: str) -> bool in fs
+    if e - at <= key.len or setupblock_buf[at + key.len] != ' ' then return false end
+    for i in 0 .. key.len do
+        if setupblock_buf[at + i] != key.bytes[i] then return false end
+    end
+    return true
+end
+
+-- Takes the owner from the block read at boot; the files stay in setupblock_buf for setupblock_apply.
+proc setupblock_parse() -> bool in fs
+    var le: u64 = 0
+    var at = setupblock_line(0, &le)
+    var name_ok = false
+    var hash_ok = false
+    setupblock_encrypt <- false
+    setupblock_access <- 0
+    while at < SETUPBLOCK_BYTES and setupblock_buf[at] != 0 do
+        next = setupblock_line(at, &le)
+        if setupblock_key(at, le, "user") and le - at - 5 <= 16 then
+            setupblock_name_len <- le - at - 5
+            mem.copy(&setupblock_name[0], &setupblock_buf[at + 5], setupblock_name_len)
+            name_ok <- true
+        elif setupblock_key(at, le, "hash") and le - at - 5 <= 128 then
+            setupblock_hash_len <- le - at - 5
+            mem.copy(&setupblock_hash[0], &setupblock_buf[at + 5], setupblock_hash_len)
+            hash_ok <- true
+        elif setupblock_key(at, le, "encrypt") then
+            setupblock_encrypt <- le - at == 11 and setupblock_buf[at + 8] == 'y'
+        elif setupblock_key(at, le, "access") then
+            var v: u64 = 0
+            for i in at + 7 .. le do v <- v * 10 + (setupblock_buf[i] - '0') as u64 end
+            setupblock_access <- v & 0xF
+        elif setupblock_key(at, le, "file") then
+            -- A file's bytes follow its line; skip them.
+            var n: u64 = 0
+            var i = le
+            while i > at and setupblock_buf[i - 1] != ' ' do i <- i - 1 end
+            for j in i .. le do n <- n * 10 + (setupblock_buf[j] - '0') as u64 end
+            at <- next + n + 1
+            continue
+        end
+        at <- next
+    end
+    return name_ok and hash_ok
+end
+
+-- Writes the files of the block into /etc of the freshly formatted file system and gives users_init the first admin.
+proc setupblock_apply() in fs
+    if not setupblock_found then return end
+    users_first(&setupblock_name[0], setupblock_name_len, &setupblock_hash[0], setupblock_hash_len)
+    var le: u64 = 0
+    var at = setupblock_line(0, &le)
+    users_sys_begin()
+    keys_system_dir("/etc")
+    while at < SETUPBLOCK_BYTES and setupblock_buf[at] != 0 do
+        next = setupblock_line(at, &le)
+        if setupblock_key(at, le, "file") then
+            var n: u64 = 0
+            var i = le
+            while i > at and setupblock_buf[i - 1] != ' ' do i <- i - 1 end
+            for j in i .. le do n <- n * 10 + (setupblock_buf[j] - '0') as u64 end
+            if next + n <= SETUPBLOCK_BYTES then
+                for k in 0 .. SETUPBLOCK_FILES do
+                    path = setupblock_file(k)
+                    if i - at - 6 == path.len and setupblock_same(at + 5, path) then keys_system_file(path, &setupblock_buf[next], n) end
+                end
+            end
+            at <- next + n + 1
+        else
+            at <- next
+        end
+    end
+    -- A system installed from a stick shows the icon that takes guest sets over from it (M76b).
+    keys_system_file(SETUPBLOCK_GUESTS_ICON, &"on\n".bytes[0], 3)
+    users_sys_end()
+    mem.set(&setupblock_buf[0], 0, SETUPBLOCK_BYTES)
+    mem.set(&setupblock_hash[0], 0, 128)
+end
+
+proc setupblock_same(at: u64, s: str) -> bool in fs
+    for i in 0 .. s.len do
+        if setupblock_buf[at + i] != s.bytes[i] then return false end
+    end
+    return true
+end

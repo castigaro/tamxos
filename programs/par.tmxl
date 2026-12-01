@@ -1,0 +1,171 @@
+-- Threads at work (M51): "sum N" splits a sum over all cores and checks it against one thread, "count T K" lets T threads count K times each under one lock, "spin [T]" keeps every core busy, or T threads, until it is killed; each logs what it found.
+
+use "/lib/sys.tmxl"
+use "/lib/thread.tmxl"
+
+const CHUNK: u64 = 1000000
+const MOD: u64 = 1000003
+
+static args : [u8; 64]
+static words : [u64; 4]
+static nwords : u64
+
+-- What the threads share: the end of the sum, the total they add to, the counter's lock and the counter.
+static sum_n : u64 shared
+static total : u64 shared
+static count_lock : u64 shared
+static count : u64 guarded by count_lock
+static count_k : u64 shared
+static stop : u64 shared
+
+proc parse_args() in any
+    n = sys_args(&args[0], 64)
+    nwords <- 0
+    var at: u64 = 0
+    while at < n and nwords < 4 do
+        while at < n and args[at] == ' ' do at <- at + 1 end
+        if at >= n then break end
+        var v: u64 = 0
+        var word = false
+        while at < n and args[at] != ' ' do
+            if args[at] >= '0' and args[at] <= '9' then v <- v * 10 + (args[at] - '0') as u64 end
+            if args[at] >= 'a' and args[at] <= 'z' then word <- true end
+            if word then v <- v * 31 + args[at] as u64 end
+            at <- at + 1
+        end
+        words[nwords] <- v
+        nwords <- nwords + 1
+    end
+end
+
+-- The part of the sum from i * CHUNK up to the next chunk or n.
+proc part(i: u64, n: u64) -> u64 in any
+    lo = i * CHUNK
+    var hi = lo + CHUNK
+    if hi > n then hi <- n end
+    var s: u64 = 0
+    var k = lo
+    while k < hi do
+        s <- s + k * k % MOD
+        k <- k + 1
+    end
+    return s
+end
+
+proc sum_worker(i: u64) in worker
+    atomic.add(&total, part(i, atomic.load(&sum_n)))
+end
+
+proc count_worker(k: u64) -> u64 in worker
+    n = atomic.load(&count_k)
+    for j in 0 .. n do
+        locked count_lock do count <- count + 1 end
+    end
+    return n
+end
+
+proc spin_worker(k: u64) -> u64 in worker
+    var n: u64 = 0
+    while atomic.load(&stop) == 0 do n <- n + 1 end
+    return n
+end
+
+proc do_sum(n: u64) -> u64 in any
+    chunks = (n + CHUNK - 1) / CHUNK
+    t0 = sys_uptime_ms()
+    var one: u64 = 0
+    for i in 0 .. chunks do one <- one + part(i, n) end
+    t1 = sys_uptime_ms()
+    atomic.store(&sum_n, n)
+    atomic.store(&total, 0)
+    if not par_for(chunks, sum_worker) then
+        sys_print("par: no thread started\n")
+        return 1
+    end
+    t2 = sys_uptime_ms()
+    got = atomic.load(&total)
+    sys_print("par: sum ")
+    sys_print_dec(got)
+    if got == one then sys_print(" ok") else sys_print(" wrong") end
+    sys_print(", one thread ")
+    sys_print_dec(t1 - t0)
+    sys_print(" ms, ")
+    sys_print_dec(sys_cores())
+    sys_print(" cores ")
+    sys_print_dec(t2 - t1)
+    sys_print(" ms\n")
+    if got != one then return 2 end
+    return 0
+end
+
+proc do_count(t: u64, k: u64) -> u64 in any
+    atomic.store(&count_k, k)
+    var ids: [u64; 64]
+    var started: u64 = 0
+    for i in 0 .. t do
+        if i < 64 then
+            id = thread_start(count_worker, i)
+            if id != 0 then
+                ids[started % 64] <- id
+                started <- started + 1
+            end
+        end
+    end
+    for i in 0 .. started do thread_join(ids[i % 64]) end
+    var got: u64 = 0
+    locked count_lock do got <- count end
+    sys_print("par: count ")
+    sys_print_dec(got)
+    sys_print(" of ")
+    sys_print_dec(t * k)
+    sys_print(" on ")
+    sys_print_dec(started)
+    sys_print(" threads")
+    if got == t * k and started == t then
+        sys_print(" ok\n")
+        return 0
+    end
+    sys_print(" wrong\n")
+    return 3
+end
+
+proc do_spin(n: u64) -> u64 in any
+    var t = sys_cores()
+    if n > 0 and n <= 64 then t <- n end
+    var started: u64 = 0
+    for i in 0 .. t do
+        if thread_start(spin_worker, i) != 0 then started <- started + 1 end
+    end
+    sys_print("par: spinning on ")
+    sys_print_dec(started)
+    sys_print(" threads\n")
+    loop sys_sleep(1000) end
+    return 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    parse_args()
+    -- The words "sum", "count" and "spin" as parse_args folds them.
+    var first: u64 = 0
+    if nwords > 0 then first <- words[0] end
+    if first == word_of("sum") then
+        var n: u64 = 20000000
+        if nwords > 1 then n <- words[1] end
+        return do_sum(n)
+    end
+    if first == word_of("count") and nwords > 2 then return do_count(words[1], words[2]) end
+    if first == word_of("spin") then
+        var n: u64 = 0
+        if nwords > 1 then n <- words[1] end
+        return do_spin(n)
+    end
+    sys_print("par: sum [n] | count <threads> <times> | spin [threads]\n")
+    return 9
+end
+
+-- The number parse_args makes of a word of letters.
+proc word_of(s: str) -> u64 in any
+    var v: u64 = 0
+    for i in 0 .. s.len do v <- v * 31 + s.bytes[i] as u64 end
+    return v
+end

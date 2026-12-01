@@ -1,0 +1,54 @@
+-- The guest's virtio-console (M60a, ADR 0086): no features, 80 columns and 25 rows as its configuration, a receive queue whose buffers wait, and a transmit queue whose bytes land in the guest's console ring beside the serial port's.
+
+use "vmvirtq.tmxl"
+use "vmvirtio.tmxl"
+use "guestmem.tmxl"
+
+-- The queues: the guest's receive buffers and its transmitted bytes.
+const VMVCON_RX: u64 = 0
+const VMVCON_TX: u64 = 1
+-- The bytes of one descriptor that reach the ring at most, and the piece copied at a time.
+const VMVCON_DESC_MAX: u64 = 65536
+const VMVCON_PIECE: u64 = 256
+
+-- Byte off of the configuration: cols 80 and rows 25 as u16 at 0 and 2, zeros after them.
+proc vmvcon_config(g: @Guest, d: @VmPciDev, off: u64) -> u8 in any
+    if off == 0 then return 80 end
+    if off == 2 then return 25 end
+    return 0
+end
+
+-- Puts the bytes of the chain's device-readable descriptors into the console ring, each piece of a buffer read once.
+proc vmvcon_send(g: @Guest, q: @VmVirtq, head: u64) in any
+    var buf: [u8; 256]
+    var w: VmvqWalk
+    var dsc: VmvqDesc
+    vmvq_walk_begin(&w, head)
+    while vmvq_walk_next(g, q, &w, &dsc) do
+        if dsc.flags & VMVQ_F_WRITE == 0 then
+            var len = dsc.len
+            if len > VMVCON_DESC_MAX then len <- VMVCON_DESC_MAX end
+            var off: u64 = 0
+            while off < len do
+                var piece = len - off
+                if piece > VMVCON_PIECE then piece <- VMVCON_PIECE end
+                b = trust guest@u8 (dsc.addr + off)
+                if not gm_copy_in(g, b, &buf[0], piece) then return end
+                for k in 0 .. piece do vm_con_put(g, buf[k % VMVCON_PIECE]) end
+                off <- off + piece
+            end
+        end
+    end
+end
+
+-- A notification: the transmit queue's chains go to the console ring, each handed back with length 0 and an interrupt; the receive queue's buffers wait.
+proc vmvcon_kick(g: @Guest, d: @VmPciDev, q: @VmVirtq) in any
+    if trust u64 q != trust u64 &d.vq[VMVCON_TX] then return end
+    for k in 0 .. q.size do
+        head = vmvq_next(g, q)
+        if head == VMVQ_NONE then return end
+        vmvcon_send(g, q, head)
+        vmvq_push(g, q, head, 0)
+        vmvirtio_interrupt(g, d, q)
+    end
+end

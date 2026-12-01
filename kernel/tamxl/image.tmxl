@@ -1,0 +1,209 @@
+-- Image writers: the raw disk image and the UEFI loader tamxos.efi, port of seed/src/image/mod.rs.
+
+use "strings.tmxl"
+use "diag.tmxl"
+
+const IMAGE_SECTOR: u64 = 512
+const IMAGE_KERNEL_SECTORS_OFFSET: u64 = 0x1B0
+const IMAGE_STAGE2_SECTORS_OFFSET: u64 = 0x1B4
+const IMAGE_MBR_DISK_START: u64 = 0x1B8
+const IMAGE_MBR_DISK_END: u64 = 0x1FE
+const IMAGE_STAGE2_LBA: u64 = 34
+const IMAGE_MARKER_LBA: u64 = 8191
+
+const EFI_ORG: i64 = 0x1000
+const EFI_IMAGE_BASE: u64 = 0x10000000
+const EFI_SECTION_ALIGN: u64 = 0x1000
+const EFI_FILE_ALIGN: u64 = 0x200
+const EFI_HEADERS: u64 = 0x200
+const EFI_PE_OFFSET: u64 = 0x40
+const EFI_OPT_OFFSET: u64 = 0x58
+const EFI_OPT_SIZE: u64 = 240
+const EFI_SECTION_OFFSET: u64 = 0x148
+const EFI_TEXT_FLAGS: u64 = 0xE0000060
+const EFI_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+proc image_put_u16(out: @u8, at: u64, v: u64) in any
+    out[at] <- (v & 0xFF) as u8
+    out[at + 1] <- ((v >> 8) & 0xFF) as u8
+end
+
+proc image_put_u32(out: @u8, at: u64, v: u64) in any
+    out[at] <- (v & 0xFF) as u8
+    out[at + 1] <- ((v >> 8) & 0xFF) as u8
+    out[at + 2] <- ((v >> 16) & 0xFF) as u8
+    out[at + 3] <- ((v >> 24) & 0xFF) as u8
+end
+
+proc image_put_u64(out: @u8, at: u64, v: u64) in any
+    for i in 0 .. 8 do
+        out[at + i] <- ((v >> (8 * i)) & 0xFF) as u8
+    end
+end
+
+proc image_align(v: u64, a: u64) -> u64 in any
+    return (v + a - 1) / a * a
+end
+
+-- Lays out the image in out and patches the sector counts into stage 1; returns the byte count, 0 on error.
+proc image_build(stage1: @u8, stage1_len: u64, stage2: @u8, stage2_len: u64, stage2_sectors: u64, kernel: @u8, kernel_len: u64, out: @u8, cap: u64) -> u64 in any
+    if stage1_len != IMAGE_SECTOR then
+        diag_begin(0, 0)
+        diag_text("stage 1 must be exactly 512 bytes, got ")
+        diag_dec(stage1_len)
+        diag_end()
+        return 0
+    end
+    if stage1[510] != 0x55 or stage1[511] != 0xAA then
+        diag_error(0, 0, "stage 1 lacks the 55 AA boot signature")
+        return 0
+    end
+    for i in IMAGE_MBR_DISK_START .. IMAGE_MBR_DISK_END do
+        if stage1[i] != 0 then
+            diag_error(0, 0, "stage 1 must leave 0x1B8-0x1FD zero for the partition table")
+            return 0
+        end
+    end
+    if stage2_sectors > 0xFFFF or stage2_len > stage2_sectors * IMAGE_SECTOR then
+        diag_begin(0, 0)
+        diag_text("stage 2 is ")
+        diag_dec(stage2_len)
+        diag_text(" bytes, limit is ")
+        diag_dec(stage2_sectors)
+        diag_text(" sectors")
+        diag_end()
+        return 0
+    end
+    kernel_sectors = (kernel_len + IMAGE_SECTOR - 1) / IMAGE_SECTOR
+    kernel_lba = IMAGE_STAGE2_LBA + stage2_sectors
+    if kernel_lba + kernel_sectors > IMAGE_MARKER_LBA then
+        diag_begin(0, 0)
+        diag_text("kernel is ")
+        diag_dec(kernel_sectors)
+        diag_text(" sectors, the BIOS boot partition holds ")
+        if kernel_lba < IMAGE_MARKER_LBA then
+            diag_dec(IMAGE_MARKER_LBA - kernel_lba)
+        else
+            diag_dec(0)
+        end
+        diag_end()
+        return 0
+    end
+    total = (kernel_lba + kernel_sectors) * IMAGE_SECTOR
+    if total > cap then
+        diag_begin(0, 0)
+        diag_text("image needs ")
+        diag_dec(total)
+        diag_text(" bytes, buffer holds ")
+        diag_dec(cap)
+        diag_end()
+        return 0
+    end
+    mem.set(out, 0, total)
+    mem.copy(out, stage1, IMAGE_SECTOR)
+    image_put_u32(out, IMAGE_KERNEL_SECTORS_OFFSET, kernel_sectors)
+    image_put_u16(out, IMAGE_STAGE2_SECTORS_OFFSET, stage2_sectors)
+    if stage2_len > 0 then
+        mem.copy(&out[IMAGE_STAGE2_LBA * IMAGE_SECTOR], stage2, stage2_len)
+    end
+    if kernel_len > 0 then
+        mem.copy(&out[kernel_lba * IMAGE_SECTOR], kernel, kernel_len)
+    end
+    return total
+end
+
+-- The section offset of a loader symbol whose size bytes must lie inside the loader; EFI_NONE with a diagnostic otherwise.
+proc image_efi_field(loader_len: u64, name: str, value: i64, size: u64) -> u64 in any
+    if value < EFI_ORG or (value - EFI_ORG) as u64 + size > loader_len then
+        diag_begin(0, 0)
+        diag_text("the UEFI loader's symbol ")
+        diag_text(name)
+        diag_text(" lies outside its code")
+        diag_end()
+        return EFI_NONE
+    end
+    return (value - EFI_ORG) as u64
+end
+
+-- The size of tamxos.efi for a loader and a kernel of these lengths.
+proc image_efi_size(loader_len: u64, kernel_len: u64) -> u64 in any
+    return EFI_HEADERS + image_align(image_align(loader_len, EFI_SECTION_ALIGN) + kernel_len, EFI_FILE_ALIGN)
+end
+
+-- Writes the PE32+ EFI application into out from the loader at org 0x1000 and its symbol values; returns the byte count, 0 on error.
+proc image_build_efi(loader: @u8, loader_len: u64, entry_sym: i64, offset_sym: i64, size_sym: i64, memory_sym: i64, kernel: @u8, kernel_len: u64, kernel_memory: u64, out: @u8, cap: u64) -> u64 in any
+    entry = image_efi_field(loader_len, "efi_main", entry_sym, 1)
+    if entry == EFI_NONE then return 0 end
+    at_offset = image_efi_field(loader_len, "kernel_offset", offset_sym, 8)
+    if at_offset == EFI_NONE then return 0 end
+    at_size = image_efi_field(loader_len, "kernel_size", size_sym, 8)
+    if at_size == EFI_NONE then return 0 end
+    at_memory = image_efi_field(loader_len, "kernel_memory", memory_sym, 8)
+    if at_memory == EFI_NONE then return 0 end
+    kernel_offset = image_align(loader_len, EFI_SECTION_ALIGN)
+    virtual_size = kernel_offset + kernel_len
+    raw_size = image_align(virtual_size, EFI_FILE_ALIGN)
+    image_size = EFI_ORG as u64 + image_align(virtual_size, EFI_SECTION_ALIGN)
+    if image_size > 0xFFFFFFFF then
+        diag_error(0, 0, "the UEFI image is too large")
+        return 0
+    end
+    total = EFI_HEADERS + raw_size
+    if total > cap then
+        diag_begin(0, 0)
+        diag_text("the UEFI image needs ")
+        diag_dec(total)
+        diag_text(" bytes, buffer holds ")
+        diag_dec(cap)
+        diag_end()
+        return 0
+    end
+    mem.set(out, 0, total)
+    out[0] <- 0x4D
+    out[1] <- 0x5A
+    image_put_u32(out, 0x3C, EFI_PE_OFFSET)
+    out[EFI_PE_OFFSET] <- 0x50
+    out[EFI_PE_OFFSET + 1] <- 0x45
+    coff = EFI_PE_OFFSET + 4
+    image_put_u16(out, coff, 0x8664)
+    image_put_u16(out, coff + 2, 1)
+    image_put_u16(out, coff + 16, EFI_OPT_SIZE)
+    image_put_u16(out, coff + 18, 0x0022)
+
+    opt = EFI_OPT_OFFSET
+    image_put_u16(out, opt, 0x20B)
+    image_put_u32(out, opt + 4, raw_size)
+    image_put_u32(out, opt + 16, EFI_ORG as u64 + entry)
+    image_put_u32(out, opt + 20, EFI_ORG as u64)
+    image_put_u64(out, opt + 24, EFI_IMAGE_BASE)
+    image_put_u32(out, opt + 32, EFI_SECTION_ALIGN)
+    image_put_u32(out, opt + 36, EFI_FILE_ALIGN)
+    image_put_u32(out, opt + 56, image_size)
+    image_put_u32(out, opt + 60, EFI_HEADERS)
+    image_put_u16(out, opt + 68, 10)
+    image_put_u32(out, opt + 108, 16)
+
+    sec = EFI_SECTION_OFFSET
+    out[sec] <- 0x2E
+    out[sec + 1] <- 0x74
+    out[sec + 2] <- 0x65
+    out[sec + 3] <- 0x78
+    out[sec + 4] <- 0x74
+    image_put_u32(out, sec + 8, virtual_size)
+    image_put_u32(out, sec + 12, EFI_ORG as u64)
+    image_put_u32(out, sec + 16, raw_size)
+    image_put_u32(out, sec + 20, EFI_HEADERS)
+    image_put_u32(out, sec + 36, EFI_TEXT_FLAGS)
+
+    body = EFI_HEADERS
+    if loader_len > 0 then
+        mem.copy(&out[body], loader, loader_len)
+    end
+    image_put_u64(out, body + at_offset, kernel_offset)
+    image_put_u64(out, body + at_size, kernel_len)
+    image_put_u64(out, body + at_memory, kernel_memory)
+    if kernel_len > 0 then
+        mem.copy(&out[body + kernel_offset], kernel, kernel_len)
+    end
+    return total
+end

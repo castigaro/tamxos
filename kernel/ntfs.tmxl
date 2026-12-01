@@ -1,0 +1,1016 @@
+-- The NTFS volume a mount under /mnt reads: the MFT with its fixups, attributes resident and in runs, attribute lists, directory indexes walked as B-trees, and names from UTF-16; nothing is written.
+
+use "blkdev.tmxl"
+use "fat.tmxl"
+use "mnt.tmxl"
+use "ntfs_lz.tmxl"
+
+const NTFS_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const NTFS_SPARSE: u64 = 0xFFFFFFFFFFFFFFFE
+const NTFS_ROOT: u64 = 5
+const NTFS_VOLUME: u64 = 3
+const NTFS_FIRST_USER: u64 = 24
+const NTFS_REC_MAX: u64 = 4096
+const NTFS_BLOCK_MAX: u64 = 4096
+const NTFS_DEPTH_MAX: u64 = 8
+const NTFS_MFT_RUNS: u64 = 1024
+const NTFS_DATA_RUNS: u64 = 4096
+const NTFS_DIR_RUNS: u64 = 1024
+const NTFS_LIST_MAX: u64 = 4096
+const NTFS_MASK48: u64 = 0xFFFFFFFFFFFF
+
+const NTFS_A_LIST: u64 = 0x20
+const NTFS_A_NAME: u64 = 0x30
+const NTFS_A_VOLNAME: u64 = 0x60
+const NTFS_A_VOLINFO: u64 = 0x70
+const NTFS_A_DATA: u64 = 0x80
+const NTFS_A_ROOT: u64 = 0x90
+const NTFS_A_ALLOC: u64 = 0xA0
+const NTFS_A_REPARSE: u64 = 0xC0
+const NTFS_A_END: u64 = 0xFFFFFFFF
+
+const NTFS_F_COMPRESSED: u64 = 0x0001
+const NTFS_F_ENCRYPTED: u64 = 0x4000
+
+const NTFS_TAG_MOUNT: u64 = 0xA0000003
+const NTFS_TAG_SYMLINK: u64 = 0xA000000C
+const NTFS_TAG_WOF: u64 = 0x80000017
+
+-- Why ntfs_mount refuses, as mnt.tmxl tells it.
+const NTFS_OK: u64 = 0
+const NTFS_E_READ: u64 = 1
+const NTFS_E_MAGIC: u64 = 2
+const NTFS_E_GEOMETRY: u64 = 4
+const NTFS_E_ROOT: u64 = 5
+
+static ntfs_on : bool in fs
+static ntfs_dev : u64 in fs
+static ntfs_first : u64 in fs
+static ntfs_sectors : u64 in fs
+static ntfs_cluster : u64 in fs
+static ntfs_clusters : u64 in fs
+static ntfs_rec_size : u64 in fs
+static ntfs_idx_size : u64 in fs
+static ntfs_vcn_shift : u64 in fs
+-- Set at the mount: the volume was not shut down cleanly, or Windows hibernated it or stopped with fast startup.
+static ntfs_dirty : bool in fs
+static ntfs_hibernated : bool in fs
+-- Counts mounts, so that the writer maps its streams again for each volume.
+static ntfs_gen : u64 in fs
+-- Set while a shrink holds the volume: no other volume is mounted in its place until it is done.
+static ntfs_hold : bool in fs
+
+static ntfs_boot : [u8; 512] in fs
+static ntfs_rec : [u8; 4096] in fs
+static ntfs_rec2 : [u8; 4096] in fs
+static ntfs_dirrec : [u8; 4096] in fs
+static ntfs_buf : [u8; 4096] in fs
+static ntfs_val : [u8; 4096] in fs
+static ntfs_val_len : u64 in fs
+static ntfs_list_buf : [u8; 4096] in fs
+-- The value of a resident data attribute of the file being read.
+static ntfs_res : [u8; 4096] in fs
+
+-- The runs of a stream: the first VCN, the first LCN (NTFS_SPARSE for a hole) and the length of each, and its sizes.
+record NtfsRuns
+    n      : u64
+    cap    : u64
+    vcn    : [u64; 4096]
+    lcn    : [u64; 4096]
+    len    : [u64; 4096]
+    size   : u64
+    init   : u64
+    flags  : u64
+    cu     : u64
+    resident : bool
+end
+
+static ntfs_mft : NtfsRuns in fs
+static ntfs_data : NtfsRuns in fs
+static ntfs_dir : NtfsRuns in fs
+static ntfs_alist : NtfsRuns in fs
+static ntfs_rootruns : NtfsRuns in fs
+
+-- The file the last read used, so that a file read in pieces maps its runs once.
+static ntfs_data_rec : u64 in fs
+
+-- How that file keeps its data: plain, in LZNT1 compression units, or in the chunks of a WOF stream; its size, and the length of a unit or chunk.
+const NTFS_STORE_PLAIN: u64 = 0
+const NTFS_STORE_LZNT1: u64 = 1
+const NTFS_STORE_WOF: u64 = 2
+const NTFS_UNIT_MAX: u64 = 65536
+static ntfs_store : u64 in fs
+static ntfs_data_size : u64 in fs
+static ntfs_res_len : u64 in fs
+static ntfs_unit_size : u64 in fs
+static ntfs_wof_alg : u64 in fs
+static ntfs_wof_count : u64 in fs
+static ntfs_wof_wide : u64 in fs
+
+-- The last unit or chunk unpacked, its number (NTFS_NONE for none), and the packed bytes it came from.
+static ntfs_unit : [u8; 65536] in fs
+static ntfs_unit_no : u64 in fs
+static ntfs_packed : [u8; 65536] in fs
+static ntfs_entry : [u8; 8] in fs
+
+-- The directory walk of ntfs_dir_start and ntfs_dir_step: the root node's entries, then each level's index block, its place and whether its child was walked.
+static ntfs_root_node : [u8; 4096] in fs
+static ntfs_nodes : [u8; 32768] in fs
+static ntfs_off : [u64; 8] in fs
+static ntfs_end : [u64; 8] in fs
+static ntfs_down : [bool; 8] in fs
+static ntfs_depth : u64 in fs
+static ntfs_walk_on : bool in fs
+static ntfs_ent_ref : u64 in fs
+static ntfs_ent_name : [u8; 1024] in fs
+static ntfs_ent_len : u64 in fs
+static ntfs_ent_space : u64 in fs
+static ntfs_ent_size : u64 in fs
+static ntfs_ent_dir : bool in fs
+
+static ntfs_last_path : [u8; 256] in fs
+static ntfs_last_len : u64 in fs
+static ntfs_last_ref : u64 in fs
+static ntfs_list_count : u64 in fs
+static ntfs_found_ref : u64 in fs
+
+-- Bytes
+
+proc ntfs_r16(p: @u8, at: u64) -> u64 in fs
+    return p[at] as u64 | (p[at + 1] as u64 << 8)
+end
+
+proc ntfs_r32(p: @u8, at: u64) -> u64 in fs
+    return ntfs_r16(p, at) | (ntfs_r16(p, at + 2) << 16)
+end
+
+proc ntfs_r64(p: @u8, at: u64) -> u64 in fs
+    return ntfs_r32(p, at) | (ntfs_r32(p, at + 4) << 32)
+end
+
+proc ntfs_fail(code: u64) -> bool in fs
+    return fat_fail(code)
+end
+
+-- The size a boot sector byte gives for a record: clusters when positive, else 2 to the power of its negation.
+proc ntfs_size_code(v: u64) -> u64 in fs
+    if v < 0x80 then return v * ntfs_cluster end
+    s = 256 - v
+    if s > 20 then return 0 end
+    return 1 << s
+end
+
+-- Runs
+
+proc ntfs_runs_clear(r: @NtfsRuns) in fs
+    r.n <- 0
+    r.size <- 0
+    r.init <- 0
+    r.flags <- 0
+    r.cu <- 0
+    r.resident <- false
+end
+
+-- Appends the runs of the run list at p, starting at VCN vcn, to r; false when it is damaged or too long.
+proc ntfs_runs_decode(r: @NtfsRuns, p: @u8, cap: u64, vcn: u64) -> bool in fs
+    var at: u64 = 0
+    var v = vcn
+    var lcn: u64 = 0
+    while at < cap and p[at] != 0 do
+        h = p[at] as u64
+        nl = h & 15
+        no = h >> 4
+        if nl == 0 or nl > 8 or no > 8 or at + 1 + nl + no > cap then return ntfs_fail(FAT_E_DAMAGED) end
+        var len: u64 = 0
+        for k in 0 .. nl do len <- len | (p[at + 1 + k] as u64 << (8 * k)) end
+        var start = NTFS_SPARSE
+        if no != 0 then
+            var d: u64 = 0
+            for k in 0 .. no do d <- d | (p[at + 1 + nl + k] as u64 << (8 * k)) end
+            -- The offset is signed and relative to the run before.
+            if p[at + nl + no] & 0x80 != 0 and no < 8 then d <- d | (NTFS_NONE << (8 * no)) end
+            lcn <- lcn + d
+            start <- lcn
+        end
+        if r.n == r.cap then return ntfs_fail(FAT_E_UNSUPPORTED) end
+        r.vcn[r.n] <- v
+        r.lcn[r.n] <- start
+        r.len[r.n] <- len
+        r.n <- r.n + 1
+        v <- v + len
+        at <- at + 1 + nl + no
+    end
+    return true
+end
+
+-- Reads n bytes of the stream r from offset into buf, holes and the part past the initialized size as zeros; false on an error.
+proc ntfs_stream_read(r: @NtfsRuns, offset: u64, buf: @u8, n: u64) -> bool in fs
+    if r.resident then
+        if offset + n > ntfs_val_len then return ntfs_fail(FAT_E_DAMAGED) end
+        mem.copy(buf, &ntfs_val[offset], n)
+        return true
+    end
+    var done: u64 = 0
+    var k: u64 = 0
+    while done < n do
+        pos = offset + done
+        vcn = pos / ntfs_cluster
+        off = pos % ntfs_cluster
+        var part = ntfs_cluster - off
+        if part > n - done then part <- n - done end
+        if pos >= r.init then
+            mem.set(&buf[done], 0, part)
+        else
+            if k >= r.n or vcn < r.vcn[k] or vcn >= r.vcn[k] + r.len[k] then
+                k <- 0
+                while k < r.n and not (vcn >= r.vcn[k] and vcn < r.vcn[k] + r.len[k]) do k <- k + 1 end
+            end
+            if k == r.n or r.lcn[k] == NTFS_SPARSE then
+                mem.set(&buf[done], 0, part)
+            else
+                -- Whole clusters in a row go in one read.
+                lcn = r.lcn[k] + vcn - r.vcn[k]
+                if off == 0 and part == ntfs_cluster then
+                    var count = (n - done) / ntfs_cluster
+                    left = r.vcn[k] + r.len[k] - vcn
+                    if count > left then count <- left end
+                    if pos + count * ntfs_cluster > r.init then count <- (r.init - pos) / ntfs_cluster end
+                    if count == 0 then count <- 1 end
+                    if lcn + count > ntfs_clusters then return ntfs_fail(FAT_E_DAMAGED) end
+                    if not blkdev_read(ntfs_dev, ntfs_first + lcn * ntfs_cluster / BLK_SECTOR, count * ntfs_cluster / BLK_SECTOR, &buf[done]) then return ntfs_fail(FAT_E_IO) end
+                    part <- count * ntfs_cluster
+                else
+                    if lcn >= ntfs_clusters then return ntfs_fail(FAT_E_DAMAGED) end
+                    if not blkdev_read(ntfs_dev, ntfs_first + lcn * ntfs_cluster / BLK_SECTOR, ntfs_cluster / BLK_SECTOR, &ntfs_buf[0]) then return ntfs_fail(FAT_E_IO) end
+                    mem.copy(&buf[done], &ntfs_buf[off], part)
+                end
+                if pos + part > r.init then mem.set(&buf[done + r.init - pos], 0, pos + part - r.init) end
+            end
+        end
+        done <- done + part
+    end
+    return true
+end
+
+-- Records
+
+-- Applies the update sequence of a record or index block of size bytes at p; false when a sector's check value does not match.
+proc ntfs_fixup(p: @u8, size: u64) -> bool in fs
+    at = ntfs_r16(p, 4)
+    count = ntfs_r16(p, 6)
+    if count == 0 or (count - 1) * BLK_SECTOR != size or at + 2 * count > size then return false end
+    usn0 = p[at]
+    usn1 = p[at + 1]
+    for i in 1 .. count do
+        e = i * BLK_SECTOR - 2
+        if p[e] != usn0 or p[e + 1] != usn1 then return false end
+        p[e] <- p[at + 2 * i]
+        p[e + 1] <- p[at + 2 * i + 1]
+    end
+    return true
+end
+
+-- Reads MFT record no into out and checks it; false when it is missing, damaged or not in use.
+proc ntfs_record(no: u64, out: @u8) -> bool in fs
+    if not ntfs_stream_read(&ntfs_mft, no * ntfs_rec_size, out, ntfs_rec_size) then return false end
+    if out[0] != 'F' or out[1] != 'I' or out[2] != 'L' or out[3] != 'E' then return ntfs_fail(FAT_E_DAMAGED) end
+    if not ntfs_fixup(out, ntfs_rec_size) then return ntfs_fail(FAT_E_DAMAGED) end
+    if ntfs_r16(out, 0x16) & 1 == 0 then return ntfs_fail(FAT_E_NOT_FOUND) end
+    return true
+end
+
+-- True when the n UTF-16 characters at p spell the ASCII name.
+proc ntfs_name_eq(p: @u8, n: u64, name: str) -> bool in fs
+    if n != name.len then return false end
+    for k in 0 .. n do
+        if p[2 * k] != name.bytes[k] or p[2 * k + 1] != 0 then return false end
+    end
+    return true
+end
+
+-- True when the attribute at a has the name name, empty for none.
+proc ntfs_attr_named(a: @u8, name: str) -> bool in fs
+    return ntfs_name_eq(&a[ntfs_r16(a, 0x0A)], a[9] as u64, name)
+end
+
+-- The offset of the attribute of type t with the name name in the record at p, and with id id unless id is NTFS_NONE; 0 when there is none.
+proc ntfs_attr(p: @u8, t: u64, name: str, id: u64) -> u64 in fs
+    var at = ntfs_r16(p, 0x14)
+    used = ntfs_r32(p, 0x18)
+    while at + 16 <= used and at + 16 <= ntfs_rec_size do
+        ty = ntfs_r32(p, at)
+        if ty == NTFS_A_END then return 0 end
+        len = ntfs_r32(p, at + 4)
+        if len < 16 or at + len > ntfs_rec_size then return 0 end
+        if ty == t and ntfs_attr_named(&p[at], name) and (id == NTFS_NONE or ntfs_r16(p, at + 0x0E) == id) then return at end
+        at <- at + len
+    end
+    return 0
+end
+
+-- Adds the attribute at a, one piece of a stream, to r: its value when resident, its runs otherwise, with the sizes of the first piece.
+proc ntfs_take_attr(r: @NtfsRuns, a: @u8) -> bool in fs
+    if a[8] == 0 then
+        vl = ntfs_r32(a, 0x10)
+        vo = ntfs_r16(a, 0x14)
+        if vl > NTFS_REC_MAX or vo + vl > ntfs_r32(a, 4) then return ntfs_fail(FAT_E_DAMAGED) end
+        mem.copy(&ntfs_val[0], &a[vo], vl)
+        ntfs_val_len <- vl
+        r.resident <- true
+        r.size <- vl
+        r.init <- vl
+        r.flags <- ntfs_r16(a, 0x0C)
+        return true
+    end
+    start = ntfs_r64(a, 0x10)
+    if start == 0 then
+        r.size <- ntfs_r64(a, 0x30)
+        r.init <- ntfs_r64(a, 0x38)
+        r.flags <- ntfs_r16(a, 0x0C)
+        r.cu <- a[0x22] as u64
+    end
+    ro = ntfs_r16(a, 0x20)
+    len = ntfs_r32(a, 4)
+    if ro >= len then return ntfs_fail(FAT_E_DAMAGED) end
+    return ntfs_runs_decode(r, &a[ro], len - ro, start)
+end
+
+-- Collects the stream of type t with the name name of record no, whose base record is at p, into r, following an attribute list; false with FAT_E_NOT_FOUND when it has none.
+proc ntfs_stream(no: u64, p: @u8, t: u64, name: str, r: @NtfsRuns) -> bool in fs
+    ntfs_runs_clear(r)
+    la = ntfs_attr(p, NTFS_A_LIST, "", NTFS_NONE)
+    if la == 0 then
+        a = ntfs_attr(p, t, name, NTFS_NONE)
+        if a == 0 then return ntfs_fail(FAT_E_NOT_FOUND) end
+        return ntfs_take_attr(r, &p[a])
+    end
+    -- The list itself may lie in runs; it is read whole into ntfs_list_buf.
+    ntfs_runs_clear(&ntfs_alist)
+    if not ntfs_take_attr(&ntfs_alist, &p[la]) then return false end
+    lsize = ntfs_alist.size
+    if lsize > NTFS_LIST_MAX then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    if not ntfs_stream_read(&ntfs_alist, 0, &ntfs_list_buf[0], lsize) then return false end
+    var found = false
+    var at: u64 = 0
+    while at + 0x1A <= lsize do
+        e = &ntfs_list_buf[at]
+        el = ntfs_r16(e, 4)
+        if el < 0x1A or at + el > lsize then return ntfs_fail(FAT_E_DAMAGED) end
+        if ntfs_r32(e, 0) == t then
+            if ntfs_name_eq(&e[e[7] as u64], e[6] as u64, name) then
+                ref = ntfs_r64(e, 0x10) & NTFS_MASK48
+                id = ntfs_r16(e, 0x18)
+                var q = p
+                if ref != no then
+                    if not ntfs_record(ref, &ntfs_rec2[0]) then return false end
+                    q <- &ntfs_rec2[0]
+                end
+                a = ntfs_attr(q, t, name, id)
+                if a == 0 then return ntfs_fail(FAT_E_DAMAGED) end
+                if not ntfs_take_attr(r, &q[a]) then return false end
+                found <- true
+            end
+        end
+        at <- at + el
+    end
+    if not found then return ntfs_fail(FAT_E_NOT_FOUND) end
+    return true
+end
+
+-- Mounting
+
+proc ntfs_mounted() -> bool in fs
+    return ntfs_on
+end
+
+proc ntfs_on_partition(dev: u64, first: u64) -> bool in fs
+    return ntfs_on and ntfs_dev == dev and ntfs_first == first
+end
+
+proc ntfs_needs_care() -> bool in fs
+    return ntfs_dirty or ntfs_hibernated
+end
+
+proc ntfs_was_hibernated() -> bool in fs
+    return ntfs_hibernated
+end
+
+proc ntfs_umount() in fs
+    ntfs_on <- false
+    ntfs_last_len <- 0
+    ntfs_data_rec <- NTFS_NONE
+    ntfs_walk_on <- false
+end
+
+-- True when the boot sector at p is NTFS's.
+proc ntfs_is_boot(p: @u8) -> bool in any
+    o = "NTFS    "
+    for k in 0 .. 8 do
+        if p[3 + k] != o.bytes[k] then return false end
+    end
+    return p[510] == 0x55 and p[511] == 0xAA
+end
+
+-- Takes the partition [first, first + sectors) of device dev as the volume to read after checking its boot sector, the MFT and the root directory; NTFS_OK or why not.
+proc ntfs_mount(dev: u64, first: u64, sectors: u64) -> u64 in fs
+    if ntfs_hold then return NTFS_E_READ end
+    ntfs_umount()
+    ntfs_mft.cap <- NTFS_MFT_RUNS
+    ntfs_gen <- ntfs_gen + 1
+    ntfs_data.cap <- NTFS_DATA_RUNS
+    ntfs_dir.cap <- NTFS_DIR_RUNS
+    ntfs_alist.cap <- 64
+    ntfs_rootruns.cap <- 64
+    if sectors < 16 or not blkdev_read(dev, first, 1, &ntfs_boot[0]) then return NTFS_E_READ end
+    b = &ntfs_boot[0]
+    if not ntfs_is_boot(b) then return NTFS_E_MAGIC end
+    bps = ntfs_r16(b, 0x0B)
+    var spc = b[0x0D] as u64
+    if spc > 0x80 then
+        if 256 - spc > 12 then return NTFS_E_GEOMETRY end
+        spc <- 1 << (256 - spc)
+    end
+    if bps < 512 or bps > 4096 or bps & (bps - 1) != 0 or spc == 0 or spc & (spc - 1) != 0 then return NTFS_E_GEOMETRY end
+    ntfs_dev <- dev
+    ntfs_first <- first
+    ntfs_sectors <- sectors
+    ntfs_cluster <- bps * spc
+    if ntfs_cluster > 65536 then return NTFS_E_GEOMETRY end
+    total = ntfs_r64(b, 0x28)
+    if total * bps / BLK_SECTOR > sectors then return NTFS_E_GEOMETRY end
+    ntfs_clusters <- total * bps / ntfs_cluster
+    ntfs_rec_size <- ntfs_size_code(b[0x40] as u64)
+    ntfs_idx_size <- ntfs_size_code(b[0x44] as u64)
+    if ntfs_rec_size < 1024 or ntfs_rec_size > NTFS_REC_MAX or ntfs_idx_size < 1024 or ntfs_idx_size > NTFS_BLOCK_MAX then return NTFS_E_GEOMETRY end
+    ntfs_vcn_shift <- 9
+    if ntfs_cluster <= ntfs_idx_size then
+        ntfs_vcn_shift <- 0
+        while 1 << ntfs_vcn_shift < ntfs_cluster do ntfs_vcn_shift <- ntfs_vcn_shift + 1 end
+    end
+    -- Record 0 is $MFT itself: its first cluster's records give the runs of the whole table.
+    mft = ntfs_r64(b, 0x30)
+    if mft >= ntfs_clusters then return NTFS_E_GEOMETRY end
+    ntfs_runs_clear(&ntfs_mft)
+    ntfs_mft.n <- 1
+    ntfs_mft.vcn[0] <- 0
+    ntfs_mft.lcn[0] <- mft
+    ntfs_mft.len[0] <- (ntfs_rec_size * 16 + ntfs_cluster - 1) / ntfs_cluster
+    ntfs_mft.size <- ntfs_rec_size * 16
+    ntfs_mft.init <- ntfs_mft.size
+    if not ntfs_record(0, &ntfs_rec[0]) then return NTFS_E_ROOT end
+    a = ntfs_attr(&ntfs_rec[0], NTFS_A_DATA, "", NTFS_NONE)
+    if a == 0 or ntfs_rec[a + 8] == 0 then return NTFS_E_ROOT end
+    ntfs_runs_clear(&ntfs_mft)
+    if not ntfs_take_attr(&ntfs_mft, &ntfs_rec[a]) then return NTFS_E_ROOT end
+    ntfs_on <- true
+    if not ntfs_record(NTFS_ROOT, &ntfs_rec[0]) or ntfs_r16(&ntfs_rec[0], 0x16) & 2 == 0 then
+        ntfs_on <- false
+        return NTFS_E_ROOT
+    end
+    ntfs_check_state()
+    return NTFS_OK
+end
+
+-- Looks at the dirty flag of $Volume and the first bytes of hiberfil.sys, which Windows marks while it is hibernated or stopped with fast startup.
+proc ntfs_check_state() in fs
+    ntfs_dirty <- false
+    ntfs_hibernated <- false
+    if ntfs_record(NTFS_VOLUME, &ntfs_rec[0]) then
+        a = ntfs_attr(&ntfs_rec[0], NTFS_A_VOLINFO, "", NTFS_NONE)
+        if a != 0 and ntfs_rec[a + 8] == 0 then
+            vo = ntfs_r16(&ntfs_rec[0], a + 0x14)
+            if ntfs_r16(&ntfs_rec[0], a + vo + 0x0A) & 1 != 0 then ntfs_dirty <- true end
+        end
+    end
+    h = "hiberfil.sys"
+    if ntfs_lookup(&h.bytes[0], h.len) and ntfs_stream(ntfs_found_ref, &ntfs_rec[0], NTFS_A_DATA, "", &ntfs_data) and ntfs_data.size >= 4 then
+        ntfs_data_rec <- NTFS_NONE
+        var head: [u8; 8]
+        if ntfs_stream_read(&ntfs_data, 0, &head[0], 4) then
+            var c0 = head[0]
+            if c0 >= 'A' and c0 <= 'Z' then c0 <- c0 + 32 end
+            var c1 = head[1]
+            if c1 >= 'A' and c1 <= 'Z' then c1 <- c1 + 32 end
+            var c2 = head[2]
+            if c2 >= 'A' and c2 <= 'Z' then c2 <- c2 + 32 end
+            var c3 = head[3]
+            if c3 >= 'A' and c3 <= 'Z' then c3 <- c3 + 32 end
+            if (c0 == 'h' and c1 == 'i' and c2 == 'b' and c3 == 'r') or (c0 == 'w' and c1 == 'a' and c2 == 'k' and c3 == 'e') then ntfs_hibernated <- true end
+        end
+    end
+    ntfs_data_rec <- NTFS_NONE
+    ntfs_last_len <- 0
+end
+
+-- Makes the partition the volume to read unless it already is; false when it no longer mounts.
+proc ntfs_use(dev: u64, first: u64, sectors: u64) -> bool in fs
+    if ntfs_on and ntfs_dev == dev and ntfs_first == first and ntfs_sectors == sectors then return true end
+    if ntfs_hold then return ntfs_fail(FAT_E_BUSY) end
+    if ntfs_mount(dev, first, sectors) == NTFS_OK then return true end
+    return ntfs_fail(FAT_E_DAMAGED)
+end
+
+-- The label of the NTFS volume on the partition into out, for the list of partitions; its length, 0 when it has none.
+proc ntfs_label(dev: u64, first: u64, sectors: u64, out: @u8, cap: u64) -> u64 in fs
+    if ntfs_hold or ntfs_mount(dev, first, sectors) != NTFS_OK then
+        ntfs_umount()
+        return 0
+    end
+    var n: u64 = 0
+    if ntfs_record(NTFS_VOLUME, &ntfs_rec[0]) then
+        a = ntfs_attr(&ntfs_rec[0], NTFS_A_VOLNAME, "", NTFS_NONE)
+        if a != 0 and ntfs_rec[a + 8] == 0 then
+            vl = ntfs_r32(&ntfs_rec[0], a + 0x10)
+            vo = ntfs_r16(&ntfs_rec[0], a + 0x14)
+            n <- ntfs_utf8(&ntfs_rec[a + vo], vl / 2, out, cap)
+        end
+    end
+    ntfs_umount()
+    return n
+end
+
+-- Names
+
+-- Converts chars UTF-16LE units from p into UTF-8 in out; the bytes written, at most cap.
+proc ntfs_utf8(p: @u8, chars: u64, out: @u8, cap: u64) -> u64 in fs
+    var n: u64 = 0
+    var i: u64 = 0
+    while i < chars do
+        var c = ntfs_r16(p, 2 * i)
+        i <- i + 1
+        if c >= 0xD800 and c < 0xDC00 and i < chars then
+            lo = ntfs_r16(p, 2 * i)
+            if lo >= 0xDC00 and lo < 0xE000 then
+                c <- 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00)
+                i <- i + 1
+            end
+        end
+        if c < 0x80 then
+            if n + 1 > cap then return n end
+            out[n] <- c as u8
+            n <- n + 1
+        elif c < 0x800 then
+            if n + 2 > cap then return n end
+            out[n] <- (0xC0 | (c >> 6)) as u8
+            out[n + 1] <- (0x80 | (c & 0x3F)) as u8
+            n <- n + 2
+        elif c < 0x10000 then
+            if n + 3 > cap then return n end
+            out[n] <- (0xE0 | (c >> 12)) as u8
+            out[n + 1] <- (0x80 | (c >> 6 & 0x3F)) as u8
+            out[n + 2] <- (0x80 | (c & 0x3F)) as u8
+            n <- n + 3
+        else
+            if n + 4 > cap then return n end
+            out[n] <- (0xF0 | (c >> 18)) as u8
+            out[n + 1] <- (0x80 | (c >> 12 & 0x3F)) as u8
+            out[n + 2] <- (0x80 | (c >> 6 & 0x3F)) as u8
+            out[n + 3] <- (0x80 | (c & 0x3F)) as u8
+            n <- n + 4
+        end
+    end
+    return n
+end
+
+proc ntfs_fold(c: u8) -> u8 in fs
+    if c >= 'A' and c <= 'Z' then return c + 32 end
+    return c
+end
+
+-- True when the name matches the n bytes at p, ASCII letters without case as Windows names compare.
+proc ntfs_name_is(p: @u8, n: u64) -> bool in fs
+    if ntfs_ent_len != n then return false end
+    for k in 0 .. n do
+        if ntfs_fold(ntfs_ent_name[k]) != ntfs_fold(p[k]) then return false end
+    end
+    return true
+end
+
+-- Directories
+
+-- Reads index block vcn of the directory into level d of the walk and sets its entry range.
+proc ntfs_dir_block(vcn: u64, d: u64) -> bool in fs
+    if d >= NTFS_DEPTH_MAX then return ntfs_fail(FAT_E_DAMAGED) end
+    b = &ntfs_nodes[d * NTFS_BLOCK_MAX]
+    if not ntfs_stream_read(&ntfs_dir, vcn << ntfs_vcn_shift, b, ntfs_idx_size) then return false end
+    if b[0] != 'I' or b[1] != 'N' or b[2] != 'D' or b[3] != 'X' or not ntfs_fixup(b, ntfs_idx_size) then return ntfs_fail(FAT_E_DAMAGED) end
+    h = 0x18
+    first = h + ntfs_r32(b, h)
+    total = h + ntfs_r32(b, h + 4)
+    if first < h + 16 or total > ntfs_idx_size or first >= total then return ntfs_fail(FAT_E_DAMAGED) end
+    ntfs_off[d] <- first
+    ntfs_end[d] <- total
+    ntfs_down[d] <- false
+    return true
+end
+
+proc ntfs_node(d: u64) -> @u8 in fs
+    if d == 0 then return &ntfs_root_node[0] end
+    return &ntfs_nodes[d * NTFS_BLOCK_MAX]
+end
+
+-- Starts walking the directory record no, whose record is at p; false when it is none.
+proc ntfs_dir_start(no: u64, p: @u8) -> bool in fs
+    ntfs_walk_on <- false
+    if ntfs_r16(p, 0x16) & 2 == 0 then return ntfs_fail(FAT_E_NOT_DIR) end
+    -- The index root is resident, in the base record or, through an attribute list, in another one.
+    if not ntfs_stream(no, p, NTFS_A_ROOT, "$I30", &ntfs_rootruns) or not ntfs_rootruns.resident then return ntfs_fail(FAT_E_DAMAGED) end
+    mem.copy(&ntfs_root_node[0], &ntfs_val[0], ntfs_val_len)
+    rn = &ntfs_root_node[0]
+    h = 0x10
+    ntfs_off[0] <- h + ntfs_r32(rn, h)
+    ntfs_end[0] <- h + ntfs_r32(rn, h + 4)
+    ntfs_down[0] <- false
+    if ntfs_off[0] < h + 16 or ntfs_end[0] > NTFS_BLOCK_MAX then return ntfs_fail(FAT_E_DAMAGED) end
+    ntfs_runs_clear(&ntfs_dir)
+    if ntfs_r32(rn, h + 12) & 1 != 0 then
+        if not ntfs_stream(no, p, NTFS_A_ALLOC, "$I30", &ntfs_dir) then return false end
+    end
+    ntfs_depth <- 0
+    ntfs_walk_on <- true
+    return true
+end
+
+-- Moves to the next entry of the directory in B-tree order, a DOS name (namespace 2) beside its long name included; false at the end or on an error, which fat_error then tells.
+proc ntfs_dir_step() -> bool in fs
+    fat_fail(FAT_E_NONE)
+    while ntfs_walk_on do
+        d = ntfs_depth
+        b = ntfs_node(d)
+        o = ntfs_off[d]
+        if o + 16 > ntfs_end[d] then return ntfs_fail(FAT_E_DAMAGED) end
+        len = ntfs_r16(b, o + 8)
+        flags = ntfs_r16(b, o + 12)
+        if len < 16 or o + len > ntfs_end[d] then return ntfs_fail(FAT_E_DAMAGED) end
+        if flags & 1 != 0 and not ntfs_down[d] then
+            ntfs_down[d] <- true
+            vcn = ntfs_r64(b, o + len - 8)
+            if not ntfs_dir_block(vcn, d + 1) then return false end
+            ntfs_depth <- d + 1
+            continue
+        end
+        ntfs_down[d] <- false
+        if flags & 2 != 0 then
+            if d == 0 then
+                ntfs_walk_on <- false
+                return false
+            end
+            ntfs_depth <- d - 1
+            continue
+        end
+        ntfs_off[d] <- o + len
+        kl = ntfs_r16(b, o + 10)
+        if kl < 0x42 then return ntfs_fail(FAT_E_DAMAGED) end
+        k = &b[o + 16]
+        chars = k[0x40] as u64
+        space = k[0x41] as u64
+        if 0x42 + 2 * chars > kl then return ntfs_fail(FAT_E_DAMAGED) end
+        ntfs_ent_ref <- ntfs_r64(b, o) & NTFS_MASK48
+        ntfs_ent_len <- ntfs_utf8(&k[0x42], chars, &ntfs_ent_name[0], 1024)
+        ntfs_ent_space <- space
+        ntfs_ent_size <- ntfs_r64(k, 0x30)
+        ntfs_ent_dir <- ntfs_r32(k, 0x38) & 0x10000000 != 0
+        return true
+    end
+    return false
+end
+
+-- Looks up the path below the mount (components separated by slashes) and leaves its record in ntfs_rec and its number in ntfs_found_ref; false when it is missing.
+proc ntfs_lookup(path: @u8, n: u64) -> bool in fs
+    if n > 0 and n == ntfs_last_len then
+        var hit = true
+        for k in 0 .. n do
+            if path[k] != ntfs_last_path[k] then hit <- false end
+        end
+        if hit then
+            ntfs_found_ref <- ntfs_last_ref
+            return ntfs_record(ntfs_last_ref, &ntfs_rec[0])
+        end
+    end
+    var no = NTFS_ROOT
+    var i: u64 = 0
+    while i < n and path[i] == '/' do i <- i + 1 end
+    while i < n do
+        var j = i
+        while j < n and path[j] != '/' do j <- j + 1 end
+        if not ntfs_record(no, &ntfs_dirrec[0]) or not ntfs_dir_start(no, &ntfs_dirrec[0]) then return false end
+        var found = NTFS_NONE
+        while found == NTFS_NONE and ntfs_dir_step() do
+            if ntfs_name_is(&path[i], j - i) then found <- ntfs_ent_ref end
+        end
+        if found == NTFS_NONE then
+            if fat_error() == FAT_E_NONE then return ntfs_fail(FAT_E_NOT_FOUND) end
+            return false
+        end
+        no <- found
+        i <- j
+        while i < n and path[i] == '/' do i <- i + 1 end
+    end
+    if not ntfs_record(no, &ntfs_rec[0]) then return false end
+    ntfs_found_ref <- no
+    if n <= 256 then
+        mem.copy(&ntfs_last_path[0], path, n)
+        ntfs_last_len <- n
+        ntfs_last_ref <- no
+    end
+    return true
+end
+
+
+-- Files
+
+-- The tag of the reparse point of the record at p, 0 when it has none.
+proc ntfs_reparse_tag(no: u64, p: @u8) -> u64 in fs
+    a = ntfs_attr(p, NTFS_A_REPARSE, "", NTFS_NONE)
+    if a == 0 then return 0 end
+    if p[a + 8] != 0 then return NTFS_NONE end
+    vo = ntfs_r16(p, a + 0x14)
+    return ntfs_r32(p, a + vo)
+end
+
+-- The kind of the record at p (number no): FAT_KIND_DIR, FAT_KIND_FILE or MNT_KIND_LINK for a symbolic link or junction.
+proc ntfs_kind_of(no: u64, p: @u8) -> u64 in fs
+    tag = ntfs_reparse_tag(no, p)
+    if tag == NTFS_TAG_MOUNT or tag == NTFS_TAG_SYMLINK then return MNT_KIND_LINK end
+    if ntfs_r16(p, 0x16) & 2 != 0 then return FAT_KIND_DIR end
+    return FAT_KIND_FILE
+end
+
+-- The target a symbolic link or junction at p shows, its print name, into out; its length, or FAT_NONE.
+proc ntfs_link_target(p: @u8, out: @u8, cap: u64) -> u64 in fs
+    a = ntfs_attr(p, NTFS_A_REPARSE, "", NTFS_NONE)
+    if a == 0 or p[a + 8] != 0 then return FAT_NONE end
+    vo = ntfs_r16(p, a + 0x14)
+    vl = ntfs_r32(p, a + 0x10)
+    r = &p[a + vo]
+    tag = ntfs_r32(r, 0)
+    var path_at: u64 = 16
+    if tag == NTFS_TAG_SYMLINK then path_at <- 20 end
+    po = ntfs_r16(r, 12)
+    pl = ntfs_r16(r, 14)
+    if path_at + po + pl > vl then return FAT_NONE end
+    return ntfs_utf8(&r[path_at + po], pl / 2, out, cap)
+end
+
+-- Maps the data of the record found by a lookup into ntfs_data and checks that it can be read; false with the reason otherwise.
+proc ntfs_data_open(no: u64) -> bool in fs
+    if ntfs_data_rec == no then return true end
+    ntfs_data_rec <- NTFS_NONE
+    ntfs_unit_no <- NTFS_NONE
+    ntfs_store <- NTFS_STORE_PLAIN
+    p = &ntfs_rec[0]
+    tag = ntfs_reparse_tag(no, p)
+    if tag == NTFS_TAG_WOF then
+        if not ntfs_wof_open(no, p) then return false end
+    elif tag != 0 then
+        -- OneDrive and other placeholders keep their data elsewhere.
+        return ntfs_fail(FAT_E_UNSUPPORTED)
+    else
+        if not ntfs_stream(no, p, NTFS_A_DATA, "", &ntfs_data) then return false end
+        if ntfs_data.flags & NTFS_F_ENCRYPTED != 0 then return ntfs_fail(FAT_E_UNSUPPORTED) end
+        ntfs_data_size <- ntfs_data.size
+        if ntfs_data.flags & NTFS_F_COMPRESSED != 0 and not ntfs_data.resident then
+            if ntfs_data.cu == 0 or ntfs_data.cu > 16 or (ntfs_cluster << ntfs_data.cu) > NTFS_UNIT_MAX then return ntfs_fail(FAT_E_UNSUPPORTED) end
+            ntfs_unit_size <- ntfs_cluster << ntfs_data.cu
+            ntfs_store <- NTFS_STORE_LZNT1
+        end
+    end
+    -- A resident value stays in ntfs_val only until the next record is read; it is kept apart.
+    if ntfs_data.resident then
+        mem.copy(&ntfs_res[0], &ntfs_val[0], ntfs_val_len)
+        ntfs_res_len <- ntfs_val_len
+    end
+    ntfs_data_rec <- no
+    return true
+end
+
+-- Maps a file that CompactOS packed (provider 2 of WOF) to its stream WofCompressedData, whose size is that of the unnamed stream; false with the reason otherwise.
+proc ntfs_wof_open(no: u64, p: @u8) -> bool in fs
+    a = ntfs_attr(p, NTFS_A_REPARSE, "", NTFS_NONE)
+    vo = ntfs_r16(p, a + 0x14)
+    vl = ntfs_r32(p, a + 0x10)
+    v = &p[a + vo]
+    if vl < 24 or ntfs_r32(v, 8) != 1 or ntfs_r32(v, 12) != 2 or ntfs_r32(v, 16) != 1 then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    alg = ntfs_r32(v, 20)
+    var chunk: u64 = 0
+    if alg == 0 then
+        chunk <- 4096
+    elif alg == 1 then
+        chunk <- 32768
+    elif alg == 2 then
+        chunk <- 8192
+    elif alg == 3 then
+        chunk <- 16384
+    else
+        return ntfs_fail(FAT_E_UNSUPPORTED)
+    end
+    if not ntfs_stream(no, p, NTFS_A_DATA, "", &ntfs_data) then return false end
+    size = ntfs_data.size
+    if not ntfs_stream(no, p, NTFS_A_DATA, "WofCompressedData", &ntfs_data) then return false end
+    ntfs_data_size <- size
+    ntfs_unit_size <- chunk
+    ntfs_wof_alg <- alg
+    ntfs_wof_count <- (size + chunk - 1) / chunk
+    ntfs_wof_wide <- 4
+    if size > 0xFFFFFFFF then ntfs_wof_wide <- 8 end
+    ntfs_store <- NTFS_STORE_WOF
+    return true
+end
+
+-- Reads n bytes of the open file's stream from offset, whether it is resident or not.
+proc ntfs_data_bytes(offset: u64, buf: @u8, n: u64) -> bool in fs
+    if ntfs_data.resident then
+        if offset + n > ntfs_res_len then return ntfs_fail(FAT_E_DAMAGED) end
+        mem.copy(buf, &ntfs_res[offset], n)
+        return true
+    end
+    return ntfs_stream_read(&ntfs_data, offset, buf, n)
+end
+
+-- The LCN of cluster vcn of the stream r, NTFS_SPARSE for a hole or a cluster past its runs.
+proc ntfs_lcn(r: @NtfsRuns, vcn: u64) -> u64 in fs
+    for k in 0 .. r.n do
+        if vcn >= r.vcn[k] and vcn < r.vcn[k] + r.len[k] then
+            if r.lcn[k] == NTFS_SPARSE then return NTFS_SPARSE end
+            return r.lcn[k] + vcn - r.vcn[k]
+        end
+    end
+    return NTFS_SPARSE
+end
+
+-- Unpacks compression unit u of the open file into ntfs_unit: whole when all its clusters are there, zeros when none, LZNT1 from the clusters at its start otherwise.
+proc ntfs_lznt1_unit(u: u64) -> bool in fs
+    per = ntfs_unit_size / ntfs_cluster
+    first = u * per
+    var have: u64 = 0
+    while have < per and ntfs_lcn(&ntfs_data, first + have) != NTFS_SPARSE do have <- have + 1 end
+    var dst = &ntfs_packed[0]
+    if have == per then dst <- &ntfs_unit[0] end
+    for c in 0 .. have do
+        lcn = ntfs_lcn(&ntfs_data, first + c)
+        if lcn >= ntfs_clusters then return ntfs_fail(FAT_E_DAMAGED) end
+        if not blkdev_read(ntfs_dev, ntfs_first + lcn * ntfs_cluster / BLK_SECTOR, ntfs_cluster / BLK_SECTOR, &dst[c * ntfs_cluster]) then return ntfs_fail(FAT_E_IO) end
+    end
+    if have == 0 then
+        mem.set(&ntfs_unit[0], 0, ntfs_unit_size)
+    elif have < per then
+        got = lznt1(&ntfs_packed[0], have * ntfs_cluster, &ntfs_unit[0], ntfs_unit_size)
+        if got == LZ_NONE then return ntfs_fail(FAT_E_DAMAGED) end
+        mem.set(&ntfs_unit[got], 0, ntfs_unit_size - got)
+    end
+    -- What lies past the initialized size reads as zeros.
+    start = u * ntfs_unit_size
+    if ntfs_data.init < start + ntfs_unit_size then
+        var from: u64 = 0
+        if ntfs_data.init > start then from <- ntfs_data.init - start end
+        mem.set(&ntfs_unit[from], 0, ntfs_unit_size - from)
+    end
+    return true
+end
+
+-- The end of chunk i of the open WOF file, counted from the end of its chunk table; NTFS_NONE on an error.
+proc ntfs_wof_end(i: u64) -> u64 in fs
+    if not ntfs_data_bytes(i * ntfs_wof_wide, &ntfs_entry[0], ntfs_wof_wide) then return NTFS_NONE end
+    if ntfs_wof_wide == 8 then return ntfs_r64(&ntfs_entry[0], 0) end
+    return ntfs_r32(&ntfs_entry[0], 0)
+end
+
+-- Unpacks chunk u of the open WOF file into ntfs_unit; a chunk as long as its data is stored, the others are XPRESS or LZX.
+proc ntfs_wof_chunk(u: u64) -> bool in fs
+    table = (ntfs_wof_count - 1) * ntfs_wof_wide
+    if table > ntfs_data.size then return ntfs_fail(FAT_E_DAMAGED) end
+    var start: u64 = 0
+    if u > 0 then start <- ntfs_wof_end(u - 1) end
+    var stop = ntfs_data.size - table
+    if u + 1 < ntfs_wof_count then stop <- ntfs_wof_end(u) end
+    if start == NTFS_NONE or stop == NTFS_NONE then return false end
+    var ulen = ntfs_data_size - u * ntfs_unit_size
+    if ulen > ntfs_unit_size then ulen <- ntfs_unit_size end
+    if stop < start or stop - start > ntfs_unit_size or table + stop > ntfs_data.size then return ntfs_fail(FAT_E_DAMAGED) end
+    len = stop - start
+    if len == ulen then return ntfs_data_bytes(table + start, &ntfs_unit[0], ulen) end
+    if not ntfs_data_bytes(table + start, &ntfs_packed[0], len) then return false end
+    var ok = false
+    if ntfs_wof_alg == 1 then
+        ok <- lzx(&ntfs_packed[0], len, &ntfs_unit[0], ulen)
+    else
+        ok <- xpress_huff(&ntfs_packed[0], len, &ntfs_unit[0], ulen)
+    end
+    if not ok then return ntfs_fail(FAT_E_DAMAGED) end
+    return true
+end
+
+-- The calls of the path layer
+
+proc ntfs_ready() -> bool in fs
+    if not ntfs_on then return ntfs_fail(FAT_E_NO_MOUNT) end
+    if not mnt_allowed then return ntfs_fail(FAT_E_DENIED) end
+    return true
+end
+
+proc ntfs_kind(path: @u8, n: u64) -> u64 in fs
+    if not ntfs_ready() or not ntfs_lookup(path, n) then return FAT_KIND_NONE end
+    return ntfs_kind_of(ntfs_found_ref, &ntfs_rec[0])
+end
+
+proc ntfs_size(path: @u8, n: u64) -> u64 in fs
+    if not ntfs_ready() or not ntfs_lookup(path, n) then return FAT_NONE end
+    k = ntfs_kind_of(ntfs_found_ref, &ntfs_rec[0])
+    if k == FAT_KIND_DIR then
+        fat_fail(FAT_E_IS_DIR)
+        return FAT_NONE
+    end
+    if k != FAT_KIND_FILE then
+        fat_fail(FAT_E_NOT_FILE)
+        return FAT_NONE
+    end
+    if not ntfs_data_open(ntfs_found_ref) then return FAT_NONE end
+    return ntfs_data_size
+end
+
+proc ntfs_read(path: @u8, n: u64, offset: u64, buf: @u8, cap: u64) -> u64 in fs
+    size = ntfs_size(path, n)
+    if size == FAT_NONE then return FAT_NONE end
+    if offset >= size then return 0 end
+    var m = size - offset
+    if m > cap then m <- cap end
+    if ntfs_data.resident then
+        mem.copy(buf, &ntfs_res[offset], m)
+        return m
+    end
+    if ntfs_store == NTFS_STORE_PLAIN then
+        if not ntfs_stream_read(&ntfs_data, offset, buf, m) then return FAT_NONE end
+        return m
+    end
+    var done: u64 = 0
+    while done < m do
+        pos = offset + done
+        u = pos / ntfs_unit_size
+        if u != ntfs_unit_no then
+            ntfs_unit_no <- NTFS_NONE
+            var ok = false
+            if ntfs_store == NTFS_STORE_LZNT1 then
+                ok <- ntfs_lznt1_unit(u)
+            else
+                ok <- ntfs_wof_chunk(u)
+            end
+            if not ok then return FAT_NONE end
+            ntfs_unit_no <- u
+        end
+        off = pos % ntfs_unit_size
+        var part = ntfs_unit_size - off
+        if part > m - done then part <- m - done end
+        mem.copy(&buf[done], &ntfs_unit[off], part)
+        done <- done + part
+    end
+    return m
+end
+
+-- Opens a directory for ntfs_list_next; false when the path is missing or no directory.
+proc ntfs_list_open(path: @u8, n: u64) -> bool in fs
+    ntfs_list_count <- 0
+    if not ntfs_ready() or not ntfs_lookup(path, n) then return false end
+    no = ntfs_found_ref
+    mem.copy(&ntfs_dirrec[0], &ntfs_rec[0], ntfs_rec_size)
+    return ntfs_dir_start(no, &ntfs_dirrec[0])
+end
+
+-- Writes the next entry of the open directory as a line into out, as mnt_list_next does; the system files below record 24 are left out; its length, 0 at the end, FAT_NONE on an error.
+proc ntfs_list_next(out: @u8, cap: u64) -> u64 in fs
+    loop
+        if not ntfs_dir_step() then
+            if fat_error() != FAT_E_NONE then return FAT_NONE end
+            return 0
+        end
+        -- A DOS name beside a long name is the same file once more.
+        if ntfs_ent_ref >= NTFS_FIRST_USER and ntfs_ent_space != 2 then break end
+    end
+    var p = blkdev_put_bytes(out, cap, 0, &ntfs_ent_name[0], ntfs_ent_len)
+    ref = ntfs_ent_ref
+    -- The index's size can lag behind; the record tells the truth, read without disturbing the walk.
+    if not ntfs_record(ref, &ntfs_rec[0]) then return FAT_NONE end
+    k = ntfs_kind_of(ref, &ntfs_rec[0])
+    if k == FAT_KIND_DIR then
+        p <- blkdev_put_str(out, cap, p, "/")
+    elif k == MNT_KIND_LINK then
+        p <- blkdev_put_str(out, cap, p, " -> ")
+        var target: [u8; 256]
+        t = ntfs_link_target(&ntfs_rec[0], &target[0], 256)
+        if t != FAT_NONE then p <- blkdev_put_bytes(out, cap, p, &target[0], t) end
+    else
+        var size = ntfs_ent_size
+        a = ntfs_attr(&ntfs_rec[0], NTFS_A_DATA, "", NTFS_NONE)
+        if a != 0 then
+            if ntfs_rec[a + 8] == 0 then
+                size <- ntfs_r32(&ntfs_rec[0], a + 0x10)
+            elif ntfs_r64(&ntfs_rec[0], a + 0x10) == 0 then
+                size <- ntfs_r64(&ntfs_rec[0], a + 0x30)
+            end
+        end
+        p <- blkdev_put_str(out, cap, p, " ")
+        p <- blkdev_put_dec(out, cap, p, size)
+    end
+    p <- blkdev_put_str(out, cap, p, "\n")
+    ntfs_list_count <- ntfs_list_count + 1
+    return p
+end

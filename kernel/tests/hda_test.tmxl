@@ -1,0 +1,347 @@
+-- Host test of snd/hda.tmxl against a controller model behind the register hooks: the reset, the codec found, CORB and RIRB at 256 entries over the DMA area, the codec's output path found through the verbs seen and set up, the stream descriptor over the BDL, a start that fills silence ahead, pieces copied behind the link position, the wrap of the cyclic buffer, a stop, starts refused for another rate or without the speakers, the release, and a codec without an output pin.
+
+use "../snd/hda.tmxl"
+
+const T_BASE: u64 = 0x10000
+-- The output stream descriptor of a controller with one input stream.
+const T_SD: u64 = 0xA0
+
+-- The model's registers.
+static m_gctl : u32
+static m_statests : u32
+static m_corbwp : u32
+static m_corbrp : u32
+static m_corbctl : u32
+static m_corbsize : u32
+static m_corblbase : u32
+static m_corbubase : u32
+static m_rirbwp : u32
+static m_rintcnt : u32
+static m_rirbctl : u32
+-- The response flag and the responses counted since it was cleared, as QEMU's controller does: no response is written while the count stands at RINTCNT.
+static m_rirbsts : u32
+static m_rirbcount : u32
+static m_rirbsize : u32
+static m_rirblbase : u32
+static m_rirbubase : u32
+static m_intctl : u32
+static m_dplbase : u32
+static m_dpubase : u32
+static m_sdctl : u32
+static m_sdlpib : u32
+static m_sdcbl : u32
+static m_sdlvi : u32
+static m_sdfmt : u32
+static m_sdbdpl : u32
+static m_sdbdpu : u32
+-- The model's own CORB read index, the verbs the codec saw as command words, whether its pin says no connection, and what the driver did.
+static m_rp : u64
+static m_verbs : [u32; 128]
+static m_verbs_n : u64
+static m_no_pin : bool
+-- The model lets the first command after a reset pass without a response, as the Lenovo's codec does (0.67.0).
+static m_sleepy : bool
+static m_resets : u64
+static m_mapped : u64
+static m_map_size : u64
+static m_log : [u8; 512]
+static m_log_n : u64
+static t_pat : [u8; 8192]
+static t_pat2 : [u8; 4096]
+
+-- The codec's answer to one command word, recorded.
+proc t_codec(cmd: u32) -> u32 in any
+    if m_verbs_n < 128 then
+        m_verbs[m_verbs_n % 128] <- cmd
+        m_verbs_n <- m_verbs_n + 1
+    end
+    if cmd >> 28 != 0 then return 0 end
+    nid = (cmd >> 20) & 0xFF
+    v4 = (cmd >> 16) & 0xF
+    if v4 < 4 then return 0 end
+    verb = (cmd >> 8) & 0xFFF
+    payload = cmd & 0xFF
+    if verb == HDA_VERB_GET_PARAM then
+        if nid == 0 and payload == HDA_PARAM_VENDOR then return 0x1AF40012 end
+        if nid == 0 and payload == HDA_PARAM_NODES then return 0x00010001 end
+        if nid == 1 and payload == HDA_PARAM_FG_TYPE then return 1 end
+        if nid == 1 and payload == HDA_PARAM_NODES then return 0x00020002 end
+        if nid == 2 and payload == HDA_PARAM_WIDGET then return 0x00000005 end
+        if nid == 2 and payload == HDA_PARAM_OUT_AMP then return 0x00003F1F end
+        if nid == 3 and payload == HDA_PARAM_WIDGET then return (HDA_WIDGET_PIN << 20) | 0x104 end
+        if nid == 3 and payload == HDA_PARAM_PIN_CAPS then return 0x10010 end
+        if nid == 3 and payload == HDA_PARAM_CONN_LEN then return 1 end
+        if nid == 3 and payload == HDA_PARAM_OUT_AMP then return 0x1F end
+        return 0
+    end
+    if verb == HDA_VERB_GET_CONN and nid == 3 and payload == 0 then return 2 end
+    if verb == HDA_VERB_GET_CONFIG and nid == 3 then
+        if m_no_pin then return 0x41014010 end
+        return 0x01014010
+    end
+    return 0
+end
+
+-- Answers the commands the driver put into the CORB up to its write pointer into the RIRB.
+proc t_process_corb() in any
+    corb = trust @u32 ((m_corbubase as u64) << 32 | m_corblbase as u64)
+    rirb = trust @u32 ((m_rirbubase as u64) << 32 | m_rirblbase as u64)
+    var guard: u64 = 0
+    while m_rp != m_corbwp as u64 and guard < 256 and m_rirbcount != m_rintcnt do
+        m_rp <- (m_rp + 1) % 256
+        if m_sleepy then
+            m_sleepy <- false
+        else
+            r = t_codec(corb[m_rp])
+            m_rirbwp <- ((m_rirbwp + 1) % 256) as u32
+            rirb[(m_rirbwp as u64) * 2] <- r
+            rirb[(m_rirbwp as u64) * 2 + 1] <- 0
+            m_rirbcount <- m_rirbcount + 1
+            if m_rirbcount == m_rintcnt and m_rirbctl & 1 != 0 then m_rirbsts <- m_rirbsts | 1 end
+        end
+        guard <- guard + 1
+    end
+end
+
+proc t_reg_read(off: u64) -> u32 in any
+    if off == HDA_GCAP then return 0x1101 end
+    if off == HDA_GCTL then return m_gctl end
+    if off == HDA_STATESTS then return m_statests end
+    if off == HDA_CORBWP then return m_corbwp end
+    if off == HDA_CORBRP then return m_corbrp end
+    if off == HDA_CORBCTL then return m_corbctl end
+    if off == HDA_CORBSIZE then return 0x40 | m_corbsize end
+    if off == HDA_RIRBWP then return m_rirbwp end
+    if off == HDA_RINTCNT then return m_rintcnt end
+    if off == HDA_RIRBCTL then return m_rirbctl end
+    if off == HDA_RIRBSTS then return m_rirbsts end
+    if off == HDA_RIRBSIZE then return 0x40 | m_rirbsize end
+    if off == HDA_INTCTL then return m_intctl end
+    if off == T_SD + HDA_SD_CTL then return m_sdctl end
+    if off == T_SD + HDA_SD_LPIB then return m_sdlpib end
+    if off == T_SD + HDA_SD_CBL then return m_sdcbl end
+    if off == T_SD + HDA_SD_LVI then return m_sdlvi end
+    if off == T_SD + HDA_SD_FMT then return m_sdfmt end
+    if off == T_SD + HDA_SD_BDPL then return m_sdbdpl end
+    if off == T_SD + HDA_SD_BDPU then return m_sdbdpu end
+    return 0
+end
+
+proc t_reg_write(off: u64, v: u32) in any
+    if off == HDA_GCTL then
+        if v & HDA_GCTL_CRST == 0 then
+            m_gctl <- 0
+            m_statests <- 0
+            m_resets <- m_resets + 1
+        else
+            m_gctl <- HDA_GCTL_CRST
+            m_statests <- 1
+        end
+    elif off == HDA_CORBWP then
+        m_corbwp <- v & 0xFF
+        t_process_corb()
+    elif off == HDA_CORBRP then
+        if v & HDA_RP_RST != 0 then
+            m_corbrp <- HDA_RP_RST
+            m_rp <- 0
+        else
+            m_corbrp <- 0
+        end
+    elif off == HDA_CORBCTL then
+        m_corbctl <- v & 0xFF
+    elif off == HDA_CORBSIZE then
+        m_corbsize <- v & 3
+    elif off == HDA_CORBLBASE then
+        m_corblbase <- v
+    elif off == HDA_CORBUBASE then
+        m_corbubase <- v
+    elif off == HDA_RIRBWP then
+        if v & HDA_RP_RST != 0 then m_rirbwp <- 0 end
+    elif off == HDA_RINTCNT then
+        m_rintcnt <- v & 0xFF
+    elif off == HDA_RIRBCTL then
+        m_rirbctl <- v & 0xFF
+    elif off == HDA_RIRBSTS then
+        if v & 1 != 0 and m_rirbsts & 1 != 0 then
+            m_rirbsts <- m_rirbsts & 0xFE
+            m_rirbcount <- 0
+            t_process_corb()
+        end
+    elif off == HDA_RIRBSIZE then
+        m_rirbsize <- v & 3
+    elif off == HDA_RIRBLBASE then
+        m_rirblbase <- v
+    elif off == HDA_RIRBUBASE then
+        m_rirbubase <- v
+    elif off == HDA_INTCTL then
+        m_intctl <- v
+    elif off == HDA_DPLBASE then
+        m_dplbase <- v
+    elif off == HDA_DPUBASE then
+        m_dpubase <- v
+    elif off == T_SD + HDA_SD_CTL then
+        m_sdctl <- v & 0x00FFFFFF
+    elif off == T_SD + HDA_SD_CBL then
+        m_sdcbl <- v
+    elif off == T_SD + HDA_SD_LVI then
+        m_sdlvi <- v & 0xFFFF
+    elif off == T_SD + HDA_SD_FMT then
+        m_sdfmt <- v & 0xFFFF
+    elif off == T_SD + HDA_SD_BDPL then
+        m_sdbdpl <- v
+    elif off == T_SD + HDA_SD_BDPU then
+        m_sdbdpu <- v
+    end
+end
+
+proc t_rd32(addr: u64) -> u32 in any
+    return t_reg_read(addr - T_BASE)
+end
+
+proc t_wr32(addr: u64, v: u32) in any
+    t_reg_write(addr - T_BASE, v)
+end
+
+proc t_rd16(addr: u64) -> u16 in any
+    return t_reg_read(addr - T_BASE) as u16
+end
+
+proc t_wr16(addr: u64, v: u16) in any
+    t_reg_write(addr - T_BASE, v as u32)
+end
+
+proc t_rd8(addr: u64) -> u8 in any
+    return t_reg_read(addr - T_BASE) as u8
+end
+
+proc t_wr8(addr: u64, v: u8) in any
+    t_reg_write(addr - T_BASE, v as u32)
+end
+
+proc t_map(phys: u64, size: u64) -> bool in any
+    m_mapped <- phys
+    m_map_size <- size
+    return true
+end
+
+proc t_log(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if m_log_n < 512 then
+            m_log[m_log_n % 512] <- p[i]
+            m_log_n <- m_log_n + 1
+        end
+    end
+end
+
+-- True when the codec saw the command word.
+proc t_saw(cmd: u32) -> bool in any
+    for i in 0 .. 128 do
+        if i < m_verbs_n and m_verbs[i] == cmd then return true end
+    end
+    return false
+end
+
+-- True when the log holds the text.
+proc t_log_has(s: str) -> bool in any
+    if s.len > m_log_n then return false end
+    for at in 0 .. m_log_n - s.len + 1 do
+        var same = true
+        for k in 0 .. s.len do
+            if m_log[(at + k) % 512] != s.bytes[k] then same <- false end
+        end
+        if same then return true end
+    end
+    return false
+end
+
+proc t_device(d: @PciDevice, dev: u8) in any
+    d.bus <- 0
+    d.dev <- dev
+    d.func <- 0
+    d.vendor <- 0x8086
+    d.device <- 0x2668
+    d.class <- HDA_CLASS
+    d.subclass <- HDA_SUBCLASS
+    d.owner <- 0
+    for b in 0 .. 6 do d.bar[b] <- 0 end
+    d.bar[0] <- T_BASE as u32
+end
+
+proc kmain(u: u64) -> u64 in boot
+    hda_rd32 <- t_rd32
+    hda_wr32 <- t_wr32
+    hda_rd16 <- t_rd16
+    hda_wr16 <- t_wr16
+    hda_rd8 <- t_rd8
+    hda_wr8 <- t_wr8
+    hda_map <- t_map
+    hda_log <- t_log
+    hda_dma_base <- (trust u64 &hda_dma[0] + 4095) & ~4095
+    var d: PciDevice
+    t_device(&d, 0x1B)
+    -- 1: the setup resets the controller, maps 16 KiB, finds codec 0, runs CORB and RIRB with 256 entries at the DMA area, and finds the output path: function group 1, pin 3 (a line out), converter 2.
+    if not hda_setup(&d) then return 1 end
+    if m_resets != 1 or m_gctl != HDA_GCTL_CRST or m_mapped != T_BASE or m_map_size != HDA_MAP_SIZE then return 1 end
+    if hda.codec != 0 or hda.corb_size != 256 or hda.rirb_size != 256 or m_corbsize != 2 or m_rirbsize != 2 then return 1 end
+    if ((m_corbubase as u64) << 32 | m_corblbase as u64) != hda_dma_base or ((m_rirbubase as u64) << 32 | m_rirblbase as u64) != hda_dma_base + HDA_RIRB_OFF or m_rintcnt != 1 or m_corbctl != 2 or m_rirbctl != 3 or m_intctl != 0 or m_rirbsts != 0 then return 1 end
+    if hda.afg != 1 or hda.pin != 3 or hda.pin_kind != 0 or hda.dac != 2 or hda.path_n != 2 or hda.vendor != 0x1AF40012 or not hda_present() or hda.iss != 1 or hda.oss != 1 then return 1 end
+    -- 2: the verbs: power on for the function group, the pin and the converter, both output amplifiers at their 0 dB step, the pin enabled for output with EAPD, the converter on stream 1 at 48 kHz stereo.
+    if not t_saw(0x00170500) or not t_saw(0x00370500) or not t_saw(0x00270500) then return 2 end
+    if not t_saw(0x0023B01F) or not t_saw(0x0033B01F) then return 2 end
+    if not t_saw(0x00370740) or not t_saw(0x00370C02) or not t_saw(0x00270610) or not t_saw(0x00220011) then return 2 end
+    if t_saw(0x00370C00) or t_saw(0x003707C0) then return 2 end
+    -- 3: the stream descriptor: the cyclic buffer of 128 KiB over eight BDL entries of 16 KiB, the format, stream number 1, not running.
+    if m_sdcbl as u64 != HDA_BUF or m_sdlvi != 7 or m_sdfmt != HDA_FORMAT or ((m_sdbdpu as u64) << 32 | m_sdbdpl as u64) != hda_dma_base + HDA_BDL_OFF or m_sdctl != HDA_STREAM << 20 then return 3 end
+    bdl = trust @u64 (hda_dma_base + HDA_BDL_OFF)
+    if bdl[0] != hda_dma_base + HDA_BUF_OFF or bdl[1] != HDA_PIECE or bdl[14] != hda_dma_base + HDA_BUF_OFF + 7 * HDA_PIECE or bdl[15] != HDA_PIECE or hda.running then return 3 end
+    -- 4: a start for the speakers runs the stream over a silent buffer, and the first poll fills HDA_AHEAD bytes of silence.
+    for i in 0 .. 8192 do t_pat[i] <- ((i * 3 + 1) & 0xFF) as u8 end
+    for i in 0 .. 4096 do t_pat2[i] <- ((i * 5 + 7) & 0xFF) as u8 end
+    hda_audio_hook(1, &t_pat[0], 48000, 2 | HDA_DEST_SPEAKERS)
+    if not hda.running or m_sdctl & HDA_SD_RUN == 0 or hda.starts != 1 then return 4 end
+    hda_poll()
+    buf = trust @u8 (hda_dma_base + HDA_BUF_OFF)
+    if hda.fill != HDA_AHEAD or hda.played != 0 or hda.silence != HDA_AHEAD or buf[0] != 0 or buf[HDA_AHEAD - 1] != 0 then return 4 end
+    -- 5: a piece waits in the ring until the link moved; then it goes in behind the silence, and silence follows it when the ring is empty again.
+    hda_audio_hook(2, &t_pat[0], 8192, 0)
+    hda_poll()
+    if hda.fill != HDA_AHEAD or hda_waiting() != 8192 then return 5 end
+    m_sdlpib <- 16384
+    hda_poll()
+    if hda.played != 16384 or hda.fill != 16384 + HDA_AHEAD or hda_waiting() != 0 then return 5 end
+    if buf[HDA_AHEAD] != t_pat[0] or buf[HDA_AHEAD + 8191] != t_pat[8191] or buf[HDA_AHEAD + 8192] != 0 or hda.silence != HDA_AHEAD + 8192 then return 5 end
+    -- 6: the link position wraps at the buffer's end and the fill follows it round; a piece lands where the fill stands.
+    m_sdlpib <- (HDA_BUF - 4096) as u32
+    hda_poll()
+    if hda.played != HDA_BUF - 4096 or hda.fill != HDA_BUF - 4096 + HDA_AHEAD then return 6 end
+    hda_audio_hook(2, &t_pat2[0], 4096, 0)
+    m_sdlpib <- 0
+    hda_poll()
+    at6 = (HDA_BUF - 4096 + HDA_AHEAD) % HDA_BUF
+    if hda.played != HDA_BUF or hda.fill != HDA_BUF + HDA_AHEAD or buf[at6] != t_pat2[0] or buf[at6 + 4095] != t_pat2[4095] or hda_waiting() != 0 then return 6 end
+    -- 7: a stop ends the stream.
+    hda_audio_hook(3, &t_pat[0], 0, 0)
+    if hda.running or m_sdctl & HDA_SD_RUN != 0 then return 7 end
+    -- 8: a start at another rate, or one without the speakers, starts nothing and takes no pieces.
+    hda_audio_hook(1, &t_pat[0], 44100, 2 | HDA_DEST_SPEAKERS)
+    if hda.running then return 8 end
+    hda_audio_hook(1, &t_pat[0], 48000, 2)
+    hda_audio_hook(2, &t_pat[0], 8192, 0)
+    if hda.running or hda_waiting() != 0 then return 8 end
+    hda_audio_hook(3, &t_pat[0], 0, 0)
+    -- 9: the release puts the controller into reset and lets it go; another function is not the driver's.
+    var d2: PciDevice
+    t_device(&d2, 0x1C)
+    if not hda_owns(&d) or hda_owns(&d2) or hda_release(&d2) then return 9 end
+    if not hda_release(&d) or hda_present() or m_gctl != 0 or hda_owns(&d) or not hda.released or not t_log_has("hda: 00:1b.0 released") then return 9 end
+    -- 10: a codec whose only pin has no connection leaves the driver without an output, named in the log.
+    m_no_pin <- true
+    m_log_n <- 0
+    if hda_setup(&d) or hda_present() or not t_log_has("codec has no output pin") then return 10 end
+    -- 11: a codec that lets the first command after the reset pass is asked again once the RIRB started afresh, and the setup goes through with its vendor and path.
+    m_no_pin <- false
+    m_sleepy <- true
+    m_log_n <- 0
+    if not hda_setup(&d) or m_sleepy or hda.vendor != 0x1AF40012 or hda.pin != 3 or hda.dac != 2 or m_rirbwp != hda.rirb_rp as u32 then return 11 end
+    return 0
+end

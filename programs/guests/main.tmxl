@@ -1,0 +1,740 @@
+-- Takes guest sets over from the stick TamXOs was installed from (M76b): finds the stick's exFAT partition with a folder vm, shows each set with its description and whether this PC's graphics card fits, and copies the chosen ones into /vm with their start words, through the shell in a hidden pane.
+
+use "/lib/sys.tmxl"
+use "/lib/ui/widgets.tmxl"
+use "../install/probe.tmxl"
+use "about.tmxl"
+
+const GU_W: u64 = 640
+const GU_H: u64 = 440
+const GU_MIN_W: u64 = 360
+const GU_MIN_H: u64 = 300
+const GU_OUT: u64 = 65536
+const GU_PAD: u64 = 16
+const GU_LINE: u64 = 14
+const GU_SETS: u64 = 8
+const GU_HITS: u64 = 16
+
+const GP_LOOK: u64 = 0
+const GP_LIST: u64 = 1
+const GP_COPY: u64 = 2
+const GP_DONE: u64 = 3
+const GP_NONE: u64 = 4
+const GP_FAIL: u64 = 5
+
+const GT_NONE: u64 = 0
+const GT_START: u64 = 1
+const GT_KEYMAP: u64 = 2
+const GT_MACHINE: u64 = 3
+const GT_PCI: u64 = 4
+const GT_DISKS: u64 = 5
+const GT_PARTS: u64 = 6
+const GT_LOOK: u64 = 7
+const GT_MOUNT: u64 = 8
+const GT_ABOUT: u64 = 9
+const GT_MKDIR: u64 = 10
+const GT_COPY: u64 = 11
+const GT_DEFAULT: u64 = 12
+const GT_UMOUNT: u64 = 13
+
+const H_NEXT: u64 = 1
+const H_SET: u64 = 16
+
+static gu_pixels : @u32
+static gu_px_grant : UiPixels
+static gu_max_w : u64
+static gu_max_h : u64
+static gu_ui : Ui
+static gu_req : WinReq
+static gu_ev : Event
+static gu_keys : UiKeys
+static gu_key : UiKey
+static gu_quit : bool
+-- True when an event since the last picture changed something; a plain move does not.
+static gu_redraw : bool
+static gu_de : bool
+static gu_page : u64
+static gu_info : PrInfo
+
+static gu_sh : ShellReq
+static gu_pane : u64 = PR_NONE
+static gu_out : [u8; 65536]
+static gu_n : u64
+static gu_step : u64
+static gu_line : [u8; 256]
+static gu_line_n : u64
+
+-- The candidates: exFAT partitions of USB disks that are not the root, tried in turn.
+static gu_cands : [u64; 8]
+static gu_ncands : u64
+static gu_cand : u64
+static gu_mounted : bool
+-- True while the stick is unmounted on the way out.
+static gu_leaving : bool
+
+static gu_names : [u8; 256]
+static gu_name_at : [u64; 8]
+static gu_name_n : [u64; 8]
+static gu_nsets : u64
+static gu_about : [GsAbout; 8]
+static gu_pick : [bool; 8]
+static gu_fits : [bool; 8]
+static gu_cursor : u64
+static gu_next_set : u64
+static gu_pct : u64 = PR_NONE
+static gu_fail : [u8; 256]
+static gu_fail_n : u64
+
+static gu_hit_x : [u64; 16]
+static gu_hit_y : [u64; 16]
+static gu_hit_w : [u64; 16]
+static gu_hit_h : [u64; 16]
+static gu_hit_id : [u64; 16]
+static gu_hits : u64
+static gu_y : u64
+static gu_buf : [u8; 512]
+static gu_buf_n : u64
+
+proc pick(g: str, e: str) -> str in any
+    if gu_de then return g end
+    return e
+end
+
+proc b_reset() in any
+    gu_buf_n <- 0
+end
+
+proc b_bytes(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if gu_buf_n < 512 then
+            gu_buf[gu_buf_n] <- p[i]
+            gu_buf_n <- gu_buf_n + 1
+        end
+    end
+end
+
+proc b_str(s: str) in any
+    b_bytes(&s.bytes[0], s.len)
+end
+
+proc b_dec(v: u64) in any
+    var tmp: [u8; 24]
+    n = ui_put_dec(&tmp[0], 0, v)
+    b_bytes(&tmp[0], n)
+end
+
+proc l_reset() in any
+    gu_line_n <- 0
+end
+
+proc l_bytes(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if gu_line_n < 256 then
+            gu_line[gu_line_n] <- p[i]
+            gu_line_n <- gu_line_n + 1
+        end
+    end
+end
+
+proc l_str(s: str) in any
+    l_bytes(&s.bytes[0], s.len)
+end
+
+proc l_set(i: u64) in any
+    l_bytes(&gu_names[gu_name_at[i]], gu_name_n[i])
+end
+
+-- The hidden shell
+
+proc gu_send(p: @u8, n: u64) in any
+    gu_sh.op <- SHELL_OP_INPUT
+    gu_sh.id <- gu_pane
+    gu_sh.data <- p
+    gu_sh.len <- n
+    sys_shell(&gu_sh)
+end
+
+proc gu_run(st: u64) in any
+    gu_step <- st
+    gu_n <- 0
+    l_str("\r")
+    gu_send(&gu_line[0], gu_line_n)
+    sys_print("guests: ")
+    sys.write(&gu_line[0], gu_line_n - 1)
+    sys_print("\n")
+end
+
+proc gu_run_str(st: u64, s: str) in any
+    l_reset()
+    l_str(s)
+    gu_run(st)
+end
+
+proc gu_read() in any
+    loop
+        if gu_n >= GU_OUT then gu_n <- 0 end
+        gu_sh.op <- SHELL_OP_READ
+        gu_sh.id <- gu_pane
+        gu_sh.data <- &gu_out[gu_n]
+        gu_sh.len <- GU_OUT - gu_n
+        got = sys_shell(&gu_sh)
+        if got == SYS_FAIL or got == 0 then return end
+        gu_n <- gu_n + got
+    end
+end
+
+proc gu_failed() in any
+    var e = gu_n
+    while e > 0 and gu_out[e - 1] != '\n' do e <- e - 1 end
+    var a = e
+    var lines: u64 = 0
+    while a > 0 and lines < 3 do
+        a <- a - 1
+        while a > 0 and gu_out[a - 1] != '\n' do a <- a - 1 end
+        lines <- lines + 1
+    end
+    gu_fail_n <- pr_copy(&gu_fail[0], 256, &gu_out[0], a, e)
+    sys_print("guests: failed: ")
+    sys.write(&gu_fail[0], gu_fail_n)
+    sys_print("\n")
+    gu_page <- GP_FAIL
+end
+
+-- The exFAT partitions of USB disks other than the root, from parts.
+proc gu_find_cands() in any
+    gu_ncands <- 0
+    for i in 0 .. gu_info.nparts do
+        t = &gu_info.parts[i]
+        if t.fs == PR_FS_EXFAT and t.disk != PR_NONE and gu_info.disks[t.disk].usb and not gu_info.disks[t.disk].root and gu_ncands < 8 then
+            gu_cands[gu_ncands] <- i
+            gu_ncands <- gu_ncands + 1
+        end
+    end
+end
+
+-- Tries the next candidate partition: mounts it at /mnt/guests.
+proc gu_try_next() in any
+    if gu_cand >= gu_ncands then
+        gu_page <- GP_NONE
+        gu_step <- GT_NONE
+        return
+    end
+    t = &gu_info.parts[gu_cands[gu_cand]]
+    gu_cand <- gu_cand + 1
+    l_reset()
+    l_str("mount ")
+    l_bytes(&t.name[0], t.name_len)
+    l_str(" guests")
+    gu_run(GT_MOUNT)
+end
+
+-- The directories of ls /mnt/guests/vm: lines ending in a slash.
+proc gu_take_sets() in any
+    gu_nsets <- 0
+    var used: u64 = 0
+    var pos: u64 = 0
+    while pos < gu_n do
+        e0 = pr_line_end(&gu_out[0], gu_n, pos)
+        e = pr_trim_end(&gu_out[0], pos, e0)
+        if e > pos + 1 and gu_out[e - 1] == '/' and gu_nsets < GU_SETS and pr_find(&gu_out[0], e, pos, " ") == PR_NONE then
+            n = e - 1 - pos
+            if used + n <= 256 then
+                gu_name_at[gu_nsets] <- used
+                gu_name_n[gu_nsets] <- n
+                for k in 0 .. n do gu_names[used + k] <- gu_out[pos + k] end
+                used <- used + n
+                gu_pick[gu_nsets] <- false
+                gu_nsets <- gu_nsets + 1
+            end
+        end
+        pos <- e0 + 1
+    end
+end
+
+proc gu_ask_about(i: u64) in any
+    l_reset()
+    l_str("cat /mnt/guests/vm/")
+    l_set(i)
+    l_str("/about")
+    gu_run(GT_ABOUT)
+end
+
+-- The display controller a set fits, PR_NONE when none of this PC's does.
+proc gu_card_for(i: u64) -> u64 in any
+    a = &gu_about[i]
+    for g in 0 .. gu_info.ngpus do
+        if gs_fits(a, gu_info.gpus[g].vendor, gu_info.gpus[g].device) then return g end
+    end
+    return PR_NONE
+end
+
+proc gu_check_sets() in any
+    for i in 0 .. gu_nsets do
+        a = &gu_about[i]
+        gu_fits[i] <- not gs_wants_gpu(a) or gu_card_for(i) != PR_NONE
+        gu_pick[i] <- gu_fits[i]
+    end
+    gu_page <- GP_LIST
+    gu_step <- GT_NONE
+end
+
+-- Copies the next chosen set, or unmounts once none is left.
+proc gu_copy_next() in any
+    while gu_next_set < gu_nsets and not gu_pick[gu_next_set] do gu_next_set <- gu_next_set + 1 end
+    gu_pct <- PR_NONE
+    if gu_next_set >= gu_nsets then
+        gu_run_str(GT_UMOUNT, "umount guests")
+        return
+    end
+    l_reset()
+    l_str("cp -r /mnt/guests/vm/")
+    l_set(gu_next_set)
+    l_str(" /vm/")
+    l_set(gu_next_set)
+    gu_run(GT_COPY)
+end
+
+-- Writes the set's start words with this PC's card, or goes on when it has none.
+proc gu_default(i: u64) in any
+    a = &gu_about[i]
+    if a.start_n == 0 then
+        gu_next_set <- gu_next_set + 1
+        gu_copy_next()
+        return
+    end
+    var gpu: [u8; 8]
+    var audio: [u8; 8]
+    var has_audio = false
+    g = gu_card_for(i)
+    if g != PR_NONE then
+        for k in 0 .. 7 do gpu[k] <- gu_info.gpus[g].bdf[k] end
+        -- The card's sound function: the same slot, function 1.
+        for k in 0 .. 7 do audio[k] <- gpu[k] end
+        audio[6] <- '1'
+        has_audio <- gu_pci_has(&audio[0])
+    end
+    var words: [u8; 256]
+    n = gs_start_words(a, &gpu[0], &audio[0], has_audio, &words[0], 256)
+    l_reset()
+    l_str("vm default ")
+    l_set(i)
+    l_str(" ")
+    l_bytes(&words[0], n)
+    gu_run(GT_DEFAULT)
+end
+
+-- True when pci's answer, kept from the probe, lists the function bb:dd.f.
+static gu_pci : [u8; 4096]
+static gu_pci_n : u64
+
+proc gu_pci_has(bdf: @u8) -> bool in any
+    var pos: u64 = 0
+    while pos + 7 <= gu_pci_n do
+        var same = true
+        for k in 0 .. 7 do
+            if gu_pci[pos + k] != bdf[k] then same <- false end
+        end
+        if same then return true end
+        pos <- pr_line_end(&gu_pci[0], gu_pci_n, pos) + 1
+    end
+    return false
+end
+
+proc gu_done() in any
+    st = gu_step
+    p = &gu_out[0]
+    n = gu_n
+    gu_step <- GT_NONE
+    if st == GT_START then
+        gu_run_str(GT_KEYMAP, "keymap")
+    elif st == GT_KEYMAP then
+        gu_de <- pr_has(p, n, "keymap de")
+        gu_run_str(GT_MACHINE, "machine")
+    elif st == GT_MACHINE then
+        pr_machine(&gu_info, p, n)
+        gu_run_str(GT_PCI, "pci")
+    elif st == GT_PCI then
+        pr_pci(&gu_info, p, n)
+        gu_pci_n <- pr_copy(&gu_pci[0], 4096, p, 0, n)
+        gu_run_str(GT_DISKS, "disks")
+    elif st == GT_DISKS then
+        pr_disks(&gu_info, p, n)
+        gu_run_str(GT_PARTS, "parts")
+    elif st == GT_PARTS then
+        pr_parts(&gu_info, p, n)
+        gu_find_cands()
+        -- A stick mounted at /mnt/guests before is taken as it is.
+        gu_run_str(GT_LOOK, "ls /mnt/guests/vm")
+    elif st == GT_LOOK or st == GT_MOUNT then
+        if st == GT_MOUNT and pr_has(p, n, " at /mnt/guests") then
+            gu_mounted <- true
+            gu_run_str(GT_LOOK, "ls /mnt/guests/vm")
+        elif st == GT_LOOK and pr_has(p, n, " entries") then
+            gu_take_sets()
+            if gu_nsets == 0 then
+                gu_page <- GP_NONE
+            else
+                gu_next_set <- 0
+                gu_ask_about(0)
+            end
+        elif st == GT_LOOK and gu_mounted then
+            -- The partition holds no folder vm: let it go and try the next.
+            gu_mounted <- false
+            gu_run_str(GT_UMOUNT, "umount guests")
+        else
+            gu_try_next()
+        end
+    elif st == GT_UMOUNT then
+        gu_mounted <- false
+        if gu_leaving then
+            gu_quit <- true
+        elif gu_page == GP_COPY then
+            gu_page <- GP_DONE
+            sys_print("guests: done\n")
+        else
+            gu_try_next()
+        end
+    elif st == GT_ABOUT then
+        gs_parse(&gu_about[gu_next_set], p, n)
+        gu_next_set <- gu_next_set + 1
+        if gu_next_set < gu_nsets then gu_ask_about(gu_next_set) else gu_check_sets() end
+    elif st == GT_MKDIR then
+        gu_next_set <- 0
+        gu_copy_next()
+    elif st == GT_COPY then
+        if pr_has(p, n, "copied ") then gu_default(gu_next_set) else gu_failed() end
+    elif st == GT_DEFAULT then
+        gu_next_set <- gu_next_set + 1
+        gu_copy_next()
+    end
+end
+
+proc gu_shell_event() in any
+    gu_read()
+    if gu_step == GT_NONE then return end
+    if gu_step == GT_COPY then
+        v = pr_percent(&gu_out[0], gu_n, "cp: ")
+        if v != PR_NONE then gu_pct <- v end
+    end
+    if pr_prompt(&gu_out[0], gu_n) then gu_done() end
+end
+
+proc gu_any_picked() -> bool in any
+    for i in 0 .. gu_nsets do
+        if gu_pick[i] then return true end
+    end
+    return false
+end
+
+-- Quits, first unmounting the stick when this run mounted it and it is still mounted.
+proc gu_leave() in any
+    if gu_mounted and gu_step == GT_NONE and not gu_leaving then
+        gu_leaving <- true
+        gu_run_str(GT_UMOUNT, "umount guests")
+        return
+    end
+    gu_quit <- true
+end
+
+proc gu_next() in any
+    if gu_page == GP_LIST and gu_any_picked() and gu_step == GT_NONE then
+        gu_page <- GP_COPY
+        gu_run_str(GT_MKDIR, "mkdir /vm")
+    elif gu_page == GP_DONE or gu_page == GP_NONE or gu_page == GP_FAIL then
+        gu_leave()
+    end
+end
+
+-- Drawing
+
+proc gu_hit(x: u64, y: u64, w: u64, h: u64, id: u64) in any
+    if gu_hits >= GU_HITS then return end
+    gu_hit_x[gu_hits] <- x
+    gu_hit_y[gu_hits] <- y
+    gu_hit_w[gu_hits] <- w
+    gu_hit_h[gu_hits] <- h
+    gu_hit_id[gu_hits] <- id
+    gu_hits <- gu_hits + 1
+end
+
+proc gu_say_bytes(p: @u8, n: u64, fg: u32) in any
+    u = &gu_ui
+    cols = (u.width - 2 * GU_PAD) / UI_GLYPH_W
+    var pos: u64 = 0
+    while pos < n do
+        var e = pos
+        var count: u64 = 0
+        while e < n and count < cols and p[e] != '\n' do
+            e <- e + ui_utf8_len_at(p, n, e)
+            count <- count + 1
+        end
+        if e < n and p[e] != '\n' then
+            var b = e
+            while b > pos and p[b - 1] != ' ' do b <- b - 1 end
+            if b > pos then e <- b end
+        end
+        if gu_y + UI_GLYPH_H < u.height then ui_text(u, GU_PAD, gu_y, &p[pos], e - pos, fg, UI_BG) end
+        gu_y <- gu_y + GU_LINE
+        pos <- e
+        while pos < n and (p[pos] == ' ' or p[pos] == '\n') do pos <- pos + 1 end
+    end
+end
+
+proc gu_say(s: str, fg: u32) in any
+    gu_say_bytes(&s.bytes[0], s.len, fg)
+end
+
+proc gu_say_buf(fg: u32) in any
+    gu_say_bytes(&gu_buf[0], gu_buf_n, fg)
+end
+
+proc gu_draw_machine() in any
+    v = gu_info.vmx
+    if v == PR_VMX_READY then
+        gu_say(pick("Virtualisierung: bereit", "Virtualization: ready"), UI_TEXT)
+    elif v == PR_VMX_OFF then
+        gu_say(pick("Virtualisierung: im BIOS aus - 'Intel Virtualization Technology' einschalten, dann laufen die Gäste.", "Virtualization: off in the BIOS - turn on 'Intel Virtualization Technology', then the guests run."), UI_MARK)
+    else
+        gu_say(pick("Virtualisierung: dieser Prozessor kann keine Gäste.", "Virtualization: this processor runs no guests."), UI_MARK)
+    end
+    if gu_info.iommu == 0 then gu_say(pick("VT-d: aus - für eine Grafikkarte im Gast im BIOS 'VT-d' einschalten.", "VT-d: off - for a graphics card in a guest turn on 'VT-d' in the BIOS."), UI_TEXT_DIM) end
+end
+
+proc gu_draw_list() in any
+    u = &gu_ui
+    gu_draw_machine()
+    gu_y <- gu_y + 6
+    gu_say(pick("Gast-Sets auf dem Stick:", "Guest sets on the stick:"), UI_TEXT)
+    w = u.width - 2 * GU_PAD
+    for i in 0 .. gu_nsets do
+        a = &gu_about[i]
+        var face = UI_PANEL
+        if i == gu_cursor then face <- UI_SELECT end
+        ui_fill(u, GU_PAD, gu_y, w, 18, face)
+        ui_frame(u, GU_PAD, gu_y, w, 18, UI_BORDER)
+        ui_frame(u, GU_PAD + 5, gu_y + 5, 8, 8, UI_TEXT)
+        if gu_pick[i] then ui_fill(u, GU_PAD + 7, gu_y + 7, 4, 4, UI_ACCENT) end
+        b_reset()
+        b_bytes(&gu_names[gu_name_at[i]], gu_name_n[i])
+        if gu_de and a.title_de_n > 0 then
+            b_str(" - ")
+            b_bytes(&a.title_de[0], a.title_de_n)
+        elif a.title_en_n > 0 then
+            b_str(" - ")
+            b_bytes(&a.title_en[0], a.title_en_n)
+        end
+        ui_text_cols(u, GU_PAD + 20, gu_y + 5, &gu_buf[0], gu_buf_n, (w - 24) / UI_GLYPH_W, UI_TEXT, face)
+        if gu_fits[i] then gu_hit(GU_PAD, gu_y, w, 18, H_SET + i) end
+        gu_y <- gu_y + 20
+        if gu_de and a.text_de_n > 0 then
+            gu_say_bytes(&a.text_de[0], a.text_de_n, UI_TEXT_DIM)
+        elif a.text_en_n > 0 then
+            gu_say_bytes(&a.text_en[0], a.text_en_n, UI_TEXT_DIM)
+        end
+        if not gu_fits[i] then
+            gu_say(pick("Diese Grafikkarte passt nicht. Die Anleitung 'Gäste' (docs/guide/guests.md) zeigt, wie man ein Set für die eigene Karte baut.", "This graphics card does not fit. The guide 'Guests' (docs/guide/guests.md) shows how to build a set for your card."), UI_MARK)
+        end
+        gu_y <- gu_y + 4
+    end
+end
+
+proc gu_draw_copy() in any
+    u = &gu_ui
+    gu_say(pick("Kopiere ...", "Copying ..."), UI_ACCENT)
+    if gu_next_set < gu_nsets then
+        b_reset()
+        b_bytes(&gu_names[gu_name_at[gu_next_set]], gu_name_n[gu_next_set])
+        gu_say_buf(UI_TEXT)
+    end
+    w = u.width - 2 * GU_PAD
+    ui_fill(u, GU_PAD, gu_y, w, 14, UI_PANEL)
+    if gu_pct != PR_NONE then
+        ui_fill(u, GU_PAD, gu_y, w * gu_pct / 100, 14, UI_ACCENT)
+    else
+        k = sys_time(0) / 100 % 20
+        ui_fill(u, GU_PAD + w * k / 20, gu_y, w / 20, 14, UI_ACCENT)
+    end
+    gu_y <- gu_y + 22
+end
+
+proc gu_draw_done() in any
+    gu_say(pick("Fertig. Die Gäste liegen unter /vm.", "Done. The guests are in /vm."), UI_ACCENT)
+    for i in 0 .. gu_nsets do
+        if gu_pick[i] then
+            b_reset()
+            b_str(pick("Starten in einer Shell: vm start ", "Start in a shell: vm start "))
+            b_bytes(&gu_names[gu_name_at[i]], gu_name_n[i])
+            gu_say_buf(UI_TEXT)
+        end
+    end
+end
+
+proc gu_draw() in any
+    u = &gu_ui
+    gu_hits <- 0
+    ui_fill(u, 0, 0, u.width, u.height, UI_BG)
+    title = pick("Gäste übernehmen", "Take guests")
+    ui_text_big(u, GU_PAD, GU_PAD, &title.bytes[0], title.len, 2, UI_TEXT, UI_BG)
+    gu_y <- GU_PAD + 30
+    if gu_page == GP_LOOK then
+        gu_say(pick("Suche den Stick mit den Gast-Sets ...", "Looking for the stick with the guest sets ..."), UI_TEXT)
+    elif gu_page == GP_LIST then
+        gu_draw_list()
+    elif gu_page == GP_COPY then
+        gu_draw_copy()
+    elif gu_page == GP_DONE then
+        gu_draw_done()
+    elif gu_page == GP_NONE then
+        gu_say(pick("Kein Stick mit Gast-Sets gefunden. Den TamXOs-Stick einstecken und das Programm neu starten.", "No stick with guest sets found. Plug in the TamXOs stick and start the program again."), UI_MARK)
+    else
+        gu_say(pick("Das Kopieren hat nicht geklappt:", "The copy did not work:"), UI_MARK)
+        gu_say_bytes(&gu_fail[0], gu_fail_n, UI_TEXT)
+    end
+    if gu_page != GP_LOOK and gu_page != GP_COPY then
+        var label = pick("Übernehmen", "Take over")
+        var enabled = gu_any_picked() and gu_step == GT_NONE
+        if gu_page != GP_LIST then
+            label <- pick("Schließen", "Close")
+            enabled <- true
+        end
+        bx = u.width - GU_PAD - 150
+        by = u.height - GU_PAD - 24
+        var face = UI_PANEL_DIM
+        if enabled then face <- UI_SELECT end
+        ui_fill(u, bx, by, 150, 24, face)
+        ui_frame(u, bx, by, 150, 24, UI_BORDER)
+        tw = ui_utf8_count(&label.bytes[0], label.len) * UI_GLYPH_W
+        ui_str(u, bx + (150 - tw) / 2, by + 8, label, UI_TEXT, face)
+        if enabled then gu_hit(bx, by, 150, 24, H_NEXT) end
+    end
+    ui_mark(u, 0, 0, u.width, u.height)
+end
+
+-- Input
+
+proc gu_toggle(i: u64) in any
+    if i < gu_nsets and gu_fits[i] then gu_pick[i] <- not gu_pick[i] end
+end
+
+proc gu_click(x: u64, y: u64) in any
+    var id: u64 = 0
+    for i in 0 .. gu_hits do
+        if ui_hit(gu_hit_x[i], gu_hit_y[i], gu_hit_w[i], gu_hit_h[i], x, y) then id <- gu_hit_id[i] end
+    end
+    if id == H_NEXT then
+        gu_next()
+    elif id >= H_SET and id < H_SET + gu_nsets and gu_page == GP_LIST then
+        gu_cursor <- id - H_SET
+        gu_toggle(gu_cursor)
+    end
+end
+
+proc gu_on_key(k: @UiKey) in any
+    if k.code == UI_KEY_ENTER then
+        gu_next()
+    elif k.code == UI_KEY_ESC then
+        if gu_page != GP_COPY and gu_step == GT_NONE then gu_leave() end
+    elif gu_page == GP_LIST and k.code == UI_KEY_DOWN and gu_cursor + 1 < gu_nsets then
+        gu_cursor <- gu_cursor + 1
+    elif gu_page == GP_LIST and k.code == UI_KEY_UP and gu_cursor > 0 then
+        gu_cursor <- gu_cursor - 1
+    elif gu_page == GP_LIST and ui_key_is(k, ' ') then
+        gu_toggle(gu_cursor)
+    end
+end
+
+proc gu_resize(w: u64, h: u64) in any
+    if w < GU_MIN_W or h < GU_MIN_H or w > 4096 or h > 4096 or w * h > gu_max_w * gu_max_h then return end
+    gu_ui.width <- w
+    gu_ui.height <- h
+    gu_draw()
+    sys_resize(w, h)
+    ui_flush(&gu_ui)
+    sys_print("guests: size ")
+    sys_print_dec(w)
+    sys_print("x")
+    sys_print_dec(h)
+    sys_print("\n")
+end
+
+proc gu_event(e: @Event) in any
+    if e.kind != EV_MOVE then gu_redraw <- true end
+    if e.kind == EV_KEY then
+        if ui_keys_feed(&gu_keys, e.a as u8, &gu_key) then gu_on_key(&gu_key) end
+    elif e.kind == EV_DOWN then
+        if e.c & 1 != 0 then gu_click(e.a, e.b) end
+    elif e.kind == EV_SHELL then
+        gu_shell_event()
+    elif e.kind == EV_RESIZE then
+        gu_resize(e.a, e.b)
+    elif e.kind == EV_CLOSE then
+        if gu_page != GP_COPY then gu_leave() end
+    end
+end
+
+proc kmain(u: u64) -> u64 in boot
+    title = "Guests"
+    area = ui_win_area(GU_W, GU_H)
+    gu_max_w <- area >> 32
+    gu_max_h <- area & 0xFFFFFFFF
+    gu_pixels <- ui_take_pixels(&gu_px_grant, gu_max_w, gu_max_h)
+    if gu_pixels == 0 then
+        sys_print("guests: no memory for the window\n")
+        return 3
+    end
+    fit = ui_win_fit(GU_W, GU_H, GU_MIN_W, GU_MIN_H)
+    w = fit >> 32
+    h = fit & 0xFFFFFFFF
+    gu_req.pixels <- gu_pixels
+    gu_req.width <- w
+    gu_req.height <- h
+    gu_req.title <- &title.bytes[0]
+    gu_req.title_len <- title.len
+    if not sys_window(&gu_req) then
+        sys_print("guests: no window; start it from a desktop session\n")
+        return 1
+    end
+    if not ui_init(&gu_ui, gu_pixels, w, h) then
+        sys_print("guests: no font\n")
+        return 2
+    end
+    ui_keys_reset(&gu_keys)
+    sys_resizable(gu_max_w, gu_max_h)
+    gu_sh.op <- SHELL_OP_OPEN
+    gu_sh.cols <- 120
+    gu_sh.rows <- 40
+    id = sys_shell(&gu_sh)
+    if id == SYS_FAIL then
+        sys_print("guests: no shell pane\n")
+        return 4
+    end
+    gu_pane <- id
+    gu_step <- GT_START
+    gu_draw()
+    ui_flush(&gu_ui)
+    sys_print("guests: ready\n")
+    loop
+        if not sys_event(&gu_ev, true) then
+            sys_yield()
+        else
+            gu_event(&gu_ev)
+            while sys_event(&gu_ev, false) do gu_event(&gu_ev) end
+            if ui_keys_flush(&gu_keys, &gu_key) then
+                gu_on_key(&gu_key)
+                gu_redraw <- true
+            end
+            if gu_redraw then
+                gu_redraw <- false
+                gu_draw()
+                ui_flush(&gu_ui)
+            end
+        end
+        if gu_quit then
+            gu_sh.op <- SHELL_OP_CLOSE
+            gu_sh.id <- gu_pane
+            sys_shell(&gu_sh)
+            return 0
+        end
+    end
+    return 0
+end

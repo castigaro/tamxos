@@ -1,0 +1,761 @@
+-- The program windows' page tables (ADR 0074): every change below the windows, the heaps' charged ranges and their promised frames live in the domain win, so any core can fill a page.
+
+use "domain.tmxl"
+use "pmm.tmxl"
+
+const WIN_PRESENT: u64 = 0x1
+const WIN_WRITE: u64 = 0x2
+const WIN_ACCESSED: u64 = 0x20
+const WIN_HUGE: u64 = 0x80
+-- A swapped page (ADR 0076): the present bit clear, this bit set and the slot from bit 12 on.
+const WIN_SWAPPED: u64 = 0x400
+-- A page of a share (ADR 0078): its frame belongs to the share, so no unmap gives it back.
+const WIN_SHARED: u64 = 0x200
+const WIN_NO_EXEC: u64 = 1 << 63
+const WIN_ADDR: u64 = 0x000FFFFFFFFFF000
+const WIN_PAGE: u64 = 4096
+const WIN_PML4_SPAN: u64 = 0x8000000000
+-- Pages filled around a fault, aligned: 64 KiB.
+const WIN_AROUND: u64 = 16
+-- A charged area promises one page table per 512 pages and two more.
+const WIN_TABLE_PAGES: u64 = 512
+const WIN_TABLES_EXTRA: u64 = 2
+const WIN_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+-- What win_fill and win_pin answer besides a count: a page waits in a slot, or no frame is left above the low mark.
+const WIN_IN_SLOT: u64 = 0xFFFFFFFFFFFFFFFE
+const WIN_NO_FRAME: u64 = 0xFFFFFFFFFFFFFFFD
+-- Slots of the swap: 32-byte entries, 128 per frame, at most 16384 frames of them (8 GiB).
+const WIN_SLOTS_PER_FRAME: u64 = 128
+const WIN_SLOT_FRAMES: u64 = 16384
+const WIN_SLOT_FREE: u64 = 0
+const WIN_SLOT_TAKEN: u64 = 1
+const WIN_SLOT_HELD: u64 = 2
+-- Fills of first use keep this many frames free while swap is on, for the kernel and the pages coming back.
+const WIN_KEEP_FRAMES: u64 = 256
+
+-- The heap of one window: the charged range [lo, hi), the frames still promised to it, the pages of it present now and the pages filled on first use in all.
+record WinHeap
+    lo       : u64
+    hi       : u64
+    promised : u64
+    present  : u64
+    filled   : u64
+    -- Swap (ADR 0076): the pages in slots now, the clock hand as an offset from lo, the range kept present (the pixels on the screen), and the pages gone out and come back in all.
+    swapped  : u64
+    hand     : u64
+    keep_lo  : u64
+    keep_hi  : u64
+    outs     : u64
+    ins      : u64
+end
+
+-- One slot of the swap: the tag and write counter of the page sealed in it, and whether it is free, taken or held for a page on its way out.
+record WinSlot
+    tag     : [u8; 16]
+    counter : u64
+    state   : u64
+end
+
+-- A page chosen to go out: its address, its frame and the slot held for it.
+record WinVictim
+    va    : u64
+    frame : u64
+    slot  : u64
+end
+
+-- A swapped page found by win_slot_of: its slot, tag and counter.
+record WinSwapped
+    slot    : u64
+    tag     : [u8; 16]
+    counter : u64
+end
+
+static win_root : u64 in win
+static win_heaps : @WinHeap in win
+static win_count : u64 in win
+static win_base : u64 in win
+static win_size : u64 in win
+-- False until win_setup and on the host without a tree of its own; while false, heaps are mapped by their callers at once.
+static win_on : bool in win
+-- False on the host, where the tree is a test's and invlpg faults.
+static win_live : bool in win
+-- The slots of the swap: frames of entries, their number, the free ones and where the next search starts; the swapped entries an unmap gave back.
+static win_slot_dir : [u64; 16384] in win
+static win_slots : u64 in win
+static win_slots_free : u64 in win
+static win_slot_hint : u64 in win
+static win_unswapped : u64 in win
+-- The frames fills leave free while swap is on; host tests make it small.
+static win_low : u64 in win = WIN_KEEP_FRAMES
+
+-- Takes the root of the tables, a heap record per window, the number of windows and where they lie; creates the PDPTs over the windows, so that nothing above a window's 1 GiB entries changes later.
+proc win_setup(root: u64, heaps: @WinHeap, n: u64, base: u64, size: u64, live: bool) -> bool in any
+    var ok = true
+    enter win do
+        win_root <- root
+        win_heaps <- heaps
+        win_count <- n
+        win_base <- base
+        win_size <- size
+        win_live <- live
+        for i in 0 .. n do
+            heaps[i].lo <- 0
+            heaps[i].hi <- 0
+            heaps[i].promised <- 0
+            heaps[i].present <- 0
+            heaps[i].filled <- 0
+            win_heap_zero(&heaps[i])
+        end
+        var at = base
+        while at < base + n * size do
+            if win_step(root, at, 39, true, WIN_NONE) == 0 then ok <- false end
+            at <- at + WIN_PML4_SPAN
+        end
+        win_on <- ok
+    end
+    return ok
+end
+
+proc win_heap_zero(h: @WinHeap) in any
+    h.swapped <- 0
+    h.hand <- 0
+    h.keep_lo <- 0
+    h.keep_hi <- 0
+    h.outs <- 0
+    h.ins <- 0
+end
+
+-- True once heaps are charged and filled on first use.
+proc win_demand() -> bool in any
+    var r = false
+    enter win do
+        r <- win_on
+    end
+    return r
+end
+
+-- The table below the entry for va at the level of shift in the table at phys, created from a promise of heap h or the free frames when create is set; 0 when absent, a large page or out of frames.
+proc win_step(table: u64, va: u64, shift: u64, create: bool, h: u64) -> u64 in win
+    e = trust @u64 (table + ((va >> shift) & 0x1FF) * 8)
+    v = e^
+    if v & WIN_PRESENT != 0 then
+        if v & WIN_HUGE != 0 then return 0 end
+        return v & WIN_ADDR
+    end
+    if not create then return 0 end
+    f = win_frame(h, PMM_OWN_TABLE, false)
+    if f == 0 then return 0 end
+    e^ <- f | WIN_PRESENT | WIN_WRITE
+    return f
+end
+
+-- A zeroed frame for owner: one promised to heap h while it has promises left, else a free one; 0 when there is none, or with low set when swap is on and only the low mark is left.
+proc win_frame(h: u64, owner: u64, low: bool) -> u64 in win
+    if low and win_slots > 0 and pmm_frames_left() <= win_low then return 0 end
+    if h < win_count and win_heaps[h].promised > 0 then
+        f = pmm_alloc_promised_as(owner)
+        if f != 0 then win_heaps[h].promised <- win_heaps[h].promised - 1 end
+        return f
+    end
+    return pmm_alloc_as(owner)
+end
+
+-- The address of the leaf entry for va, its tables created when create is set; 0 when there is none.
+proc win_leaf(va: u64, create: bool, h: u64) -> u64 in win
+    if win_root == 0 then return 0 end
+    pdpt = win_step(win_root, va, 39, create, h)
+    if pdpt == 0 then return 0 end
+    pd = win_step(pdpt, va, 30, create, h)
+    if pd == 0 then return 0 end
+    pt = win_step(pd, va, 21, create, h)
+    if pt == 0 then return 0 end
+    return pt + ((va >> 12) & 0x1FF) * 8
+end
+
+proc win_flush(va: u64) in win
+    if win_live then cpu.invlpg(va) end
+end
+
+-- True when the page at va is mapped.
+proc win_present_in(va: u64) -> bool in win
+    e = win_leaf(va, false, WIN_NONE)
+    if e == 0 then return false end
+    return (trust @u64 e)^ & WIN_PRESENT != 0
+end
+
+-- Maps the page at va to frame, writable and not executable, its tables from heap h's promises first.
+proc win_map_in(va: u64, frame: u64, h: u64) -> bool in win
+    e = win_leaf(va, true, h)
+    if e == 0 then return false end
+    (trust @u64 e)^ <- (frame & WIN_ADDR) | WIN_PRESENT | WIN_WRITE | WIN_NO_EXEC
+    win_flush(va)
+    return true
+end
+
+-- Removes the mapping at va and returns its frame, 0 when it was not mapped; a swapped page gives its slot back.
+proc win_unmap_in(va: u64) -> u64 in win
+    e = win_leaf(va, false, WIN_NONE)
+    if e == 0 then return 0 end
+    p = trust @u64 e
+    v = p^
+    if v & WIN_PRESENT == 0 then
+        if v & WIN_SWAPPED != 0 then
+            win_slot_free(v >> 12)
+            win_unswapped <- win_unswapped + 1
+            p^ <- 0
+        end
+        return 0
+    end
+    p^ <- 0
+    win_flush(va)
+    if v & WIN_SHARED != 0 then return 0 end
+    return v & WIN_ADDR
+end
+
+-- Maps a share's frame at va, writable or read-only, never executable; its tables come from the kernel's frames.
+proc win_share_map(va: u64, frame: u64, write: bool) -> bool in any
+    var ok = false
+    enter win do
+        e = win_leaf(va, true, WIN_NONE)
+        if e != 0 then
+            var v = (frame & WIN_ADDR) | WIN_PRESENT | WIN_SHARED | WIN_NO_EXEC
+            if write then v <- v | WIN_WRITE end
+            (trust @u64 e)^ <- v
+            win_flush(va)
+            ok <- true
+        end
+    end
+    return ok
+end
+
+-- Clears the mapping of a share's page at va and leaves its frame to the share.
+proc win_share_unmap(va: u64) in any
+    enter win do
+        e = win_leaf(va, false, WIN_NONE)
+        if e != 0 then
+            p = trust @u64 e
+            if p^ & WIN_SHARED != 0 then
+                p^ <- 0
+                win_flush(va)
+            end
+        end
+    end
+end
+
+-- The entry that maps va, 0 when no table holds it.
+proc win_entry(va: u64) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        e = win_leaf(va, false, WIN_NONE)
+        if e != 0 then r <- (trust @u64 e)^ end
+    end
+    return r
+end
+
+-- Maps fresh frames of programs at [va, va + n), page by page, stopping while only keep bytes would be left free when keep is not 0; the bytes mapped.
+proc win_fresh(va: u64, n: u64, keep: u64) -> u64 in any
+    var done: u64 = 0
+    enter win do
+        var go = true
+        while go and done < n do
+            if keep != 0 and pmm_free_frames() * WIN_PAGE <= keep then
+                go <- false
+            else
+                f = pmm_alloc_as(PMM_OWN_PROGRAM)
+                if f == 0 then
+                    go <- false
+                elif not win_map_in(va + done, f, WIN_NONE) then
+                    pmm_free_as(f, PMM_OWN_PROGRAM)
+                    go <- false
+                else
+                    done <- done + WIN_PAGE
+                end
+            end
+        end
+    end
+    return done
+end
+
+-- Unmaps [va, va + n) and gives its frames back; the frames freed.
+proc win_drop_in(va: u64, n: u64) -> u64 in win
+    var freed: u64 = 0
+    var at: u64 = 0
+    while at < n do
+        f = win_unmap_in(va + at)
+        if f != 0 then
+            pmm_free_as(f, PMM_OWN_PROGRAM)
+            freed <- freed + 1
+        end
+        at <- at + WIN_PAGE
+    end
+    return freed
+end
+
+proc win_drop(va: u64, n: u64) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        r <- win_drop_in(va, n)
+    end
+    return r
+end
+
+-- The frames an area of pages promises: the pages and the tables they may need.
+proc win_promise_of(pages: u64) -> u64 in any
+    return pages + pages / WIN_TABLE_PAGES + WIN_TABLES_EXTRA
+end
+
+-- Charges window i's heap from lo up to hi, which only grows here: promises the new pages; false with nothing changed when memory cannot hold them.
+proc win_grow(i: u64, lo: u64, hi: u64) -> bool in any
+    var ok = false
+    enter win do
+        if i < win_count then
+            hp = &win_heaps[i]
+            if hp.hi == 0 then
+                hp.lo <- lo
+                hp.hi <- lo
+            end
+            if hi <= hp.hi then
+                ok <- true
+            else
+                n = win_promise_of((hi - hp.hi) / WIN_PAGE)
+                if pmm_promise(n) then
+                    hp.promised <- hp.promised + n
+                    hp.hi <- hi
+                    ok <- true
+                end
+            end
+        end
+    end
+    return ok
+end
+
+-- Ends window i's heap at hi: the pages from hi on go back, and what stays promised is at most what the rest needs.
+proc win_cut(i: u64, hi: u64) in any
+    enter win do
+        if i < win_count and hi < win_heaps[i].hi then
+            hp = &win_heaps[i]
+            var to = hi
+            if to < hp.lo then to <- hp.lo end
+            win_unswapped <- 0
+            freed = win_drop_in(to, hp.hi - to)
+            if freed > hp.present then hp.present <- 0 else hp.present <- hp.present - freed end
+            if win_unswapped > hp.swapped then hp.swapped <- 0 else hp.swapped <- hp.swapped - win_unswapped end
+            hp.hi <- to
+            if hp.hand >= to - hp.lo then hp.hand <- 0 end
+            pages = (to - hp.lo) / WIN_PAGE
+            var need: u64 = 0
+            if pages > hp.present + hp.swapped then need <- win_promise_of(pages - hp.present - hp.swapped) end
+            if hp.promised > need then
+                pmm_unpromise(hp.promised - need)
+                hp.promised <- need
+            end
+        end
+    end
+end
+
+-- Forgets window i's heap and its promises; its pages go with the window.
+proc win_clear(i: u64) in any
+    enter win do
+        if i < win_count then
+            hp = &win_heaps[i]
+            pmm_unpromise(hp.promised)
+            hp.lo <- 0
+            hp.hi <- 0
+            hp.promised <- 0
+            hp.present <- 0
+            win_heap_zero(hp)
+        end
+    end
+end
+
+-- Maps a zeroed frame at the page va of heap i unless it is there: 0 when it is there now, WIN_IN_SLOT when it waits in a slot of the swap, WIN_NO_FRAME when no frame or table could be had (with low, also when only the low mark is left).
+proc win_fill_page(i: u64, va: u64, low: bool) -> u64 in win
+    e = win_leaf(va, false, WIN_NONE)
+    if e != 0 then
+        v = (trust @u64 e)^
+        if v & WIN_PRESENT != 0 then return 0 end
+        if v & WIN_SWAPPED != 0 then return WIN_IN_SLOT end
+    end
+    f = win_frame(i, PMM_OWN_PROGRAM, low)
+    if f == 0 then return WIN_NO_FRAME end
+    if not win_map_in(va, f, i) then
+        pmm_free_as(f, PMM_OWN_PROGRAM)
+        return WIN_NO_FRAME
+    end
+    hp = &win_heaps[i]
+    hp.present <- hp.present + 1
+    hp.filled <- hp.filled + 1
+    return 0
+end
+
+-- The window whose first byte is base, win_count for none.
+proc win_index(base: u64) -> u64 in win
+    if win_size == 0 or base < win_base or (base - win_base) % win_size != 0 then return win_count end
+    i = (base - win_base) / win_size
+    if i >= win_count then return win_count end
+    return i
+end
+
+-- Fills the page at addr of the heap of the window at base and the untouched pages around it in the heap, WIN_AROUND aligned; the pages filled, WIN_NONE when addr is not in the charged heap, WIN_IN_SLOT when its page waits in the swap, WIN_NO_FRAME when no frame is left above the low mark.
+proc win_fill(base: u64, addr: u64) -> u64 in any
+    var r = WIN_NONE
+    enter win do
+        i = win_index(base)
+        if win_on and i < win_count then
+            hp = &win_heaps[i]
+            if addr >= hp.lo and addr < hp.hi then
+                before = hp.filled
+                va = addr & ~(WIN_PAGE - 1)
+                own = win_fill_page(i, va, true)
+                if own == 0 then
+                    span = WIN_AROUND * WIN_PAGE
+                    var at = va & ~(span - 1)
+                    var stop = at + span
+                    if at < hp.lo then at <- hp.lo end
+                    if stop > hp.hi then stop <- hp.hi end
+                    var go = true
+                    while go and at < stop do
+                        if win_fill_page(i, at, true) == WIN_NO_FRAME then go <- false end
+                        at <- at + WIN_PAGE
+                    end
+                    r <- hp.filled - before
+                else
+                    r <- own
+                end
+            end
+        end
+    end
+    return r
+end
+
+-- Pins [addr, addr + len) of the window at base: every page of it in the charged heap is filled; 0 when all are there, the address of the first page that waits in the swap, WIN_NONE when one could not be filled.
+proc win_pin_at(base: u64, addr: u64, len: u64) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        i = win_index(base)
+        if win_on and i < win_count and len > 0 then
+            hp = &win_heaps[i]
+            var at = addr & ~(WIN_PAGE - 1)
+            var stop = addr + len
+            if at < hp.lo then at <- hp.lo end
+            if stop > hp.hi then stop <- hp.hi end
+            while r == 0 and at < stop do
+                k = win_fill_page(i, at, false)
+                if k == WIN_IN_SLOT then
+                    r <- at
+                elif k != 0 then
+                    r <- WIN_NONE
+                end
+                at <- at + WIN_PAGE
+            end
+        end
+    end
+    return r
+end
+
+-- True when every page of the range in the charged heap is present now, filling untouched ones; a page in the swap answers false.
+proc win_pin(base: u64, addr: u64, len: u64) -> bool in any
+    return win_pin_at(base, addr, len) == 0
+end
+
+-- The pages window i's heap filled on first use since the window was set up, and its frames promised now.
+proc win_heap_filled(i: u64) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        if i < win_count then r <- win_heaps[i].filled end
+    end
+    return r
+end
+
+proc win_heap_promised(i: u64) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        if i < win_count then r <- win_heaps[i].promised end
+    end
+    return r
+end
+
+-- True when the page at va is mapped, for tests and checks.
+proc win_present(va: u64) -> bool in any
+    var r = false
+    enter win do
+        r <- win_present_in(va)
+    end
+    return r
+end
+
+-- Swap (ADR 0076)
+
+-- The entry of slot s.
+proc win_slot_entry(s: u64) -> @WinSlot in win
+    return trust @WinSlot (win_slot_dir[(s / WIN_SLOTS_PER_FRAME) % WIN_SLOT_FRAMES] + (s % WIN_SLOTS_PER_FRAME) * sizeof(WinSlot))
+end
+
+-- Holds a free slot for a page on its way out and takes it from the commit's room; WIN_NONE when every slot is taken.
+proc win_slot_take() -> u64 in win
+    if win_slots_free == 0 then return WIN_NONE end
+    var k: u64 = 0
+    var s = win_slot_hint
+    while k < win_slots do
+        if s >= win_slots then s <- 0 end
+        e = win_slot_entry(s)
+        if e.state == WIN_SLOT_FREE then
+            e.state <- WIN_SLOT_HELD
+            win_slots_free <- win_slots_free - 1
+            win_slot_hint <- s + 1
+            pmm_backing_take(1)
+            return s
+        end
+        s <- s + 1
+        k <- k + 1
+    end
+    return WIN_NONE
+end
+
+-- Gives slot s back to the free ones and to the commit's room.
+proc win_slot_free(s: u64) in win
+    if s >= win_slots then return end
+    e = win_slot_entry(s)
+    if e.state == WIN_SLOT_FREE then return end
+    e.state <- WIN_SLOT_FREE
+    e.counter <- 0
+    win_slots_free <- win_slots_free + 1
+    pmm_backing_give(1)
+end
+
+proc win_slot_release(s: u64) in any
+    enter win do
+        win_slot_free(s)
+    end
+end
+
+-- Puts frame f of zeroed entries at k of the slot table, before win_swap_start.
+proc win_swap_table(k: u64, f: u64) in any
+    enter win do
+        if k < WIN_SLOT_FRAMES then win_slot_dir[k] <- f end
+    end
+end
+
+-- Starts swap with n slots in the frames put by win_swap_table; their room counts in the commit from now on.
+proc win_swap_start(n: u64) -> bool in any
+    var ok = false
+    enter win do
+        if win_slots == 0 and n > 0 and n <= WIN_SLOT_FRAMES * WIN_SLOTS_PER_FRAME then
+            win_slots <- n
+            win_slots_free <- n
+            win_slot_hint <- 0
+            pmm_backing_give(n)
+            ok <- true
+        end
+    end
+    return ok
+end
+
+-- Stops swap when no page is in it and the commit holds without its room; false with nothing changed otherwise.
+proc win_swap_stop() -> bool in any
+    var ok = false
+    enter win do
+        if win_slots > 0 and win_slots_free == win_slots and pmm_backing_drop(win_slots) then
+            win_slots <- 0
+            win_slots_free <- 0
+            ok <- true
+        end
+    end
+    return ok
+end
+
+-- The frame of slot table k, for giving the table back after win_swap_stop.
+proc win_swap_table_at(k: u64) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        if k < WIN_SLOT_FRAMES then r <- win_slot_dir[k] end
+    end
+    return r
+end
+
+-- The slots in all and the free ones.
+proc win_swap_slots() -> u64 in any
+    var r: u64 = 0
+    enter win do
+        r <- win_slots
+    end
+    return r
+end
+
+proc win_swap_free() -> u64 in any
+    var r: u64 = 0
+    enter win do
+        r <- win_slots_free
+    end
+    return r
+end
+
+-- Keeps [lo, hi) of the heap of the window at base present: the clock passes over it.
+proc win_keep(base: u64, lo: u64, hi: u64) in any
+    enter win do
+        i = win_index(base)
+        if i < win_count then
+            win_heaps[i].keep_lo <- lo
+            win_heaps[i].keep_hi <- hi
+        end
+    end
+end
+
+-- The pages of window i's heap present now and in slots now, and those that went out and came back in all.
+proc win_heap_present(i: u64) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        if i < win_count then r <- win_heaps[i].present end
+    end
+    return r
+end
+
+proc win_heap_swapped(i: u64) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        if i < win_count then r <- win_heaps[i].swapped end
+    end
+    return r
+end
+
+proc win_heap_outs(i: u64) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        if i < win_count then r <- win_heaps[i].outs end
+    end
+    return r
+end
+
+proc win_heap_ins(i: u64) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        if i < win_count then r <- win_heaps[i].ins end
+    end
+    return r
+end
+
+-- Moves the clock of the heap of the window at base to a present page whose accessed bit is clear, clearing the set bits it passes, and holds a slot for it; false when there is none after two turns or no slot is free. The program does not run meanwhile, so a cleared bit needs no flush: the page's own flush comes when it goes out.
+proc win_victim(base: u64, out: @WinVictim) -> bool in any
+    var ok = false
+    enter win do
+        i = win_index(base)
+        if win_on and win_slots_free > 0 and i < win_count and win_heaps[i].present > 0 then
+            hp = &win_heaps[i]
+            span = hp.hi - hp.lo
+            var steps = 2 * (span / WIN_PAGE)
+            var go = true
+            while go and steps > 0 do
+                if hp.hand >= span then hp.hand <- 0 end
+                va = hp.lo + hp.hand
+                e = win_leaf(va, false, WIN_NONE)
+                -- To the next 2 MiB, or the heap's end: the entries of one table.
+                var next = ((va + 0x200000) & ~0x1FFFFF) - hp.lo
+                if next > span then next <- span end
+                if e == 0 then
+                    n = (next - hp.hand) / WIN_PAGE + 1
+                    if n >= steps then steps <- 0 else steps <- steps - n end
+                    hp.hand <- next
+                else
+                    var at = e
+                    while go and steps > 0 and hp.hand < next do
+                        p = trust @u64 at
+                        v = p^
+                        here = hp.lo + hp.hand
+                        hp.hand <- hp.hand + WIN_PAGE
+                        at <- at + 8
+                        steps <- steps - 1
+                        if v & WIN_PRESENT != 0 and not (here >= hp.keep_lo and here < hp.keep_hi) then
+                            if v & WIN_ACCESSED != 0 then
+                                p^ <- v & ~WIN_ACCESSED
+                            else
+                                s = win_slot_take()
+                                if s != WIN_NONE then
+                                    out.va <- here
+                                    out.frame <- v & WIN_ADDR
+                                    out.slot <- s
+                                    ok <- true
+                                end
+                                go <- false
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return ok
+end
+
+-- Takes the chosen page out once its contents are sealed in its slot: its entry holds the slot, its frame goes back; false, with the slot given back, when the page changed meanwhile.
+proc win_swap_out(base: u64, v: @WinVictim, tag: @u8, counter: u64) -> bool in any
+    var ok = false
+    enter win do
+        i = win_index(base)
+        e = win_leaf(v.va, false, WIN_NONE)
+        if i < win_count and e != 0 then
+            p = trust @u64 e
+            w = p^
+            if w & WIN_PRESENT != 0 and w & WIN_ADDR == v.frame then
+                p^ <- (v.slot << 12) | WIN_SWAPPED
+                win_flush(v.va)
+                s = win_slot_entry(v.slot)
+                mem.copy(&s.tag[0], tag, 16)
+                s.counter <- counter
+                s.state <- WIN_SLOT_TAKEN
+                pmm_free_as(v.frame, PMM_OWN_PROGRAM)
+                hp = &win_heaps[i]
+                if hp.present > 0 then hp.present <- hp.present - 1 end
+                hp.swapped <- hp.swapped + 1
+                hp.outs <- hp.outs + 1
+                ok <- true
+            end
+        end
+        if not ok then win_slot_free(v.slot) end
+    end
+    return ok
+end
+
+-- What the page at va is: 0 untouched or unknown, 1 present, 2 in a slot, which out then names with its tag and counter.
+proc win_slot_of(va: u64, out: @WinSwapped) -> u64 in any
+    var r: u64 = 0
+    enter win do
+        e = win_leaf(va & ~(WIN_PAGE - 1), false, WIN_NONE)
+        if e != 0 then
+            v = (trust @u64 e)^
+            if v & WIN_PRESENT != 0 then
+                r <- 1
+            elif v & WIN_SWAPPED != 0 and (v >> 12) < win_slots then
+                s = win_slot_entry(v >> 12)
+                out.slot <- v >> 12
+                mem.copy(&out.tag[0], &s.tag[0], 16)
+                out.counter <- s.counter
+                r <- 2
+            end
+        end
+    end
+    return r
+end
+
+-- Maps frame at the page va of the heap at base, which held slot, and gives the slot back; false when the entry no longer holds that slot.
+proc win_swap_in(base: u64, va: u64, slot: u64, frame: u64) -> bool in any
+    var ok = false
+    enter win do
+        i = win_index(base)
+        page = va & ~(WIN_PAGE - 1)
+        e = win_leaf(page, false, WIN_NONE)
+        if i < win_count and e != 0 then
+            p = trust @u64 e
+            if p^ == (slot << 12) | WIN_SWAPPED then
+                p^ <- (frame & WIN_ADDR) | WIN_PRESENT | WIN_WRITE | WIN_NO_EXEC
+                win_flush(page)
+                win_slot_free(slot)
+                hp = &win_heaps[i]
+                hp.present <- hp.present + 1
+                if hp.swapped > 0 then hp.swapped <- hp.swapped - 1 end
+                hp.ins <- hp.ins + 1
+                ok <- true
+            end
+        end
+    end
+    return ok
+end

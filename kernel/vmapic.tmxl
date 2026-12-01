@@ -1,0 +1,255 @@
+-- The local APIC of a guest in x2APIC mode (M59b): its register file behind MSRs 0x800 to 0x8FF, the request and in-service bitmaps with TPR, PPR and EOI, self-IPIs through the ICR and the self-IPI register, and the timer in one-shot, periodic and TSC-deadline mode counting on the TSC.
+
+use "guest.tmxl"
+
+-- The answer of vmapic_pending_vector and vmapic_take when nothing is requested.
+const VMAPIC_NONE: u64 = 256
+-- SPIV's software enable, an LVT entry's mask, the timer's modes in LVT bits 18:17.
+const VMAPIC_SPIV_ENABLE: u64 = 0x100
+const VMAPIC_LVT_MASK: u64 = 0x10000
+const VMAPIC_MODE_ONESHOT: u64 = 0
+const VMAPIC_MODE_PERIODIC: u64 = 1
+const VMAPIC_MODE_DEADLINE: u64 = 2
+-- The x2APIC registers with an effect beyond storing.
+const VMAPIC_PPR: u64 = 0x80A
+const VMAPIC_EOI: u64 = 0x80B
+const VMAPIC_ISR0: u64 = 0x810
+const VMAPIC_IRR0: u64 = 0x820
+const VMAPIC_ICR: u64 = 0x830
+const VMAPIC_LVT_TIMER: u64 = 0x832
+const VMAPIC_TIMER_ICR: u64 = 0x838
+const VMAPIC_TIMER_CCR: u64 = 0x839
+const VMAPIC_TIMER_DCR: u64 = 0x83E
+const VMAPIC_SELF_IPI: u64 = 0x83F
+
+-- The TSC value the timer counts against.
+proc vmapic_now() -> u64 in any
+    return cpu.rdtsc()
+end
+
+-- The highest vector set in a bitmap of four words, VMAPIC_NONE when none.
+proc vmapic_top(w: @u64) -> u64 in any
+    var i: u64 = 4
+    while i > 0 do
+        i <- i - 1
+        x = w[i]
+        if x != 0 then
+            var b: u64 = 63
+            while x >> b == 0 do b <- b - 1 end
+            return i * 64 + b
+        end
+    end
+    return VMAPIC_NONE
+end
+
+-- Sets vector v in a bitmap of four words.
+proc vmapic_set(w: @u64, v: u64) in any
+    i = (v >> 6) & 3
+    w[i] <- w[i] | ((1 as u64) << (v & 63))
+end
+
+-- Clears vector v in a bitmap of four words.
+proc vmapic_clear(w: @u64, v: u64) in any
+    i = (v >> 6) & 3
+    w[i] <- w[i] & ~((1 as u64) << (v & 63))
+end
+
+-- Requests vector v (16 to 255; the vectors below are reserved and dropped).
+proc vmapic_request(g: @Guest, v: u64) in any
+    if v < 16 or v > 255 then return end
+    vmapic_set(&g.apic.irr[0], v)
+end
+
+-- The divider of the timer from DCR bits 0, 1 and 3: 2 to 128, or 1 for 0b1011.
+proc vmapic_divider(dcr: u64) -> u64 in any
+    v = ((dcr & 8) >> 1) | (dcr & 3)
+    if v == 7 then return 1 end
+    return (2 as u64) << v
+end
+
+-- The timer's mode from its LVT entry.
+proc vmapic_mode(a: @VmApic) -> u64 in any
+    return (a.lvt_timer >> 17) & 3
+end
+
+-- The processor priority: the TPR, or the class of the highest vector in service when that is higher.
+proc vmapic_ppr(a: @VmApic) -> u64 in any
+    top = vmapic_top(&a.isr[0])
+    if top != VMAPIC_NONE and top & 0xF0 > a.tpr then return top & 0xF0 end
+    return a.tpr
+end
+
+-- Bits 32n to 32n + 31 of a bitmap of four words.
+proc vmapic_word(w: @u64, n: u64) -> u64 in any
+    return (w[(n >> 1) & 3] >> ((n & 1) * 32)) & 0xFFFFFFFF
+end
+
+-- The current count at the TSC value now: the TSC ticks until the timer fires divided by the divider, in one-shot and periodic mode while it is armed, else 0.
+proc vmapic_count(a: @VmApic, now: u64) -> u64 in any
+    mode = vmapic_mode(a)
+    if a.deadline == 0 or mode == VMAPIC_MODE_DEADLINE then return 0 end
+    div = vmapic_divider(a.timer_dcr)
+    if now < a.deadline then return (a.deadline - now) / div end
+    if mode == VMAPIC_MODE_PERIODIC and a.period != 0 then return (a.period - (now - a.deadline) % a.period) / div end
+    return 0
+end
+
+-- A read of x2APIC register msr (0x800 to 0x8FF) at the TSC value now; unknown and write-only registers and the TMR read 0.
+proc vmapic_read_at(g: @Guest, msr: u64, now: u64) -> u64 in any
+    a = &g.apic
+    if msr >= VMAPIC_ISR0 and msr < VMAPIC_ISR0 + 8 then return vmapic_word(&a.isr[0], msr - VMAPIC_ISR0) end
+    if msr >= VMAPIC_IRR0 and msr < VMAPIC_IRR0 + 8 then return vmapic_word(&a.irr[0], msr - VMAPIC_IRR0) end
+    if msr == 0x802 then return a.id end
+    if msr == 0x803 then return a.version end
+    if msr == 0x808 then return a.tpr end
+    if msr == VMAPIC_PPR then return vmapic_ppr(a) end
+    if msr == 0x80D then return a.ldr end
+    if msr == 0x80F then return a.spiv end
+    if msr == 0x828 then return a.esr end
+    if msr == VMAPIC_ICR then return a.icr end
+    if msr == VMAPIC_LVT_TIMER then return a.lvt_timer end
+    if msr == 0x833 then return a.lvt_therm end
+    if msr == 0x834 then return a.lvt_pmc end
+    if msr == 0x835 then return a.lvt_lint0 end
+    if msr == 0x836 then return a.lvt_lint1 end
+    if msr == 0x837 then return a.lvt_error end
+    if msr == VMAPIC_TIMER_ICR then return a.timer_icr end
+    if msr == VMAPIC_TIMER_CCR then return vmapic_count(a, now) end
+    if msr == VMAPIC_TIMER_DCR then return a.timer_dcr end
+    return 0
+end
+
+-- A read of x2APIC register msr now.
+proc vmapic_read(g: @Guest, msr: u64) -> u64 in any
+    return vmapic_read_at(g, msr, vmapic_now())
+end
+
+-- Stops the timer.
+proc vmapic_disarm(a: @VmApic) in any
+    a.deadline <- 0
+    a.period <- 0
+end
+
+-- An ICR write: a fixed interrupt to this APIC (shorthand self, all including self, or none with its id as destination) is requested, everything else is only stored.
+proc vmapic_icr(g: @Guest, value: u64) in any
+    a = &g.apic
+    a.icr <- value
+    if (value >> 8) & 7 != 0 then return end
+    short = (value >> 18) & 3
+    if short == 1 or short == 2 or (short == 0 and value >> 32 == a.id) then vmapic_request(g, value & 0xFF) end
+end
+
+-- A write to the LVT timer entry; a change of the mode stops the timer and forgets the TSC deadline.
+proc vmapic_lvt_timer(g: @Guest, v: u64) in any
+    a = &g.apic
+    old = vmapic_mode(a)
+    a.lvt_timer <- v & 0x700FF
+    if vmapic_mode(a) != old then
+        vmapic_disarm(a)
+        g.msrs.tsc_deadline <- 0
+    end
+end
+
+-- A write of the initial count at the TSC value now: in one-shot and periodic mode a count arms the timer for count times the divider TSC ticks and 0 stops it; in TSC-deadline mode it is stored without effect.
+proc vmapic_initial(g: @Guest, v: u64, now: u64) in any
+    a = &g.apic
+    a.timer_icr <- v
+    if vmapic_mode(a) == VMAPIC_MODE_DEADLINE then return end
+    if v == 0 then
+        vmapic_disarm(a)
+        return
+    end
+    a.timer_start <- now
+    a.period <- v * vmapic_divider(a.timer_dcr)
+    a.deadline <- now + a.period
+end
+
+-- Ends the highest-priority interrupt in service, nothing when none is.
+proc vmapic_eoi(g: @Guest) in any
+    top = vmapic_top(&g.apic.isr[0])
+    if top != VMAPIC_NONE then vmapic_clear(&g.apic.isr[0], top) end
+end
+
+-- A write of value to x2APIC register msr at the TSC value now; read-only and unknown registers take nothing.
+proc vmapic_write_at(g: @Guest, msr: u64, value: u64, now: u64) in any
+    a = &g.apic
+    v = value & 0xFFFFFFFF
+    if msr == 0x808 then
+        a.tpr <- v & 0xFF
+    elif msr == VMAPIC_EOI then
+        vmapic_eoi(g)
+    elif msr == 0x80F then
+        a.spiv <- v & 0x13FF
+    elif msr == 0x828 then
+        a.esr <- 0
+    elif msr == VMAPIC_ICR then
+        vmapic_icr(g, value)
+    elif msr == VMAPIC_LVT_TIMER then
+        vmapic_lvt_timer(g, v)
+    elif msr == 0x833 then
+        a.lvt_therm <- v & 0x107FF
+    elif msr == 0x834 then
+        a.lvt_pmc <- v & 0x107FF
+    elif msr == 0x835 then
+        a.lvt_lint0 <- v & 0x1A7FF
+    elif msr == 0x836 then
+        a.lvt_lint1 <- v & 0x1A7FF
+    elif msr == 0x837 then
+        a.lvt_error <- v & 0x100FF
+    elif msr == VMAPIC_TIMER_ICR then
+        vmapic_initial(g, v, now)
+    elif msr == VMAPIC_TIMER_DCR then
+        a.timer_dcr <- v & 0xB
+    elif msr == VMAPIC_SELF_IPI then
+        vmapic_request(g, v & 0xFF)
+    end
+end
+
+-- A write of value to x2APIC register msr now.
+proc vmapic_write(g: @Guest, msr: u64, value: u64) in any
+    vmapic_write_at(g, msr, value, vmapic_now())
+end
+
+-- A write of the TSC-deadline MSR: kept for reads, and in TSC-deadline mode the instant the timer fires, 0 stopping it.
+proc vmapic_deadline_write(g: @Guest, value: u64) in any
+    g.msrs.tsc_deadline <- value
+    if vmapic_mode(&g.apic) == VMAPIC_MODE_DEADLINE then g.apic.deadline <- value end
+end
+
+-- Fires the timer when it is due at the TSC value now: one-shot and TSC-deadline mode stop (the deadline MSR then reads 0), periodic mode moves to its next period after now; the vector is requested when the LVT entry is unmasked and the APIC software-enabled, and then the answer is true.
+proc vmapic_fire(g: @Guest, now: u64) -> bool in any
+    a = &g.apic
+    if a.deadline == 0 or now < a.deadline then return false end
+    mode = vmapic_mode(a)
+    if mode == VMAPIC_MODE_PERIODIC and a.period != 0 then
+        a.deadline <- a.deadline + a.period
+        if a.deadline <= now then a.deadline <- now + a.period - (now - a.deadline) % a.period end
+    else
+        a.deadline <- 0
+        if mode == VMAPIC_MODE_DEADLINE then g.msrs.tsc_deadline <- 0 end
+    end
+    if a.lvt_timer & VMAPIC_LVT_MASK != 0 or a.spiv & VMAPIC_SPIV_ENABLE == 0 then return false end
+    vmapic_request(g, a.lvt_timer & 0xFF)
+    return true
+end
+
+-- The vector the APIC would deliver: the highest request whose class is above the class of the highest vector in service and above the TPR's, while the APIC is software-enabled; VMAPIC_NONE when none.
+proc vmapic_pending_vector(g: @Guest) -> u64 in any
+    a = &g.apic
+    if a.spiv & VMAPIC_SPIV_ENABLE == 0 then return VMAPIC_NONE end
+    v = vmapic_top(&a.irr[0])
+    if v == VMAPIC_NONE then return VMAPIC_NONE end
+    if v >> 4 <= a.tpr >> 4 then return VMAPIC_NONE end
+    s = vmapic_top(&a.isr[0])
+    if s != VMAPIC_NONE and v >> 4 <= s >> 4 then return VMAPIC_NONE end
+    return v
+end
+
+-- Delivers the vector vmapic_pending_vector names: its request goes into service; VMAPIC_NONE when none.
+proc vmapic_take(g: @Guest) -> u64 in any
+    v = vmapic_pending_vector(g)
+    if v == VMAPIC_NONE then return VMAPIC_NONE end
+    vmapic_clear(&g.apic.irr[0], v)
+    vmapic_set(&g.apic.isr[0], v)
+    return v
+end

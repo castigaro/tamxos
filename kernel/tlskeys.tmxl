@@ -1,0 +1,164 @@
+-- The TLS certificate of the desktop: the P-256 key in /etc/tls/key and the self-signed certificate in /etc/tls/cert.der, loaded at boot or created from the random pool.
+
+use "etc.tmxl"
+use "serial.tmxl"
+use "fs.tmxl"
+use "keys.tmxl"
+use "ssh/random.tmxl"
+use "crypto/sha2.tmxl"
+use "crypto/p256.tmxl"
+use "net/x509.tmxl"
+
+const TLS_KEYS_LEN: u64 = 32
+const TLS_KEYS_PUB_LEN: u64 = 65
+const TLS_KEYS_SERIAL_LEN: u64 = 16
+const TLS_KEYS_CERT_CAP: u64 = 1024
+const TLS_KEYS_KEY_PATH: str = "/etc/tls/key"
+const TLS_KEYS_CERT_PATH: str = "/etc/tls/cert.der"
+-- Permission bits of the certificate: rw for the system, r for everybody else.
+const TLS_KEYS_MODE_64: u64 = 6 * 8 + 4
+-- The name in the certificate's CN, which x509_self_signed writes as "TamXOs tamxos".
+const TLS_KEYS_NAME: str = "tamxos"
+-- Where the certificate came from: none yet, the disk, the random pool and kept on the disk, the random pool and kept only in memory.
+const TLS_KEYS_NONE: u64 = 0
+const TLS_KEYS_DISK: u64 = 1
+const TLS_KEYS_NEW: u64 = 2
+const TLS_KEYS_MEMORY: u64 = 3
+-- "tls: sha256 fingerprint " and 32 bytes as uppercase hex pairs with colons.
+const TLS_KEYS_LINE_MAX: u64 = 128
+
+-- The 32 random bytes that p256_keypair turns into the private scalar; p256_sign takes the same bytes.
+static tls_keys_key : [secret u8; 32]
+static tls_keys_pub : [u8; 65]
+static tls_keys_cert : [u8; 1024]
+static tls_keys_cert_len : u64
+static tls_keys_source : u64 = TLS_KEYS_NONE
+static tls_keys_fingerprint : [u8; 32]
+static tls_keys_line : [u8; 128]
+
+-- True once a certificate and its key are in memory, so HTTPS can be offered.
+proc tls_keys_ready() -> bool in any
+    return tls_keys_cert_len != 0
+end
+
+proc tls_keys_wipe() in any
+    mem.set(&tls_keys_key[0], 0, TLS_KEYS_LEN)
+    mem.set(&tls_keys_pub[0], 0, TLS_KEYS_PUB_LEN)
+    mem.set(&tls_keys_cert[0], 0, TLS_KEYS_CERT_CAP)
+    tls_keys_cert_len <- 0
+end
+
+-- True when the certificate carries the public key of the key in memory, so a key and a certificate from different boots are never paired.
+proc tls_keys_match() -> bool in any
+    if tls_keys_cert_len < TLS_KEYS_PUB_LEN then return false end
+    p256_keypair(&tls_keys_key[0], &tls_keys_pub[0])
+    for at in 0 .. tls_keys_cert_len - TLS_KEYS_PUB_LEN + 1 do
+        var same = true
+        var i: u64 = 0
+        while same and i < TLS_KEYS_PUB_LEN do
+            if tls_keys_cert[at + i] != tls_keys_pub[i] then same <- false end
+            i <- i + 1
+        end
+        if same then return true end
+    end
+    return false
+end
+
+-- Reads /etc/tls/key and /etc/tls/cert.der; false when a file is missing, has a wrong size, the key is zero or the pair does not match.
+proc tls_keys_from_disk() -> bool in any
+    if not etc_mounted() then return false end
+    if etc_read_full(TLS_KEYS_KEY_PATH, &tls_keys_key[0], TLS_KEYS_LEN) != TLS_KEYS_LEN or keys_all_zero(&tls_keys_key[0], TLS_KEYS_LEN) then
+        tls_keys_wipe()
+        return false
+    end
+    size = etc_read_full(TLS_KEYS_CERT_PATH, &tls_keys_cert[0], TLS_KEYS_CERT_CAP)
+    if size == FS_NONE or size == 0 then
+        tls_keys_wipe()
+        return false
+    end
+    tls_keys_cert_len <- size
+    if not tls_keys_match() then
+        tls_keys_wipe()
+        return false
+    end
+    return true
+end
+
+-- Draws a fresh key from the random pool and builds its self-signed certificate; false when the certificate does not fit.
+proc tls_keys_create() -> bool in any
+    tls_keys_wipe()
+    random_reseed()
+    random_bytes(&tls_keys_key[0], TLS_KEYS_LEN)
+    p256_keypair(&tls_keys_key[0], &tls_keys_pub[0])
+    var serial: [u8; 16]
+    random_bytes(&serial[0], TLS_KEYS_SERIAL_LEN)
+    n = x509_self_signed(&tls_keys_key[0], &tls_keys_pub[0], &TLS_KEYS_NAME.bytes[0], TLS_KEYS_NAME.len, &serial[0], X509_DEFAULT_NOT_BEFORE, &tls_keys_cert[0], TLS_KEYS_CERT_CAP)
+    if n == 0 or n > TLS_KEYS_CERT_CAP then
+        tls_keys_wipe()
+        return false
+    end
+    tls_keys_cert_len <- n
+    return true
+end
+
+-- Keeps the key (bits 60) and the certificate (bits 64) as files of the system under /etc/tls.
+proc tls_keys_to_disk() -> bool in any
+    if not etc_dir("/etc") or not etc_dir("/etc/tls") then return false end
+    if not etc_write(TLS_KEYS_KEY_PATH, &tls_keys_key[0], TLS_KEYS_LEN, KEYS_MODE_60) then return false end
+    return etc_write(TLS_KEYS_CERT_PATH, &tls_keys_cert[0], tls_keys_cert_len, TLS_KEYS_MODE_64)
+end
+
+-- Loads the pair from the disk or creates one, keeps a new one on the disk when there is a file system, and returns where it came from.
+proc tls_keys_choose() -> u64 in any
+    if tls_keys_from_disk() then
+        tls_keys_source <- TLS_KEYS_DISK
+    elif not tls_keys_create() then
+        tls_keys_source <- TLS_KEYS_NONE
+    elif etc_mounted() and tls_keys_to_disk() then
+        tls_keys_source <- TLS_KEYS_NEW
+    else
+        tls_keys_source <- TLS_KEYS_MEMORY
+    end
+    if tls_keys_ready() then
+        sha256(&tls_keys_cert[0], tls_keys_cert_len, &tls_keys_fingerprint[0])
+    end
+    return tls_keys_source
+end
+
+-- Writes "tls: sha256 fingerprint AB:CD:..." into tls_keys_line, the form `openssl x509 -fingerprint -sha256` prints, and returns its length.
+proc tls_keys_describe() -> u64 in any
+    digits = "0123456789ABCDEF"
+    prefix = "tls: sha256 fingerprint "
+    mem.copy(&tls_keys_line[0], &prefix.bytes[0], prefix.len)
+    var p = prefix.len
+    for i in 0 .. 32 do
+        if i > 0 then
+            tls_keys_line[p] <- ':'
+            p <- p + 1
+        end
+        b = tls_keys_fingerprint[i]
+        tls_keys_line[p] <- digits.bytes[(b >> 4) as u64]
+        tls_keys_line[p + 1] <- digits.bytes[(b & 15) as u64]
+        p <- p + 2
+    end
+    return p
+end
+
+-- Runs after users_init: chooses the certificate and reports where it came from and its fingerprint.
+proc tls_keys_init() in boot
+    source = tls_keys_choose()
+    if source == TLS_KEYS_DISK then
+        serial_line("tls: certificate from disk")
+    elif source == TLS_KEYS_NEW then
+        serial_line("tls: new certificate")
+    elif source == TLS_KEYS_MEMORY then
+        if etc_mounted() then
+            serial_line("tls: cannot write /etc/tls, the certificate changes with the next boot")
+        end
+        serial_line("tls: new certificate")
+    else
+        serial_line("tls: no certificate, HTTPS is off")
+        return
+    end
+    serial_line_bytes(&tls_keys_line[0], tls_keys_describe())
+end

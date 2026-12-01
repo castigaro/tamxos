@@ -1,0 +1,302 @@
+-- Build driver: assembles the boot code, compiles the kernel and writes the image and the UEFI loader, as the seed's build command does.
+
+use "driver.tmxl"
+use "check.tmxl"
+use "gen.tmxl"
+use "asm.tmxl"
+use "manifest.tmxl"
+use "image.tmxl"
+
+const BUILD_PATH_CAP: u64 = 256
+const BUILD_STAGE1_CAP: u64 = 4096
+const BUILD_STAGE2_CAP: u64 = 65536
+const BUILD_SRC_CAP: u64 = 131072
+const BUILD_LOADER_CAP: u64 = 65536
+const BUILD_KERNEL_CAP: u64 = 4194304
+-- The image buffer also takes tamxos.efi after the image is written, so it holds a kernel up to the marker plus the largest loader.
+const BUILD_IMAGE_CAP: u64 = 4325376
+const BUILD_SECTOR: u64 = 512
+
+proc build_write_unset(name: @u8, len: u64, data: @u8, n: u64) -> bool in compile
+    return false
+end
+
+-- (name, len, data, n): writes a whole file, replacing an existing one.
+static build_write : proc(@u8, u64, @u8, u64) -> bool in compile in compile = build_write_unset
+
+static build_out_name : [u8; 256] in compile
+static build_out_name_len : u64 in compile
+static build_stage1_path : [u8; 256] in compile
+static build_stage1_path_len : u64 in compile
+static build_stage2_path : [u8; 256] in compile
+static build_stage2_path_len : u64 in compile
+static build_root : [u8; 256] in compile
+static build_root_len : u64 in compile
+static build_stage2_sectors : u64 in compile
+static build_load_address : u64 in compile
+static build_stack_size : u64 in compile
+static build_efi_on : bool in compile
+static build_efi_name : [u8; 256] in compile
+static build_efi_name_len : u64 in compile
+static build_loader_path : [u8; 256] in compile
+static build_loader_path_len : u64 in compile
+static build_efi_entry : i64 in compile
+static build_efi_offset : i64 in compile
+static build_efi_size : i64 in compile
+static build_efi_memory : i64 in compile
+
+static build_src : [u8; 131072] in compile
+static build_stage1 : [u8; 4096] in compile
+static build_stage1_len : u64 in compile
+static build_stage2 : [u8; 65536] in compile
+static build_stage2_len : u64 in compile
+static build_kernel : [u8; 4194304] in compile
+static build_loader : [u8; 65536] in compile
+static build_loader_len : u64 in compile
+static build_image : [u8; 4325376] in compile
+static build_image_len_ : u64 in compile
+static build_efi_len_ : u64 in compile
+
+proc build_asm_extern(name: @u8, len: u64) -> bool in compile
+    return false
+end
+
+-- Begins every command of the compiler after arena.reset(compile), which its caller does right inside enter compile: resets the plain tables and takes the reserved slots again.
+proc compile_begin() in compile
+    drv_reset()
+    ck_reset()
+    manifest_reset()
+end
+
+-- Copies a string reference into a path buffer; false when it does not fit.
+proc build_copy_path(r: u64, out: @u8, out_len: @u64) -> bool in compile
+    n = str_len(r)
+    if n == 0 or n > BUILD_PATH_CAP then
+        return false
+    end
+    mem.copy(out, str_ptr(r), n)
+    out_len^ <- n
+    return true
+end
+
+-- Resolves a manifest path against the manifest's directory into a path buffer.
+proc build_manifest_path(manifest: @u8, len: u64, section: str, key: str, out: @u8, out_len: @u64) -> bool in compile
+    var r: u64 = 0
+    if not manifest_string(section, key, &r) then
+        return false
+    end
+    n = src_join(manifest, len, str_ptr(r), str_len(r), out, BUILD_PATH_CAP)
+    if n == 0 then
+        diag_begin(0, 0)
+        diag_text("bad path in manifest: ")
+        diag_ref(r)
+        return diag_end()
+    end
+    out_len^ <- n
+    return true
+end
+
+-- Reads the manifest and keeps what the build needs in its own buffers.
+proc build_read_manifest(manifest: @u8, len: u64) -> bool in compile
+    n = src_read(manifest, len, &build_src[0], BUILD_SRC_CAP)
+    if n == SRC_NONE or n >= BUILD_SRC_CAP then
+        diag_begin(0, 0)
+        diag_text("cannot read ")
+        diag_bytes(manifest, len)
+        return diag_end()
+    end
+    if not manifest_parse(&build_src[0], n) then
+        return false
+    end
+    var r: u64 = 0
+    if not manifest_string("image", "out", &r) then
+        return false
+    end
+    if not build_copy_path(r, &build_out_name[0], &build_out_name_len) then
+        return diag_error(0, 0, "image.out is not a usable file name")
+    end
+    build_stage2_sectors <- manifest_int_or("image", "stage2_sectors", 8)
+    if not build_manifest_path(manifest, len, "image", "stage1", &build_stage1_path[0], &build_stage1_path_len) then
+        return false
+    end
+    if not build_manifest_path(manifest, len, "image", "stage2", &build_stage2_path[0], &build_stage2_path_len) then
+        return false
+    end
+    build_efi_on <- manifest_has_section("efi")
+    if build_efi_on then
+        if not manifest_string("efi", "out", &r) then
+            return false
+        end
+        if not build_copy_path(r, &build_efi_name[0], &build_efi_name_len) then
+            return diag_error(0, 0, "efi.out is not a usable file name")
+        end
+        if not build_manifest_path(manifest, len, "efi", "loader", &build_loader_path[0], &build_loader_path_len) then
+            return false
+        end
+    end
+    build_load_address <- manifest_int_or("kernel", "load_address", 0x100000)
+    build_stack_size <- manifest_int_or("kernel", "stack_size", 65536)
+    if manifest_list_count("kernel", "sources") != 1 then
+        return diag_error(0, 0, "kernel.sources must name exactly one root file")
+    end
+    root = manifest_list_item("kernel", "sources", 0)
+    m = src_join(manifest, len, str_ptr(root), str_len(root), &build_root[0], BUILD_PATH_CAP)
+    if m == 0 then
+        return diag_error(0, 0, "bad kernel source path")
+    end
+    build_root_len <- m
+    return diag_ok()
+end
+
+-- Assembles one boot file in the given mode at its origin; the file gets an index so errors name it.
+proc build_assemble(path: @u8, len: u64, mode: u64, org: i64, out: @u8, cap: u64, out_len: @u64) -> bool in compile
+    index = src_add(path, len)
+    n = src_read(path, len, &build_src[0], BUILD_SRC_CAP)
+    if n == SRC_NONE or n >= BUILD_SRC_CAP then
+        diag_begin(index, 0)
+        diag_text("cannot read ")
+        diag_bytes(path, len)
+        return diag_end()
+    end
+    asm_is_extern <- build_asm_extern
+    if not asm_assemble(&build_src[0], n, index, mode, org, out, cap) then
+        return false
+    end
+    if asm_fixup_count() != 0 then
+        return diag_error(index, 0, "boot code cannot reference external symbols")
+    end
+    out_len^ <- asm_out_len()
+    return true
+end
+
+-- Looks up a symbol of the loader just assembled; false with the seed's message when it is missing.
+proc build_loader_symbol(name: str, value: @i64) -> bool in compile
+    for i in 0 .. asm_symbol_count() do
+        if name_is(asm_symbol_name(i), name) then
+            value^ <- asm_symbol_value(i)
+            return true
+        end
+    end
+    diag_begin(0, 0)
+    diag_text("the UEFI loader lacks the symbol ")
+    diag_text(name)
+    return diag_end()
+end
+
+-- Assembles the UEFI loader in 64-bit mode at 0x1000 and keeps the symbols the image writer patches.
+proc build_assemble_loader() -> bool in compile
+    probe = src_read(&build_loader_path[0], build_loader_path_len, &build_src[0], BUILD_SRC_CAP)
+    if probe == SRC_NONE then
+        diag_begin(0, 0)
+        diag_text("[efi] loader ")
+        diag_bytes(&build_loader_path[0], build_loader_path_len)
+        diag_text(" does not exist")
+        return diag_end()
+    end
+    if not build_assemble(&build_loader_path[0], build_loader_path_len, MODE_64, EFI_ORG, &build_loader[0], BUILD_LOADER_CAP, &build_loader_len) then
+        return false
+    end
+    if not build_loader_symbol("efi_main", &build_efi_entry) then return false end
+    if not build_loader_symbol("kernel_offset", &build_efi_offset) then return false end
+    if not build_loader_symbol("kernel_size", &build_efi_size) then return false end
+    return build_loader_symbol("kernel_memory", &build_efi_memory)
+end
+
+-- Runs the whole build; the caller runs compile_begin and sets src_read, embed_read and build_write first.
+proc build_run(manifest: @u8, len: u64) -> bool in compile
+    build_image_len_ <- 0
+    build_efi_len_ <- 0
+    if not build_read_manifest(manifest, len) then
+        return false
+    end
+    if not build_assemble(&build_stage1_path[0], build_stage1_path_len, MODE_16, 0x7C00, &build_stage1[0], BUILD_STAGE1_CAP, &build_stage1_len) then
+        return false
+    end
+    if not build_assemble(&build_stage2_path[0], build_stage2_path_len, MODE_16, 0x7E00, &build_stage2[0], BUILD_STAGE2_CAP, &build_stage2_len) then
+        return false
+    end
+    if build_efi_on and not build_assemble_loader() then
+        return false
+    end
+    if not drv_load(&build_root[0], build_root_len) then
+        return false
+    end
+    check_no_float <- true
+    ok = check_program(true)
+    check_no_float <- false
+    if not ok then
+        return false
+    end
+    if not gen_program(build_load_address, build_stack_size, ENTRY_BOOT, &build_kernel[0], BUILD_KERNEL_CAP) then
+        return false
+    end
+    n = image_build(&build_stage1[0], build_stage1_len, &build_stage2[0], build_stage2_len, build_stage2_sectors, &build_kernel[0], gen_blob_len(), &build_image[0], BUILD_IMAGE_CAP)
+    if n == 0 then
+        return false
+    end
+    kernel_memory = gen_blob_len() + gen_bss_size()
+    if build_efi_on then
+        if image_efi_size(build_loader_len, gen_blob_len()) > BUILD_IMAGE_CAP then
+            return diag_error(0, 0, "the UEFI image does not fit the build buffer")
+        end
+        if image_efi_field(build_loader_len, "efi_main", build_efi_entry, 1) == EFI_NONE then return false end
+        if image_efi_field(build_loader_len, "kernel_offset", build_efi_offset, 8) == EFI_NONE then return false end
+        if image_efi_field(build_loader_len, "kernel_size", build_efi_size, 8) == EFI_NONE then return false end
+        if image_efi_field(build_loader_len, "kernel_memory", build_efi_memory, 8) == EFI_NONE then return false end
+    end
+    build_image_len_ <- n
+    if not build_write(&build_out_name[0], build_out_name_len, &build_image[0], n) then
+        diag_begin(0, 0)
+        diag_text("cannot write ")
+        diag_bytes(&build_out_name[0], build_out_name_len)
+        return diag_end()
+    end
+    if not build_efi_on then
+        return true
+    end
+    e = image_build_efi(&build_loader[0], build_loader_len, build_efi_entry, build_efi_offset, build_efi_size, build_efi_memory, &build_kernel[0], gen_blob_len(), kernel_memory, &build_image[0], BUILD_IMAGE_CAP)
+    if e == 0 then
+        return false
+    end
+    build_efi_len_ <- e
+    if not build_write(&build_efi_name[0], build_efi_name_len, &build_image[0], e) then
+        diag_begin(0, 0)
+        diag_text("cannot write ")
+        diag_bytes(&build_efi_name[0], build_efi_name_len)
+        return diag_end()
+    end
+    return true
+end
+
+proc build_image_len() -> u64 in any
+    return build_image_len_
+end
+
+proc build_kernel_sectors() -> u64 in any
+    return (gen_blob_len() + BUILD_SECTOR - 1) / BUILD_SECTOR
+end
+
+proc build_stage2_sector_count() -> u64 in any
+    return build_stage2_sectors
+end
+
+proc build_out_name_ptr() -> @u8 in any
+    return &build_out_name[0]
+end
+
+proc build_out_name_length() -> u64 in any
+    return build_out_name_len
+end
+
+-- The length of the tamxos.efi of the last build, 0 when the manifest has no [efi] section.
+proc build_efi_len() -> u64 in any
+    return build_efi_len_
+end
+
+proc build_efi_name_ptr() -> @u8 in any
+    return &build_efi_name[0]
+end
+
+proc build_efi_name_length() -> u64 in any
+    return build_efi_name_len
+end

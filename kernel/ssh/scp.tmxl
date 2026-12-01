@@ -1,0 +1,578 @@
+-- scp wire protocol: a byte-driven sink ("scp -t", several files and directories per session) and source ("scp -f", one file) of TamFS, writing through an output hook.
+
+use "../fs.tmxl"
+use "../path.tmxl"
+
+const SCP_PIECE: u64 = 4096
+const SCP_LINE_MAX: u64 = 128
+const SCP_OUT_MAX: u64 = 128
+const SCP_NAME_MAX: u64 = 254
+const SCP_BAD_SIZE: u64 = 0xFFFFFFFFFFFFFFFF
+const SCP_SQUOTE: u8 = 0x27
+const SCP_DQUOTE: u8 = 0x22
+
+-- Results of scp_parse_command.
+const SCP_CMD_NONE: u64 = 0
+const SCP_CMD_SINK: u64 = 1
+const SCP_CMD_SOURCE: u64 = 2
+
+-- Session states; Idle is the state of a zeroed record and ignores all input, and the data phases carry the file size.
+union ScpState
+    Idle
+    SinkLine
+    SinkData : u64
+    SinkTail
+    SourceGo
+    SourceAck : u64
+    SourceData : u64
+    SourceTail
+    Done
+    Failed
+end
+
+-- Bits of scp_parse_flags.
+const SCP_FLAG_RECURSIVE: u64 = 1
+const SCP_DEPTH_MAX: u64 = 8
+const SCP_PREFIX_MAX: u64 = 254
+
+static scp_flags : u64
+static scp_absolute : bool
+
+-- One transfer: output hook, state, the current file name, counters, the control line, the reply, the data piece and the directory prefix of a recursive sink.
+const SCP_Q: u64 = 4352
+
+record ScpSession
+    write    : proc(@u8, u64)
+    -- Output kept until scp_flush, so the transfer may run inside the domain fs (ADR 0070).
+    q        : [u8; 4352]
+    q_len    : u64
+    state    : ScpState
+    name_len : u64
+    pos      : u64
+    fill     : u64
+    line_len : u64
+    out_len  : u64
+    bytes    : u64
+    name     : [u8; 256]
+    line     : [u8; 128]
+    out      : [u8; 128]
+    buf      : [u8; 4096]
+    single   : bool
+    depth    : u64
+    prefix_len : u64
+    base_len : u64
+    name_at  : u64
+    marks    : [u64; 8]
+    prefix   : [u8; 256]
+    ok       : bool
+end
+
+proc scp_is_space(c: u8) -> bool in any
+    return c == ' ' or c == '\t'
+end
+
+-- Classifies an exec command line and copies the path of an scp transfer without a leading "./", "~/" or "/" and without trailing slashes to name (room for 254 bytes); scp_parse_flags then tells whether -r or -d was given and scp_parse_absolute whether the path started with "/".
+proc scp_parse_command(cmd: @u8, len: u64, name: @u8, name_len: @u64) -> u64 in any
+    name_len^ <- 0
+    scp_flags <- 0
+    scp_absolute <- false
+    if len < 4 or cmd[0] != 's' or cmd[1] != 'c' or cmd[2] != 'p' or not scp_is_space(cmd[3]) then
+        return SCP_CMD_NONE
+    end
+    var sink = false
+    var source = false
+    var options = true
+    var have_path = false
+    var path_start: u64 = 0
+    var path_end: u64 = 0
+    var i: u64 = 4
+    loop
+        while i < len and scp_is_space(cmd[i]) do i <- i + 1 end
+        if i >= len then break end
+        start = i
+        q = cmd[i]
+        if q == SCP_SQUOTE or q == SCP_DQUOTE then
+            i <- i + 1
+            while i < len and cmd[i] != q do i <- i + 1 end
+            if i < len then i <- i + 1 end
+        end
+        while i < len and not scp_is_space(cmd[i]) do i <- i + 1 end
+        if options and cmd[start] == '-' then
+            if i - start == 2 and cmd[start + 1] == '-' then
+                options <- false
+            else
+                for k in start + 1 .. i do
+                    if cmd[k] == 't' then
+                        sink <- true
+                    elif cmd[k] == 'f' then
+                        source <- true
+                    elif cmd[k] == 'r' or cmd[k] == 'd' then
+                        scp_flags <- SCP_FLAG_RECURSIVE
+                    end
+                end
+            end
+        else
+            have_path <- true
+            path_start <- start
+            path_end <- i
+        end
+    end
+    if sink == source then return SCP_CMD_NONE end
+    var mode = SCP_CMD_SINK
+    if source then mode <- SCP_CMD_SOURCE end
+    if not have_path then return mode end
+    var a = path_start
+    var b = path_end
+    if b - a >= 2 and (cmd[a] == SCP_SQUOTE or cmd[a] == SCP_DQUOTE) and cmd[b - 1] == cmd[a] then
+        a <- a + 1
+        b <- b - 1
+    end
+    scp_absolute <- b > a and cmd[a] == '/'
+    while b > a and cmd[b - 1] == '/' do b <- b - 1 end
+    loop
+        if b - a >= 2 and (cmd[a] == '.' or cmd[a] == '~') and cmd[a + 1] == '/' then
+            a <- a + 2
+        elif b > a and cmd[a] == '/' then
+            a <- a + 1
+        else
+            break
+        end
+    end
+    n = b - a
+    if n == 0 or n > SCP_NAME_MAX then return mode end
+    if n == 1 and (cmd[a] == '.' or cmd[a] == '~') then return mode end
+    if n == 2 and cmd[a] == '.' and cmd[a + 1] == '.' then return mode end
+    mem.copy(name, &cmd[a], n)
+    name_len^ <- n
+    return mode
+end
+
+-- The last byte stays free for the newline that ends a line, so a long name cannot cut it off.
+proc scp_out_byte(s: @ScpSession, c: u8) in any
+    var cap = SCP_OUT_MAX - 1
+    if c == 10 then cap <- SCP_OUT_MAX end
+    if s.out_len < cap then
+        s.out[s.out_len] <- c
+        s.out_len <- s.out_len + 1
+    end
+end
+
+proc scp_out_str(s: @ScpSession, text: str) in any
+    for i in 0 .. text.len do
+        scp_out_byte(s, text.bytes[i])
+    end
+end
+
+proc scp_out_name(s: @ScpSession) in any
+    for i in 0 .. s.name_len do
+        scp_out_byte(s, s.name[i])
+    end
+end
+
+proc scp_out_dec(s: @ScpSession, v: u64) in any
+    var digits: [u8; 20]
+    var n = v
+    var i: u64 = 20
+    loop
+        i <- i - 1
+        digits[i] <- (n % 10) as u8 + '0'
+        n <- n / 10
+        if n == 0 then break end
+    end
+    for k in i .. 20 do
+        scp_out_byte(s, digits[k])
+    end
+end
+
+-- Keeps the composed reply for scp_flush.
+proc scp_out_send(s: @ScpSession) in any
+    if s.out_len > 0 then scp_keep(s, &s.out[0], s.out_len) end
+    s.out_len <- 0
+end
+
+proc scp_keep(s: @ScpSession, p: @u8, n: u64) in any
+    var k = n
+    if s.q_len + k > SCP_Q then k <- SCP_Q - s.q_len end
+    mem.copy(&s.q[s.q_len], p, k)
+    s.q_len <- s.q_len + k
+end
+
+-- Hands what the transfer said to the output hook in one call.
+proc scp_flush(s: @ScpSession) in any
+    if s.q_len == 0 then return end
+    n = s.q_len
+    s.q_len <- 0
+    s.write(&s.q[0], n)
+end
+
+proc scp_send_byte(s: @ScpSession, c: u8) in any
+    s.out_len <- 0
+    scp_out_byte(s, c)
+    scp_out_send(s)
+end
+
+-- Answers "\1<text>\n" and ends the session as failed.
+proc scp_fail(s: @ScpSession, text: str) in any
+    s.out_len <- 0
+    scp_out_byte(s, 1)
+    scp_out_str(s, text)
+    scp_out_byte(s, '\n')
+    scp_out_send(s)
+    s.state <- ScpState.Failed
+end
+
+-- Answers "\1scp: <name>: <text>\n" and ends the session as failed.
+proc scp_fail_name(s: @ScpSession, text: str) in any
+    s.out_len <- 0
+    scp_out_byte(s, 1)
+    scp_out_str(s, "scp: ")
+    scp_out_name(s)
+    scp_out_str(s, ": ")
+    scp_out_str(s, text)
+    scp_out_byte(s, '\n')
+    scp_out_send(s)
+    s.state <- ScpState.Failed
+end
+
+-- Ends the session as failed without a reply, used when the client reported an error itself.
+proc scp_abort(s: @ScpSession) in any
+    s.state <- ScpState.Failed
+end
+
+proc scp_reset(s: @ScpSession, name: @u8, len: u64, write: proc(@u8, u64)) in any
+    s.write <- write
+    s.state <- ScpState.Idle
+    s.pos <- 0
+    s.fill <- 0
+    s.line_len <- 0
+    s.out_len <- 0
+    s.q_len <- 0
+    s.bytes <- 0
+    s.ok <- true
+    s.single <- true
+    s.depth <- 0
+    s.prefix_len <- 0
+    s.base_len <- 0
+    s.name_at <- 0
+    s.name_len <- 0
+    if len > 0 and len <= SCP_NAME_MAX then
+        mem.copy(&s.name[0], name, len)
+        s.name_len <- len
+    end
+end
+
+-- Starts a sink; a sink into a directory (recursive or not), or one without a usable target, names files by the target prefix, the directory prefix and the C-line name, otherwise the target names the single file.
+proc scp_begin_sink(s: @ScpSession, name: @u8, len: u64, into_dir: bool, write: proc(@u8, u64)) in any
+    scp_reset(s, name, len, write)
+    if into_dir or s.name_len == 0 then
+        s.single <- false
+        if s.name_len > 0 then
+            mem.copy(&s.prefix[0], &s.name[0], s.name_len)
+            s.prefix[s.name_len] <- '/'
+            s.prefix_len <- s.name_len + 1
+        end
+        s.base_len <- s.prefix_len
+        s.name_len <- 0
+    end
+    s.state <- ScpState.SinkLine
+    scp_send_byte(s, 0)
+end
+
+proc scp_begin_source(s: @ScpSession, name: @u8, len: u64, write: proc(@u8, u64)) in any
+    scp_reset(s, name, len, write)
+    s.state <- ScpState.SourceGo
+end
+
+-- Size field of the control line "C<mode> <size> <name>" (and sets name_at to the start of the name), SCP_BAD_SIZE when the mode or the size is missing or malformed.
+proc scp_parse_size(s: @ScpSession) -> u64 in any
+    var i: u64 = 1
+    while i < s.line_len and s.line[i] >= '0' and s.line[i] <= '7' do i <- i + 1 end
+    if i == 1 or i >= s.line_len or s.line[i] != ' ' then return SCP_BAD_SIZE end
+    i <- i + 1
+    start = i
+    var size: u64 = 0
+    while i < s.line_len and s.line[i] >= '0' and s.line[i] <= '9' do
+        if i - start >= 19 then return SCP_BAD_SIZE end
+        size <- size * 10 + (s.line[i] as u64 - '0' as u64)
+        i <- i + 1
+    end
+    if i == start or i >= s.line_len or s.line[i] != ' ' then return SCP_BAD_SIZE end
+    s.name_at <- i + 1
+    return size
+end
+
+-- Answers an invalid file name error for a C line, the client then skips the file and the sink keeps reading records.
+proc scp_reject_name(s: @ScpSession) in any
+    s.out_len <- 0
+    scp_out_byte(s, 1)
+    scp_out_str(s, "scp: ")
+    if s.single then
+        scp_out_name(s)
+    else
+        for i in 0 .. s.prefix_len do scp_out_byte(s, s.prefix[i]) end
+        for i in s.name_at .. s.line_len do scp_out_byte(s, s.line[i]) end
+    end
+    scp_out_str(s, ": invalid file name\n")
+    scp_out_send(s)
+    s.line_len <- 0
+end
+
+-- Composes the file name of a "C" line from the prefix and the record name; false when it is empty, ".", "..", longer than a path component may be, contains a slash or does not fit.
+proc scp_compose_name(s: @ScpSession) -> bool in any
+    if s.single then return s.name_len > 0 end
+    n = s.line_len - s.name_at
+    if n == 0 or n > PATH_NAME_MAX or s.prefix_len + n > SCP_NAME_MAX then return false end
+    for i in s.name_at .. s.line_len do
+        if s.line[i] == '/' then return false end
+    end
+    mem.copy(&s.name[0], &s.prefix[0], s.prefix_len)
+    if (n == 1 and s.line[s.name_at] == '.') or (n == 2 and s.line[s.name_at] == '.' and s.line[s.name_at + 1] == '.') then return false end
+    mem.copy(&s.name[s.prefix_len], &s.line[s.name_at], n)
+    s.name_len <- s.prefix_len + n
+    return true
+end
+
+-- Starts the file of a "C" line: the name is truncated to zero and the data phase begins.
+proc scp_sink_file(s: @ScpSession) in fs
+    size = scp_parse_size(s)
+    if size == SCP_BAD_SIZE then
+        scp_fail(s, "scp: protocol error: bad file record")
+        return
+    end
+    if size > FS_MAX_SIZE then
+        scp_fail(s, "scp: file too large")
+        return
+    end
+    if not scp_compose_name(s) then
+        if s.single then
+            scp_fail(s, "scp: invalid file name")
+        else
+            scp_reject_name(s)
+        end
+        return
+    end
+    if not fs_mounted() then
+        scp_fail(s, "scp: file system not mounted")
+        return
+    end
+    if not fs_truncate(&s.name[0], s.name_len, 0) then
+        if fs_error() == FS_E_DENIED then
+            scp_fail_name(s, fs_error_text(FS_E_DENIED))
+        else
+            scp_fail_name(s, "cannot create file")
+        end
+        return
+    end
+    s.pos <- 0
+    s.fill <- 0
+    s.line_len <- 0
+    scp_send_byte(s, 0)
+    if size == 0 then
+        s.state <- ScpState.SinkTail
+    else
+        s.state <- ScpState.SinkData(size)
+    end
+end
+
+-- Enters the directory of a "D<mode> 0 <name>" line by appending "<name>/" to the prefix.
+proc scp_sink_dir(s: @ScpSession) in any
+    if scp_parse_size(s) == SCP_BAD_SIZE then
+        scp_fail(s, "scp: protocol error: bad directory record")
+        return
+    end
+    n = s.line_len - s.name_at
+    if n == 0 or n > PATH_NAME_MAX or (n == 1 and s.line[s.name_at] == '.') or (n == 2 and s.line[s.name_at] == '.' and s.line[s.name_at + 1] == '.') then
+        scp_fail(s, "scp: invalid directory name")
+        return
+    end
+    for i in s.name_at .. s.line_len do
+        if s.line[i] == '/' then
+            scp_fail(s, "scp: invalid directory name")
+            return
+        end
+    end
+    if s.depth >= SCP_DEPTH_MAX or s.prefix_len + n + 1 > SCP_PREFIX_MAX then
+        scp_fail(s, "scp: directory nesting too deep")
+        return
+    end
+    s.marks[s.depth] <- s.prefix_len
+    s.depth <- s.depth + 1
+    mem.copy(&s.prefix[s.prefix_len], &s.line[s.name_at], n)
+    s.prefix[s.prefix_len + n] <- '/'
+    s.prefix_len <- s.prefix_len + n + 1
+    s.line_len <- 0
+    scp_send_byte(s, 0)
+end
+
+proc scp_sink_line(s: @ScpSession) in fs
+    if s.line_len == 0 then
+        scp_fail(s, "scp: protocol error: empty line")
+        return
+    end
+    kind = s.line[0]
+    if kind == 'T' then
+        s.line_len <- 0
+        scp_send_byte(s, 0)
+    elif kind == 'C' then
+        scp_sink_file(s)
+    elif kind == 'D' and not s.single then
+        scp_sink_dir(s)
+    elif kind == 'E' and not s.single and s.depth > 0 then
+        s.depth <- s.depth - 1
+        s.prefix_len <- s.marks[s.depth]
+        s.line_len <- 0
+        scp_send_byte(s, 0)
+    elif kind == 'E' and not s.single then
+        scp_fail(s, "scp: protocol error: unbalanced end of directory")
+    elif kind == 'D' or kind == 'E' then
+        scp_fail(s, "scp: directories are not supported")
+    elif kind == 1 or kind == 2 then
+        scp_abort(s)
+    else
+        scp_fail(s, "scp: protocol error: unknown record")
+    end
+end
+
+-- Stores the buffered data piece at its offset; after a failed write the rest of the data is only consumed.
+proc scp_sink_flush(s: @ScpSession) in fs
+    if s.ok and s.fill > 0 then
+        if fs_write(&s.name[0], s.name_len, s.pos - s.fill, &s.buf[0], s.fill) then
+            s.bytes <- s.bytes + s.fill
+        else
+            s.ok <- false
+        end
+    end
+    s.fill <- 0
+end
+
+proc scp_source_header(s: @ScpSession) in fs
+    if s.name_len == 0 then
+        scp_fail(s, "scp: invalid file name")
+        return
+    end
+    size = fs_size(&s.name[0], s.name_len)
+    if size == FS_NONE then
+        if fs_error() == FS_E_DENIED then
+            scp_fail_name(s, fs_error_text(FS_E_DENIED))
+        else
+            scp_fail_name(s, "No such file")
+        end
+        return
+    end
+    s.pos <- 0
+    s.out_len <- 0
+    scp_out_str(s, "C0644 ")
+    scp_out_dec(s, size)
+    scp_out_byte(s, ' ')
+    var from: u64 = s.name_len
+    while from > 0 and s.name[from - 1] != '/' do from <- from - 1 end
+    for i in from .. s.name_len do scp_out_byte(s, s.name[i]) end
+    scp_out_byte(s, '\n')
+    scp_out_send(s)
+    s.state <- ScpState.SourceAck(size)
+end
+
+proc scp_feed(s: @ScpSession, c: u8) in fs
+    match s.state
+    case SinkLine then
+        if c == '\n' then
+            scp_sink_line(s)
+        elif s.line_len < SCP_LINE_MAX then
+            s.line[s.line_len] <- c
+            s.line_len <- s.line_len + 1
+        else
+            scp_fail(s, "scp: protocol line too long")
+        end
+    case SinkData(size) then
+        if s.fill < SCP_PIECE then
+            s.buf[s.fill] <- c
+            s.fill <- s.fill + 1
+        end
+        s.pos <- s.pos + 1
+        if s.fill == SCP_PIECE or s.pos == size then scp_sink_flush(s) end
+        if s.pos == size then s.state <- ScpState.SinkTail end
+    case SinkTail then
+        if c != 0 then
+            scp_abort(s)
+        elif s.ok then
+            s.state <- ScpState.SinkLine
+            scp_send_byte(s, 0)
+        else
+            scp_fail(s, "scp: write failed")
+        end
+    case SourceGo then
+        if c != 0 then
+            scp_abort(s)
+        else
+            scp_source_header(s)
+        end
+    case SourceAck(size) then
+        if c != 0 then
+            scp_abort(s)
+        else
+            s.state <- ScpState.SourceData(size)
+        end
+    case SourceData then
+        scp_abort(s)
+    case SourceTail then
+        if c != 0 then
+            scp_abort(s)
+        else
+            s.state <- ScpState.Done
+        end
+    -- Idle, Done and Failed ignore input.
+    case Idle, Done, Failed then
+    end
+end
+
+-- Sends the next piece of at most 4 KiB, the trailing zero byte with the last piece, or the read error after a short read.
+proc scp_pump(s: @ScpSession) in fs
+    if s.state is SourceData(size) then
+        if s.pos < size then
+            var n = size - s.pos
+            if n > SCP_PIECE then n <- SCP_PIECE end
+            got = fs_read(&s.name[0], s.name_len, s.pos, &s.buf[0], n)
+            if got < n then
+                mem.set(&s.buf[got], 0, n - got)
+                s.ok <- false
+            end
+            scp_keep(s, &s.buf[0], n)
+            s.pos <- s.pos + n
+            if s.ok then s.bytes <- s.bytes + n end
+            if s.pos < size or not s.ok then return end
+        end
+        if s.ok then
+            scp_send_byte(s, 0)
+            s.state <- ScpState.SourceTail
+        else
+            scp_fail_name(s, "read failed")
+        end
+    end
+end
+
+proc scp_done(s: @ScpSession) -> bool in any
+    return s.state is Done
+end
+
+proc scp_failed(s: @ScpSession) -> bool in any
+    return s.state is Failed
+end
+
+-- The client closed its input: a sink between records is complete, a transfer cut off in the middle fails.
+proc scp_end_input(s: @ScpSession) in any
+    if s.state is SinkLine and s.line_len == 0 then
+        s.state <- ScpState.Done
+    elif not (s.state is Idle or s.state is Done or s.state is Failed) then
+        s.state <- ScpState.Failed
+    end
+end
+
+-- Flags of the last scp_parse_command: SCP_FLAG_RECURSIVE when -r or -d was given.
+proc scp_parse_flags() -> u64 in any
+    return scp_flags
+end
+
+-- True when the path of the last scp_parse_command started with "/", so it does not start at the home.
+proc scp_parse_absolute() -> bool in any
+    return scp_absolute
+end

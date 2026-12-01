@@ -1,0 +1,5041 @@
+-- Checker of TamXL: names, types, spaces, contexts, constants and record layouts, a port of seed/src/lang/sema.rs over the node arena.
+
+use "types.tmxl"
+use "source.tmxl"
+use "float.tmxl"
+
+-- An index into the blob table: a string literal or an embedded file, 0-based in first-seen order.
+type BlobIndex = u64
+-- An index into the procedure table, 0-based in declaration order.
+type ProcIndex = u64
+-- An index into the static table, 0-based in declaration order with the built-in statics last (handler_stubs, kernel_end, sys_services, sys_low, sys_high, sys_trap).
+type StaticIndex = u64
+
+-- What a static starts with: zero bytes, bytes in the blob arena (offset << 32 | length), a string blob, a procedure address, the handler stub table or the address of the kernel's end.
+union StaticInit
+    Zero
+    Bytes : u64
+    Blob : BlobIndex
+    Proc : ProcIndex
+    HandlerTable
+    KernelEnd
+end
+
+-- The numbers static_init_kind reports for the cases of StaticInit.
+const INIT_ZERO: u64 = 0
+const INIT_BYTES: u64 = 1
+const INIT_BLOB: u64 = 2
+const INIT_PROC: u64 = 3
+const INIT_HANDLER_TABLE: u64 = 4
+const INIT_KERNEL_END: u64 = 5
+
+-- Name references in the node's ref field: kind << 28 | index.
+const REF_LOCAL: u64 = 1
+const REF_PARAM: u64 = 2
+const REF_STATIC: u64 = 3
+const REF_CONST: u64 = 4
+const REF_PROC: u64 = 5
+const REF_INTRINSIC: u64 = 6
+-- The name of an arena as the base of A[i] or the operand of arena.new and arena.used; the index is the arena's.
+const REF_ARENA: u64 = 7
+const REF_INDEX_MASK: u64 = 0x0FFFFFFF
+
+-- Intrinsics in the order of the seed's intrinsic name table.
+const INTR_HLT: u64 = 1
+const INTR_CLI: u64 = 2
+const INTR_STI: u64 = 3
+const INTR_PAUSE: u64 = 4
+const INTR_LGDT: u64 = 5
+const INTR_LIDT: u64 = 6
+const INTR_INVLPG: u64 = 7
+const INTR_SET_CR3: u64 = 8
+const INTR_CR3: u64 = 9
+const INTR_CR2: u64 = 10
+const INTR_RDTSC: u64 = 11
+const INTR_RDMSR: u64 = 12
+const INTR_WRMSR: u64 = 13
+const INTR_COPY: u64 = 14
+const INTR_SET: u64 = 15
+const INTR_WRITE: u64 = 16
+-- arena.new, arena.used and arena.reset.
+const INTR_ARENA_NEW: u64 = 17
+const INTR_ARENA_USED: u64 = 18
+const INTR_ARENA_RESET: u64 = 19
+-- sys.call(n, p, b, c): a service number, a pointer into the program's memory and two words, through the slot sys_call.
+const INTR_CALL: u64 = 20
+-- The atomic intrinsics (ADR 0066), checked by ck_check_atomic.
+const INTR_ATOMIC_LOAD: u64 = 21
+const INTR_ATOMIC_STORE: u64 = 22
+const INTR_ATOMIC_SWAP: u64 = 23
+const INTR_ATOMIC_ADD: u64 = 24
+const INTR_ATOMIC_CAS: u64 = 25
+-- The float. intrinsics (ADR 0111); the 32 forms take and give f32.
+const INTR_FSQRT: u64 = 26
+const INTR_FSQRT32: u64 = 27
+const INTR_FBITS: u64 = 28
+const INTR_FBITS32: u64 = 29
+const INTR_FFROM_BITS: u64 = 30
+const INTR_FFROM_BITS32: u64 = 31
+const INTR_FFLAGS: u64 = 32
+const INTR_FCLEAR_FLAGS: u64 = 33
+const INTR_FROUNDING: u64 = 34
+const INTR_FSET_ROUNDING: u64 = 35
+
+-- Expression node flags: cval holds a folded constant or a blob index.
+const FLAG_CONST: u64 = 2
+const FLAG_BLOB: u64 = 4
+
+const PROC_NO_VECTOR: u64 = 256
+
+const CK_STATIC_CAP: u64 = 4096
+const CK_PROC_CAP: u64 = 8192
+const CK_SCOPE_CAP: u64 = 4096
+const CK_NAME_SLOTS: u64 = 32769
+const CK_PATH_CAP: u64 = 256
+const BLOB_ARENA_CAP: u64 = 8388608
+-- Space of something that is not a place.
+const LV_NONE: u64 = 0xFFFFFFFF
+
+-- The value of an evaluated constant, typed by const_ty: the folded word of an integer or bool, or the blob index of a str.
+union CkConstVal
+    Int : u64
+    Str : BlobIndex
+end
+
+-- What the global namespace knows about one name id.
+record CkName
+    rec_idx    : u32
+    const_decl : u32
+    static_idx : u32
+    proc_idx   : u32
+    seen_file  : u32
+    seen_line  : u32
+    const_ty   : u32
+    union_idx  : u32
+    seen       : u8
+    cstate     : u8
+    -- Set when code assigns the name, takes its address or names it in asm (ADR 0070).
+    written    : u8
+    arena_idx  : u16
+    named_idx  : u32
+    -- The index plus one of the domain of this name (ADR 0069).
+    domain_idx : u32
+    const_val  : CkConstVal
+end
+
+record StaticOut
+    name : u32
+    ty   : u32
+    size : u64
+    init : StaticInit
+    core : bool
+    -- Declared shared, and the static index plus one of the lock of a static guarded by one (ADR 0066).
+    shared : bool
+    guard  : u32
+    -- The index plus one of the domain the static belongs to (ADR 0069).
+    domain : u32
+    -- A plain static of values that no code changes, which every context may read (ADR 0070).
+    frozen : bool
+end
+
+record ProcOut
+    name        : u32
+    sig         : u32
+    decl        : u32
+    file        : u32
+    line        : u32
+    vector      : u32
+    param_start : u32
+    param_count : u32
+    local_start : u32
+    local_count : u32
+end
+
+record LocalOut
+    name    : u32
+    ty      : u32
+    mutable : u32
+    pad     : u32
+end
+
+proc embed_read_unset(path: @u8, len: u64, buf: @u8, cap: u64) -> u64 in compile
+    return SRC_NONE
+end
+
+-- (path, len, buf, cap) → bytes read, SRC_NONE when absent; the path is already joined to the file's directory.
+static embed_read : proc(@u8, u64, @u8, u64) -> u64 in compile in compile = embed_read_unset
+
+-- Indexed by name id; ck_reset takes it whole and zeroed.
+arena ck_names : [CkName; 32769] in compile
+arena ck_statics : [StaticOut; 4096] in compile
+arena ck_procs : [ProcOut; 8192] in compile
+arena ck_param_names : [u32; 16384] in compile
+arena ck_param_tys : [u32; 16384] in compile
+arena ck_locals : [LocalOut; 65536] in compile
+arena ck_blob_off : [u32; 8192] in compile
+arena ck_blob_len : [u32; 8192] in compile
+-- A plain table: embed reads a file into the free tail before its length is known, and arena.new would zero those bytes.
+static blob_arena : [u8; 8388608] in compile
+static blob_arena_used : u64 in compile
+-- Indexed by vector; ck_reset takes it whole and zeroed.
+arena ck_vectors : [u8; 256] in compile
+static ck_path : [u8; 256] in compile
+static ck_limit_buf : [u8; 256] in compile
+
+-- Scopes: a stack of (name, slot) entries; lookups stop at ck_scope_base, duplicates are checked from ck_block_mark.
+static ck_scope_name : [u32; 4096] in compile
+static ck_scope_slot : [u32; 4096] in compile
+static ck_scope_top : u64 in compile
+static ck_scope_base : u64 in compile
+static ck_block_mark : u64 in compile
+
+static ck_file : u64 in compile
+static ck_ctx : u64 in compile
+static ck_ret : TypeId in compile
+static ck_loop_depth : u64 in compile
+static ck_in_proc : bool in compile
+static ck_param_base : u64 in compile
+static ck_param_len : u64 in compile
+static ck_local_base : u64 in compile
+-- The for counters whose range ends at a constant, innermost last: the local's slot and the end (ADR 0057).
+const CK_BOUNDS_CAP: u64 = 256
+static ck_bound_slot : [u64; 256] in compile
+static ck_bound_hi : [u64; 256] in compile
+static ck_bound_n : u64 in compile
+-- Per source file, its name's blob plus one, made at the file's first checked index.
+const CK_FILE_BLOBS: u64 = 1024
+static ck_file_blob : [u32; 1024] in compile
+-- The guest@ bindings of the procedure being checked (ADR 0088): a local's slot or CK_GUEST_PARAM | index, and the loop depth each starts at.
+const CK_GUEST_BINDS: u64 = 64
+const CK_GUEST_PARAM: u64 = 0x100000000
+static ck_guest_key : [u64; 64] in compile
+static ck_guest_depth : [u64; 64] in compile
+static ck_guest_n : u64 in compile
+-- The paths into guest@ bindings already used: the binding's key (CK_USE_NONE after a new assignment), the length, and CK_GUEST_PATH steps each.
+const CK_GUEST_USES: u64 = 256
+const CK_GUEST_PATH: u64 = 16
+const CK_USE_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+static ck_use_key : [u64; 256] in compile
+static ck_use_len : [u64; 256] in compile
+static ck_use_path : [u64; 4096] in compile
+static ck_use_n : u64 in compile
+-- A step: the kind in the top byte, the field's name id or the constant index below it.
+const GP_FIELD: u64 = 1 << 56
+const GP_AT: u64 = 2 << 56
+const GP_ANY: u64 = 3 << 56
+const GP_MASK: u64 = (1 << 56) - 1
+-- The loop depth each for statement stands at, per counter slot, innermost last.
+static ck_counter_slot : [u64; 256] in compile
+static ck_counter_depth : [u64; 256] in compile
+static ck_counter_n : u64 in compile
+const CK_NO_COUNTER: u64 = 0xFFFFFFFF
+static ck_trust : u64 in compile
+static ck_frame_escapes : u64 in compile
+-- Arguments where an arena pointer was passed for a mem@ parameter.
+static ck_arena_handovers : u64 in compile
+-- The name id of arena, the namespace of the arena intrinsics.
+static ck_arena_ns : u64 in compile
+-- Trust conversions of secret values, secret values stored into plain places, secret@ pointers handed to plain mem@ parameters.
+static ck_declassify : u64 in compile
+static ck_secret_stores : u64 in compile
+static ck_secret_escapes : u64 in compile
+static ck_entry : u64 in compile
+static ck_sys_services : StaticIndex in compile
+
+-- Restricted mode for run programs: the caller sets it before check_program, which only reads it; nothing in the checker resets it.
+static check_restricted : bool in compile
+-- A kernel build from a manifest refuses floating point (ADR 0111); set by the caller like check_restricted.
+static check_no_float : bool in compile
+const CK_NO_FLOAT: str = "floating point is only for programs"
+
+-- Core-safety (ADR 0052): per procedure why it is not core-safe (CK_CORE_*) and the static's name, the intrinsic's name or the callee's index; the calls between procedures by name; the calls from core to any, checked once every body is known.
+const CK_CORE_SAFE: u8 = 0
+const CK_CORE_STATIC: u8 = 1
+const CK_CORE_VALUE: u8 = 2
+const CK_CORE_SYS: u8 = 3
+const CK_CORE_ASM: u8 = 4
+const CK_CORE_CALLS: u8 = 5
+const CK_CORE_EDGES: u64 = 131072
+const CK_CORE_PENDING: u64 = 4096
+static ck_core_why : [u8; 8192] in compile
+static ck_core_what : [u32; 8192] in compile
+static ck_edge_from : [u32; 131072] in compile
+static ck_edge_to : [u32; 131072] in compile
+static ck_edges : u64 in compile
+static ck_pend_callee : [u32; 4096] in compile
+static ck_pend_file : [u32; 4096] in compile
+static ck_pend_line : [u32; 4096] in compile
+static ck_pends : u64 in compile
+static ck_cur_proc : u64 in compile
+-- Worker-safety (ADR 0066), kept like core-safety with the same reasons and the same edges.
+static ck_worker_why : [u8; 8192] in compile
+static ck_worker_what : [u32; 8192] in compile
+static ck_wpend_callee : [u32; 4096] in compile
+static ck_wpend_file : [u32; 4096] in compile
+static ck_wpend_line : [u32; 4096] in compile
+static ck_wpends : u64 in compile
+-- The locks of the locked statements around the code being checked, with the loop depth at each.
+const CK_HELD_MAX: u64 = 16
+static ck_held : [u32; 16] in compile
+static ck_held_depth : [u64; 16] in compile
+static ck_held_n : u64 in compile
+-- Per held lock, the name id of the domain of an enter, 0 for locked, and the context around it.
+static ck_held_dom : [u32; 16] in compile
+static ck_held_outer : [u64; 16] in compile
+
+-- Domains (ADR 0069): the name id of each, the domains each may enter as bits, and how many.
+const CK_DOMAINS_MAX: u64 = 63
+-- The bit of the first core's statics in a procedure's reach; bits below it are domains.
+const CK_REACH_FIRST: u64 = 63
+static ck_dom_name : [u32; 64] in compile
+static ck_dom_before : [u64; 64] in compile
+static ck_dom_n : u64 in compile
+-- Per procedure what it reaches and enters, by its own body and with its calls outside enter; the reason of its own first-core bit, and of its first own domain bit (the bit plus one).
+static ck_reach : [u64; 8192] in compile
+static ck_reach_own : [u64; 8192] in compile
+static ck_enters : [u64; 8192] in compile
+static ck_enters_own : [u64; 8192] in compile
+static ck_rk_why : [u8; 8192] in compile
+static ck_rk_what : [u32; 8192] in compile
+static ck_rd_bit : [u8; 8192] in compile
+static ck_rd_why : [u8; 8192] in compile
+static ck_rd_what : [u32; 8192] in compile
+-- Per call by name, its line and the context it is made in.
+static ck_edge_line : [u32; 131072] in compile
+static ck_edge_ctx : [u32; 131072] in compile
+
+proc ref_kind(r: u64) -> u64 in any
+    return r >> 28
+end
+
+proc ref_index(r: u64) -> u64 in any
+    return r & REF_INDEX_MASK
+end
+
+proc ck_line(id: u64) -> u64 in compile
+    return ast_nodes[id].line as u64
+end
+
+proc ck_fail(line: u64, s: str) -> bool in any
+    diag_begin(ck_file, line)
+    diag_text(s)
+    return diag_end()
+end
+
+proc ck_record(e: u64, t: TypeId) -> TypeId in compile
+    ast_nodes[e].ty <- t as u32
+    return t
+end
+
+proc ck_fold(e: u64, v: u64) in compile
+    n = &ast_nodes[e]
+    n.cval <- v
+    n.flags <- n.flags | FLAG_CONST as u32
+end
+
+proc ck_set_blob(e: u64, idx: BlobIndex) in compile
+    n = &ast_nodes[e]
+    n.cval <- idx as u64
+    n.flags <- n.flags | FLAG_BLOB as u32
+end
+
+proc ck_has_const(e: u64) -> bool in compile
+    return ast_nodes[e].flags as u64 & FLAG_CONST != 0
+end
+
+proc ck_set_ref(e: u64, kind: u64, index: u64) in compile
+    ast_nodes[e].ref <- ((kind << 28) | index) as u32
+end
+
+proc ck_ref_kind_of(e: u64) -> u64 in compile
+    return ast_nodes[e].ref as u64 >> 28
+end
+
+proc ck_ref_index_of(e: u64) -> u64 in compile
+    return ast_nodes[e].ref as u64 & REF_INDEX_MASK
+end
+
+-- Takes the name and vector tables whole and zeroed after the reset of the lifetime and clears the plain state.
+proc ck_reset() in compile
+    ty_reset()
+    ck_bound_n <- 0
+    for i in 0 .. CK_FILE_BLOBS do ck_file_blob[i] <- 0 end
+    arena.new(ck_names, CK_NAME_SLOTS)
+    arena.new(ck_vectors, 256)
+    blob_arena_used <- 0
+    ck_scope_top <- 0
+    ck_scope_base <- 0
+    ck_block_mark <- 0
+    ck_file <- 0
+    ck_ctx <- CTX_ANY
+    ck_ret <- TY_ID_UNIT
+    ck_loop_depth <- 0
+    ck_in_proc <- false
+    ck_param_base <- 0
+    ck_param_len <- 0
+    ck_local_base <- 0
+    ck_trust <- 0
+    ck_frame_escapes <- 0
+    ck_arena_handovers <- 0
+    ck_arena_ns <- 0
+    ck_declassify <- 0
+    ck_secret_stores <- 0
+    ck_secret_escapes <- 0
+    ck_entry <- 0
+    ck_sys_services <- 0
+end
+
+-- Writes a file index the way the seed prints a file name.
+proc ck_diag_file(file: u64) in compile
+    if file == 0 then
+        diag_text("<builtin>")
+    elif file <= src_file_count_() then
+        diag_ref(src_file_name(file))
+    end
+end
+
+-- Blobs: string literals and embedded files in one arena, in first-seen order.
+
+-- Registers bytes already placed at the arena's end as a blob; false after an error when the table is full.
+proc ck_blob_commit(len: u64, line: u64) -> bool in compile
+    off = arena.new(ck_blob_off)
+    n = arena.new(ck_blob_len)
+    if off == 0 or n == 0 then
+        return ck_fail(line, "too many string literals")
+    end
+    off^ <- blob_arena_used as u32
+    n^ <- len as u32
+    blob_arena_used <- blob_arena_used + len
+    return true
+end
+
+proc ck_blob_push(p: @u8, len: u64, line: u64) -> bool in compile
+    if len > BLOB_ARENA_CAP - blob_arena_used then
+        return ck_fail(line, "string literals exceed the blob arena")
+    end
+    if len > 0 then
+        mem.copy(&blob_arena[blob_arena_used], p, len)
+    end
+    return ck_blob_commit(len, line)
+end
+
+-- Name lookup.
+
+-- Slot plus one of the innermost visible local with this name, 0 when none.
+proc ck_scope_find(name: u64) -> u64 in any
+    var i = ck_scope_top
+    while i > ck_scope_base do
+        i <- i - 1
+        if ck_scope_name[i] as u64 == name then
+            return ck_scope_slot[i] as u64 + 1
+        end
+    end
+    return 0
+end
+
+-- Index plus one of the current procedure's parameter with this name, 0 when none.
+proc ck_param_find(name: u64) -> u64 in compile
+    for k in 0 .. ck_param_len do
+        if ck_param_names[ck_param_base + k] as u64 == name then
+            return k + 1
+        end
+    end
+    return 0
+end
+
+proc ck_local_ty(slot: u64) -> TypeId in compile
+    return ck_locals[ck_local_base + slot].ty as TypeId
+end
+
+-- Phases.
+
+-- Records "type '<name>' is already defined" at the declaration.
+proc ck_type_taken(n: ast_nodes@AstNode) -> bool in compile
+    diag_begin(n.file as u64, n.line as u64)
+    diag_text("type '")
+    diag_name(n.val)
+    diag_text("' is already defined")
+    return diag_end()
+end
+
+-- Named types come first in the type namespace; the base must be a built-in integer type that is not big-endian or a floating-point type.
+proc ck_collect_named() -> bool in compile
+    var t = prog_types.head
+    while t != 0 do
+        n = ast_node(t)
+        name = n.val
+        if ck_names[name].named_idx != 0 or ik_from_name(name) != 0 or fk_from_name(name) != 0 or name_is(name, "bool") or name_is(name, "str") then
+            return ck_type_taken(n)
+        end
+        base = ast_node(n.a as u64)
+        var ik: u64 = 0
+        var fk: u64 = 0
+        if base.kind as u64 == T_NAME then
+            ik <- ik_from_name(base.val)
+            fk <- fk_from_name(base.val)
+        end
+        var base_id: u64 = 0
+        if ik != 0 and not ik_is_big_endian(ik) then
+            base_id <- ik
+        elif fk != 0 then
+            if check_no_float then
+                return diag_error(n.file as u64, n.line as u64, CK_NO_FLOAT)
+            end
+            base_id <- TY_ID_F32 as u64
+            if fk == FK_F64 then base_id <- TY_ID_F64 as u64 end
+        end
+        if base_id == 0 then
+            return diag_error(n.file as u64, n.line as u64, "a named type needs an integer or floating-point base type")
+        end
+        idx = nm_add(name, base_id)
+        if idx == REC_NONE then return false end
+        ck_names[name].named_idx <- (idx + 1) as u32
+        t <- ast_next(t)
+    end
+    return true
+end
+
+proc ck_collect_records() -> bool in compile
+    sname = name_intern_lit("str")
+    lname = name_intern_lit("len")
+    bname = name_intern_lit("bytes")
+    if sname == 0 or lname == 0 or bname == 0 then
+        return diag_error(0, 0, "too many names")
+    end
+    if rec_add(sname, 0) == REC_NONE then return false end
+    ck_names[sname].rec_idx <- 1
+    arr = ty_array(TY_ID_U8, 0)
+    if arr == 0 then return false end
+    if not rec_add_field(0, lname, TY_ID_U64, 0) then return false end
+    if not rec_add_field(0, bname, arr, 8) then return false end
+    rec_set_size(0, 8)
+    rec_set_state(0, 2)
+    var r = prog_records.head
+    while r != 0 do
+        n = ast_node(r)
+        name = n.val
+        if ck_names[name].rec_idx != 0 or ck_names[name].named_idx != 0 or ik_from_name(name) != 0 or name_is(name, "bool") then
+            return ck_type_taken(n)
+        end
+        var f = n.a as u64
+        while f != 0 do
+            var g = n.a as u64
+            while g != f do
+                if ast_nodes[g].val == ast_nodes[f].val then
+                    diag_begin(n.file as u64, n.line as u64)
+                    diag_text("duplicate field '")
+                    diag_name(ast_nodes[f].val)
+                    diag_text("' in record '")
+                    diag_name(name)
+                    diag_byte('\'')
+                    return diag_end()
+                end
+                g <- ast_next(g)
+            end
+            f <- ast_next(f)
+        end
+        idx = rec_add(name, r)
+        if idx == REC_NONE then return false end
+        ck_names[name].rec_idx <- (idx + 1) as u32
+        r <- ast_next(r)
+    end
+    return true
+end
+
+-- Unions share the type namespace with records and the built-in types; case names are unique within a union.
+proc ck_collect_unions() -> bool in compile
+    var u = prog_unions.head
+    while u != 0 do
+        n = ast_node(u)
+        name = n.val
+        if ck_names[name].rec_idx != 0 or ck_names[name].union_idx != 0 or ck_names[name].named_idx != 0 or ik_from_name(name) != 0 or name_is(name, "bool") then
+            return ck_type_taken(n)
+        end
+        var count: u64 = 0
+        var size: u64 = 8
+        var c = n.a as u64
+        while c != 0 do
+            if ast_nodes[c].a != 0 then
+                size <- 16
+            end
+            var d = n.a as u64
+            while d != c do
+                if ast_nodes[d].val == ast_nodes[c].val then
+                    diag_begin(n.file as u64, n.line as u64)
+                    diag_text("duplicate case '")
+                    diag_name(ast_nodes[c].val)
+                    diag_text("' in union '")
+                    diag_name(name)
+                    diag_byte('\'')
+                    return diag_end()
+                end
+                d <- ast_next(d)
+            end
+            count <- count + 1
+            c <- ast_next(c)
+        end
+        idx = un_add(name, u, count)
+        if idx == REC_NONE then return false end
+        un_set_size(idx, size)
+        var k: u64 = 0
+        c <- n.a as u64
+        while c != 0 do
+            un_set_case(idx, k, ast_nodes[c].val, 0)
+            k <- k + 1
+            c <- ast_next(c)
+        end
+        ck_names[name].union_idx <- (idx + 1) as u32
+        u <- ast_next(u)
+    end
+    return true
+end
+
+-- Resolves the payload types of a union once; the size comes from the declaration, so this never needs another layout.
+proc ck_ensure_union(idx: u64) -> bool in compile
+    if un_state(idx) == 2 then
+        return true
+    end
+    decl = un_decl(idx)
+    d = ast_node(decl)
+    line = d.line as u64
+    saved_file = ck_file
+    ck_file <- d.file as u64
+    var k: u64 = 0
+    var c = d.a as u64
+    while c != 0 do
+        tn = ast_nodes[c].a as u64
+        if tn != 0 then
+            ty = ck_resolve_type(tn, line)
+            if ty == 0 then
+                ck_file <- saved_file
+                return false
+            end
+            if not ty_is_value(ty) then
+                ck_fail(line, "union payloads must be value types; use a pointer")
+                ck_file <- saved_file
+                return false
+            end
+            if ck_is_guest(ty) then
+                ck_fail(line, "guest@ pointers live only in locals and parameters")
+                ck_file <- saved_file
+                return false
+            end
+            un_set_case(idx, k, ast_nodes[c].val, ty)
+        end
+        k <- k + 1
+        c <- ast_next(c)
+    end
+    ck_file <- saved_file
+    un_set_state(idx, 2)
+    return true
+end
+
+proc ck_note(name: u64, file: u64, line: u64) -> bool in compile
+    e = &ck_names[name]
+    if e.seen != 0 then
+        diag_begin(file, line)
+        diag_byte('\'')
+        diag_name(name)
+        diag_text("' is already defined at ")
+        ck_diag_file(e.seen_file as u64)
+        diag_byte(':')
+        diag_dec(e.seen_line as u64)
+        return diag_end()
+    end
+    e.seen <- 1
+    e.seen_file <- file as u32
+    e.seen_line <- line as u32
+    return true
+end
+
+proc ck_collect_names() -> bool in compile
+    hs = name_intern_lit("handler_stubs")
+    ke = name_intern_lit("kernel_end")
+    ss = name_intern_lit("sys_services")
+    lo = name_intern_lit("sys_low")
+    hi = name_intern_lit("sys_high")
+    tr = name_intern_lit("sys_trap")
+    ck_arena_ns <- name_intern_lit("arena")
+    if hs == 0 or ke == 0 or ss == 0 or lo == 0 or hi == 0 or tr == 0 or ck_arena_ns == 0 then
+        return diag_error(0, 0, "too many names")
+    end
+    if not ck_note(hs, 0, 0) then return false end
+    if not ck_note(ke, 0, 0) then return false end
+    if not ck_note(ss, 0, 0) then return false end
+    if not ck_note(lo, 0, 0) then return false end
+    if not ck_note(hi, 0, 0) then return false end
+    if not ck_note(tr, 0, 0) then return false end
+    var c = prog_consts.head
+    while c != 0 do
+        n = ast_node(c)
+        if not ck_note(n.val, n.file as u64, n.line as u64) then return false end
+        ck_names[n.val].const_decl <- c as u32
+        c <- ast_next(c)
+    end
+    var i: u64 = 0
+    var s = prog_statics.head
+    while s != 0 do
+        n = ast_node(s)
+        if not ck_note(n.val, n.file as u64, n.line as u64) then return false end
+        is_arena = n.kind as u64 == N_ARENA
+        var need: u64 = 1
+        if is_arena then
+            need <- 2
+        end
+        if i + need > CK_STATIC_CAP - 6 then
+            return diag_error(n.file as u64, n.line as u64, "too many statics")
+        end
+        if is_arena then
+            if not ck_collect_arena(s) then return false end
+            i <- i + 2
+        else
+            ck_names[n.val].static_idx <- (i + 1) as u32
+            i <- i + 1
+        end
+        s <- ast_next(s)
+    end
+    var j: u64 = 0
+    var p = prog_procs.head
+    while p != 0 do
+        n = ast_node(p)
+        if not ck_note(n.val, n.file as u64, n.line as u64) then return false end
+        if j >= CK_PROC_CAP then
+            return diag_error(n.file as u64, n.line as u64, "too many procedures")
+        end
+        ck_names[n.val].proc_idx <- (j + 1) as u32
+        j <- j + 1
+        p <- ast_next(p)
+    end
+    return true
+end
+
+-- Registers an arena and, at its first arena, its lifetime as a global name; the element type is resolved with the statics.
+proc ck_collect_arena(s: u64) -> bool in compile
+    n = ast_node(s)
+    life = n.b as u64
+    file = n.file as u64
+    line = n.line as u64
+    if lt_find(life) == 0 then
+        if not ck_note(life, file, line) then return false end
+    end
+    idx = ar_add(n.val, s, life)
+    if idx == REC_NONE then return false end
+    ck_names[n.val].arena_idx <- (idx + 1) as u16
+    return true
+end
+
+proc ck_collect_consts() -> bool in compile
+    var c = prog_consts.head
+    while c != 0 do
+        if not ck_ensure_const(ast_nodes[c].val, ck_line(c)) then return false end
+        c <- ast_next(c)
+    end
+    return true
+end
+
+-- Evaluates a constant once, outside any procedure scope; the value lands in ck_names.
+proc ck_ensure_const(name: u64, use_line: u64) -> bool in compile
+    e = &ck_names[name]
+    if e.cstate == 2 then
+        return true
+    end
+    decl = e.const_decl as u64
+    if decl == 0 then
+        diag_begin(ck_file, use_line)
+        diag_text("unknown constant '")
+        diag_name(name)
+        diag_byte('\'')
+        return diag_end()
+    end
+    d = ast_node(decl)
+    if e.cstate == 1 then
+        diag_begin(d.file as u64, d.line as u64)
+        diag_text("constant '")
+        diag_name(name)
+        diag_text("' depends on itself")
+        return diag_end()
+    end
+    e.cstate <- 1
+    saved_file = ck_file
+    saved_base = ck_scope_base
+    saved_plen = ck_param_len
+    saved_in_proc = ck_in_proc
+    ck_file <- d.file as u64
+    ck_scope_base <- ck_scope_top
+    ck_param_len <- 0
+    ck_in_proc <- false
+    ok = ck_const_value(name, decl)
+    ck_file <- saved_file
+    ck_scope_base <- saved_base
+    ck_param_len <- saved_plen
+    ck_in_proc <- saved_in_proc
+    if not ok then
+        e.cstate <- 0
+        return false
+    end
+    e.cstate <- 2
+    return true
+end
+
+proc ck_const_value(name: u64, decl: u64) -> bool in compile
+    d = ast_node(decl)
+    line = d.line as u64
+    value = d.b as u64
+    ty = ck_resolve_type(d.a as u64, line)
+    if ty == 0 then return false end
+    if not ty_is_value(ty) then
+        return ck_fail(line, "constants must have a value type")
+    end
+    if ck_is_guest(ty) then
+        return ck_fail(line, "guest@ pointers live only in locals and parameters")
+    end
+    if ty == TY_ID_STR then
+        k = ast_kind(value)
+        if k != N_STR and k != N_EMBED then
+            return ck_fail(line, "str constants need a string literal or an embed")
+        end
+        if ck_check_value(value, ty) == 0 then return false end
+        ck_names[name].const_ty <- TY_ID_STR as u32
+        ck_names[name].const_val <- CkConstVal.Str(ast_nodes[value].cval as BlobIndex)
+        return true
+    end
+    vt = ck_check_value(value, ty)
+    if vt == 0 then return false end
+    if not ck_require_compatible(ty, vt, line) then return false end
+    if not ck_has_const(value) then
+        diag_begin(ck_file, line)
+        diag_text("the value of constant '")
+        diag_name(name)
+        diag_text("' is not a compile-time constant")
+        return diag_end()
+    end
+    ck_names[name].const_ty <- ty as u32
+    ck_names[name].const_val <- CkConstVal.Int(ast_nodes[value].cval)
+    return true
+end
+
+-- Lays out a record once: fields in order, align pads, no implicit padding.
+proc ck_ensure_layout(idx: u64) -> bool in compile
+    state = rec_state(idx)
+    if state == 2 then
+        return true
+    end
+    decl = rec_decl(idx)
+    d = ast_node(decl)
+    if state == 1 then
+        diag_begin(d.file as u64, d.line as u64)
+        diag_text("record '")
+        diag_name(rec_name(idx))
+        diag_text("' contains itself")
+        return diag_end()
+    end
+    rec_set_state(idx, 1)
+    saved_file = ck_file
+    ck_file <- d.file as u64
+    ok = ck_layout_fields(idx, decl)
+    ck_file <- saved_file
+    if not ok then
+        rec_set_state(idx, 0)
+        return false
+    end
+    rec_set_state(idx, 2)
+    return true
+end
+
+proc ck_layout_fields(idx: u64, decl: u64) -> bool in compile
+    line = ck_line(decl)
+    var offset: u64 = 0
+    var f = ast_nodes[decl].a as u64
+    while f != 0 do
+        fn = ast_node(f)
+        if fn.b != 0 then
+            al = ck_const_u64(fn.b as u64)
+            if not diag_ok() then return false end
+            if al == 0 or al & (al - 1) != 0 then
+                return ck_fail(line, "align must be a power of two")
+            end
+            var q = offset / al
+            if offset % al != 0 then
+                q <- q + 1
+            end
+            offset <- q * al
+        end
+        ty = ck_resolve_type(fn.a as u64, line)
+        if ty == 0 then return false end
+        if ck_is_guest(ty) then
+            return ck_fail(line, "guest@ pointers live only in locals and parameters")
+        end
+        size = ck_size_of(ty, line)
+        if not diag_ok() then return false end
+        if not rec_add_field(idx, fn.val, ty, offset) then return false end
+        offset <- offset + size
+        f <- ast_next(f)
+    end
+    rec_set_size(idx, offset)
+    return true
+end
+
+-- The lifetime of two parts of one type: none, the one of either, or LT_TWO.
+proc ck_life_join(a: u64, b: u64) -> u64 in any
+    if a == 0 then
+        return b
+    end
+    if b == 0 or b == a then
+        return a
+    end
+    return LT_TWO
+end
+
+-- Records "type <name> holds pointers into two lifetimes" at a record or union declaration.
+proc ck_two_lifetimes(decl: u64) -> bool in compile
+    d = ast_node(decl)
+    diag_begin(d.file as u64, d.line as u64)
+    diag_text("type ")
+    diag_name(d.val)
+    diag_text(" holds pointers into two lifetimes")
+    return diag_end()
+end
+
+-- The lifetime a type holds pointers into, looking through the fields of records and the payloads of unions once all are resolved.
+proc ck_deep_life(t: TypeId) -> u64 in compile
+    k = ty_kind(t)
+    if k == TY_ARRAY then
+        return ck_deep_life(ty_elem(t))
+    end
+    var life: u64 = 0
+    if k == TY_RECORD then
+        var f = rec_fields(ty_rec(t))
+        while f != 0 do
+            life <- ck_life_join(life, ck_deep_life(fld_ty(f)))
+            f <- fld_next(f)
+        end
+        return life
+    end
+    if k == TY_UNION then
+        u = ty_rec(t)
+        for c in 0 .. un_case_count(u) do
+            pt = un_case_ty(u, c)
+            if pt != 0 then
+                life <- ck_life_join(life, ck_deep_life(pt))
+            end
+        end
+        return life
+    end
+    return ty_life(t)
+end
+
+-- Rule 9 for records, then unions: each holds pointers into at most one lifetime; the results serve ty_life afterwards.
+proc ck_type_lifetimes() -> bool in compile
+    for i in 1 .. rec_count() do
+        rt = ty_record(i)
+        if rt == 0 then return false end
+        if ck_deep_life(rt) == LT_TWO then
+            return ck_two_lifetimes(rec_decl(i))
+        end
+    end
+    for i in 0 .. un_count() do
+        ut = ty_union(i)
+        if ut == 0 then return false end
+        if ck_deep_life(ut) == LT_TWO then
+            return ck_two_lifetimes(un_decl(i))
+        end
+    end
+    for i in 1 .. rec_count() do
+        rec_table[i].life <- ck_deep_life(ty_record(i)) as u32
+    end
+    for i in 0 .. un_count() do
+        un_table[i].life <- ck_deep_life(ty_union(i)) as u32
+    end
+    return true
+end
+
+-- Size of a type, laying records out on demand; check diag_ok afterwards.
+proc ck_size_of(ty: TypeId, line: u64) -> u64 in compile
+    k = ty_kind(ty)
+    if k == TY_RECORD then
+        r = ty_rec(ty)
+        if not ck_ensure_layout(r) then return 0 end
+        return rec_size(r)
+    end
+    if k == TY_UNION then
+        return un_size(ty_rec(ty))
+    end
+    if k == TY_ARRAY then
+        es = ck_size_of(ty_elem(ty), line)
+        if not diag_ok() then return 0 end
+        n = ty_count(ty)
+        if es != 0 and n != 0 then
+            total = es * n
+            if total / es != n then
+                diag_error(0, 0, "array too large")
+                return 0
+            end
+            return total
+        end
+        return 0
+    end
+    return ty_size(ty)
+end
+
+proc ck_resolve_type(t: u64, line: u64) -> TypeId in compile
+    n = ast_node(t)
+    k = n.kind as u64
+    if k == T_NAME then
+        name = n.val
+        ik = ik_from_name(name)
+        if ik != 0 then
+            return ik as TypeId
+        end
+        fk = fk_from_name(name)
+        if fk != 0 then
+            if check_no_float then
+                ck_fail(line, CK_NO_FLOAT)
+                return 0
+            end
+            if fk == FK_F32 then return TY_ID_F32 end
+            return TY_ID_F64
+        end
+        if name_is(name, "bool") then return TY_ID_BOOL end
+        if name_is(name, "str") then return TY_ID_STR end
+        r = ck_names[name].rec_idx as u64
+        if r != 0 then
+            return ty_record(r - 1)
+        end
+        u = ck_names[name].union_idx as u64
+        if u != 0 then
+            return ty_union(u - 1)
+        end
+        nm = ck_names[name].named_idx as u64
+        if nm != 0 then
+            return ty_named(nm - 1)
+        end
+        diag_begin(ck_file, line)
+        diag_text("unknown type '")
+        diag_name(name)
+        diag_byte('\'')
+        diag_end()
+        return 0
+    end
+    if k == T_PTR then
+        var sp = n.a as u64
+        if check_restricted and (sp == SP_PORT or sp == SP_MMIO or sp == SP_PHYS) then
+            ck_fail(line, "port@, mmio@ and phys@ are not allowed in a run program")
+            return 0
+        end
+        if check_restricted and sp == SP_GUEST then
+            ck_fail(line, "guest@ is not allowed in a run program")
+            return 0
+        end
+        if sp == SP_NAMED then
+            a1 = ck_names[n.val].arena_idx as u64
+            if a1 == 0 then
+                diag_begin(ck_file, line)
+                diag_text("unknown space '")
+                diag_name(n.val)
+                diag_byte('\'')
+                diag_end()
+                return 0
+            end
+            sp <- SP_ARENA + a1 - 1
+        end
+        target = ck_resolve_type(n.b as u64, line)
+        if target == 0 then return 0 end
+        if ck_is_guest(target) then
+            ck_fail(line, "guest@ pointers live only in locals and parameters")
+            return 0
+        end
+        if sp == SP_PORT and ty_is_big_endian(target) then
+            ck_fail(line, "port@ cannot hold big-endian types")
+            return 0
+        end
+        if sp == SP_PORT and ty_is_float(target) then
+            ck_fail(line, "port@ cannot hold floating-point types")
+            return 0
+        end
+        if sp == SP_MEM and ty_is_secret(target) and ty_is_big_endian(target) then
+            ck_fail(line, "secret@ cannot hold big-endian types")
+            return 0
+        end
+        return ty_ptr(sp, target)
+    end
+    if k == T_SECRET then
+        inner = ck_resolve_type(n.a as u64, line)
+        if inner == 0 then return 0 end
+        ik = ty_kind(inner)
+        if (ik != TY_INT and ik != TY_NAMED and ik != TY_BOOL) or ty_is_float(inner) then
+            ck_fail(line, "secret applies to integer and bool types")
+            return 0
+        end
+        return ty_secret(inner)
+    end
+    if k == T_ARRAY then
+        count = ck_const_u64(n.b as u64)
+        if not diag_ok() then return 0 end
+        elem = ck_resolve_type(n.a as u64, line)
+        if elem == 0 then return 0 end
+        if ck_is_guest(elem) then
+            ck_fail(line, "guest@ pointers live only in locals and parameters")
+            return 0
+        end
+        return ty_array(elem, count)
+    end
+    if k == T_PROC then
+        if not ck_resolve_ctx(n.c as u64, line) then return 0 end
+        params = ck_resolve_list(n.a as u64, line)
+        if not diag_ok() then return 0 end
+        var ret = TY_ID_UNIT
+        if n.b != 0 then
+            ret <- ck_resolve_type(n.b as u64, line)
+            if ret == 0 then return 0 end
+            if ck_is_guest(ret) then
+                ck_fail(line, "a guest@ pointer cannot be returned")
+                return 0
+            end
+        end
+        return ty_proc(params, ret, n.c as u64)
+    end
+    ck_fail(line, "internal error: not a type")
+    return 0
+end
+
+-- A context after in names a built-in context, a lifetime or a domain; any other name is unknown.
+proc ck_resolve_ctx(ctx: u64, line: u64) -> bool in compile
+    if ctx < CTX_LIFE or lt_find(ctx - CTX_LIFE) != 0 or ck_dom_of(ctx) != 0 then
+        return true
+    end
+    diag_begin(ck_file, line)
+    diag_text("unknown context '")
+    diag_name(ctx - CTX_LIFE)
+    diag_byte('\'')
+    return diag_end()
+end
+
+-- Resolves a list of type nodes from left to right into an interned list; check diag_ok afterwards.
+proc ck_resolve_list(head: u64, line: u64) -> u64 in compile
+    if head == 0 then
+        return 0
+    end
+    t = ck_resolve_type(head, line)
+    if t == 0 then return 0 end
+    rest = ck_resolve_list(ast_next(head), line)
+    if not diag_ok() then return 0 end
+    return tylist_cons(t, rest)
+end
+
+-- Evaluates an expression that must be a compile-time integer constant; check diag_ok afterwards.
+proc ck_const_u64(e: u64) -> u64 in compile
+    saved_base = ck_scope_base
+    saved_plen = ck_param_len
+    saved_in_proc = ck_in_proc
+    ck_scope_base <- ck_scope_top
+    ck_param_len <- 0
+    ck_in_proc <- false
+    t = ck_check_value(e, TY_ID_U64)
+    ck_scope_base <- saved_base
+    ck_param_len <- saved_plen
+    ck_in_proc <- saved_in_proc
+    if t == 0 then return 0 end
+    if not ty_is_int(t) then
+        ck_fail(ck_line(e), "expected an integer constant")
+        return 0
+    end
+    if not ck_has_const(e) then
+        ck_fail(ck_line(e), "expected a compile-time constant")
+        return 0
+    end
+    return ast_nodes[e].cval
+end
+
+proc ck_collect_statics() -> bool in compile
+    var s = prog_statics.head
+    while s != 0 do
+        n = ast_node(s)
+        ck_file <- n.file as u64
+        line = n.line as u64
+        if n.kind as u64 == N_ARENA then
+            if not ck_arena_statics(s) then return false end
+            s <- ast_next(s)
+            continue
+        end
+        ty = ck_resolve_type(n.a as u64, line)
+        if ty == 0 then return false end
+        if ck_is_guest(ty) then
+            return ck_fail(line, "guest@ pointers live only in locals and parameters")
+        end
+        size = ck_size_of(ty, line)
+        if not diag_ok() then return false end
+        life = ty_life(ty)
+        if life != 0 and n.b != 0 then
+            diag_begin(ck_file, line)
+            diag_text("a root of lifetime ")
+            diag_name(life)
+            diag_text(" takes no initializer")
+            return diag_end()
+        end
+        i = arena.used(ck_statics)
+        out = arena.new(ck_statics)
+        if not ck_static_init(i, s, ty) then return false end
+        if n.e != 0 then
+            if ck_names[n.e].domain_idx == 0 then
+                diag_begin(ck_file, line)
+                diag_text("unknown domain '")
+                diag_name(n.e as u64)
+                diag_byte('\'')
+                return diag_end()
+            end
+            out.domain <- ck_names[n.e].domain_idx
+        end
+        -- The roots of a lifetime that is a domain belong to the domain.
+        if life != 0 and life != LT_TWO and ck_names[life].domain_idx != 0 then
+            out.domain <- ck_names[life].domain_idx
+        end
+        if n.c as u64 == STATIC_CORE then
+            if check_restricted then
+                ck_fail(line, "core is not allowed in a run program")
+                return false
+            end
+            out.core <- true
+        end
+        if n.c as u64 == STATIC_SHARED then
+            if ty_is_ptr(ty) then
+                diag_begin(ck_file, line)
+                diag_text("shared static '")
+                diag_name(n.val)
+                diag_text("' cannot be a pointer; share what it points to")
+                return diag_end()
+            end
+            out.shared <- true
+        end
+        out.name <- n.val as u32
+        out.ty <- ty as u32
+        out.size <- size
+        s <- ast_next(s)
+    end
+    if not ck_resolve_guards() then return false end
+    ck_note_written()
+    ck_mark_frozen()
+    table = ty_array(TY_ID_U64, 256)
+    if table == 0 then return false end
+    hs = name_intern_lit("handler_stubs")
+    ke = name_intern_lit("kernel_end")
+    ck_names[hs].static_idx <- (arena.used(ck_statics) + 1) as u32
+    stubs = ck_add_builtin_static(hs, table, 2048)
+    stubs.init <- StaticInit.HandlerTable
+    ck_names[ke].static_idx <- (arena.used(ck_statics) + 1) as u32
+    kend = ck_add_builtin_static(ke, TY_ID_U64, 8)
+    kend.init <- StaticInit.KernelEnd
+    ck_sys_services <- arena.used(ck_statics) as StaticIndex
+    ck_add_builtin_slot(name_intern_lit("sys_services"))
+    ck_add_builtin_slot(name_intern_lit("sys_low"))
+    ck_add_builtin_slot(name_intern_lit("sys_high"))
+    ck_add_builtin_slot(name_intern_lit("sys_trap"))
+    ck_add_builtin_slot(name_intern_lit("sys_call"))
+    ck_add_builtin_slot(name_intern_lit("sys_index"))
+    return true
+end
+
+-- Marks the root name of every assignment target and every address taken, and every word of an asm body, as written.
+proc ck_note_written() in compile
+    bytes_id = name_find(&"bytes".bytes[0], 5)
+    for i in 1 .. arena.used(ast_nodes) do
+        n = &ast_nodes[i]
+        k = n.kind as u64
+        if k == N_ASSIGN or k == N_ADDR then
+            -- The bytes of a string lie in the read-only constants, so their address leaves the static as it is.
+            var r = n.a as u64
+            var text = false
+            while ast_kind(r) == N_FIELD or ast_kind(r) == N_INDEX or ast_kind(r) == N_DEREF do
+                if k == N_ADDR and ast_kind(r) == N_FIELD and ast_nodes[r].val == bytes_id then text <- true end
+                r <- ast_nodes[r].a as u64
+            end
+            if ast_kind(r) == N_NAME and not text then ck_names[ast_nodes[r].val].written <- 1 end
+        elif k == N_PROC and n.flags as u64 & FLAG_ASM != 0 then
+            ck_note_asm_words(ast_nodes[n.c].val)
+        end
+    end
+end
+
+-- Marks every word of an asm text that names something as written.
+proc ck_note_asm_words(text: u64) in compile
+    p = str_ptr(text)
+    len = str_len(text)
+    var i: u64 = 0
+    while i < len do
+        if ck_word_byte(p[i]) then
+            start = i
+            while i < len and ck_word_byte(p[i]) do
+                i <- i + 1
+            end
+            id = name_find(&p[start], i - start)
+            if id != 0 then ck_names[id].written <- 1 end
+        else
+            i <- i + 1
+        end
+    end
+end
+
+proc ck_word_byte(c: u8) -> bool in any
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+end
+
+-- A plain static whose type holds only integers, booleans and strings and whose name nothing writes is frozen.
+proc ck_mark_frozen() in compile
+    var s = prog_statics.head
+    while s != 0 do
+        n = ast_node(s)
+        if n.kind as u64 == N_STATIC and n.c == 0 and n.d == 0 and n.e == 0 and ck_names[n.val].written == 0 then
+            i = ck_names[n.val].static_idx as u64 - 1
+            ty = ck_statics[i].ty as TypeId
+            if ck_statics[i].domain == 0 and ty_life(ty) == 0 and ck_frozen_type(ty) then ck_statics[i].frozen <- true end
+        end
+        s <- ast_next(s)
+    end
+end
+
+proc ck_frozen_type(t: TypeId) -> bool in compile
+    var ty = t
+    while ty_kind(ty) == TY_ARRAY do
+        ty <- ty_elem(ty)
+    end
+    k = ty_kind(ty)
+    return k == TY_INT or k == TY_FLOAT or k == TY_BOOL or k == TY_STR or k == TY_NAMED
+end
+
+-- An arena becomes two zero statics at its position, the counter A.used and the elements A.
+proc ck_arena_statics(s: u64) -> bool in compile
+    n = ast_node(s)
+    line = n.line as u64
+    a = ck_names[n.val].arena_idx as u64 - 1
+    life = ar_life(a)
+    ty = ck_resolve_type(n.a as u64, line)
+    if ty == 0 then return false end
+    size = ck_size_of(ty, line)
+    if not diag_ok() then return false end
+    if ty_kind(ty) != TY_ARRAY then
+        return ck_fail(line, "an arena is declared as: arena name : [T; N] in lifetime")
+    end
+    elem = ty_elem(ty)
+    count = ty_count(ty)
+    if count == 0 then
+        diag_begin(ck_file, line)
+        diag_text("arena ")
+        diag_name(n.val)
+        diag_text(" needs at least one element")
+        return diag_end()
+    end
+    if ty_is_secret(elem) then
+        diag_begin(ck_file, line)
+        diag_text("arena ")
+        diag_name(n.val)
+        diag_text(" cannot hold secret elements")
+        return diag_end()
+    end
+    el = ty_life(elem)
+    if el != 0 and el != life then
+        diag_begin(ck_file, line)
+        diag_text("arena ")
+        diag_name(n.val)
+        diag_text(" of lifetime ")
+        diag_name(life)
+        diag_text(" cannot hold pointers into lifetime ")
+        diag_name(el)
+        return diag_end()
+    end
+    used = ck_suffix_name(n.val, ".used")
+    if used == 0 then return false end
+    first = arena.used(ck_statics)
+    ck_add_builtin_static(used, TY_ID_U64, 8)
+    ck_add_builtin_static(n.val, ty, size)
+    ar_set_layout(a, elem, count, first)
+    return true
+end
+
+-- Appends a zero-initialized u64 built-in static the environment fills in.
+proc ck_add_builtin_slot(name: u64) in compile
+    ck_names[name].static_idx <- (arena.used(ck_statics) + 1) as u32
+    ck_add_builtin_static(name, TY_ID_U64, 8)
+end
+
+-- Appends a built-in static, zero-initialized unless the caller sets its initializer.
+proc ck_add_builtin_static(name: u64, ty: TypeId, size: u64) -> ck_statics@StaticOut in compile
+    out = arena.new(ck_statics)
+    out.name <- name as u32
+    out.ty <- ty as u32
+    out.size <- size
+    return out
+end
+
+proc ck_static_init(i: u64, s: u64, ty: TypeId) -> bool in compile
+    n = ast_node(s)
+    e = n.b as u64
+    line = n.line as u64
+    if e == 0 then
+        return true
+    end
+    k = ty_kind(ty)
+    if k == TY_ARRAY then
+        return ck_init_array(i, line, ty, e)
+    end
+    if k == TY_RECORD then
+        return ck_fail(line, "records cannot have initializers")
+    end
+    if k == TY_STR then
+        ek = ast_kind(e)
+        if ek != N_STR and ek != N_EMBED then
+            return ck_fail(line, "str statics are initialized with a string literal or embed")
+        end
+        if ck_check_value(e, ty) == 0 then return false end
+        ck_statics[i].init <- StaticInit.Blob(ast_nodes[e].cval as BlobIndex)
+        return true
+    end
+    if k == TY_PROC then
+        if ast_kind(e) != N_NAME or ck_names[ast_nodes[e].val].proc_idx == 0 then
+            return ck_fail(line, "procedure statics are initialized with a procedure name")
+        end
+        t = ck_check_value(e, ty)
+        if t == 0 then return false end
+        if not ck_require_compatible(ty, t, ck_line(e)) then return false end
+        ck_statics[i].init <- StaticInit.Proc((ck_names[ast_nodes[e].val].proc_idx as u64 - 1) as ProcIndex)
+        return true
+    end
+    want = ty_view(ty)
+    t = ck_check_value(e, want)
+    if t == 0 then return false end
+    if not ck_require_compatible(want, t, ck_line(e)) then return false end
+    if not ck_has_const(e) then
+        return ck_fail(ck_line(e), "static initializers must be constants")
+    end
+    w = ty_width(ty)
+    if w > BLOB_ARENA_CAP - blob_arena_used then
+        return ck_fail(line, "static initializers exceed the blob arena")
+    end
+    v = ast_nodes[e].cval
+    off = blob_arena_used
+    big = ty_is_big_endian(ty)
+    for b in 0 .. w do
+        byte = (v >> (8 * b)) as u8
+        if big then
+            blob_arena[off + w - 1 - b] <- byte
+        else
+            blob_arena[off + b] <- byte
+        end
+    end
+    blob_arena_used <- off + w
+    ck_statics[i].init <- StaticInit.Bytes((off << 32) | w)
+    return true
+end
+
+proc ck_init_array(i: u64, line: u64, ty: TypeId, e: u64) -> bool in compile
+    if ast_kind(e) != N_ARRAYLIT then
+        return ck_fail(line, "array statics are initialized with [a, b, c]")
+    end
+    elem = ty_elem(ty)
+    if not ty_is_int(elem) and not ty_is_float(elem) then
+        return ck_fail(line, "only integer and floating-point arrays can have initializers")
+    end
+    count = ty_count(ty)
+    head = ast_nodes[e].a as u64
+    items = ast_list_len(head)
+    if items > count then
+        diag_begin(ck_file, line)
+        diag_text("initializer has ")
+        diag_dec(items)
+        diag_text(" items, the array holds ")
+        diag_dec(count)
+        return diag_end()
+    end
+    var it = head
+    while it != 0 do
+        t = ck_check_value(it, elem)
+        if t == 0 then return false end
+        if not ck_require_compatible(elem, t, ck_line(it)) then return false end
+        if not ck_has_const(it) then
+            return ck_fail(ck_line(it), "array initializers must be constants")
+        end
+        it <- ast_next(it)
+    end
+    var w = fk_bytes(ty_float_kind(elem))
+    if ty_is_int(elem) then
+        w <- ik_bytes(ty_int_kind(elem))
+    end
+    total = count * w
+    if total > BLOB_ARENA_CAP - blob_arena_used then
+        return ck_fail(line, "static initializers exceed the blob arena")
+    end
+    off = blob_arena_used
+    var pos = off
+    it <- head
+    while it != 0 do
+        v = ast_nodes[it].cval
+        for b in 0 .. w do
+            blob_arena[pos] <- (v >> (8 * b)) as u8
+            pos <- pos + 1
+        end
+        it <- ast_next(it)
+    end
+    while pos < off + total do
+        blob_arena[pos] <- 0
+        pos <- pos + 1
+    end
+    blob_arena_used <- off + total
+    ck_statics[i].init <- StaticInit.Bytes((off << 32) | total)
+    return true
+end
+
+proc ck_collect_procs() -> bool in compile
+    var p = prog_procs.head
+    while p != 0 do
+        if not ck_collect_proc(p) then return false end
+        p <- ast_next(p)
+    end
+    return true
+end
+
+proc ck_collect_proc(p: u64) -> bool in compile
+    n = ast_node(p)
+    ck_file <- n.file as u64
+    line = n.line as u64
+    ctx = n.d as u64
+    if not ck_resolve_ctx(ctx, line) then return false end
+    if check_restricted then
+        if n.flags as u64 & FLAG_ASM != 0 then
+            return ck_fail(line, "asm procedures are not allowed in a run program")
+        end
+        if n.e != 0 then
+            return ck_fail(line, "handlers are not allowed in a run program")
+        end
+    end
+    pstart = arena.used(ck_param_names)
+    var prm = n.a as u64
+    while prm != 0 do
+        pn = ast_node(prm)
+        t = ck_resolve_type(pn.a as u64, line)
+        if t == 0 then return false end
+        if not ty_is_value(t) then
+            diag_begin(ck_file, line)
+            diag_text("parameter '")
+            diag_name(pn.val)
+            diag_text("' must have a value type; pass records by pointer")
+            return diag_end()
+        end
+        for k in pstart .. arena.used(ck_param_names) do
+            if ck_param_names[k] as u64 == pn.val then
+                diag_begin(ck_file, line)
+                diag_text("duplicate parameter '")
+                diag_name(pn.val)
+                diag_byte('\'')
+                return diag_end()
+            end
+        end
+        if not ck_life_allowed(t, ctx, line) then return false end
+        pname = arena.new(ck_param_names)
+        pty = arena.new(ck_param_tys)
+        if pname == 0 or pty == 0 then
+            return ck_fail(line, "too many parameters")
+        end
+        pname^ <- pn.val as u32
+        pty^ <- t as u32
+        prm <- ast_next(prm)
+    end
+    var params: u64 = 0
+    var k = arena.used(ck_param_names)
+    while k > pstart do
+        k <- k - 1
+        params <- tylist_cons(ck_param_tys[k] as TypeId, params)
+        if params == 0 then return false end
+    end
+    var ret = TY_ID_UNIT
+    if n.b != 0 then
+        ret <- ck_resolve_type(n.b as u64, line)
+        if ret == 0 then return false end
+        if not ty_is_value(ret) then
+            return ck_fail(line, "procedures can only return value types")
+        end
+        if ck_is_guest(ret) then
+            return ck_fail(line, "a guest@ pointer cannot be returned")
+        end
+        if not ck_life_allowed(ret, ctx, line) then return false end
+    end
+    var vector = PROC_NO_VECTOR
+    if n.e != 0 then
+        v = ck_const_u64(n.e as u64)
+        if not diag_ok() then return false end
+        if v > 255 then
+            return ck_fail(line, "handler vectors range from 0 to 255")
+        end
+        if ck_vectors[v] != 0 then
+            diag_begin(ck_file, line)
+            diag_text("vector ")
+            diag_dec(v)
+            diag_text(" already has a handler")
+            return diag_end()
+        end
+        ck_vectors[v] <- 1
+        var frame_ptr = false
+        if arena.used(ck_param_names) - pstart == 1 then
+            p0 = ck_param_tys[pstart] as TypeId
+            frame_ptr <- ty_kind(p0) == TY_PTR and ty_space(p0) == SP_MEM and ty_kind(ty_elem(p0)) == TY_RECORD
+        end
+        if not frame_ptr then
+            return ck_fail(line, "a handler takes exactly one parameter: a pointer to the frame record")
+        end
+        vector <- v
+    end
+    sig = ty_proc(params, ret, ctx)
+    if sig == 0 then return false end
+    out = arena.new(ck_procs)
+    out.name <- n.val as u32
+    out.sig <- sig as u32
+    out.decl <- p as u32
+    out.file <- n.file
+    out.line <- n.line
+    out.vector <- vector as u32
+    out.param_start <- pstart as u32
+    out.param_count <- (arena.used(ck_param_names) - pstart) as u32
+    out.local_start <- arena.used(ck_locals) as u32
+    return true
+end
+
+-- A type that holds pointers into a lifetime is allowed in procedures of that lifetime and in any.
+proc ck_life_allowed(t: TypeId, ctx: u64, line: u64) -> bool in compile
+    life = ty_life(t)
+    if life == 0 or ctx == CTX_ANY or ctx == CTX_LIFE + life then
+        return true
+    end
+    diag_begin(ck_file, line)
+    diag_text("a pointer into lifetime ")
+    diag_name(life)
+    diag_text(" cannot be used in context ")
+    diag_ctx(ctx)
+    return diag_end()
+end
+
+-- Arenas and roots of a lifetime are used only in procedures of that lifetime.
+proc ck_in_life(life: u64) -> bool in any
+    return ck_in_proc and ck_ctx == CTX_LIFE + life
+end
+
+-- A guard is a shared u64; the statics it guards are known by now.
+proc ck_resolve_guards() -> bool in compile
+    var s = prog_statics.head
+    while s != 0 do
+        n = ast_node(s)
+        if n.kind as u64 == N_STATIC and n.d != 0 then
+            me = ck_names[n.val].static_idx as u64 - 1
+            g = n.d as u64
+            l1 = ck_names[g].static_idx as u64
+            if l1 == 0 or not ck_statics[l1 - 1].shared or ty_plain(ck_statics[l1 - 1].ty as TypeId) != TY_ID_U64 then
+                diag_begin(n.file as u64, n.line as u64)
+                diag_text("static '")
+                diag_name(n.val)
+                diag_text("' is guarded by '")
+                diag_name(g)
+                diag_text("', which must be a shared static of type u64")
+                return diag_end()
+            end
+            ck_statics[me].guard <- l1 as u32
+        end
+        s <- ast_next(s)
+    end
+    return true
+end
+
+proc ck_check_proc(idx: u64, p: u64) -> bool in compile
+    n = ast_node(p)
+    ck_cur_proc <- idx
+    if n.flags as u64 & FLAG_ASM != 0 then
+        ck_worker_why[idx] <- CK_CORE_ASM
+        if ty_ctx(ck_procs[idx].sig as TypeId) != CTX_CORE then ck_core_why[idx] <- CK_CORE_ASM end
+        if ty_ctx(ck_procs[idx].sig as TypeId) == CTX_ANY then
+            ck_reach_own[idx % 8192] <- 1 << CK_REACH_FIRST
+            ck_rk_why[idx % 8192] <- CK_CORE_ASM
+        end
+        if check_restricted and ty_ctx(ck_procs[idx].sig as TypeId) == CTX_CORE then
+            ck_file <- n.file as u64
+            return ck_fail(n.line as u64, "core is not allowed in a run program")
+        end
+        return true
+    end
+    ck_file <- n.file as u64
+    out = &ck_procs[idx]
+    sig = out.sig as TypeId
+    if check_restricted and ty_ctx(sig) == CTX_CORE then
+        return ck_fail(n.line as u64, "core is not allowed in a run program")
+    end
+    ck_param_base <- out.param_start as u64
+    ck_param_len <- out.param_count as u64
+    ck_local_base <- arena.used(ck_locals)
+    ck_scope_top <- 0
+    ck_scope_base <- 0
+    ck_block_mark <- 0
+    ck_ctx <- ty_ctx(sig)
+    ck_ret <- ty_ret(sig)
+    ck_loop_depth <- 0
+    ck_held_n <- 0
+    ck_guest_n <- 0
+    ck_use_n <- 0
+    ck_counter_n <- 0
+    ck_in_proc <- true
+    if not ck_check_block(n.c as u64) then return false end
+    ck_in_proc <- false
+    out.local_start <- ck_local_base as u32
+    out.local_count <- (arena.used(ck_locals) - ck_local_base) as u32
+    ck_scope_top <- 0
+    ck_param_len <- 0
+    return true
+end
+
+proc ck_check_block(head: u64) -> bool in compile
+    saved_mark = ck_block_mark
+    ck_block_mark <- ck_scope_top
+    var s = head
+    while s != 0 do
+        if not ck_check_stmt(s) then return false end
+        s <- ast_next(s)
+    end
+    ck_scope_top <- ck_block_mark
+    ck_block_mark <- saved_mark
+    return true
+end
+
+-- Adds a local to the innermost block and returns its slot; check diag_ok afterwards.
+proc ck_declare_local(name: u64, ty: TypeId, mutable: bool, line: u64) -> u64 in compile
+    for i in ck_block_mark .. ck_scope_top do
+        if ck_scope_name[i] as u64 == name then
+            diag_begin(ck_file, line)
+            diag_byte('\'')
+            diag_name(name)
+            diag_text("' is already defined in this block")
+            diag_end()
+            return 0
+        end
+    end
+    if not ck_life_allowed(ty, ck_ctx, line) then return 0 end
+    if ck_scope_top >= CK_SCOPE_CAP then
+        ck_fail(line, "too many locals")
+        return 0
+    end
+    slot = arena.used(ck_locals) - ck_local_base
+    l = arena.new(ck_locals)
+    if l == 0 then
+        ck_fail(line, "too many locals")
+        return 0
+    end
+    l.name <- name as u32
+    l.ty <- ty as u32
+    if mutable then
+        l.mutable <- 1
+    end
+    ck_scope_name[ck_scope_top] <- name as u32
+    ck_scope_slot[ck_scope_top] <- slot as u32
+    ck_scope_top <- ck_scope_top + 1
+    return slot
+end
+
+-- Interns `name.limit`, the hidden local that holds a for loop's end; 0 after an error.
+proc ck_limit_name(name: u64) -> u64 in compile
+    return ck_suffix_name(name, ".limit")
+end
+
+-- Interns the name followed by the suffix; 0 after an error.
+proc ck_suffix_name(name: u64, sfx: str) -> u64 in compile
+    n = name_len(name)
+    if n + sfx.len > 256 then
+        diag_error(ck_file, 0, "name too long")
+        return 0
+    end
+    mem.copy(&ck_limit_buf[0], name_ptr(name), n)
+    for i in 0 .. sfx.len do
+        ck_limit_buf[n + i] <- sfx.bytes[i]
+    end
+    id = name_intern(&ck_limit_buf[0], n + sfx.len)
+    if id == 0 then
+        diag_error(ck_file, 0, "too many names")
+    end
+    return id
+end
+
+proc ck_check_stmt(s: u64) -> bool in compile
+    k = ast_kind(s)
+    if k == N_BIND then return ck_stmt_bind(s) end
+    if k == N_ASSIGN then return ck_stmt_assign(s) end
+    if k == N_IF then return ck_stmt_if(s) end
+    if k == N_WHILE then
+        if not ck_check_condition(ast_nodes[s].a as u64) then return false end
+        ck_loop_depth <- ck_loop_depth + 1
+        ok = ck_check_block(ast_nodes[s].b as u64)
+        ck_loop_depth <- ck_loop_depth - 1
+        return ok
+    end
+    if k == N_LOOP then
+        ck_loop_depth <- ck_loop_depth + 1
+        ok = ck_check_block(ast_nodes[s].a as u64)
+        ck_loop_depth <- ck_loop_depth - 1
+        return ok
+    end
+    if k == N_FOR then return ck_stmt_for(s) end
+    if k == N_MATCH then return ck_stmt_match(s) end
+    if k == N_BREAK or k == N_CONTINUE then
+        if ck_loop_depth == 0 then
+            return ck_fail(ck_line(s), "break and continue need an enclosing loop")
+        end
+        if ck_held_n > 0 and ck_held_depth[(ck_held_n - 1) % CK_HELD_MAX] == ck_loop_depth then
+            diag_begin(ck_file, ck_line(s))
+            hd = ck_held_dom[(ck_held_n - 1) % CK_HELD_MAX] as u64
+            if hd != 0 then
+                diag_text("break and continue cannot leave enter ")
+                diag_name(hd)
+                diag_text("; the domain would stay taken")
+                return diag_end()
+            end
+            diag_text("break and continue cannot leave locked ")
+            diag_name(ck_statics[ck_held[(ck_held_n - 1) % CK_HELD_MAX]].name as u64)
+            diag_text("; the lock would stay taken")
+            return diag_end()
+        end
+        return true
+    end
+    if k == N_RETURN and ck_held_n > 0 then
+        diag_begin(ck_file, ck_line(s))
+        hd = ck_held_dom[(ck_held_n - 1) % CK_HELD_MAX] as u64
+        if hd != 0 then
+            diag_text("return cannot leave enter ")
+            diag_name(hd)
+            diag_text("; the domain would stay taken")
+            return diag_end()
+        end
+        diag_text("return cannot leave locked ")
+        diag_name(ck_statics[ck_held[(ck_held_n - 1) % CK_HELD_MAX]].name as u64)
+        diag_text("; the lock would stay taken")
+        return diag_end()
+    end
+    if k == N_RETURN then return ck_stmt_return(s) end
+    if k == N_LOCKED then return ck_stmt_locked(s) end
+    if k == N_EXPR then
+        e = ast_nodes[s].a as u64
+        if ast_kind(e) != N_CALL then
+            return ck_fail(ck_line(s), "only calls can stand alone as statements")
+        end
+        return ck_check_expr(e, 0) != 0
+    end
+    return ck_fail(ck_line(s), "internal error: not a statement")
+end
+
+proc ck_stmt_bind(s: u64) -> bool in compile
+    n = ast_node(s)
+    line = n.line as u64
+    tyn = n.a as u64
+    value = n.b as u64
+    var declared: TypeId = 0
+    if tyn != 0 then
+        declared <- ck_resolve_type(tyn, line)
+        if declared == 0 then return false end
+    end
+    var final: TypeId = 0
+    if declared != 0 and value != 0 then
+        if ck_literal_union(value) != 0 then
+            return ck_misplaced_literal(value)
+        end
+        if ty_is_big_endian(declared) then
+            return ck_fail(line, "u16be and u32be are storage types; declare the local as u16 or u32")
+        end
+        if not ty_is_value(declared) then
+            return ck_fail(line, "records and arrays cannot be initialized; declare them without a value")
+        end
+        vt = ck_check_value(value, declared)
+        if vt == 0 then return false end
+        if not ck_require_storable(declared, vt, ck_line(value)) then return false end
+        final <- declared
+    elif declared != 0 then
+        final <- declared
+    elif value != 0 then
+        final <- ck_check_value(value, 0)
+        if final == 0 then return false end
+    else
+        return ck_fail(line, "binding needs a type or a value")
+    end
+    slot = ck_declare_local(n.val, final, n.flags as u64 & FLAG_MUTABLE != 0, line)
+    if not diag_ok() then return false end
+    if ck_is_guest(final) then
+        if not ck_guest_bind(slot, line) then return false end
+    end
+    n.ref <- slot as u32
+    return true
+end
+
+proc ck_stmt_assign(s: u64) -> bool in compile
+    n = ast_node(s)
+    line = n.line as u64
+    target = n.a as u64
+    value = n.b as u64
+    if ast_kind(target) == N_NAME then
+        ast_nodes[target].flags <- ast_nodes[target].flags | FLAG_GUEST_SKIP as u32
+    end
+    tt = ck_check_expr(target, 0)
+    if tt == 0 then return false end
+    if not ck_require_mutable_lvalue(target) then return false end
+    lu = ck_literal_union(value)
+    if ty_kind(tt) == TY_UNION and lu != 0 then
+        if lu - 1 != ty_rec(tt) then
+            return ck_misplaced_literal(value)
+        end
+        usp = ck_lvalue_space(target)
+        if usp != LV_NONE and not ck_check_access(usp, tt, ck_line(target)) then return false end
+        if not ck_check_union_literal(value, lu - 1) then return false end
+        if ast_kind(value) == N_CALL then
+            pay = ast_nodes[value].b as u64
+            pt = ast_nodes[pay].ty as TypeId
+            if ty_kind(pt) == TY_PTR and ty_space(pt) == SP_FRAME and not ck_is_local_name(target) then
+                return ck_fail(ck_line(value), "a frame@ pointer to a local cannot be stored outside the frame; bind it with = or pass it as an argument")
+            end
+        end
+        return true
+    end
+    if not ty_is_value(tt) then
+        return ck_fail(line, "records and arrays cannot be assigned as a whole")
+    end
+    sp = ck_lvalue_space(target)
+    if sp != LV_NONE and not ck_check_access(sp, tt, ck_line(target)) then return false end
+    vt = ck_check_value(value, tt)
+    if vt == 0 then return false end
+    if ty_kind(vt) == TY_PTR and ty_space(vt) == SP_FRAME and not ck_is_local_name(target) then
+        return ck_fail(ck_line(value), "a frame@ pointer to a local cannot be stored outside the frame; bind it with = or pass it as an argument")
+    end
+    -- A guest@ binding assigned anew starts fresh (ADR 0088); nothing else may hold one.
+    if ck_is_guest(vt) or ck_is_guest(tt) then
+        if not ck_is_local_name(target) then
+            return ck_fail(ck_line(value), "a guest@ pointer cannot be stored outside a local; bind it with = or pass it as an argument")
+        end
+        if not ck_guest_bind(ck_ref_index_of(target), line) then return false end
+    end
+    return ck_require_storable(tt, vt, ck_line(value))
+end
+
+proc ck_stmt_if(s: u64) -> bool in compile
+    n = ast_node(s)
+    var arm = n.a as u64
+    while arm != 0 do
+        cond = ast_nodes[arm].a as u64
+        if ast_kind(cond) == N_IS and ast_nodes[cond].flags as u64 & FLAG_BINDS != 0 then
+            if not ck_if_binding(cond, ast_nodes[arm].b as u64) then return false end
+        else
+            if not ck_check_condition(cond) then return false end
+            if not ck_check_block(ast_nodes[arm].b as u64) then return false end
+        end
+        arm <- ast_next(arm)
+    end
+    if n.flags as u64 & FLAG_HAS_ELSE != 0 then
+        return ck_check_block(n.b as u64)
+    end
+    return true
+end
+
+-- The arm of if or elif whose condition is u is Case(x): x is an immutable local of the payload type in a scope around the body.
+proc ck_if_binding(cond: u64, body: u64) -> bool in compile
+    n = ast_node(cond)
+    line = n.line as u64
+    u1 = ck_union_subject(n.a as u64, "is")
+    if u1 == 0 then return false end
+    u = u1 - 1
+    if not ck_ensure_union(u) then return false end
+    k1 = un_case_find(u, n.val)
+    if k1 == 0 then return ck_no_case(line, u, n.val) end
+    pt = un_case_ty(u, k1 - 1)
+    if pt == 0 then
+        return ck_case_fail(line, n.val, "' has no payload to bind")
+    end
+    ck_record(cond, TY_ID_BOOL)
+    saved_mark = ck_block_mark
+    ck_block_mark <- ck_scope_top
+    b = ck_declare_local(n.cval, pt, false, line)
+    if not diag_ok() then return false end
+    n.ref <- b as u32
+    ok = ck_check_block(body)
+    ck_scope_top <- ck_block_mark
+    ck_block_mark <- saved_mark
+    return ok
+end
+
+proc ck_stmt_for(s: u64) -> bool in compile
+    n = ast_node(s)
+    line = n.line as u64
+    from = n.a as u64
+    to = n.b as u64
+    ft = ck_check_value(from, 0)
+    if ft == 0 then return false end
+    if not ty_is_int(ft) then
+        return ck_fail(ck_line(from), "for ranges must be integers")
+    end
+    if ty_is_secret(ft) then
+        return ck_fail(ck_line(from), "secret values cannot bound a loop")
+    end
+    tt = ck_check_value(to, ft)
+    if tt == 0 then return false end
+    if ty_is_secret(tt) then
+        return ck_fail(ck_line(to), "secret values cannot bound a loop")
+    end
+    if not ck_require_compatible(ft, tt, ck_line(to)) then return false end
+    limit_name = ck_limit_name(n.val)
+    if limit_name == 0 then return false end
+    saved_mark = ck_block_mark
+    ck_block_mark <- ck_scope_top
+    counter = ck_declare_local(n.val, ft, false, line)
+    if not diag_ok() then return false end
+    limit = ck_declare_local(limit_name, ft, true, line)
+    if not diag_ok() then return false end
+    n.ref <- counter as u32
+    n.d <- limit as u32
+    -- A counter that never goes below 0 and stops before a constant stays below it in the body.
+    from_ok = not ik_signed(ty_int_kind(ft)) or (ck_has_const(from) and ast_nodes[from].cval as i64 >= 0)
+    saved_bounds = ck_bound_n
+    if from_ok and ck_has_const(to) then
+        if ck_bound_n >= CK_BOUNDS_CAP then return ck_fail(line, "too many nested for loops") end
+        ck_bound_slot[ck_bound_n] <- counter
+        ck_bound_hi[ck_bound_n] <- ast_nodes[to].cval
+        ck_bound_n <- ck_bound_n + 1
+    end
+    if ck_counter_n >= 256 then return ck_fail(line, "too many nested for loops") end
+    ck_counter_slot[ck_counter_n] <- counter
+    ck_counter_depth[ck_counter_n] <- ck_loop_depth
+    ck_counter_n <- ck_counter_n + 1
+    ck_loop_depth <- ck_loop_depth + 1
+    ok = ck_check_block(n.c as u64)
+    ck_loop_depth <- ck_loop_depth - 1
+    ck_counter_n <- ck_counter_n - 1
+    ck_bound_n <- saved_bounds
+    ck_scope_top <- ck_block_mark
+    ck_block_mark <- saved_mark
+    return ok
+end
+
+-- Interns `match.N` for the hidden local that holds a match subject's address, N being the statement's node id; 0 after an error.
+proc ck_match_name(s: u64) -> u64 in compile
+    pfx = "match."
+    for i in 0 .. 6 do
+        ck_limit_buf[i] <- pfx.bytes[i]
+    end
+    var digits: [u8; 20]
+    var v = s
+    var d: u64 = 20
+    loop
+        d <- d - 1
+        digits[d] <- ('0' as u64 + v % 10) as u8
+        v <- v / 10
+        if v == 0 then break end
+    end
+    n = 20 - d
+    for i in 0 .. n do
+        ck_limit_buf[6 + i] <- digits[d + i]
+    end
+    id = name_intern(&ck_limit_buf[0], 6 + n)
+    if id == 0 then
+        diag_error(ck_file, 0, "too many names")
+    end
+    return id
+end
+
+-- Checks the operand of match or is: a union place or a mem@/frame@ pointer to a union; returns the union index plus one, 0 after an error.
+proc ck_union_subject(subject: u64, what: str) -> u64 in compile
+    line = ck_line(subject)
+    t = ck_check_expr(subject, 0)
+    if t == 0 then return 0 end
+    k = ty_kind(t)
+    var u: u64 = 0
+    var pointer = false
+    if k == TY_UNION then
+        u <- ty_rec(t)
+    elif k == TY_PTR and ty_space(t) == SP_PHYS then
+        ck_fail(line, "phys@ addresses cannot be dereferenced; map them first")
+        return 0
+    elif k == TY_PTR and (ty_space(t) == SP_MEM or ty_space(t) == SP_FRAME or ty_space(t) >= SP_ARENA) and ty_kind(ty_elem(t)) == TY_UNION then
+        u <- ty_rec(ty_elem(t))
+        pointer <- true
+    else
+        diag_begin(ck_file, line)
+        diag_text(what)
+        diag_text(" needs a union or a pointer to one, found ")
+        diag_type(t)
+        diag_end()
+        return 0
+    end
+    sk = ast_kind(subject)
+    if not pointer or sk == N_FIELD or sk == N_INDEX or sk == N_DEREF then
+        sp = ck_lvalue_space(subject)
+        if sp != LV_NONE and not ck_check_access(sp, t, line) then return 0 end
+    end
+    return u + 1
+end
+
+proc ck_no_case(line: u64, u: u64, name: u64) -> bool in compile
+    diag_begin(ck_file, line)
+    diag_text("union '")
+    diag_name(un_name(u))
+    diag_text("' has no case '")
+    diag_name(name)
+    diag_byte('\'')
+    return diag_end()
+end
+
+-- Records "case '<name><s>".
+proc ck_case_fail(line: u64, name: u64, s: str) -> bool in compile
+    diag_begin(ck_file, line)
+    diag_text("case '")
+    diag_name(name)
+    diag_text(s)
+    return diag_end()
+end
+
+-- Whether one of the first count cases that arm a lists is this case; the first is val, the others are the N_NAME nodes in a.
+proc ck_arm_lists(a: u64, name: u64, count: u64) -> bool in compile
+    if count == 0 then
+        return false
+    end
+    if ast_nodes[a].val == name then
+        return true
+    end
+    var k: u64 = 1
+    var x = ast_nodes[a].a as u64
+    while x != 0 and k < count do
+        if ast_nodes[x].val == name then
+            return true
+        end
+        k <- k + 1
+        x <- ast_next(x)
+    end
+    return false
+end
+
+-- Whether an arm before stop in the list names this case.
+proc ck_arm_seen(head: u64, stop: u64, name: u64) -> bool in compile
+    var a = head
+    while a != stop and a != 0 do
+        if ck_arm_lists(a, name, 0xFFFFFFFFFFFFFFFF) then
+            return true
+        end
+        a <- ast_next(a)
+    end
+    return false
+end
+
+-- Checks one listed case of an arm: it exists and no earlier arm and no earlier name of this arm lists it; k is its position in the arm.
+proc ck_arm_case(u: u64, head: u64, arm: u64, k: u64, name: u64, line: u64) -> bool in compile
+    if un_case_find(u, name) == 0 then return ck_no_case(line, u, name) end
+    if ck_arm_seen(head, arm, name) or ck_arm_lists(arm, name, k) then
+        return ck_case_fail(line, name, "' is matched twice")
+    end
+    return true
+end
+
+proc ck_stmt_match(s: u64) -> bool in compile
+    n = ast_node(s)
+    line = n.line as u64
+    u1 = ck_union_subject(n.a as u64, "match")
+    if u1 == 0 then return false end
+    u = u1 - 1
+    if not ck_ensure_union(u) then return false end
+    hidden = ck_match_name(s)
+    if hidden == 0 then return false end
+    slot = ck_declare_local(hidden, TY_ID_U64, false, line)
+    if not diag_ok() then return false end
+    n.ref <- slot as u32
+    head = n.b as u64
+    var arm = head
+    while arm != 0 do
+        an = ast_node(arm)
+        aline = an.line as u64
+        if not ck_arm_case(u, head, arm, 0, an.val, aline) then return false end
+        var k: u64 = 1
+        var x = an.a as u64
+        while x != 0 do
+            if not ck_arm_case(u, head, arm, k, ast_nodes[x].val, aline) then return false end
+            k <- k + 1
+            x <- ast_next(x)
+        end
+        pt = un_case_ty(u, un_case_find(u, an.val) - 1)
+        binds = an.flags as u64 & FLAG_BINDS != 0
+        if binds and pt == 0 then
+            return ck_case_fail(aline, an.val, "' has no payload to bind")
+        end
+        saved_mark = ck_block_mark
+        ck_block_mark <- ck_scope_top
+        if binds then
+            b = ck_declare_local(an.cval, pt, false, aline)
+            if not diag_ok() then return false end
+            an.ref <- b as u32
+        end
+        ok = ck_check_block(an.b as u64)
+        ck_scope_top <- ck_block_mark
+        ck_block_mark <- saved_mark
+        if not ok then return false end
+        arm <- ast_next(arm)
+    end
+    var missing: u64 = 0
+    for k in 0 .. un_case_count(u) do
+        name = un_case_name(u, k)
+        if missing == 0 and not ck_arm_seen(head, 0, name) then
+            missing <- name
+        end
+    end
+    if n.flags as u64 & FLAG_HAS_ELSE == 0 then
+        if missing != 0 then
+            diag_begin(ck_file, line)
+            diag_text("match does not cover case '")
+            diag_name(missing)
+            diag_byte('\'')
+            return diag_end()
+        end
+        return true
+    end
+    if missing == 0 then
+        return ck_fail(line, "else is unreachable: every case is covered")
+    end
+    return ck_check_block(n.c as u64)
+end
+
+-- locked NAME do ... end: NAME a shared u64 not held already, the calls checked around the body with the lock held.
+proc ck_stmt_locked(s: u64) -> bool in compile
+    n = ast_node(s)
+    if n.flags as u64 & FLAG_DOMAIN != 0 then return ck_stmt_enter(s) end
+    line = n.line as u64
+    lock = n.val
+    l1 = ck_names[lock].static_idx as u64
+    if l1 == 0 or not ck_statics[l1 - 1].shared or ty_plain(ck_statics[l1 - 1].ty as TypeId) != TY_ID_U64 then
+        diag_begin(ck_file, line)
+        diag_text("locked needs a shared static of type u64, found '")
+        diag_name(lock)
+        diag_byte('\'')
+        return diag_end()
+    end
+    for k in 0 .. ck_held_n do
+        if ck_held[k % CK_HELD_MAX] as u64 == l1 - 1 then
+            diag_begin(ck_file, line)
+            diag_text("lock '")
+            diag_name(lock)
+            diag_text("' is already held here")
+            return diag_end()
+        end
+    end
+    take = name_find(&"lock_take".bytes[0], 9)
+    give = name_find(&"lock_give".bytes[0], 9)
+    if take == 0 or give == 0 or ck_names[take].proc_idx == 0 or ck_names[give].proc_idx == 0 then
+        return ck_fail(line, "locked needs the procedures lock_take and lock_give of lib/thread.tmxl")
+    end
+    if ck_check_expr(n.a as u64, 0) == 0 then return false end
+    if ck_held_n == CK_HELD_MAX then return ck_fail(line, "too many locks held at once") end
+    ck_held[ck_held_n % CK_HELD_MAX] <- (l1 - 1) as u32
+    ck_held_depth[ck_held_n % CK_HELD_MAX] <- ck_loop_depth
+    ck_held_dom[ck_held_n % CK_HELD_MAX] <- 0
+    ck_held_n <- ck_held_n + 1
+    ok = ck_check_block(n.b as u64)
+    ck_held_n <- ck_held_n - 1
+    if not ok then return false end
+    return ck_check_expr(n.c as u64, 0) != 0
+end
+
+-- enter NAME do ... end (ADR 0069): not in interrupt handlers, from a domain only into one before it, the body checked in the domain.
+proc ck_stmt_enter(s: u64) -> bool in compile
+    n = ast_node(s)
+    line = n.line as u64
+    name = n.d as u64
+    d1 = ck_names[name].domain_idx as u64
+    if d1 == 0 then
+        diag_begin(ck_file, line)
+        diag_text("unknown domain '")
+        diag_name(name)
+        diag_byte('\'')
+        return diag_end()
+    end
+    take = name_find(&"domain_enter".bytes[0], 12)
+    give = name_find(&"domain_leave".bytes[0], 12)
+    if take == 0 or give == 0 or ck_names[take].proc_idx == 0 or ck_names[give].proc_idx == 0 then
+        return ck_fail(line, "enter needs the procedures domain_enter and domain_leave")
+    end
+    if ck_ctx == CTX_IRQ then return ck_fail(line, "enter cannot be used in context irq") end
+    cur = ck_dom_of(ck_ctx)
+    if cur != 0 then
+        cn = ck_dom_name[(cur - 1) % 64] as u64
+        if cur == d1 then
+            diag_begin(ck_file, line)
+            diag_text("domain ")
+            diag_name(name)
+            diag_text(" is entered already here")
+            return diag_end()
+        end
+        if ck_dom_before[(cur - 1) % 64] & (1 << (d1 - 1)) == 0 then
+            diag_begin(ck_file, line)
+            diag_text("domain ")
+            diag_name(cn)
+            diag_text(" cannot enter ")
+            diag_name(name)
+            diag_text(", which does not come before it (domain ")
+            diag_name(cn)
+            diag_text(" after ")
+            diag_name(name)
+            diag_byte(')')
+            return diag_end()
+        end
+    end
+    if ck_in_proc and ck_ctx == CTX_ANY then
+        p = ck_cur_proc % 8192
+        ck_enters_own[p] <- ck_enters_own[p] | (1 << (d1 - 1))
+    end
+    l1 = ck_names[n.val].static_idx as u64
+    if ck_check_expr(n.a as u64, 0) == 0 then return false end
+    if ck_held_n == CK_HELD_MAX then return ck_fail(line, "too many locks held at once") end
+    ck_held[ck_held_n % CK_HELD_MAX] <- (l1 - 1) as u32
+    ck_held_depth[ck_held_n % CK_HELD_MAX] <- ck_loop_depth
+    ck_held_dom[ck_held_n % CK_HELD_MAX] <- name as u32
+    ck_held_outer[ck_held_n % CK_HELD_MAX] <- ck_ctx
+    ck_held_n <- ck_held_n + 1
+    outer = ck_ctx
+    ck_ctx <- CTX_LIFE + name
+    ok = ck_check_block(n.b as u64)
+    ck_ctx <- outer
+    ck_held_n <- ck_held_n - 1
+    if not ok then return false end
+    return ck_check_expr(n.c as u64, 0) != 0
+end
+
+-- True when a locked statement around the code being checked holds the static i.
+proc ck_holds(i: u64) -> bool in compile
+    for k in 0 .. ck_held_n do
+        if ck_held[k % CK_HELD_MAX] as u64 == i then return true end
+    end
+    return false
+end
+
+proc ck_stmt_return(s: u64) -> bool in compile
+    n = ast_node(s)
+    line = n.line as u64
+    v = n.a as u64
+    if v != 0 then
+        if ck_ret == TY_ID_UNIT then
+            return ck_fail(line, "this procedure returns nothing")
+        end
+        vt = ck_check_value(v, ck_ret)
+        if vt == 0 then return false end
+        if ty_kind(vt) == TY_PTR and ty_space(vt) == SP_FRAME then
+            return ck_fail(ck_line(v), "a frame@ pointer to a local cannot be returned")
+        end
+        return ck_require_compatible(ck_ret, vt, ck_line(v))
+    end
+    if ck_ret != TY_ID_UNIT then
+        return ck_fail(line, "return needs a value here")
+    end
+    return true
+end
+
+proc ck_check_condition(cond: u64) -> bool in compile
+    t = ck_check_value(cond, TY_ID_BOOL)
+    if t == 0 then return false end
+    if ty_is_secret(t) then
+        return ck_fail(ck_line(cond), "secret values cannot steer control flow")
+    end
+    if t != TY_ID_BOOL then
+        diag_begin(ck_file, ck_line(cond))
+        diag_text("condition must be bool, found ")
+        diag_type(t)
+        return diag_end()
+    end
+    return true
+end
+
+proc ck_compatible(want: TypeId, got: TypeId) -> bool in compile
+    if want == got then
+        return true
+    end
+    if ty_kind(want) == TY_PROC and ty_kind(got) == TY_PROC then
+        gctx = ty_ctx(got)
+        return ty_params(want) == ty_params(got) and ty_ret(want) == ty_ret(got) and ((gctx == CTX_ANY and ck_dom_of(ty_ctx(want)) == 0) or gctx == ty_ctx(want))
+    end
+    if ty_kind(want) == TY_SECRET then
+        return ty_elem(want) == got
+    end
+    return false
+end
+
+-- Like ck_require_compatible, but a secret value may go into a plain place; such stores are counted.
+proc ck_require_storable(want: TypeId, got: TypeId, line: u64) -> bool in compile
+    if not ty_is_secret(want) and ty_is_secret(got) and ck_compatible(want, ty_unlabeled(got)) then
+        ck_secret_stores <- ck_secret_stores + 1
+        return true
+    end
+    return ck_require_compatible(want, got, line)
+end
+
+proc ck_require_compatible(want: TypeId, got: TypeId, line: u64) -> bool in compile
+    if ck_compatible(want, got) then
+        return true
+    end
+    diag_begin(ck_file, line)
+    diag_text("expected ")
+    diag_type(want)
+    diag_text(", found ")
+    diag_type(got)
+    return diag_end()
+end
+
+proc ck_check_access(space: u64, ty: TypeId, line: u64) -> bool in compile
+    if space == SP_PHYS then
+        return ck_fail(line, "phys@ addresses cannot be dereferenced; map them first")
+    end
+    if space == SP_GUEST then
+        return ck_fail(line, "guest@ addresses cannot be dereferenced; read them through a procedure")
+    end
+    if space == SP_PORT then
+        if ty_is_int(ty) and ik_bytes(ty_int_kind(ty)) <= 4 and not ik_signed(ty_int_kind(ty)) then
+            return true
+        end
+        diag_begin(ck_file, line)
+        diag_text("port@ accesses must be u8, u16 or u32, found ")
+        diag_type(ty)
+        return diag_end()
+    end
+    return true
+end
+
+-- Space of a place expression, LV_NONE when the expression is not a place.
+proc ck_lvalue_space(e: u64) -> u64 in compile
+    n = ast_node(e)
+    k = n.kind as u64
+    if k == N_NAME then
+        rk = ck_ref_kind_of(e)
+        if rk == REF_LOCAL or rk == REF_PARAM then return SP_FRAME end
+        if rk == REF_STATIC then return SP_MEM end
+        if rk == REF_ARENA then return SP_ARENA + ck_ref_index_of(e) end
+        return LV_NONE
+    end
+    if k == N_FIELD then
+        base = n.a as u64
+        bt = ast_nodes[base].ty as TypeId
+        bk = ty_kind(bt)
+        if bk == TY_RECORD then return ck_lvalue_space(base) end
+        if bk == TY_PTR then return ty_space(bt) end
+        if bk == TY_STR then return SP_MEM end
+        return LV_NONE
+    end
+    if k == N_INDEX then
+        base = n.a as u64
+        bt = ast_nodes[base].ty as TypeId
+        bk = ty_kind(bt)
+        if bk == TY_ARRAY then return ck_lvalue_space(base) end
+        if bk == TY_PTR then return ty_space(bt) end
+        return LV_NONE
+    end
+    if k == N_DEREF then
+        pt = ast_nodes[n.a].ty as TypeId
+        if ty_kind(pt) == TY_PTR then return ty_space(pt) end
+        return LV_NONE
+    end
+    return LV_NONE
+end
+
+-- The declared type behind a place, which keeps big-endian storage types; 0 when unknown.
+proc ck_storage_type(e: u64) -> TypeId in compile
+    n = ast_node(e)
+    k = n.kind as u64
+    if k == N_NAME then
+        if ck_ref_kind_of(e) == REF_STATIC then
+            return ck_statics[ck_ref_index_of(e)].ty as TypeId
+        end
+        return 0
+    end
+    if k == N_FIELD then
+        bt = ast_nodes[n.a].ty as TypeId
+        bk = ty_kind(bt)
+        var rec: u64 = 0
+        if bk == TY_RECORD then
+            rec <- ty_rec(bt)
+        elif bk == TY_PTR then
+            inner = ty_elem(bt)
+            if ty_kind(inner) != TY_RECORD then return 0 end
+            rec <- ty_rec(inner)
+        elif bk == TY_STR then
+            rec <- 0
+        else
+            return 0
+        end
+        if rec >= rec_count() or rec_state(rec) != 2 then return 0 end
+        f = rec_find_field(rec, n.val)
+        if f == 0 then return 0 end
+        return fld_ty(f)
+    end
+    if k == N_INDEX then
+        bt = ast_nodes[n.a].ty as TypeId
+        bk = ty_kind(bt)
+        if bk == TY_PTR or bk == TY_ARRAY then return ty_elem(bt) end
+        return 0
+    end
+    if k == N_DEREF then
+        pt = ast_nodes[n.a].ty as TypeId
+        if ty_kind(pt) == TY_PTR then return ty_elem(pt) end
+        return 0
+    end
+    return 0
+end
+
+proc ck_require_mutable_lvalue(e: u64) -> bool in compile
+    n = ast_node(e)
+    k = n.kind as u64
+    line = n.line as u64
+    if k == N_NAME then
+        rk = ck_ref_kind_of(e)
+        if rk == REF_LOCAL then
+            if ck_locals[ck_local_base + ck_ref_index_of(e)].mutable != 0 then
+                return true
+            end
+            diag_begin(ck_file, line)
+            diag_byte('\'')
+            diag_name(n.val)
+            diag_text("' was bound with '=' and cannot change; declare it with var")
+            return diag_end()
+        end
+        if rk == REF_PARAM then
+            diag_begin(ck_file, line)
+            diag_text("parameter '")
+            diag_name(n.val)
+            diag_text("' cannot be assigned")
+            return diag_end()
+        end
+        if rk == REF_STATIC then
+            return true
+        end
+        diag_begin(ck_file, line)
+        diag_byte('\'')
+        diag_name(n.val)
+        diag_text("' is not assignable")
+        return diag_end()
+    end
+    if (k == N_FIELD or k == N_INDEX or k == N_DEREF) and ck_lvalue_space(e) != LV_NONE then
+        return true
+    end
+    return ck_fail(line, "not an assignable place")
+end
+
+proc ck_check_value(e: u64, expected: TypeId) -> TypeId in compile
+    t = ck_check_expr(e, expected)
+    if t == 0 then return 0 end
+    if not ty_is_value(t) then
+        diag_begin(ck_file, ck_line(e))
+        diag_text("a value is needed here, found ")
+        diag_type(t)
+        diag_end()
+        return 0
+    end
+    k = ast_kind(e)
+    if k == N_FIELD or k == N_INDEX or k == N_DEREF then
+        sp = ck_lvalue_space(e)
+        if sp != LV_NONE and not ck_check_access(sp, t, ck_line(e)) then return 0 end
+    end
+    return t
+end
+
+proc ck_is_literal(e: u64) -> bool in compile
+    k = ast_kind(e)
+    if k == N_INT or k == N_FLOAT then
+        return true
+    end
+    if k == N_UNARY then
+        op = ast_nodes[e].b as u64
+        if op == UN_NEG or op == UN_BITNOT then
+            return ck_is_literal(ast_nodes[e].a as u64)
+        end
+    end
+    return false
+end
+
+-- Expressions; each returns the type id and records it on the node, 0 after an error.
+
+-- Checks an expression; inside a procedure its type may hold pointers into a lifetime only in that lifetime and in any.
+proc ck_check_expr(e: u64, expected: TypeId) -> TypeId in compile
+    t = ck_expr_kind(e, expected)
+    if t == 0 or not ck_in_proc then
+        return t
+    end
+    if not ck_life_allowed(t, ck_ctx, ck_line(e)) then return 0 end
+    return t
+end
+
+proc ck_expr_kind(e: u64, expected: TypeId) -> TypeId in compile
+    k = ast_kind(e)
+    if k == N_INT then return ck_expr_int(e, expected) end
+    if k == N_FLOAT then return ck_expr_float(e, expected) end
+    if k == N_BOOL then
+        ck_fold(e, ast_nodes[e].val)
+        return ck_record(e, TY_ID_BOOL)
+    end
+    if k == N_STR then return ck_expr_str(e) end
+    if k == N_EMBED then return ck_expr_embed(e) end
+    if k == N_NAME then return ck_expr_name(e) end
+    if k == N_FIELD then return ck_expr_field(e) end
+    if k == N_INDEX then return ck_expr_index(e) end
+    if k == N_DEREF then return ck_expr_deref(e) end
+    if k == N_ADDR then return ck_expr_addr(e) end
+    if k == N_UNARY then return ck_expr_unary(e, expected) end
+    if k == N_BINARY then
+        bt = ck_check_binary(e, expected)
+        if bt == 0 then return 0 end
+        return ck_record(e, bt)
+    end
+    if k == N_CAST then return ck_expr_cast(e) end
+    if k == N_TRUST then return ck_expr_trust(e) end
+    if k == N_CALL then
+        ct = ck_check_call(e)
+        if ct == 0 then return 0 end
+        return ck_record(e, ct)
+    end
+    if k == N_SIZEOF then return ck_expr_sizeof(e) end
+    if k == N_IS then return ck_expr_is(e) end
+    if k == N_ARRAYLIT then
+        ck_fail(ck_line(e), "array literals are only allowed as static initializers")
+        return 0
+    end
+    ck_fail(ck_line(e), "internal error: not an expression")
+    return 0
+end
+
+-- A floating-point literal takes the expected floating-point type, else f64 (ADR 0111).
+proc ck_expr_float(e: u64, expected: TypeId) -> TypeId in compile
+    if check_no_float then
+        ck_fail(ck_line(e), CK_NO_FLOAT)
+        return 0
+    end
+    var t = TY_ID_F64
+    pe = ty_unlabeled(expected)
+    if expected != 0 and ty_is_float(pe) then
+        t <- pe
+    end
+    n = ast_node(e)
+    fk = ty_float_kind(t)
+    var bits = n.val
+    var bad = n.e & 1 != 0
+    if fk == FK_F32 then
+        bits <- n.d as u64
+        bad <- n.e & 2 != 0
+    end
+    if bad then
+        diag_begin(ck_file, ck_line(e))
+        diag_text("literal does not fit ")
+        diag_text(fk_name(fk))
+        diag_end()
+        return 0
+    end
+    ck_fold(e, bits)
+    return ck_record(e, t)
+end
+
+proc ck_expr_int(e: u64, expected: TypeId) -> TypeId in compile
+    v = ast_nodes[e].val
+    pe = ty_unlabeled(expected)
+    ek = ty_kind(pe)
+    if expected != 0 and ty_is_float(pe) then
+        ck_fold(e, sf_from_int(ty_float_kind(pe), v, false))
+        return ck_record(e, pe)
+    end
+    if expected != 0 and (ek == TY_INT or ek == TY_NAMED) then
+        ik = ty_int_kind(pe)
+        if not ik_fits_literal(ik, v) then
+            diag_begin(ck_file, ck_line(e))
+            diag_text("literal ")
+            diag_dec(v)
+            diag_text(" does not fit ")
+            diag_text(ik_name(ik))
+            diag_end()
+            return 0
+        end
+        ck_fold(e, ik_normalize(ik, v))
+        return ck_record(e, pe)
+    end
+    if expected != 0 and ek == TY_PTR then
+        if v != 0 and check_restricted then
+            ck_fail(ck_line(e), "integer literals cannot become pointers in a run program")
+            return 0
+        end
+        if v != 0 and ck_in_proc then
+            ck_fail(ck_line(e), "integer literals become pointers only in static and constant initializers; use trust")
+            return 0
+        end
+        ck_fold(e, v)
+        return ck_record(e, pe)
+    end
+    ck_fold(e, v)
+    return ck_record(e, TY_ID_U64)
+end
+
+proc ck_expr_str(e: u64) -> TypeId in compile
+    r = ast_nodes[e].val
+    if not ck_blob_push(str_ptr(r), str_len(r), ck_line(e)) then return 0 end
+    ck_set_blob(e, (arena.used(ck_blob_off) - 1) as BlobIndex)
+    return ck_record(e, TY_ID_STR)
+end
+
+proc ck_expr_embed(e: u64) -> TypeId in compile
+    rel = ast_nodes[e].val
+    line = ck_line(e)
+    var base: u64 = 0
+    if ck_file != 0 and ck_file <= src_file_count_() then
+        base <- src_file_name(ck_file)
+    end
+    n = src_join(str_ptr(base), str_len(base), str_ptr(rel), str_len(rel), &ck_path[0], CK_PATH_CAP)
+    if n == 0 then
+        diag_begin(ck_file, line)
+        diag_text("cannot embed ")
+        diag_ref(rel)
+        diag_end()
+        return 0
+    end
+    room = BLOB_ARENA_CAP - blob_arena_used
+    got = embed_read(&ck_path[0], n, &blob_arena[blob_arena_used], room)
+    if got == SRC_NONE or got >= room then
+        diag_begin(ck_file, line)
+        diag_text("cannot embed ")
+        diag_bytes(&ck_path[0], n)
+        if got != SRC_NONE then
+            diag_text(": the blob arena is full")
+        end
+        diag_end()
+        return 0
+    end
+    if not ck_blob_commit(got, line) then return 0 end
+    ck_set_blob(e, (arena.used(ck_blob_off) - 1) as BlobIndex)
+    return ck_record(e, TY_ID_STR)
+end
+
+-- Whether the name is one of the eight built-in statics.
+proc ck_is_builtin_static(name: u64) -> bool in compile
+    if name_is(name, "handler_stubs") or name_is(name, "kernel_end") or name_is(name, "sys_services") then
+        return true
+    end
+    if name_is(name, "sys_low") or name_is(name, "sys_high") or name_is(name, "sys_trap") or name_is(name, "sys_call") then
+        return true
+    end
+    return name_is(name, "sys_index")
+end
+
+proc ck_expr_name(e: u64) -> TypeId in compile
+    name = ast_nodes[e].val
+    line = ck_line(e)
+    slot1 = ck_scope_find(name)
+    if slot1 != 0 then
+        ck_set_ref(e, REF_LOCAL, slot1 - 1)
+        lt = ck_local_ty(slot1 - 1)
+        if ck_is_guest(lt) and ast_nodes[e].flags as u64 & FLAG_GUEST_SKIP == 0 then
+            if not ck_guest_use(slot1 - 1, name, 0, 0, line) then return 0 end
+        end
+        return ck_record(e, lt)
+    end
+    p1 = ck_param_find(name)
+    if p1 != 0 then
+        ck_set_ref(e, REF_PARAM, p1 - 1)
+        pt = ck_param_tys[ck_param_base + p1 - 1] as TypeId
+        if ck_is_guest(pt) and ast_nodes[e].flags as u64 & FLAG_GUEST_SKIP == 0 then
+            if not ck_guest_use(CK_GUEST_PARAM | (p1 - 1), name, 0, 0, line) then return 0 end
+        end
+        return ck_record(e, pt)
+    end
+    entry = &ck_names[name]
+    if entry.const_decl != 0 then
+        ck_set_ref(e, REF_CONST, 0)
+        if not ck_ensure_const(name, line) then return 0 end
+        match entry.const_val
+        case Int(value) then
+            ck_fold(e, value)
+        case Str(blob) then
+            ck_set_blob(e, blob)
+        end
+        return ck_record(e, entry.const_ty as TypeId)
+    end
+    s1 = entry.static_idx as u64
+    if s1 != 0 then
+        if check_restricted and ck_is_builtin_static(name) then
+            ck_fail(line, "the built-in statics are not available in a run program")
+            return 0
+        end
+        if not ck_in_proc then
+            diag_begin(ck_file, line)
+            diag_text("static '")
+            diag_name(name)
+            diag_text("' cannot be used in a constant")
+            diag_end()
+            return 0
+        end
+        life = ty_life(ck_statics[s1 - 1].ty as TypeId)
+        if life != 0 and not ck_in_life(life) then
+            diag_begin(ck_file, line)
+            diag_text("static ")
+            diag_name(name)
+            diag_text(" holds pointers into lifetime ")
+            diag_name(life)
+            diag_text(" and can only be used in context ")
+            diag_name(life)
+            diag_end()
+            return 0
+        end
+        -- A shared static is reached through atomics only, which any core may use (ADR 0069).
+        frozen = ck_statics[s1 - 1].frozen
+        if not ck_statics[s1 - 1].core and not ck_statics[s1 - 1].shared and not frozen then
+            if ck_ctx == CTX_CORE then
+                diag_begin(ck_file, line)
+                diag_text("static '")
+                diag_name(name)
+                diag_text("' is not in core and cannot be used in context core")
+                diag_end()
+                return 0
+            end
+            ck_core_note(CK_CORE_STATIC, name)
+        end
+        shared = ck_statics[s1 - 1].shared
+        if shared and ast_nodes[e].flags as u64 & FLAG_ADDR_ROOT == 0 then
+            diag_begin(ck_file, line)
+            diag_text("shared static '")
+            diag_name(name)
+            diag_text("' is used only through its address, as in atomic.add(&")
+            diag_name(name)
+            diag_text(", 1)")
+            diag_end()
+            return 0
+        end
+        guard = ck_statics[s1 - 1].guard as u64
+        if guard != 0 and not ck_holds(guard - 1) then
+            lock = ck_statics[guard - 1].name as u64
+            diag_begin(ck_file, line)
+            diag_text("static '")
+            diag_name(name)
+            diag_text("' is guarded by '")
+            diag_name(lock)
+            diag_text("' and can only be used inside locked ")
+            diag_name(lock)
+            diag_end()
+            return 0
+        end
+        if not shared and guard == 0 and not frozen then
+            if ck_ctx == CTX_WORKER then
+                diag_begin(ck_file, line)
+                diag_text("static '")
+                diag_name(name)
+                diag_text("' is neither shared nor guarded and cannot be used in context worker")
+                diag_end()
+                return 0
+            end
+            ck_worker_note(CK_CORE_STATIC, name)
+        end
+        if ck_dom_n != 0 and not ck_static_domain_ok(s1 - 1, name, line) then return 0 end
+        ck_set_ref(e, REF_STATIC, s1 - 1)
+        return ck_record(e, ty_view(ck_statics[s1 - 1].ty as TypeId))
+    end
+    pr = entry.proc_idx as u64
+    if pr != 0 then
+        if not ck_proc_ready(name, line) then return 0 end
+        ck_set_ref(e, REF_PROC, pr - 1)
+        return ck_record(e, ck_procs[pr - 1].sig as TypeId)
+    end
+    if entry.arena_idx != 0 then
+        diag_begin(ck_file, line)
+        diag_text("arena ")
+        diag_name(name)
+        diag_text(" cannot be used as a value")
+        diag_end()
+        return 0
+    end
+    diag_begin(ck_file, line)
+    diag_text("unknown name '")
+    diag_name(name)
+    diag_byte('\'')
+    diag_end()
+    return 0
+end
+
+-- A procedure's signature exists once collect_procs has passed it; the seed panics on earlier uses, the port reports them.
+proc ck_proc_ready(name: u64, line: u64) -> bool in compile
+    if ck_names[name].proc_idx as u64 <= arena.used(ck_procs) then
+        return true
+    end
+    diag_begin(ck_file, line)
+    diag_text("procedure '")
+    diag_name(name)
+    diag_text("' cannot be used in a constant")
+    return diag_end()
+end
+
+-- The union index plus one that a name node denotes when no local, parameter or static shadows it, 0 otherwise.
+proc ck_union_name(e: u64) -> u64 in compile
+    if ast_kind(e) != N_NAME then
+        return 0
+    end
+    name = ast_nodes[e].val
+    u = ck_names[name].union_idx as u64
+    if u == 0 then
+        return 0
+    end
+    if ck_scope_find(name) != 0 or ck_param_find(name) != 0 or ck_names[name].static_idx != 0 then
+        return 0
+    end
+    return u
+end
+
+-- The union index plus one when e is a union literal Name.Case or Name.Case(x), 0 otherwise.
+proc ck_literal_union(e: u64) -> u64 in compile
+    k = ast_kind(e)
+    if k == N_FIELD then
+        return ck_union_name(ast_nodes[e].a as u64)
+    end
+    if k == N_CALL then
+        callee = ast_nodes[e].a as u64
+        if ast_kind(callee) == N_FIELD then
+            return ck_union_name(ast_nodes[callee].a as u64)
+        end
+    end
+    return 0
+end
+
+-- A union literal anywhere but on the right of <- to a place of its union.
+proc ck_misplaced_literal(e: u64) -> bool in compile
+    return ck_fail(ck_line(e), "a union value can only be assigned to a place of its type")
+end
+
+-- Checks the union literal e of union u: the case exists and a payload of its type is given exactly when the case has one.
+proc ck_check_union_literal(e: u64, u: u64) -> bool in compile
+    line = ck_line(e)
+    if not ck_ensure_union(u) then return false end
+    var field = e
+    var args: u64 = 0
+    call = ast_kind(e) == N_CALL
+    if call then
+        field <- ast_nodes[e].a as u64
+        args <- ast_nodes[e].b as u64
+    end
+    name = ast_nodes[field].val
+    k1 = un_case_find(u, name)
+    if k1 == 0 then
+        return ck_no_case(line, u, name)
+    end
+    pt = un_case_ty(u, k1 - 1)
+    if pt != 0 then
+        if not call or ast_list_len(args) != 1 then
+            return ck_case_fail(line, name, "' takes a payload")
+        end
+        vt = ck_check_value(args, pt)
+        if vt == 0 then return false end
+        if not ck_require_compatible(pt, vt, ck_line(args)) then return false end
+    elif call then
+        return ck_case_fail(line, name, "' takes no payload")
+    end
+    ut = ty_union(u)
+    if ut == 0 then return false end
+    ck_record(e, ut)
+    return true
+end
+
+proc ck_expr_is(e: u64) -> TypeId in compile
+    n = ast_node(e)
+    line = n.line as u64
+    if n.flags as u64 & FLAG_BINDS != 0 then
+        ck_fail(line, "a binding on is is only allowed as the condition of if or elif")
+        return 0
+    end
+    u1 = ck_union_subject(n.a as u64, "is")
+    if u1 == 0 then return 0 end
+    if not ck_ensure_union(u1 - 1) then return 0 end
+    if un_case_find(u1 - 1, n.val) == 0 then
+        ck_no_case(line, u1 - 1, n.val)
+        return 0
+    end
+    return ck_record(e, TY_ID_BOOL)
+end
+
+proc ck_expr_field(e: u64) -> TypeId in compile
+    n = ast_node(e)
+    line = n.line as u64
+    if ck_union_name(n.a as u64) != 0 then
+        ck_misplaced_literal(e)
+        return 0
+    end
+    bt = ck_check_expr(n.a as u64, 0)
+    if bt == 0 then return 0 end
+    bk = ty_kind(bt)
+    if bk == TY_UNION then
+        ck_fail(line, "payloads are read with match")
+        return 0
+    end
+    var rec: u64 = 0
+    if bk == TY_RECORD then
+        rec <- ty_rec(bt)
+    elif bk == TY_PTR then
+        if ty_space(bt) == SP_PHYS then
+            ck_fail(line, "phys@ addresses cannot be dereferenced; map them first")
+            return 0
+        end
+        if ty_space(bt) == SP_GUEST and ast_nodes[e].flags as u64 & FLAG_GUEST_PATH == 0 then
+            ck_fail(line, "guest@ addresses cannot be dereferenced; read them through a procedure")
+            return 0
+        end
+        inner = ty_elem(bt)
+        if ty_kind(inner) == TY_UNION then
+            ck_fail(line, "payloads are read with match")
+            return 0
+        end
+        if ty_kind(inner) != TY_RECORD then
+            diag_begin(ck_file, line)
+            diag_type(inner)
+            diag_text(" has no fields")
+            diag_end()
+            return 0
+        end
+        rec <- ty_rec(inner)
+    elif bk == TY_STR then
+        rec <- 0
+    else
+        diag_begin(ck_file, line)
+        diag_type(bt)
+        diag_text(" has no fields")
+        diag_end()
+        return 0
+    end
+    if not ck_ensure_layout(rec) then return 0 end
+    f = rec_find_field(rec, n.val)
+    if f == 0 then
+        diag_begin(ck_file, line)
+        diag_text("record '")
+        diag_name(rec_name(rec))
+        diag_text("' has no field '")
+        diag_name(n.val)
+        diag_byte('\'')
+        diag_end()
+        return 0
+    end
+    return ck_record(e, ty_view(fld_ty(f)))
+end
+
+-- The arena index plus one that a name node denotes when no local or parameter shadows it, 0 otherwise.
+proc ck_arena_name(e: u64) -> u64 in compile
+    if ast_kind(e) != N_NAME then
+        return 0
+    end
+    name = ast_nodes[e].val
+    a1 = ck_names[name].arena_idx as u64
+    if a1 == 0 or ck_scope_find(name) != 0 or ck_param_find(name) != 0 then
+        return 0
+    end
+    return a1
+end
+
+-- Records "arena A can only be used in context L" unless the procedure runs in the arena's lifetime.
+proc ck_arena_use(a: u64, line: u64) -> bool in compile
+    life = ar_life(a)
+    if ck_in_life(life) then
+        return true
+    end
+    diag_begin(ck_file, line)
+    diag_text("arena ")
+    diag_name(ar_name(a))
+    diag_text(" can only be used in context ")
+    diag_name(life)
+    return diag_end()
+end
+
+-- The base of A[i] when A names an arena: the elements as a place of the arena's array type; 0 after an error.
+proc ck_arena_base(base: u64, a: u64, line: u64) -> TypeId in compile
+    if not ck_arena_use(a, line) then return 0 end
+    ck_set_ref(base, REF_ARENA, a)
+    return ck_record(base, ck_statics[ar_static(a) + 1].ty as TypeId)
+end
+
+proc ck_expr_index(e: u64) -> TypeId in compile
+    n = ast_node(e)
+    line = n.line as u64
+    var bt: TypeId = 0
+    a1 = ck_arena_name(n.a as u64)
+    if a1 != 0 then
+        bt <- ck_arena_base(n.a as u64, a1 - 1, line)
+    else
+        bt <- ck_check_expr(n.a as u64, 0)
+    end
+    if bt == 0 then return 0 end
+    it = ck_check_value(n.b as u64, 0)
+    if it == 0 then return 0 end
+    if not ty_is_int(it) then
+        ck_fail(ck_line(n.b as u64), "index must be an integer")
+        return 0
+    end
+    if ty_is_secret(it) then
+        ck_fail(ck_line(n.b as u64), "secret values cannot index memory")
+        return 0
+    end
+    bk = ty_kind(bt)
+    if bk == TY_PTR then
+        if ty_space(bt) == SP_PHYS then
+            ck_fail(line, "phys@ addresses cannot be dereferenced; map them first")
+            return 0
+        end
+        if ty_space(bt) == SP_GUEST and ast_nodes[e].flags as u64 & FLAG_GUEST_PATH == 0 then
+            ck_fail(line, "guest@ addresses cannot be dereferenced; read them through a procedure")
+            return 0
+        end
+        return ck_record(e, ty_view(ty_elem(bt)))
+    end
+    if bk == TY_ARRAY then
+        ix = n.b as u64
+        -- Arrays of length 0 are open tails like the bytes of a str and are not checked.
+        if ck_has_const(ix) and ty_count(bt) != 0 and ast_nodes[ix].cval >= ty_count(bt) then
+            diag_begin(ck_file, ck_line(ix))
+            v = ast_nodes[ix].cval
+            diag_text("index ")
+            if ik_signed(ty_int_kind(it)) and v as i64 < 0 then
+                diag_byte('-')
+                diag_dec(0 - v)
+            else
+                diag_dec(v)
+            end
+            diag_text(" is out of range for ")
+            diag_type(bt)
+            diag_end()
+            return 0
+        end
+        if ty_count(bt) != 0 and not ck_has_const(ix) and not ck_index_proven(ix, it, ty_count(bt)) then
+            blob = ck_file_blob_of(ck_line(ix))
+            if blob == 0 then return 0 end
+            ast_nodes[e].c <- blob as u32
+        end
+        return ck_record(e, ty_view(ty_elem(bt)))
+    end
+    if bk == TY_STR then
+        ck_fail(line, "index the bytes of a str with s.bytes[i]")
+        return 0
+    end
+    diag_begin(ck_file, line)
+    diag_type(bt)
+    diag_text(" cannot be indexed")
+    diag_end()
+    return 0
+end
+
+proc ck_expr_deref(e: u64) -> TypeId in compile
+    n = ast_node(e)
+    line = n.line as u64
+    pt = ck_check_value(n.a as u64, 0)
+    if pt == 0 then return 0 end
+    if ty_kind(pt) == TY_PTR then
+        if ty_space(pt) == SP_PHYS then
+            ck_fail(line, "phys@ addresses cannot be dereferenced; map them first")
+            return 0
+        end
+        if ty_space(pt) == SP_GUEST then
+            ck_fail(line, "guest@ addresses cannot be dereferenced; read them through a procedure")
+            return 0
+        end
+        return ck_record(e, ty_view(ty_elem(pt)))
+    end
+    diag_begin(ck_file, line)
+    diag_type(pt)
+    diag_text(" cannot be dereferenced")
+    diag_end()
+    return 0
+end
+
+-- True when the index ix of type it is below n by its type, as a for counter with a constant end, or as e & C or e % C with a constant small enough.
+proc ck_index_proven(ix: u64, it: TypeId, n: u64) -> bool in compile
+    ik = ty_int_kind(it)
+    unsigned = ik != 0 and not ik_signed(ik)
+    var max: u64 = 0
+    if ik == IK_U8 then
+        max <- 0xFF
+    elif ik == IK_U16 or ik == IK_U16BE then
+        max <- 0xFFFF
+    elif ik == IK_U32 or ik == IK_U32BE then
+        max <- 0xFFFFFFFF
+    end
+    if max != 0 and max < n then return true end
+    x = ast_node(ix)
+    k = x.kind as u64
+    if k == N_NAME then
+        if ck_ref_kind_of(ix) != REF_LOCAL then return false end
+        slot = ck_ref_index_of(ix)
+        for i in 0 .. ck_bound_n do
+            if ck_bound_slot[i] == slot then return ck_bound_hi[i] <= n end
+        end
+        return false
+    end
+    if k == N_BINARY and x.c as u64 == BIN_BITAND then
+        if not unsigned then return false end
+        if ck_has_const(x.b as u64) then return ast_nodes[x.b].cval < n end
+        if ck_has_const(x.a as u64) then return ast_nodes[x.a].cval < n end
+        return false
+    end
+    if k == N_BINARY and x.c as u64 == BIN_REM then
+        if not unsigned or not ck_has_const(x.b as u64) then return false end
+        c = ast_nodes[x.b].cval
+        return c > 0 and c <= n
+    end
+    return false
+end
+
+-- The blob plus one with the base name of the file being checked, made the first time it is needed; 0 after an error.
+proc ck_file_blob_of(line: u64) -> u64 in compile
+    if ck_file >= CK_FILE_BLOBS then
+        ck_fail(line, "too many source files")
+        return 0
+    end
+    if ck_file_blob[ck_file] != 0 then return ck_file_blob[ck_file] as u64 end
+    name = src_file_name(ck_file)
+    p = str_ptr(name)
+    len = str_len(name)
+    var start: u64 = 0
+    for i in 0 .. len do
+        if p[i] == '/' then start <- i + 1 end
+    end
+    if not ck_blob_push(&p[start], len - start, line) then return 0 end
+    blob = arena.used(ck_blob_off)
+    ck_file_blob[ck_file] <- blob as u32
+    return blob
+end
+
+proc ck_expr_addr(e: u64) -> TypeId in compile
+    inner = ast_nodes[e].a as u64
+    var root = inner
+    while ast_kind(root) == N_FIELD or ast_kind(root) == N_INDEX do
+        ast_nodes[root].flags <- ast_nodes[root].flags | FLAG_GUEST_PATH as u32
+        root <- ast_nodes[root].a as u64
+    end
+    if ast_kind(root) == N_NAME then
+        ast_nodes[root].flags <- ast_nodes[root].flags | (FLAG_ADDR_ROOT | FLAG_GUEST_SKIP) as u32
+    end
+    var t = ck_check_expr(inner, 0)
+    if t == 0 then return 0 end
+    if ck_is_guest(t) then
+        ck_fail(ck_line(e), "the address of a guest@ pointer cannot be taken")
+        return 0
+    end
+    if not ck_guest_addr(inner, root) then return 0 end
+    -- The address just past the last element is a place too, as the end of a range.
+    if ast_kind(inner) == N_INDEX and ast_nodes[inner].c != 0 then
+        ast_nodes[inner].d <- 1
+    end
+    st = ck_storage_type(inner)
+    if st != 0 then
+        t <- st
+    end
+    sp = ck_lvalue_space(inner)
+    if sp == LV_NONE then
+        ck_fail(ck_line(e), "& needs a place: a local, a static, a field, an element or a dereference")
+        return 0
+    end
+    pt = ty_ptr(sp, t)
+    if pt == 0 then return 0 end
+    return ck_record(e, pt)
+end
+
+proc ck_expr_unary(e: u64, expected: TypeId) -> TypeId in compile
+    n = ast_node(e)
+    line = n.line as u64
+    inner = n.a as u64
+    op = n.b as u64
+    if op == UN_NOT then
+        t = ck_check_value(inner, TY_ID_BOOL)
+        if t == 0 then return 0 end
+        if ty_plain(t) != TY_ID_BOOL then
+            ck_fail(line, "not needs a bool")
+            return 0
+        end
+        if ck_has_const(inner) then
+            var v: u64 = 0
+            if ast_nodes[inner].cval == 0 then
+                v <- 1
+            end
+            ck_fold(e, v)
+        end
+        return ck_record(e, t)
+    end
+    var hint: TypeId = 0
+    if expected != 0 and ty_is_number(expected) then
+        hint <- expected
+    end
+    it = ck_check_value(inner, hint)
+    if it == 0 then return 0 end
+    fk = ty_float_kind(it)
+    if op == UN_NEG and fk != 0 then
+        if ck_has_const(inner) then
+            ck_fold(e, ast_nodes[inner].cval xor ck_float_sign(fk))
+        end
+        return ck_record(e, it)
+    end
+    if not ty_is_int(it) then
+        ck_fail(line, "unary operator needs an integer")
+        return 0
+    end
+    if ck_has_const(inner) then
+        a = ast_nodes[inner].cval
+        var r = ~a
+        if op == UN_NEG then
+            r <- 0 - a
+        end
+        ck_fold(e, ik_normalize(ty_int_kind(it), r))
+    end
+    return ck_record(e, it)
+end
+
+proc ck_expr_cast(e: u64) -> TypeId in compile
+    n = ast_node(e)
+    line = n.line as u64
+    inner = n.a as u64
+    target = ck_resolve_type(n.b as u64, line)
+    if target == 0 then return 0 end
+    st = ck_check_value(inner, 0)
+    if st == 0 then return 0 end
+    if not ty_is_int(target) and not ty_is_float(target) then
+        ck_fail(line, "as only converts to integer and floating-point types; use trust for pointers")
+        return 0
+    end
+    if not ty_is_int(st) and not ty_is_float(st) and ty_plain(st) != TY_ID_BOOL then
+        diag_begin(ck_file, line)
+        diag_text("cannot convert ")
+        diag_type(st)
+        diag_text(" with as")
+        diag_end()
+        return 0
+    end
+    if ty_is_float(target) and ty_plain(st) == TY_ID_BOOL then
+        diag_begin(ck_file, line)
+        diag_text("cannot convert ")
+        diag_type(st)
+        diag_text(" to ")
+        diag_type(target)
+        diag_text(" with as")
+        diag_end()
+        return 0
+    end
+    if ty_is_float(target) and ty_is_secret(st) then
+        ck_fail(line, "a secret value cannot become floating point")
+        return 0
+    end
+    if ck_has_const(inner) then
+        ck_fold(e, ck_convert_const(ast_nodes[inner].cval, st, target))
+    end
+    t = ty_labeled(target, ty_is_secret(st))
+    if t == 0 then return 0 end
+    return ck_record(e, t)
+end
+
+proc ck_expr_trust(e: u64) -> TypeId in compile
+    n = ast_node(e)
+    line = n.line as u64
+    if check_restricted then
+        ck_fail(line, "trust is not allowed in a run program")
+        return 0
+    end
+    inner = n.b as u64
+    target = ck_resolve_type(n.a as u64, line)
+    if target == 0 then return 0 end
+    tk = ty_kind(target)
+    -- A procedure value keeps its signature and takes another context (ADR 0069).
+    if tk == TY_PROC then
+        pt = ck_check_value(inner, 0)
+        if pt == 0 then return 0 end
+        if ty_kind(pt) != TY_PROC or ty_params(pt) != ty_params(target) or ty_ret(pt) != ty_ret(target) then
+            diag_begin(ck_file, line)
+            diag_text("trust converts a procedure value only to the same signature, not ")
+            diag_type(pt)
+            diag_end()
+            return 0
+        end
+        ck_trust <- ck_trust + 1
+        return ck_record(e, target)
+    end
+    if (tk != TY_PTR and tk != TY_INT and tk != TY_NAMED) or ty_is_float(target) then
+        ck_fail(line, "trust converts to pointer or integer types")
+        return 0
+    end
+    st = ck_check_value(inner, 0)
+    if st == 0 then return 0 end
+    if not ty_is_int(st) and not ty_is_ptr(st) then
+        diag_begin(ck_file, line)
+        diag_text("trust cannot convert ")
+        diag_type(st)
+        diag_end()
+        return 0
+    end
+    if (ty_is_arena_ptr(target) and ck_is_device_ptr(st)) or (ty_is_arena_ptr(st) and ck_is_device_ptr(target)) then
+        ck_fail(line, "trust cannot convert between an arena pointer and phys@, mmio@ or port@")
+        return 0
+    end
+    ck_trust <- ck_trust + 1
+    if ty_is_secret(st) then
+        ck_declassify <- ck_declassify + 1
+    end
+    if ck_has_const(inner) then
+        var v = ast_nodes[inner].cval
+        if tk == TY_INT or tk == TY_NAMED then
+            v <- ik_normalize(ty_int_kind(target), v)
+        end
+        ck_fold(e, v)
+    end
+    return ck_record(e, target)
+end
+
+-- Pointers into memory a device reads or writes: phys@, mmio@ and port@.
+proc ck_is_device_ptr(t: TypeId) -> bool in compile
+    if ty_kind(t) != TY_PTR then
+        return false
+    end
+    sp = ty_space(t)
+    return sp == SP_PHYS or sp == SP_MMIO or sp == SP_PORT
+end
+
+proc ck_expr_sizeof(e: u64) -> TypeId in compile
+    line = ck_line(e)
+    t = ck_resolve_type(ast_nodes[e].a as u64, line)
+    if t == 0 then return 0 end
+    size = ck_size_of(t, line)
+    if not diag_ok() then return 0 end
+    ck_fold(e, size)
+    return ck_record(e, TY_ID_U64)
+end
+
+proc ck_bin_symbol(op: u64) -> str in any
+    if op == BIN_ADD then return "+" end
+    if op == BIN_SUB then return "-" end
+    if op == BIN_MUL then return "*" end
+    if op == BIN_DIV then return "/" end
+    if op == BIN_REM then return "%" end
+    if op == BIN_SHL then return "<<" end
+    if op == BIN_SHR then return ">>" end
+    if op == BIN_BITAND then return "&" end
+    if op == BIN_BITOR then return "|" end
+    if op == BIN_BITXOR then return "xor" end
+    if op == BIN_EQ then return "==" end
+    if op == BIN_NE then return "!=" end
+    if op == BIN_LT then return "<" end
+    if op == BIN_LE then return "<=" end
+    if op == BIN_GT then return ">" end
+    if op == BIN_GE then return ">=" end
+    if op == BIN_AND then return "and" end
+    return "or"
+end
+
+proc ck_binary_logical(e: u64, op: u64, l: u64, r: u64, line: u64) -> TypeId in compile
+    lt = ck_check_value(l, TY_ID_BOOL)
+    if lt == 0 then return 0 end
+    rt = ck_check_value(r, TY_ID_BOOL)
+    if rt == 0 then return 0 end
+    if ty_plain(lt) != TY_ID_BOOL or ty_plain(rt) != TY_ID_BOOL then
+        diag_begin(ck_file, line)
+        diag_text(ck_bin_symbol(op))
+        diag_text(" needs bool operands")
+        diag_end()
+        return 0
+    end
+    if ty_is_secret(lt) or ty_is_secret(rt) then
+        ck_fail(line, "secret values cannot steer control flow")
+        return 0
+    end
+    if ck_has_const(l) and ck_has_const(r) then
+        a = ast_nodes[l].cval != 0
+        b = ast_nodes[r].cval != 0
+        var v: u64 = 0
+        if op == BIN_AND then
+            if a and b then v <- 1 end
+        elif a or b then
+            v <- 1
+        end
+        ck_fold(e, v)
+    end
+    return TY_ID_BOOL
+end
+
+-- Compares the unlabeled types: the secret label does not take part in the operand check, the name does.
+proc ck_comparable(op: u64, lt: TypeId, rt: TypeId) -> bool in compile
+    pl = ty_unlabeled(lt)
+    pr = ty_unlabeled(rt)
+    lk = ty_kind(pl)
+    rk = ty_kind(pr)
+    eqne = op == BIN_EQ or op == BIN_NE
+    if ty_is_int(pl) and ty_is_int(pr) then
+        return pl == pr
+    end
+    if ty_is_float(pl) and ty_is_float(pr) then
+        return pl == pr
+    end
+    if lk == TY_BOOL and rk == TY_BOOL then
+        return eqne
+    end
+    if ty_is_ptr(pl) and ty_is_ptr(pr) then
+        return pl == pr and eqne
+    end
+    return false
+end
+
+proc ck_check_binary(e: u64, expected: TypeId) -> TypeId in compile
+    n = ast_node(e)
+    l = n.a as u64
+    r = n.b as u64
+    op = n.c as u64
+    line = n.line as u64
+    if op == BIN_AND or op == BIN_OR then
+        return ck_binary_logical(e, op, l, r, line)
+    end
+    is_shift = op == BIN_SHL or op == BIN_SHR
+    is_cmp = op >= BIN_EQ and op <= BIN_GE
+    if is_cmp then
+        if ast_kind(l) == N_NAME then
+            ast_nodes[l].flags <- ast_nodes[l].flags | FLAG_GUEST_SKIP as u32
+        end
+        if ast_kind(r) == N_NAME then
+            ast_nodes[r].flags <- ast_nodes[r].flags | FLAG_GUEST_SKIP as u32
+        end
+    end
+    var hint: TypeId = 0
+    if not is_cmp and expected != 0 and ty_is_number(expected) then
+        hint <- expected
+    end
+    var lt: TypeId = 0
+    var rt: TypeId = 0
+    if is_shift then
+        lt <- ck_check_value(l, hint)
+        if lt == 0 then return 0 end
+        rt <- ck_check_value(r, 0)
+        if rt == 0 then return 0 end
+    elif ck_is_literal(l) and not ck_is_literal(r) then
+        rt <- ck_check_value(r, hint)
+        if rt == 0 then return 0 end
+        lt <- ck_check_value(l, rt)
+        if lt == 0 then return 0 end
+    else
+        lt <- ck_check_value(l, hint)
+        if lt == 0 then return 0 end
+        rt <- ck_check_value(r, lt)
+        if rt == 0 then return 0 end
+    end
+    if is_shift then
+        if not ty_is_int(lt) or not ty_is_int(rt) then
+            ck_fail(line, "shifts need integer operands")
+            return 0
+        end
+    elif is_cmp then
+        if not ck_comparable(op, lt, rt) then
+            diag_begin(ck_file, line)
+            diag_text("cannot compare ")
+            diag_type(lt)
+            diag_text(" with ")
+            diag_type(rt)
+            diag_end()
+            return 0
+        end
+    elif ty_is_float(lt) and ty_unlabeled(lt) == ty_unlabeled(rt) then
+        if op == BIN_REM then
+            ck_fail(line, "% needs integers; the remainder of floating-point values is math_fmod in /lib/math.tmxl")
+            return 0
+        end
+        if op != BIN_ADD and op != BIN_SUB and op != BIN_MUL and op != BIN_DIV then
+            diag_begin(ck_file, line)
+            diag_text(ck_bin_symbol(op))
+            diag_text(" needs integers, found ")
+            diag_type(lt)
+            diag_end()
+            return 0
+        end
+    elif not (ty_is_int(lt) and ty_unlabeled(lt) == ty_unlabeled(rt)) then
+        diag_begin(ck_file, line)
+        diag_text(ck_bin_symbol(op))
+        diag_text(" needs two integers of the same type, found ")
+        diag_type(lt)
+        diag_text(" and ")
+        diag_type(rt)
+        diag_end()
+        return 0
+    end
+    sec = ty_is_secret(lt) or ty_is_secret(rt)
+    if sec and (op == BIN_DIV or op == BIN_REM) then
+        ck_fail(line, "division by or of a secret value is not constant-time")
+        return 0
+    end
+    var plain = ty_unlabeled(lt)
+    if is_cmp then
+        plain <- TY_ID_BOOL
+    end
+    result = ty_labeled(plain, sec)
+    if result == 0 then return 0 end
+    if ck_has_const(l) and ck_has_const(r) then
+        fk = ty_float_kind(lt)
+        if fk != 0 then
+            ck_fold(e, ck_fold_float(op, fk, ast_nodes[l].cval, ast_nodes[r].cval))
+            return result
+        end
+        if not ck_fold_binary(e, op, lt, ast_nodes[l].cval, ast_nodes[r].cval, line) then return 0 end
+    end
+    return result
+end
+
+-- The sign bit of a floating-point pattern.
+proc ck_float_sign(fk: u64) -> u64 in any
+    if fk == FK_F32 then
+        return 0x80000000
+    end
+    return 0x8000000000000000
+end
+
+-- Folds an arithmetic operator or a comparison of two floating-point constants with the software IEEE operations of float.tmxl.
+proc ck_fold_float(op: u64, fk: u64, a: u64, b: u64) -> u64 in any
+    if op == BIN_ADD then return sf_add(fk, a, b) end
+    if op == BIN_SUB then return sf_sub(fk, a, b) end
+    if op == BIN_MUL then return sf_mul(fk, a, b) end
+    if op == BIN_DIV then return sf_div(fk, a, b) end
+    var c = false
+    if op == BIN_EQ then
+        c <- sf_eq(fk, a, b)
+    elif op == BIN_NE then
+        c <- not sf_eq(fk, a, b)
+    elif op == BIN_LT then
+        c <- sf_lt(fk, a, b)
+    elif op == BIN_LE then
+        c <- sf_le(fk, a, b)
+    elif op == BIN_GT then
+        c <- sf_lt(fk, b, a)
+    else
+        c <- sf_le(fk, b, a)
+    end
+    if c then return 1 end
+    return 0
+end
+
+-- Folds as of a constant: integers normalize, conversions into floating point round to nearest-even, floating point into an integer truncates and saturates.
+proc ck_convert_const(v: u64, from: TypeId, to: TypeId) -> u64 in compile
+    ff = ty_float_kind(from)
+    tf = ty_float_kind(to)
+    var signed = false
+    if ty_is_int(from) then
+        signed <- ik_signed(ty_int_kind(from))
+    end
+    if tf != 0 then
+        if ff != 0 then
+            return sf_convert(ff, tf, v)
+        end
+        return sf_from_int(tf, v, signed)
+    end
+    if ty_is_int(to) then
+        if ff != 0 then
+            return sf_to_int(ff, v, ty_int_kind(to))
+        end
+        return ik_normalize(ty_int_kind(to), v)
+    end
+    return v
+end
+
+-- Signed division and remainder with the seed's wrapping rule for MIN / -1.
+proc ck_signed_divrem(a: u64, b: u64, rem: bool) -> u64 in any
+    if b == 0xFFFFFFFFFFFFFFFF then
+        if rem then return 0 end
+        return 0 - a
+    end
+    sa = a as i64
+    sb = b as i64
+    if rem then
+        return (sa % sb) as u64
+    end
+    return (sa / sb) as u64
+end
+
+proc ck_fold_binary(e: u64, op: u64, lt: TypeId, a: u64, b: u64, line: u64) -> bool in compile
+    var k = IK_U64
+    if ty_is_int(lt) then
+        k <- ty_int_kind(lt)
+    end
+    signed = ik_signed(k)
+    sa = a as i64
+    sb = b as i64
+    var v: u64 = 0
+    var cond = false
+    if op == BIN_ADD then
+        v <- a + b
+    elif op == BIN_SUB then
+        v <- a - b
+    elif op == BIN_MUL then
+        v <- a * b
+    elif op == BIN_DIV or op == BIN_REM then
+        if b == 0 then
+            return ck_fail(line, "division by zero in constant")
+        end
+        if signed then
+            v <- ck_signed_divrem(a, b, op == BIN_REM)
+        elif op == BIN_DIV then
+            v <- a / b
+        else
+            v <- a % b
+        end
+    elif op == BIN_SHL then
+        v <- a << (b & 63)
+    elif op == BIN_SHR then
+        if signed then
+            v <- (sa >> (b & 63)) as u64
+        else
+            v <- a >> (b & 63)
+        end
+    elif op == BIN_BITAND then
+        v <- a & b
+    elif op == BIN_BITOR then
+        v <- a | b
+    elif op == BIN_BITXOR then
+        v <- a xor b
+    elif op == BIN_EQ then
+        cond <- a == b
+    elif op == BIN_NE then
+        cond <- a != b
+    elif op == BIN_LT then
+        if signed then cond <- sa < sb else cond <- a < b end
+    elif op == BIN_LE then
+        if signed then cond <- sa <= sb else cond <- a <= b end
+    elif op == BIN_GT then
+        if signed then cond <- sa > sb else cond <- a > b end
+    else
+        if signed then cond <- sa >= sb else cond <- a >= b end
+    end
+    if op >= BIN_EQ then
+        if cond then v <- 1 end
+    else
+        v <- ik_normalize(k, v)
+    end
+    ck_fold(e, v)
+    return true
+end
+
+-- Calls.
+
+proc ck_intrinsic_find(ns: u64, name: u64) -> u64 in compile
+    if name_is(ns, "cpu") then
+        if name_is(name, "hlt") then return INTR_HLT end
+        if name_is(name, "cli") then return INTR_CLI end
+        if name_is(name, "sti") then return INTR_STI end
+        if name_is(name, "pause") then return INTR_PAUSE end
+        if name_is(name, "lgdt") then return INTR_LGDT end
+        if name_is(name, "lidt") then return INTR_LIDT end
+        if name_is(name, "invlpg") then return INTR_INVLPG end
+        if name_is(name, "set_cr3") then return INTR_SET_CR3 end
+        if name_is(name, "cr3") then return INTR_CR3 end
+        if name_is(name, "cr2") then return INTR_CR2 end
+        if name_is(name, "rdtsc") then return INTR_RDTSC end
+        if name_is(name, "rdmsr") then return INTR_RDMSR end
+        if name_is(name, "wrmsr") then return INTR_WRMSR end
+        return 0
+    end
+    if name_is(ns, "mem") then
+        if name_is(name, "copy") then return INTR_COPY end
+        if name_is(name, "set") then return INTR_SET end
+        return 0
+    end
+    if name_is(name, "write") then return INTR_WRITE end
+    if name_is(name, "call") then return INTR_CALL end
+    return 0
+end
+
+-- Parameter list of an intrinsic; check diag_ok afterwards.
+proc ck_intrinsic_params(intr: u64) -> u64 in compile
+    if intr <= INTR_PAUSE then return 0 end
+    if intr <= INTR_SET_CR3 then return tylist_cons(TY_ID_U64, 0) end
+    if intr <= INTR_RDTSC then return 0 end
+    if intr == INTR_RDMSR then return tylist_cons(TY_ID_U32, 0) end
+    if intr == INTR_WRMSR then return tylist_cons(TY_ID_U32, tylist_cons(TY_ID_U64, 0)) end
+    u8p = ty_ptr(SP_MEM, TY_ID_U8)
+    if intr == INTR_CALL then
+        -- The pointer parameter is @unit: a stand-in that ck_check_args lets any pointer into memory fill.
+        anyp = ty_ptr(SP_MEM, TY_ID_UNIT)
+        return tylist_cons(TY_ID_U64, tylist_cons(anyp, tylist_cons(TY_ID_U64, tylist_cons(TY_ID_U64, 0))))
+    end
+    if intr == INTR_COPY then
+        return tylist_cons(u8p, tylist_cons(u8p, tylist_cons(TY_ID_U64, 0)))
+    end
+    if intr == INTR_WRITE then
+        return tylist_cons(u8p, tylist_cons(TY_ID_U64, 0))
+    end
+    return tylist_cons(u8p, tylist_cons(TY_ID_U8, tylist_cons(TY_ID_U64, 0)))
+end
+
+proc ck_intrinsic_ret(intr: u64) -> TypeId in any
+    if intr == INTR_CR3 or intr == INTR_CR2 or intr == INTR_RDTSC or intr == INTR_RDMSR or intr == INTR_WRITE or intr == INTR_CALL then
+        return TY_ID_U64
+    end
+    return TY_ID_UNIT
+end
+
+proc ck_check_intrinsic(e: u64, ns: u64, name: u64) -> TypeId in compile
+    line = ck_line(e)
+    if check_restricted and name_is(ns, "cpu") and not name_is(name, "pause") then
+        ck_fail(line, "cpu intrinsics are not allowed in a run program")
+        return 0
+    end
+    intr = ck_intrinsic_find(ns, name)
+    if intr == 0 then
+        diag_begin(ck_file, line)
+        diag_text("unknown intrinsic ")
+        diag_name(ns)
+        diag_byte('.')
+        diag_name(name)
+        diag_end()
+        return 0
+    end
+    if name_is(ns, "sys") then
+        if ck_ctx == CTX_CORE then
+            diag_begin(ck_file, line)
+            diag_text("sys.")
+            diag_name(name)
+            diag_text(" cannot be used in context core")
+            diag_end()
+            return 0
+        end
+        ck_core_note(CK_CORE_SYS, name)
+    end
+    params = ck_intrinsic_params(intr)
+    if not diag_ok() then return 0 end
+    if not ck_check_args(params, ast_nodes[e].b as u64, line, ns, name) then return 0 end
+    ck_set_ref(e, REF_INTRINSIC, intr)
+    return ck_intrinsic_ret(intr)
+end
+
+-- The float. intrinsics (ADR 0111): the square root, bit patterns, the exception flags and the rounding mode.
+proc ck_check_float_call(e: u64, ns: u64, name: u64) -> TypeId in compile
+    line = ck_line(e)
+    if check_no_float then
+        ck_fail(line, CK_NO_FLOAT)
+        return 0
+    end
+    args = ast_nodes[e].b as u64
+    if name_is(name, "sqrt") or name_is(name, "bits") then
+        na = ast_list_len(args)
+        if na != 1 then
+            diag_begin(ck_file, line)
+            diag_text("float.")
+            diag_name(name)
+            diag_text(" takes 1 arguments, ")
+            diag_dec(na)
+            diag_text(" given")
+            diag_end()
+            return 0
+        end
+        t = ck_check_value(args, 0)
+        if t == 0 then return 0 end
+        fk = ty_float_kind(t)
+        if fk == 0 then
+            diag_begin(ck_file, ck_line(args))
+            diag_text("float.")
+            diag_name(name)
+            diag_text(" needs a floating-point value, found ")
+            diag_type(t)
+            diag_end()
+            return 0
+        end
+        var intr = INTR_FBITS32
+        var ret = TY_ID_U32
+        if name_is(name, "sqrt") then
+            ret <- ty_unlabeled(t)
+            intr <- INTR_FSQRT
+            if fk == FK_F32 then intr <- INTR_FSQRT32 end
+        elif fk == FK_F64 then
+            intr <- INTR_FBITS
+            ret <- TY_ID_U64
+        end
+        if ck_has_const(args) then
+            var v = ast_nodes[args].cval
+            if intr == INTR_FSQRT or intr == INTR_FSQRT32 then
+                v <- sf_sqrt(fk, v)
+            end
+            ck_fold(e, v)
+        end
+        ck_set_ref(e, REF_INTRINSIC, intr)
+        return ret
+    end
+    var intr: u64 = 0
+    var params: u64 = 0
+    var ret = TY_ID_UNIT
+    if name_is(name, "from_bits") then
+        intr <- INTR_FFROM_BITS
+        params <- tylist_cons(TY_ID_U64, 0)
+        ret <- TY_ID_F64
+    elif name_is(name, "from_bits32") then
+        intr <- INTR_FFROM_BITS32
+        params <- tylist_cons(TY_ID_U32, 0)
+        ret <- TY_ID_F32
+    elif name_is(name, "flags") then
+        intr <- INTR_FFLAGS
+        ret <- TY_ID_U64
+    elif name_is(name, "clear_flags") then
+        intr <- INTR_FCLEAR_FLAGS
+    elif name_is(name, "rounding") then
+        intr <- INTR_FROUNDING
+        ret <- TY_ID_U64
+    elif name_is(name, "set_rounding") then
+        intr <- INTR_FSET_ROUNDING
+        params <- tylist_cons(TY_ID_U64, 0)
+    else
+        diag_begin(ck_file, line)
+        diag_text("unknown intrinsic float.")
+        diag_name(name)
+        diag_end()
+        return 0
+    end
+    if not diag_ok() then return 0 end
+    if not ck_check_args(params, args, line, ns, name) then return 0 end
+    if (intr == INTR_FFROM_BITS or intr == INTR_FFROM_BITS32) and ck_has_const(args) then
+        ck_fold(e, ast_nodes[args].cval)
+    end
+    ck_set_ref(e, REF_INTRINSIC, intr)
+    return ret
+end
+
+proc ck_check_call(e: u64) -> TypeId in compile
+    n = ast_node(e)
+    line = n.line as u64
+    callee = n.a as u64
+    ck = ast_kind(callee)
+    if ck == N_FIELD then
+        base = ast_nodes[callee].a as u64
+        if ck_union_name(base) != 0 then
+            ck_misplaced_literal(e)
+            return 0
+        end
+        if ast_kind(base) == N_NAME then
+            ns = ast_nodes[base].val
+            if ns == ck_arena_ns then
+                return ck_check_arena_call(e, ast_nodes[callee].val)
+            end
+            shadowed = ck_scope_find(ns) != 0 or ck_param_find(ns) != 0 or ck_names[ns].static_idx != 0
+            if not shadowed and name_is(ns, "atomic") then
+                return ck_check_atomic(e, ast_nodes[callee].val)
+            end
+            if not shadowed and name_is(ns, "float") then
+                return ck_check_float_call(e, ns, ast_nodes[callee].val)
+            end
+            if not shadowed and (name_is(ns, "cpu") or name_is(ns, "mem") or name_is(ns, "sys")) then
+                return ck_check_intrinsic(e, ns, ast_nodes[callee].val)
+            end
+        end
+    end
+    var sig: TypeId = 0
+    var direct = false
+    if ck == N_NAME then
+        cname = ast_nodes[callee].val
+        direct <- ck_scope_find(cname) == 0 and ck_param_find(cname) == 0 and ck_names[cname].proc_idx != 0
+    end
+    if direct then
+        cname = ast_nodes[callee].val
+        if not ck_proc_ready(cname, line) then return 0 end
+        i = ck_names[cname].proc_idx as u64 - 1
+        ck_set_ref(callee, REF_PROC, i)
+        sig <- ck_procs[i].sig as TypeId
+        ck_record(callee, sig)
+        if ck_in_proc then
+            if not ck_core_edge(i, line) then return 0 end
+        end
+    else
+        t = ck_check_value(callee, 0)
+        if t == 0 then return 0 end
+        if ty_kind(t) != TY_PROC then
+            diag_begin(ck_file, line)
+            diag_type(t)
+            diag_text(" cannot be called")
+            diag_end()
+            return 0
+        end
+        sig <- t
+        if ck_ctx == CTX_CORE and ty_ctx(sig) != CTX_CORE then
+            ck_fail(line, "a call through a procedure value in context core needs a procedure type in core")
+            return 0
+        end
+        ck_core_note(CK_CORE_VALUE, 0)
+        if ck_ctx == CTX_WORKER and ty_ctx(sig) != CTX_WORKER and ty_ctx(sig) != CTX_ANY then
+            ck_fail(line, "a call through a procedure value in context worker needs a procedure type in worker or any")
+            return 0
+        end
+        if ty_ctx(sig) != CTX_WORKER then ck_worker_note(CK_CORE_VALUE, 0) end
+        if ck_dom_n != 0 then
+            cur = ck_dom_of(ck_ctx)
+            if cur != 0 and ck_dom_of(ty_ctx(sig)) != cur then
+                dn = ck_dom_name[(cur - 1) % 64] as u64
+                diag_begin(ck_file, line)
+                diag_text("a call through a procedure value in domain ")
+                diag_name(dn)
+                diag_text(" needs a procedure type in ")
+                diag_name(dn)
+                diag_end()
+                return 0
+            end
+            ck_reach_note(CK_REACH_FIRST, CK_CORE_VALUE, 0)
+        end
+    end
+    cctx = ty_ctx(sig)
+    if not ck_callable_from(cctx, ck_ctx) then
+        diag_begin(ck_file, line)
+        diag_text("cannot call ")
+        if ck == N_NAME then
+            diag_byte('\'')
+            diag_name(ast_nodes[callee].val)
+            diag_byte('\'')
+        else
+            diag_text("this procedure")
+        end
+        diag_text(" (context ")
+        diag_ctx(cctx)
+        diag_text(") from context ")
+        diag_ctx(ck_ctx)
+        diag_end()
+        return 0
+    end
+    if not ck_check_args(ty_params(sig), n.b as u64, line, 0, 0) then return 0 end
+    return ty_ret(sig)
+end
+
+-- atomic.load(p), store(p, v), swap(p, v), add(p, v) and cas(p, old, new) on a pointer to a 64-bit integer type.
+proc ck_check_atomic(e: u64, name: u64) -> TypeId in compile
+    line = ck_line(e)
+    var intr: u64 = 0
+    var count: u64 = 2
+    if name_is(name, "load") then
+        intr <- INTR_ATOMIC_LOAD
+        count <- 1
+    elif name_is(name, "store") then
+        intr <- INTR_ATOMIC_STORE
+    elif name_is(name, "swap") then
+        intr <- INTR_ATOMIC_SWAP
+    elif name_is(name, "add") then
+        intr <- INTR_ATOMIC_ADD
+    elif name_is(name, "cas") then
+        intr <- INTR_ATOMIC_CAS
+        count <- 3
+    end
+    if intr == 0 then
+        diag_begin(ck_file, line)
+        diag_text("unknown intrinsic atomic.")
+        diag_name(name)
+        diag_end()
+        return 0
+    end
+    args = ast_nodes[e].b as u64
+    if ast_list_len(args) != count then
+        diag_begin(ck_file, line)
+        diag_text("atomic.")
+        diag_name(name)
+        diag_text(" takes ")
+        diag_dec(count)
+        diag_text(" arguments, found ")
+        diag_dec(ast_list_len(args))
+        diag_end()
+        return 0
+    end
+    pt = ck_check_value(args, 0)
+    if pt == 0 then return 0 end
+    var el: TypeId = 0
+    if ty_kind(pt) == TY_PTR and (ty_space(pt) == SP_MEM or ty_space(pt) == SP_FRAME) then
+        c = ty_elem(pt)
+        if not ty_is_secret(c) and ty_is_int(c) and ik_bytes(ty_int_kind(c)) == 8 and not ty_is_big_endian(c) then el <- c end
+    end
+    if el == 0 then
+        diag_begin(ck_file, line)
+        diag_text("atomic.")
+        diag_name(name)
+        diag_text(" needs a pointer to a 64-bit integer, found ")
+        diag_type(pt)
+        diag_end()
+        return 0
+    end
+    var a = ast_next(args)
+    while a != 0 do
+        at = ck_check_value(a, el)
+        if at == 0 then return 0 end
+        if not ck_require_compatible(el, at, ck_line(a)) then return 0 end
+        a <- ast_next(a)
+    end
+    ck_set_ref(e, REF_INTRINSIC, intr)
+    if intr == INTR_ATOMIC_STORE then return TY_ID_UNIT end
+    if intr == INTR_ATOMIC_CAS then return TY_ID_BOOL end
+    return el
+end
+
+-- True inside an enter, whose code is the domain's and safe on every core and thread.
+proc ck_in_enter() -> bool in compile
+    for k in 0 .. ck_held_n do
+        if ck_held_dom[k % CK_HELD_MAX] != 0 then return true end
+    end
+    return false
+end
+
+-- Notes the first reason why the procedure being checked is not worker-safe.
+proc ck_worker_note(why: u8, what: u64) in compile
+    if ck_in_proc and not ck_in_enter() and ck_worker_why[ck_cur_proc] == CK_CORE_SAFE then
+        ck_worker_why[ck_cur_proc] <- why
+        ck_worker_what[ck_cur_proc] <- what as u32
+    end
+end
+
+-- Spreads worker-unsafety from callee to caller among any procedures until nothing changes, then checks every call from worker.
+proc ck_worker_check() -> bool in compile
+    if ck_wpends == 0 then return true end
+    var changed = true
+    while changed do
+        changed <- false
+        for k in 0 .. ck_edges do
+            f = ck_edge_from[k] as u64
+            t = ck_edge_to[k] as u64
+            if ck_edge_ctx[k] as u64 == CTX_ANY and ck_worker_why[f] == CK_CORE_SAFE and ty_ctx(ck_procs[f].sig as TypeId) == CTX_ANY and ck_worker_why[t] != CK_CORE_SAFE and ty_ctx(ck_procs[t].sig as TypeId) != CTX_WORKER then
+                ck_worker_why[f] <- CK_CORE_CALLS
+                ck_worker_what[f] <- t as u32
+                changed <- true
+            end
+        end
+    end
+    for k in 0 .. ck_wpends do
+        c = ck_wpend_callee[k] as u64
+        why = ck_worker_why[c]
+        if why != CK_CORE_SAFE then
+            diag_begin(ck_wpend_file[k] as u64, ck_wpend_line[k] as u64)
+            diag_text("cannot call '")
+            diag_name(ck_procs[c].name as u64)
+            diag_text("' (context any) from context worker: ")
+            what = ck_worker_what[c] as u64
+            if why == CK_CORE_STATIC then
+                diag_text("it uses the static '")
+                diag_name(what)
+                diag_byte('\'')
+            elif why == CK_CORE_VALUE then
+                diag_text("it calls through a procedure value")
+            elif why == CK_CORE_ASM then
+                diag_text("it is an asm procedure")
+            else
+                diag_text("it calls '")
+                diag_name(ck_procs[what].name as u64)
+                diag_text("', which is not worker-safe")
+            end
+            return diag_end()
+        end
+    end
+    return true
+end
+
+-- Notes the first reason why the procedure being checked is not core-safe.
+proc ck_core_note(why: u8, what: u64) in compile
+    if ck_in_proc and not ck_in_enter() and ck_core_why[ck_cur_proc] == CK_CORE_SAFE then
+        ck_core_why[ck_cur_proc] <- why
+        ck_core_what[ck_cur_proc] <- what as u32
+    end
+end
+
+-- Records a call by name from the procedure being checked, and a call from core to any for the check after the bodies.
+proc ck_core_edge(callee: u64, line: u64) -> bool in compile
+    if ck_edges == CK_CORE_EDGES then return ck_fail(line, "too many calls for the core check") end
+    ck_edge_from[ck_edges] <- ck_cur_proc as u32
+    ck_edge_to[ck_edges] <- callee as u32
+    ck_edge_line[ck_edges] <- line as u32
+    ck_edge_ctx[ck_edges] <- ck_ctx as u32
+    ck_edges <- ck_edges + 1
+    if ck_ctx == CTX_CORE and ty_ctx(ck_procs[callee].sig as TypeId) == CTX_ANY then
+        if ck_pends == CK_CORE_PENDING then return ck_fail(line, "too many calls from core") end
+        ck_pend_callee[ck_pends] <- callee as u32
+        ck_pend_file[ck_pends] <- ck_file as u32
+        ck_pend_line[ck_pends] <- line as u32
+        ck_pends <- ck_pends + 1
+    end
+    if ck_ctx == CTX_WORKER and ty_ctx(ck_procs[callee].sig as TypeId) == CTX_ANY then
+        if ck_wpends == CK_CORE_PENDING then return ck_fail(line, "too many calls from worker") end
+        ck_wpend_callee[ck_wpends] <- callee as u32
+        ck_wpend_file[ck_wpends] <- ck_file as u32
+        ck_wpend_line[ck_wpends] <- line as u32
+        ck_wpends <- ck_wpends + 1
+    end
+    return true
+end
+
+-- Spreads unsafety from callee to caller among any procedures until nothing changes, then checks every call from core.
+proc ck_core_check() -> bool in compile
+    if ck_pends == 0 then return true end
+    var changed = true
+    while changed do
+        changed <- false
+        for k in 0 .. ck_edges do
+            f = ck_edge_from[k] as u64
+            t = ck_edge_to[k] as u64
+            if ck_edge_ctx[k] as u64 == CTX_ANY and ck_core_why[f] == CK_CORE_SAFE and ty_ctx(ck_procs[f].sig as TypeId) == CTX_ANY and ck_core_why[t] != CK_CORE_SAFE and ty_ctx(ck_procs[t].sig as TypeId) != CTX_CORE then
+                ck_core_why[f] <- CK_CORE_CALLS
+                ck_core_what[f] <- t as u32
+                changed <- true
+            end
+        end
+    end
+    for k in 0 .. ck_pends do
+        c = ck_pend_callee[k] as u64
+        why = ck_core_why[c]
+        if why != CK_CORE_SAFE then
+            diag_begin(ck_pend_file[k] as u64, ck_pend_line[k] as u64)
+            diag_text("cannot call '")
+            diag_name(ck_procs[c].name as u64)
+            diag_text("' (context any) from context core: ")
+            what = ck_core_what[c] as u64
+            if why == CK_CORE_STATIC then
+                diag_text("it uses the static '")
+                diag_name(what)
+                diag_byte('\'')
+            elif why == CK_CORE_VALUE then
+                diag_text("it calls through a procedure value")
+            elif why == CK_CORE_SYS then
+                diag_text("it uses sys.")
+                diag_name(what)
+            elif why == CK_CORE_ASM then
+                diag_text("it is an asm procedure")
+            else
+                diag_text("it calls '")
+                diag_name(ck_procs[what].name as u64)
+                diag_text("', which is not core-safe")
+            end
+            return diag_end()
+        end
+    end
+    return true
+end
+
+-- Domains (ADR 0069): each name once, at most 63, every name after after a domain, the order without a cycle.
+proc ck_collect_domains() -> bool in compile
+    ck_dom_n <- 0
+    var d = prog_domains.head
+    while d != 0 do
+        n = ast_node(d)
+        if ck_names[n.val].domain_idx != 0 then
+            diag_begin(n.file as u64, n.line as u64)
+            diag_text("domain '")
+            diag_name(n.val)
+            diag_text("' is already declared")
+            return diag_end()
+        end
+        if ck_dom_n == CK_DOMAINS_MAX then
+            return diag_error(n.file as u64, n.line as u64, "a program has at most 63 domains")
+        end
+        ck_dom_name[ck_dom_n % 64] <- n.val as u32
+        ck_dom_before[ck_dom_n % 64] <- 0
+        ck_dom_n <- ck_dom_n + 1
+        ck_names[n.val].domain_idx <- ck_dom_n as u32
+        d <- ast_next(d)
+    end
+    var i: u64 = 0
+    d <- prog_domains.head
+    while d != 0 do
+        n = ast_node(d)
+        var a = n.a as u64
+        while a != 0 do
+            an = ast_nodes[a].val
+            j1 = ck_names[an].domain_idx as u64
+            if j1 == 0 then
+                diag_begin(n.file as u64, n.line as u64)
+                diag_text("unknown domain '")
+                diag_name(an)
+                diag_text("' after after")
+                return diag_end()
+            end
+            ck_dom_before[i % 64] <- ck_dom_before[i % 64] | (1 << (j1 - 1))
+            a <- ast_next(a)
+        end
+        i <- i + 1
+        d <- ast_next(d)
+    end
+    -- The domains each may enter: those after after, and what they may enter, until nothing changes.
+    var changed = true
+    while changed do
+        changed <- false
+        for k in 0 .. ck_dom_n do
+            var b = ck_dom_before[k % 64]
+            for j in 0 .. ck_dom_n do
+                if b & (1 << j) != 0 then b <- b | ck_dom_before[j % 64] end
+            end
+            if b != ck_dom_before[k % 64] then
+                ck_dom_before[k % 64] <- b
+                changed <- true
+            end
+        end
+    end
+    i <- 0
+    d <- prog_domains.head
+    while d != 0 do
+        n = ast_node(d)
+        if ck_dom_before[i % 64] & (1 << i) != 0 then
+            diag_begin(n.file as u64, n.line as u64)
+            diag_text("the order of the domains has a cycle through '")
+            diag_name(n.val)
+            diag_byte('\'')
+            return diag_end()
+        end
+        i <- i + 1
+        d <- ast_next(d)
+    end
+    return true
+end
+
+-- The index plus one of the domain a context runs in: a domain's own or a lifetime's that is one; 0 outside every domain.
+proc ck_dom_of(ctx: u64) -> u64 in compile
+    if ctx < CTX_LIFE then return 0 end
+    return ck_names[ctx - CTX_LIFE].domain_idx as u64
+end
+
+-- Notes a bit of what the any procedure being checked reaches, with the reason of its first-core bit and of its first domain bit.
+proc ck_reach_note(bit: u64, why: u8, what: u64) in compile
+    if not ck_in_proc or ck_ctx != CTX_ANY then return end
+    p = ck_cur_proc % 8192
+    if ck_reach_own[p] & (1 << bit) != 0 then return end
+    ck_reach_own[p] <- ck_reach_own[p] | (1 << bit)
+    if bit == CK_REACH_FIRST then
+        ck_rk_why[p] <- why
+        ck_rk_what[p] <- what as u32
+    elif ck_rd_bit[p] == 0 then
+        ck_rd_bit[p] <- (bit + 1) as u8
+        ck_rd_why[p] <- why
+        ck_rd_what[p] <- what as u32
+    end
+end
+
+-- The domain rule of a static (ADR 0069): one in a domain only there, any other but a shared or guarded one only outside every domain.
+proc ck_static_domain_ok(i: u64, name: u64, line: u64) -> bool in compile
+    home = ck_statics[i].domain as u64
+    cur = ck_dom_of(ck_ctx)
+    if home != 0 then
+        if cur == home then return true end
+        if ck_ctx == CTX_ANY then
+            ck_reach_note(home - 1, CK_CORE_STATIC, name)
+            return true
+        end
+        dn = ck_dom_name[(home - 1) % 64] as u64
+        diag_begin(ck_file, line)
+        diag_text("static '")
+        diag_name(name)
+        diag_text("' is in domain ")
+        diag_name(dn)
+        diag_text(" and can only be used there; enter ")
+        diag_name(dn)
+        diag_text(" first")
+        return diag_end()
+    end
+    if ck_statics[i].shared or ck_statics[i].guard != 0 or ck_statics[i].frozen then return true end
+    if cur != 0 then
+        diag_begin(ck_file, line)
+        diag_text("static '")
+        diag_name(name)
+        diag_text("' is not in domain ")
+        diag_name(ck_dom_name[(cur - 1) % 64] as u64)
+        diag_text(" and cannot be used there")
+        return diag_end()
+    end
+    ck_reach_note(CK_REACH_FIRST, CK_CORE_STATIC, name)
+    return true
+end
+
+-- Spreads what any procedures reach and enter along their calls outside enter, then checks every call to an any procedure from another context.
+proc ck_domain_check() -> bool in compile
+    if ck_dom_n == 0 then return true end
+    for p in 0 .. arena.used(ck_procs) do
+        ck_reach[p % 8192] <- ck_reach_own[p % 8192]
+        ck_enters[p % 8192] <- ck_enters_own[p % 8192]
+    end
+    var changed = true
+    while changed do
+        changed <- false
+        for k in 0 .. ck_edges do
+            f = ck_edge_from[k % CK_CORE_EDGES] as u64 % 8192
+            t = ck_edge_to[k % CK_CORE_EDGES] as u64 % 8192
+            if ck_edge_ctx[k % CK_CORE_EDGES] as u64 == CTX_ANY and ty_ctx(ck_procs[t].sig as TypeId) == CTX_ANY then
+                r = ck_reach[f] | ck_reach[t]
+                en = ck_enters[f] | ck_enters[t]
+                if r != ck_reach[f] or en != ck_enters[f] then
+                    ck_reach[f] <- r
+                    ck_enters[f] <- en
+                    changed <- true
+                end
+            end
+        end
+    end
+    for k in 0 .. ck_edges do
+        ctx = ck_edge_ctx[k % CK_CORE_EDGES] as u64
+        t = ck_edge_to[k % CK_CORE_EDGES] as u64
+        if ctx != CTX_ANY and ty_ctx(ck_procs[t].sig as TypeId) == CTX_ANY then
+            if not ck_domain_edge_ok(k, ctx, t % 8192) then return false end
+        end
+    end
+    return true
+end
+
+-- The lowest bit set in x.
+proc ck_low_bit(x: u64) -> u64 in any
+    for b in 0 .. 64 do
+        if x & (1 << b) != 0 then return b end
+    end
+    return 64
+end
+
+-- A call k from context ctx to the any procedure t: from a domain it reaches only the domain and enters only domains before it, from elsewhere it reaches no domain, from an interrupt handler it enters none.
+proc ck_domain_edge_ok(k: u64, ctx: u64, t: u64) -> bool in compile
+    f = ck_edge_from[k % CK_CORE_EDGES] as u64
+    file = ck_procs[f].file as u64
+    line = ck_edge_line[k % CK_CORE_EDGES] as u64
+    reach = ck_reach[t]
+    enters = ck_enters[t]
+    cur = ck_dom_of(ctx)
+    if cur != 0 then
+        dn = ck_dom_name[(cur - 1) % 64] as u64
+        bad = reach & ~(1 << (cur - 1))
+        if bad != 0 then
+            diag_begin(file, line)
+            ck_call_head(t)
+            diag_text("from domain ")
+            diag_name(dn)
+            diag_text(": ")
+            ck_reach_reason(t, ck_low_bit(bad), "which is not safe in ", dn)
+            return diag_end()
+        end
+        bad2 = enters & ~ck_dom_before[(cur - 1) % 64]
+        if bad2 != 0 then
+            bit = ck_low_bit(bad2)
+            diag_begin(file, line)
+            ck_call_head(t)
+            diag_text("from domain ")
+            diag_name(dn)
+            diag_text(": ")
+            ck_reach_reason(t, 64 + bit, "which enters ", ck_dom_name[bit % 64] as u64)
+            diag_text(", which does not come before ")
+            diag_name(dn)
+            return diag_end()
+        end
+        return true
+    end
+    bad = reach & ~(1 << CK_REACH_FIRST)
+    if bad != 0 then
+        bit = ck_low_bit(bad)
+        dn = ck_dom_name[bit % 64] as u64
+        diag_begin(file, line)
+        ck_call_head(t)
+        diag_text("outside domain ")
+        diag_name(dn)
+        diag_text(": ")
+        ck_reach_reason(t, bit, "which needs domain ", dn)
+        return diag_end()
+    end
+    if ctx == CTX_IRQ and enters != 0 then
+        bit = ck_low_bit(enters)
+        diag_begin(file, line)
+        ck_call_head(t)
+        diag_text("from context irq: ")
+        ck_reach_reason(t, 64 + bit, "which enters ", ck_dom_name[bit % 64] as u64)
+        return diag_end()
+    end
+    return true
+end
+
+-- "cannot call 'NAME' (context any) " of a domain error.
+proc ck_call_head(t: u64) in compile
+    diag_text("cannot call '")
+    diag_name(ck_procs[t].name as u64)
+    diag_text("' (context any) ")
+end
+
+-- The words of a reason kept as CK_CORE_* and what it names.
+proc ck_reason_text(why: u8, what: u64) in compile
+    if why == CK_CORE_STATIC then
+        diag_text("it uses the static '")
+        diag_name(what)
+        diag_byte('\'')
+    elif why == CK_CORE_VALUE then
+        diag_text("it calls through a procedure value")
+    elif why == CK_CORE_SYS then
+        diag_text("it uses sys.")
+        diag_name(what)
+    else
+        diag_text("it is an asm procedure")
+    end
+end
+
+-- Why procedure p has a bit (64 plus a domain for entering it): its own reason, else its first call outside enter to an any procedure that has the bit.
+proc ck_reach_reason(p: u64, bit: u64, note: str, note_name: u64) in compile
+    if bit >= 64 then
+        if ck_enters_own[p] & (1 << (bit - 64)) != 0 then
+            diag_text("it enters ")
+            diag_name(ck_dom_name[(bit - 64) % 64] as u64)
+            return
+        end
+    elif ck_reach_own[p] & (1 << bit) != 0 then
+        if bit == CK_REACH_FIRST then
+            ck_reason_text(ck_rk_why[p], ck_rk_what[p] as u64)
+        elif ck_rd_bit[p] as u64 == bit + 1 then
+            ck_reason_text(ck_rd_why[p], ck_rd_what[p] as u64)
+        else
+            diag_text("it reaches another domain")
+        end
+        return
+    end
+    for k in 0 .. ck_edges do
+        if ck_edge_from[k % CK_CORE_EDGES] as u64 == p and ck_edge_ctx[k % CK_CORE_EDGES] as u64 == CTX_ANY then
+            c = ck_edge_to[k % CK_CORE_EDGES] as u64 % 8192
+            var has = false
+            if bit >= 64 then
+                has <- ck_enters[c] & (1 << (bit - 64)) != 0
+            else
+                has <- ck_reach[c] & (1 << bit) != 0
+            end
+            if has and ty_ctx(ck_procs[c].sig as TypeId) == CTX_ANY then
+                diag_text("it calls '")
+                diag_name(ck_procs[c].name as u64)
+                diag_text("', ")
+                diag_text(note)
+                diag_name(note_name)
+                return
+            end
+        end
+    end
+    diag_text("it reaches another domain")
+end
+
+-- A procedure of context callee may be called from context caller: a domain's only in it, any from everywhere, equal contexts, thread from boot, a lifetime from boot and thread.
+proc ck_callable_from(callee: u64, caller: u64) -> bool in compile
+    d = ck_dom_of(callee)
+    if d != 0 then
+        return ck_dom_of(caller) == d
+    end
+    if callee == CTX_ANY or callee == caller then
+        return true
+    end
+    if callee == CTX_THREAD and caller == CTX_BOOT then
+        return true
+    end
+    return callee >= CTX_LIFE and (caller == CTX_BOOT or caller == CTX_THREAD)
+end
+
+-- Records "unknown <what> '<name>'" for the operand of an arena intrinsic.
+proc ck_arena_unknown(what: str, name: u64, line: u64) -> TypeId in compile
+    diag_begin(ck_file, line)
+    diag_text("unknown ")
+    diag_text(what)
+    diag_text(" '")
+    diag_name(name)
+    diag_byte('\'')
+    diag_end()
+    return 0
+end
+
+-- arena.new(A), arena.new(A, n), arena.used(A) and arena.reset(L); the parser makes the first argument a name, whose ref names the arena for the code generator.
+proc ck_check_arena_call(e: u64, op: u64) -> TypeId in compile
+    line = ck_line(e)
+    args = ast_nodes[e].b as u64
+    na = ast_list_len(args)
+    var max: u64 = 1
+    if name_is(op, "new") then
+        max <- 2
+    elif not name_is(op, "used") and not name_is(op, "reset") then
+        diag_begin(ck_file, line)
+        diag_text("unknown intrinsic arena.")
+        diag_name(op)
+        diag_end()
+        return 0
+    end
+    if na == 0 or na > max then
+        diag_begin(ck_file, line)
+        diag_text("arena.")
+        diag_name(op)
+        if max == 2 then
+            diag_text(" takes 1 or 2 arguments, ")
+        else
+            diag_text(" takes 1 arguments, ")
+        end
+        diag_dec(na)
+        diag_text(" given")
+        diag_end()
+        return 0
+    end
+    name = ast_nodes[args].val
+    if name_is(op, "reset") then
+        if lt_find(name) == 0 then
+            return ck_arena_unknown("lifetime", name, line)
+        end
+        -- A lifetime that is a domain is reset in an enter of it right from thread, boot or core, where no pointer into it lives.
+        var entered = false
+        if ck_held_n > 0 and ck_ctx == CTX_LIFE + name and ck_names[name].domain_idx != 0 and ck_held_dom[(ck_held_n - 1) % CK_HELD_MAX] as u64 == name then
+            o = ck_held_outer[(ck_held_n - 1) % CK_HELD_MAX]
+            entered <- o == CTX_THREAD or o == CTX_BOOT or o == CTX_CORE
+        end
+        if not ck_in_proc or (ck_ctx != CTX_THREAD and ck_ctx != CTX_BOOT and not entered) then
+            if ck_names[name].domain_idx != 0 then
+                ck_fail(line, "arena.reset can only be used in context thread or boot, or in enter of its domain from there")
+                return 0
+            end
+            ck_fail(line, "arena.reset can only be used in context thread or boot")
+            return 0
+        end
+        ck_set_ref(e, REF_INTRINSIC, INTR_ARENA_RESET)
+        return TY_ID_UNIT
+    end
+    a1 = ck_names[name].arena_idx as u64
+    if a1 == 0 then
+        return ck_arena_unknown("arena", name, line)
+    end
+    a = a1 - 1
+    if not ck_arena_use(a, line) then return 0 end
+    ck_set_ref(args, REF_ARENA, a)
+    if name_is(op, "used") then
+        ck_set_ref(e, REF_INTRINSIC, INTR_ARENA_USED)
+        return TY_ID_U64
+    end
+    if na == 2 then
+        cnt = ast_next(args)
+        ct = ck_check_value(cnt, TY_ID_U64)
+        if ct == 0 then return 0 end
+        if not ty_is_int(ct) then
+            ck_fail(ck_line(cnt), "the count of arena.new must be an integer")
+            return 0
+        end
+        if ty_is_secret(ct) then
+            ck_fail(ck_line(cnt), "secret values cannot steer control flow")
+            return 0
+        end
+    end
+    ck_set_ref(e, REF_INTRINSIC, INTR_ARENA_NEW)
+    return ty_ptr(SP_ARENA + a, ar_elem(a))
+end
+
+-- Checks arguments against a parameter list; what is "call" or the intrinsic ns.name.
+-- The parameter @unit of sys.call stands for a pointer of any element type into memory.
+proc ck_any_pointer(want: TypeId) -> bool in compile
+    return ty_kind(want) == TY_PTR and ty_space(want) == SP_MEM and ty_elem(want) == TY_ID_UNIT
+end
+
+proc ck_check_args(params: u64, args: u64, line: u64, ns: u64, name: u64) -> bool in compile
+    np = tylist_len(params)
+    na = ast_list_len(args)
+    if np != na then
+        diag_begin(ck_file, line)
+        if ns == 0 then
+            diag_text("call")
+        else
+            diag_name(ns)
+            diag_byte('.')
+            diag_name(name)
+        end
+        diag_text(" takes ")
+        diag_dec(np)
+        diag_text(" arguments, ")
+        diag_dec(na)
+        diag_text(" given")
+        return diag_end()
+    end
+    var p = params
+    var a = args
+    while p != 0 do
+        want = tylist_ty(p)
+        t = ck_check_value(a, want)
+        if t == 0 then return false end
+        if ck_any_pointer(want) then
+            if ty_kind(t) != TY_PTR or ty_space(t) == SP_PORT or ty_space(t) == SP_MMIO or ty_space(t) == SP_PHYS or ty_space(t) == SP_GUEST then
+                diag_begin(ck_file, ck_line(a))
+                diag_text("expected a pointer into memory, found ")
+                diag_type(t)
+                return diag_end()
+            end
+        elif ck_frame_to_mem(want, t) then
+            ck_frame_escapes <- ck_frame_escapes + 1
+        elif ck_arena_to_mem(want, t) then
+            ck_arena_handovers <- ck_arena_handovers + 1
+        elif ck_secret_to_plain(want, t) then
+            ck_secret_escapes <- ck_secret_escapes + 1
+            if ty_space(t) == SP_FRAME then
+                ck_frame_escapes <- ck_frame_escapes + 1
+            end
+        elif not ck_require_compatible(want, t, ck_line(a)) then
+            return false
+        end
+        p <- tylist_next(p)
+        a <- ast_next(a)
+    end
+    return true
+end
+
+-- A frame@ pointer may be handed to a mem@ parameter of the same target type.
+proc ck_frame_to_mem(want: TypeId, got: TypeId) -> bool in compile
+    if ty_kind(want) != TY_PTR or ty_kind(got) != TY_PTR then
+        return false
+    end
+    return ty_space(want) == SP_MEM and ty_space(got) == SP_FRAME and ty_elem(want) == ty_elem(got)
+end
+
+-- An arena pointer may be handed to a mem@ parameter of the same target type.
+proc ck_arena_to_mem(want: TypeId, got: TypeId) -> bool in compile
+    if ty_kind(want) != TY_PTR or ty_kind(got) != TY_PTR then
+        return false
+    end
+    return ty_space(want) == SP_MEM and ty_space(got) >= SP_ARENA and ty_elem(want) == ty_elem(got)
+end
+
+-- A secret@ pointer, also a frame@ one to secret elements, may be handed to a plain mem@ parameter of the same element type.
+proc ck_secret_to_plain(want: TypeId, got: TypeId) -> bool in compile
+    if ty_kind(want) != TY_PTR or ty_kind(got) != TY_PTR or ty_space(want) != SP_MEM then
+        return false
+    end
+    gs = ty_space(got)
+    if gs != SP_MEM and gs != SP_FRAME then
+        return false
+    end
+    a = ty_elem(want)
+    b = ty_elem(got)
+    return not ty_is_secret(a) and ty_is_secret(b) and a == ty_unlabeled(b)
+end
+
+proc ck_is_local_name(e: u64) -> bool in compile
+    return ast_kind(e) == N_NAME and ck_ref_kind_of(e) == REF_LOCAL
+end
+
+proc ck_is_guest(t: TypeId) -> bool in compile
+    return ty_kind(t) == TY_PTR and ty_space(t) == SP_GUEST
+end
+
+-- A guest@ binding starts fresh at the current loop depth (ADR 0088): its earlier uses are forgotten.
+proc ck_guest_bind(key: u64, line: u64) -> bool in compile
+    for i in 0 .. ck_guest_n do
+        if ck_guest_key[i] == key then
+            ck_guest_depth[i] <- ck_loop_depth
+            for u in 0 .. ck_use_n do
+                if ck_use_key[u] == key then ck_use_key[u] <- CK_USE_NONE end
+            end
+            return true
+        end
+    end
+    if ck_guest_n >= CK_GUEST_BINDS then return ck_fail(line, "too many guest@ bindings") end
+    ck_guest_key[ck_guest_n] <- key
+    ck_guest_depth[ck_guest_n] <- ck_loop_depth
+    ck_guest_n <- ck_guest_n + 1
+    return true
+end
+
+-- The loop depth a guest@ binding was made at; a parameter's is 0.
+proc ck_guest_depth_of(key: u64) -> u64 in compile
+    for i in 0 .. ck_guest_n do
+        if ck_guest_key[i] == key then return ck_guest_depth[i] end
+    end
+    return 0
+end
+
+-- The loop depth the for statement of a counter stands at, CK_NO_COUNTER for a local that is no counter.
+proc ck_counter_depth_of(slot: u64) -> u64 in compile
+    for i in 0 .. ck_counter_n do
+        if ck_counter_slot[i] == slot then return ck_counter_depth[i] end
+    end
+    return CK_NO_COUNTER
+end
+
+-- Whether two paths into one guest place may name the same bytes: they are apart only where both name distinct fields or distinct constant indexes.
+proc ck_guest_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool in compile
+    var n = alen
+    if blen < n then n <- blen end
+    for i in 0 .. n do
+        x = ck_use_path[(a + i) % 4096]
+        y = ck_use_path[(b + i) % 4096]
+        if x >> 56 == y >> 56 and x != y and x >> 56 != 3 then return false end
+    end
+    return true
+end
+
+-- A use of a guest@ binding (ADR 0088), its path staged at ck_use_n with len steps: once, and in a loop entered after the binding only when a counter of every such loop indexes the path (counters: a bit per loop depth).
+proc ck_guest_use(key: u64, name: u64, len: u64, counters: u64, line: u64) -> bool in compile
+    var l = ck_guest_depth_of(key)
+    while l < ck_loop_depth do
+        if counters & (1 << l) == 0 then
+            diag_begin(ck_file, line)
+            diag_text("guest@ pointer '")
+            diag_name(name)
+            diag_text("' is used in a loop it was bound outside; bind it in the loop or index it with the loop's counter")
+            return diag_end()
+        end
+        l <- l + 1
+    end
+    if ck_use_n >= CK_GUEST_USES then return ck_fail(line, "too many uses of guest@ pointers") end
+    base = ck_use_n * CK_GUEST_PATH
+    for u in 0 .. ck_use_n do
+        if ck_use_key[u] == key and ck_guest_overlap(base, len, u * CK_GUEST_PATH, ck_use_len[u]) then
+            diag_begin(ck_file, line)
+            diag_text("guest@ pointer '")
+            diag_name(name)
+            diag_text("' was already used; a place in the guest is read once")
+            return diag_end()
+        end
+    end
+    ck_use_key[ck_use_n % CK_GUEST_USES] <- key
+    ck_use_len[ck_use_n % CK_GUEST_USES] <- len
+    ck_use_n <- ck_use_n + 1
+    return true
+end
+
+-- & of a path into a guest@ binding uses that path once; a for counter as an index covers its loop.
+proc ck_guest_addr(inner: u64, root: u64) -> bool in compile
+    if ast_kind(root) != N_NAME then return true end
+    rk = ck_ref_kind_of(root)
+    var key: u64 = 0
+    var t: TypeId = 0
+    if rk == REF_LOCAL then
+        key <- ck_ref_index_of(root)
+        t <- ck_local_ty(key)
+    elif rk == REF_PARAM then
+        key <- CK_GUEST_PARAM | ck_ref_index_of(root)
+        t <- ck_param_tys[ck_param_base + ck_ref_index_of(root)] as TypeId
+    else
+        return true
+    end
+    if not ck_is_guest(t) then return true end
+    line = ck_line(inner)
+    if ck_use_n >= CK_GUEST_USES then return ck_fail(line, "too many uses of guest@ pointers") end
+    base = ck_use_n * CK_GUEST_PATH
+    var len: u64 = 0
+    var counters: u64 = 0
+    var e = inner
+    while e != root do
+        if len >= CK_GUEST_PATH then return ck_fail(line, "too many steps into a guest@ pointer") end
+        n = ast_node(e)
+        var step: u64 = GP_ANY
+        if n.kind as u64 == N_FIELD then
+            step <- GP_FIELD | n.val
+        else
+            ix = n.b as u64
+            if ck_has_const(ix) then
+                step <- GP_AT | (ast_nodes[ix].cval & GP_MASK)
+            elif ast_kind(ix) == N_NAME and ck_ref_kind_of(ix) == REF_LOCAL then
+                d = ck_counter_depth_of(ck_ref_index_of(ix))
+                if d != CK_NO_COUNTER then counters <- counters | (1 << d) end
+            end
+        end
+        ck_use_path[(base + len) % 4096] <- step
+        len <- len + 1
+        e <- n.a as u64
+    end
+    var i: u64 = 0
+    while i + 1 < len do
+        j = len - 1 - i
+        x = ck_use_path[(base + i) % 4096]
+        ck_use_path[(base + i) % 4096] <- ck_use_path[(base + j) % 4096]
+        ck_use_path[(base + j) % 4096] <- x
+        i <- i + 1
+    end
+    return ck_guest_use(key, ast_nodes[root].val, len, counters, line)
+end
+
+-- Checks the whole program in the node arena; kmain is required unless require_entry is false, and check_restricted selects the rules for run programs.
+proc check_program(require_entry: bool) -> bool in compile
+    if not diag_ok() then
+        return false
+    end
+    if not ck_collect_named() then return false end
+    if not ck_collect_records() then return false end
+    if not ck_collect_unions() then return false end
+    if not ck_collect_domains() then return false end
+    if not ck_collect_names() then return false end
+    if not ck_collect_consts() then return false end
+    for i in 0 .. rec_count() do
+        if not ck_ensure_layout(i) then return false end
+    end
+    for i in 0 .. un_count() do
+        if not ck_ensure_union(i) then return false end
+    end
+    if not ck_type_lifetimes() then return false end
+    if not ck_collect_procs() then return false end
+    if not ck_collect_statics() then return false end
+    mem.set(&ck_core_why[0], 0, 8192)
+    mem.set(&ck_worker_why[0], 0, 8192)
+    mem.set(trust @u8 &ck_reach_own[0], 0, 8192 * 8)
+    mem.set(trust @u8 &ck_enters_own[0], 0, 8192 * 8)
+    mem.set(&ck_rd_bit[0], 0, 8192)
+    ck_edges <- 0
+    ck_pends <- 0
+    ck_wpends <- 0
+    var idx: u64 = 0
+    var p = prog_procs.head
+    while p != 0 do
+        if not ck_check_proc(idx, p) then return false end
+        idx <- idx + 1
+        p <- ast_next(p)
+    end
+    if not ck_core_check() then return false end
+    if not ck_worker_check() then return false end
+    if not ck_domain_check() then return false end
+    kname = name_find(&"kmain".bytes[0], 5)
+    if kname != 0 and ck_names[kname].proc_idx != 0 then
+        k = ck_names[kname].proc_idx as u64 - 1
+        ck_entry <- k + 1
+        sig = ck_procs[k].sig as TypeId
+        if ty_ctx(sig) != CTX_BOOT or tylist_len(ty_params(sig)) != 1 then
+            return diag_error(ck_procs[k].file as u64, ck_procs[k].line as u64, "kmain must take one parameter and run in boot")
+        end
+    elif require_entry then
+        return diag_error(0, 0, "no kmain procedure")
+    end
+    return diag_ok()
+end
+
+-- Outputs, 0-based like the seed.
+
+proc static_count() -> u64 in compile
+    return arena.used(ck_statics)
+end
+
+proc static_name(i: StaticIndex) -> u64 in compile
+    return ck_statics[i].name as u64
+end
+
+proc static_ty(i: StaticIndex) -> TypeId in compile
+    return ck_statics[i].ty as TypeId
+end
+
+proc static_size(i: StaticIndex) -> u64 in compile
+    return ck_statics[i].size
+end
+
+-- Whether a static is a root of the lifetime: its type holds pointers into it and it is no arena's elements.
+proc check_is_root(i: StaticIndex, life: u64) -> bool in compile
+    return ty_life(ck_statics[i].ty as TypeId) == life and ck_names[ck_statics[i].name].arena_idx == 0
+end
+
+proc static_init(i: StaticIndex) -> ck_statics@StaticInit in compile
+    return &ck_statics[i].init
+end
+
+proc static_init_kind(i: StaticIndex) -> u64 in compile
+    match ck_statics[i].init
+    case Zero then return INIT_ZERO
+    case Bytes then return INIT_BYTES
+    case Blob then return INIT_BLOB
+    case Proc then return INIT_PROC
+    case HandlerTable then return INIT_HANDLER_TABLE
+    case KernelEnd then return INIT_KERNEL_END
+    end
+    return INIT_ZERO
+end
+
+-- The payload of a Bytes, Blob or Proc initializer, 0 for the other cases.
+proc static_init_ref(i: StaticIndex) -> u64 in compile
+    match ck_statics[i].init
+    case Bytes(r) then return r
+    case Blob(b) then return b as u64
+    case Proc(p) then return p as u64
+    else return 0
+    end
+    return 0
+end
+
+proc blob_ref_ptr(r: u64) -> @u8 in any
+    return &blob_arena[r >> 32]
+end
+
+proc blob_ref_len(r: u64) -> u64 in any
+    return r & 0xFFFFFFFF
+end
+
+proc proc_count() -> u64 in compile
+    return arena.used(ck_procs)
+end
+
+proc proc_name(i: ProcIndex) -> u64 in compile
+    return ck_procs[i].name as u64
+end
+
+proc proc_sig(i: ProcIndex) -> TypeId in compile
+    return ck_procs[i].sig as TypeId
+end
+
+proc proc_param_count(i: ProcIndex) -> u64 in compile
+    return ck_procs[i].param_count as u64
+end
+
+proc proc_param_name(i: ProcIndex, k: u64) -> u64 in compile
+    return ck_param_names[ck_procs[i].param_start as u64 + k] as u64
+end
+
+proc proc_param_ty(i: ProcIndex, k: u64) -> TypeId in compile
+    return ck_param_tys[ck_procs[i].param_start as u64 + k] as TypeId
+end
+
+proc proc_local_count(i: ProcIndex) -> u64 in compile
+    return ck_procs[i].local_count as u64
+end
+
+proc proc_local_name(i: ProcIndex, k: u64) -> u64 in compile
+    return ck_locals[ck_procs[i].local_start as u64 + k].name as u64
+end
+
+proc proc_local_ty(i: ProcIndex, k: u64) -> TypeId in compile
+    return ck_locals[ck_procs[i].local_start as u64 + k].ty as TypeId
+end
+
+proc proc_local_mutable(i: ProcIndex, k: u64) -> bool in compile
+    return ck_locals[ck_procs[i].local_start as u64 + k].mutable != 0
+end
+
+proc proc_decl(i: ProcIndex) -> u64 in compile
+    return ck_procs[i].decl as u64
+end
+
+proc proc_is_asm(i: ProcIndex) -> bool in compile
+    return ast_nodes[ck_procs[i].decl].flags as u64 & FLAG_ASM != 0
+end
+
+proc proc_body(i: ProcIndex) -> u64 in compile
+    if proc_is_asm(i) then
+        return 0
+    end
+    return ast_nodes[ck_procs[i].decl].c as u64
+end
+
+proc proc_asm_body(i: ProcIndex) -> u64 in compile
+    if not proc_is_asm(i) then
+        return 0
+    end
+    return ast_nodes[ast_nodes[ck_procs[i].decl].c].val
+end
+
+proc proc_file(i: ProcIndex) -> u64 in compile
+    return ck_procs[i].file as u64
+end
+
+proc proc_line(i: ProcIndex) -> u64 in compile
+    return ck_procs[i].line as u64
+end
+
+proc proc_vector(i: ProcIndex) -> u64 in compile
+    return ck_procs[i].vector as u64
+end
+
+proc blob_count() -> u64 in compile
+    return arena.used(ck_blob_off)
+end
+
+proc blob_ptr(i: BlobIndex) -> @u8 in compile
+    return &blob_arena[ck_blob_off[i]]
+end
+
+proc blob_len(i: BlobIndex) -> u64 in compile
+    return ck_blob_len[i] as u64
+end
+
+proc check_trust_count() -> u64 in any
+    return ck_trust
+end
+
+proc check_frame_escapes() -> u64 in any
+    return ck_frame_escapes
+end
+
+-- Arguments where an arena pointer was handed to a mem@ parameter.
+proc check_arena_handovers() -> u64 in any
+    return ck_arena_handovers
+end
+
+-- The procedure index of kmain plus one, 0 when there is none; callers decode it with (entry - 1) as ProcIndex.
+proc check_entry() -> u64 in any
+    return ck_entry
+end
+
+-- The static index of the built-in slot sys_services, through which sys.write calls; sys_low, sys_high and sys_trap follow it.
+proc check_sys_services() -> StaticIndex in any
+    return ck_sys_services
+end
+
+proc check_declassify_count() -> u64 in any
+    return ck_declassify
+end
+
+proc check_secret_stores() -> u64 in any
+    return ck_secret_stores
+end
+
+proc check_secret_escapes() -> u64 in any
+    return ck_secret_escapes
+end

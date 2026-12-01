@@ -1,0 +1,249 @@
+-- A scheduler on every core (M52, ADR 0067): one run queue per processor, the first core's at index 0 and core k's at k + 1, and one more for entries going back to the first core; the fair share is a virtual time per program, so a program's threads share one.
+
+use "pit.tmxl"
+
+-- Who holds an entry: the first core (blocked, sleeping, running there or between states), a queue, a core, or the queue back to the first core.
+const SCHED_OWN_KERNEL: u64 = 0
+const SCHED_OWN_QUEUED: u64 = 1
+const SCHED_OWN_CORE: u64 = 2
+const SCHED_OWN_BACK: u64 = 3
+
+-- A program's weight, and that of the program whose window has the focus.
+const SCHED_WEIGHT: u64 = 1024
+const SCHED_FOCUS_WEIGHT: u64 = 2048
+-- A slice on a program core while others wait, in steps of the timer (1 ms).
+const SCHED_CORE_SLICE: u64 = 4
+-- A core that runs an entry alone stops it this often only to charge its time, in steps.
+const SCHED_CORE_ALONE: u64 = 50
+-- How far a program that waited may lag behind the least virtual time, in microseconds.
+const SCHED_LAG_US: u64 = 4000
+const SCHED_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- One queue: its lock, taken with atomic.cas and never from an interrupt handler, the number of entries waiting and their indexes in the order they came.
+record RunQueue
+    lock  : u64
+    n     : u64
+    items : @u32
+end
+
+static sched_q : @RunQueue in core
+-- The processor queues; the back queue is sched_q[sched_nq].
+static sched_nq : u64 in core
+static sched_procs : @Process in core
+-- Whether programs run on the first core too; on eight cores and more it keeps to the kernel.
+static sched_first_runs : bool in core
+-- The least virtual time of a program that wants to run, raised by the first core.
+static sched_vmin : u64 in core
+
+-- Two queues for the first core alone, until smp_init knows the cores.
+static sched_boot_q : [RunQueue; 2]
+static sched_boot_items : [u32; 8192]
+
+-- Lays out nq processor queues and the back queue, cap entries each, over the table; a core whose queue does not exist yet finds no work, and the queues are in place before their number grows.
+proc sched_setup(qs: @RunQueue, items: @u32, nq: u64, cap: u64, table: @Process) in any
+    for k in 0 .. nq + 1 do
+        qs[k].lock <- 0
+        qs[k].n <- 0
+        qs[k].items <- &items[k * cap]
+    end
+    sched_procs <- table
+    sched_q <- qs
+    sched_nq <- nq
+    sched_first_runs <- true
+    sched_vmin <- 0
+end
+
+-- The first core alone, with the static queues.
+proc sched_setup_single(table: @Process, cap: u64) in any
+    var c = cap
+    if c > 4096 then c <- 4096 end
+    sched_setup(&sched_boot_q[0], &sched_boot_items[0], 1, c, table)
+end
+
+proc sched_lock(q: @RunQueue) in any
+    while not atomic.cas(&q.lock, 0, 1) do cpu.pause() end
+end
+
+proc sched_unlock(q: @RunQueue) in any
+    atomic.store(&q.lock, 0)
+end
+
+-- The program entry i belongs to.
+proc sched_main(i: u64) -> u64 in any
+    o = sched_procs[i].owner
+    if o == PROC_NONE then return i end
+    return o
+end
+
+-- The key entry i waits by: its program's virtual time.
+proc sched_key(i: u64) -> u64 in any
+    return atomic.load(&sched_procs[sched_main(i)].vtime)
+end
+
+-- Entries waiting in queue k.
+proc sched_len(k: u64) -> u64 in any
+    return atomic.load(&sched_q[k].n)
+end
+
+-- Appends entry i to queue k and gives it to own; a queued entry is ready.
+proc sched_push(k: u64, i: u64, own: u64) in any
+    q = &sched_q[k]
+    p = &sched_procs[i]
+    sched_lock(q)
+    q.items[q.n] <- i as u32
+    q.n <- q.n + 1
+    if own == SCHED_OWN_QUEUED then p.state <- PROC_READY end
+    p.rq <- k + 1
+    p.core <- 0
+    atomic.store(&p.own, own)
+    sched_unlock(q)
+end
+
+-- Takes the entry at position at out of the locked queue q.
+proc sched_cut(q: @RunQueue, at: u64) in any
+    var j = at
+    while j + 1 < q.n do
+        q.items[j] <- q.items[j + 1]
+        j <- j + 1
+    end
+    q.n <- q.n - 1
+end
+
+-- Hands entry i, just taken from a queue, to processor me.
+proc sched_hand(p: @Process, me: u64) in any
+    p.core <- me
+    if me != 0 then p.last_core <- me end
+    p.state <- PROC_RUN
+    p.rq <- 0
+    atomic.store(&p.own, SCHED_OWN_CORE)
+end
+
+-- Takes the waiting entry of queue k with the least key, the oldest among equals, for processor me; only entries in their own code when region is true, and never a guest for the first core (M58); SCHED_NONE when there is none.
+proc sched_pop(k: u64, me: u64, region: bool) -> u64 in any
+    q = &sched_q[k]
+    if atomic.load(&q.n) == 0 then return SCHED_NONE end
+    sched_lock(q)
+    var best = SCHED_NONE
+    var best_key: u64 = 0
+    var at: u64 = 0
+    for j in 0 .. q.n do
+        i = q.items[j] as u64
+        p = &sched_procs[i]
+        -- The first core leaves an entry waiting at the call gate to the core it was queued on, and a guest to any core.
+        if (not region or proc_core_may(p)) and not (me == 0 and k != 0 and proc_at_gate(p)) and not (me == 0 and p.guest != 0) then
+            key = sched_key(i)
+            if best == SCHED_NONE or key < best_key then
+                best <- i
+                best_key <- key
+                at <- j
+            end
+        end
+    end
+    if best != SCHED_NONE then
+        sched_cut(q, at)
+        sched_hand(&sched_procs[best], me)
+    end
+    sched_unlock(q)
+    return best
+end
+
+-- Takes the oldest entry of queue k, SCHED_NONE when it is empty; for the back queue.
+proc sched_pop_first(k: u64) -> u64 in any
+    q = &sched_q[k]
+    if atomic.load(&q.n) == 0 then return SCHED_NONE end
+    sched_lock(q)
+    var i = SCHED_NONE
+    if q.n > 0 then
+        i <- q.items[0] as u64
+        sched_cut(q, 0)
+        p = &sched_procs[i]
+        p.rq <- 0
+        atomic.store(&p.own, SCHED_OWN_KERNEL)
+    end
+    sched_unlock(q)
+    return i
+end
+
+-- Takes entry i out of its queue for the first core; false when a processor took it first.
+proc sched_remove(i: u64) -> bool in any
+    p = &sched_procs[i]
+    r = p.rq
+    if r == 0 then return false end
+    q = &sched_q[r - 1]
+    sched_lock(q)
+    var found = false
+    if p.rq == r then
+        for j in 0 .. q.n do
+            if not found and q.items[j] as u64 == i then
+                sched_cut(q, j)
+                found <- true
+            end
+        end
+    end
+    if found then
+        p.rq <- 0
+        atomic.store(&p.own, SCHED_OWN_KERNEL)
+    end
+    sched_unlock(q)
+    return found
+end
+
+-- The queue with the most waiting entries other than me's whose processor is busy, SCHED_NONE when there is none; an idle core's queue is left to the core that was just woken for it.
+proc sched_longest(me: u64) -> u64 in any
+    var from = SCHED_NONE
+    var most: u64 = 0
+    for k in 0 .. sched_nq do
+        if k != me and (k == 0 or core_slots[k - 1].held != CORE_NONE or core_slots[k - 1].jobbing) then
+            n = sched_len(k)
+            if n > most then
+                most <- n
+                from <- k
+            end
+        end
+    end
+    return from
+end
+
+-- The entry processor me runs next: the best of its own queue, else the best it may take from the longest other one; the first core takes from others only while programs run on it.
+proc sched_take(me: u64) -> u64 in any
+    if me >= sched_nq then return SCHED_NONE end
+    i = sched_pop(me, me, false)
+    if i != SCHED_NONE then return i end
+    if me == 0 and not sched_first_runs then return SCHED_NONE end
+    from = sched_longest(me)
+    if from == SCHED_NONE then return SCHED_NONE end
+    return sched_pop(from, me, me != 0)
+end
+
+-- True when another entry waits for processor me, in its queue or in the queue of another core that is busy.
+proc sched_waiting(me: u64) -> bool in any
+    if me >= sched_nq then return false end
+    if sched_len(me) > 0 then return true end
+    for k in 1 .. sched_nq do
+        if k != me and sched_len(k) > 0 and (core_slots[k - 1].held != CORE_NONE or core_slots[k - 1].jobbing) then return true end
+    end
+    return false
+end
+
+-- Charges us microseconds of processor time to entry i and its program's virtual time, by the program's weight.
+proc sched_charge(i: u64, us: u64) in any
+    p = &sched_procs[i]
+    atomic.add(&p.run_us, us)
+    atomic.add(&p.window_us, us)
+    m = &sched_procs[sched_main(i)]
+    var w = atomic.load(&m.weight)
+    if w == 0 then w <- SCHED_WEIGHT end
+    atomic.add(&m.vtime, us * SCHED_WEIGHT / w)
+end
+
+-- Raises the virtual time of entry i's program to at least the least one less the lag, so that a program that waited does not hold the processors for long.
+proc sched_floor(i: u64) in any
+    m = &sched_procs[sched_main(i)]
+    var floor: u64 = 0
+    if sched_vmin > SCHED_LAG_US then floor <- sched_vmin - SCHED_LAG_US end
+    loop
+        v = atomic.load(&m.vtime)
+        if v >= floor then return end
+        if atomic.cas(&m.vtime, v, floor) then return end
+    end
+end

@@ -1,0 +1,430 @@
+-- Host test of ahci.tmxl against an HBA model in memory: setup, BIOS handoff, IDENTIFY parsing, transfers through the bounce buffer, a task-file error and a timeout.
+
+use "../ahci.tmxl"
+
+const FAKE_ABAR: u64 = 0xFEB00000
+const FAKE_PORTS: u64 = 4
+const DISK_SECTORS: u64 = 1024
+const DISK_BYTES: u64 = 524288
+const BIG: u64 = 600
+const BIG_BYTES: u64 = 307200
+const MODEL: str = "QEMU HARDDISK"
+
+-- Kinds of the model's ports.
+const KIND_NONE: u64 = 0
+const KIND_ATA: u64 = 1
+const KIND_ATA_4K: u64 = 2
+const KIND_ATAPI: u64 = 3
+
+static regs : [u32; 1088] in fs
+static kinds : [u64; 4] in fs
+static disk : [u8; 524288] in fs
+static ident : [u8; 512] in fs
+static src : [u8; 307216] in fs
+static dst : [u8; 307216] in fs
+static log_buf : [u8; 1024] in fs
+static log_len : u64 in fs
+static clock : u64 in fs
+static mapped_base : u64 in fs
+static mapped_size : u64 in fs
+static pci_command : u32
+
+-- Model state: what the last command looked like, and the faults to inject.
+static bad : u64 in fs
+static commands : u64 in fs
+static last_cmd : u64 in fs
+static last_lba : u64 in fs
+static last_count : u64 in fs
+static last_prds : u64 in fs
+static comresets : u64 in fs
+static hang : bool in fs
+static fail_next : bool in fs
+
+proc fake_clock() -> u64 in fs
+    clock <- clock + 1
+    return clock
+end
+
+proc fake_map(base: u64, size: u64) -> bool in fs
+    mapped_base <- base
+    mapped_size <- size
+    return true
+end
+
+proc fake_cfg_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
+    if offset == 4 then return pci_command | 0x00100000 end
+    return 0
+end
+
+proc fake_cfg_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
+    if offset == 4 then pci_command <- value end
+end
+
+proc cap_log(p: @u8, n: u64) in fs
+    for i in 0 .. n do
+        if log_len < 1024 then
+            log_buf[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < 1024 then
+        log_buf[log_len] <- 10
+        log_len <- log_len + 1
+    end
+end
+
+proc log_is(text: str) -> bool in fs
+    if log_len != text.len then return false end
+    for i in 0 .. text.len do
+        if log_buf[i] != text.bytes[i] then return false end
+    end
+    return true
+end
+
+proc reg(off: u64) -> u32 in fs
+    return regs[off / 4]
+end
+
+proc set_reg(off: u64, v: u32) in fs
+    regs[off / 4] <- v
+end
+
+proc port_off(p: u64, r: u64) -> u64 in fs
+    return 0x100 + p * 0x80 + r
+end
+
+proc get32(addr: u64) -> u32 in fs
+    p = trust @u32 addr
+    return p^
+end
+
+proc get8(addr: u64) -> u64 in fs
+    p = trust @u8 addr
+    return p^ as u64
+end
+
+proc put_word(buf: @u8, w: u64, v: u64) in fs
+    buf[w * 2] <- v as u8
+    buf[w * 2 + 1] <- (v >> 8) as u8
+end
+
+-- IDENTIFY data as a drive sends it: the model padded with spaces and byte-swapped per word, 48-bit addressing, the size and the sector size.
+proc build_identify(kind: u64) in fs
+    mem.set(&ident[0], 0, 512)
+    model = MODEL
+    for k in 0 .. 40 do
+        var c: u8 = ' '
+        if k < model.len then c <- model.bytes[k] end
+        ident[54 + (k xor 1)] <- c
+    end
+    put_word(&ident[0], 83, 0x4400)
+    put_word(&ident[0], 100, DISK_SECTORS)
+    if kind == KIND_ATA_4K then
+        put_word(&ident[0], 106, 0x5000)
+        put_word(&ident[0], 117, 2048)
+    else
+        put_word(&ident[0], 106, 0x4000)
+    end
+end
+
+-- Copies total bytes between data and the PRDT's buffers in the direction given; returns the bytes the entries cover.
+proc prd_copy(table: u64, prds: u64, data: @u8, total: u64, to_memory: bool) -> u64 in fs
+    var at: u64 = 0
+    for k in 0 .. prds do
+        e = table + 0x80 + k * 16
+        addr = get32(e) as u64 | (get32(e + 4) as u64) << 32
+        dbc = get32(e + 12) & 0x3FFFFF
+        if dbc & 1 == 0 or addr & 1 != 0 then bad <- 10 end
+        n = dbc as u64 + 1
+        if at + n > total then
+            bad <- 11
+            return at
+        end
+        if to_memory then
+            mem.copy(trust @u8 addr, &data[at], n)
+        else
+            mem.copy(&data[at], trust @u8 addr, n)
+        end
+        at <- at + n
+    end
+    return at
+end
+
+-- Answers the command in slot 0 of port p as the HBA does: reads the header and the table, moves the data and sets TFD, IS and CI.
+proc process(p: u64) in fs
+    commands <- commands + 1
+    clb = reg(port_off(p, 0x00)) as u64 | (reg(port_off(p, 0x04)) as u64) << 32
+    if clb & 0x3FF != 0 then bad <- 1 end
+    dw0 = get32(clb)
+    table = get32(clb + 8) as u64 | (get32(clb + 12) as u64) << 32
+    if table & 0x7F != 0 then bad <- 2 end
+    if dw0 & 0x1F != 5 then bad <- 3 end
+    write = dw0 & 0x40 != 0
+    prds = (dw0 >> 16) as u64
+    if prds > 8 then bad <- 4 end
+    if get8(table) != 0x27 or get8(table + 1) != 0x80 then bad <- 5 end
+    cmd = get8(table + 2)
+    lba = get8(table + 4) | get8(table + 5) << 8 | get8(table + 6) << 16 | get8(table + 8) << 24 | get8(table + 9) << 32 | get8(table + 10) << 40
+    count = get8(table + 12) | get8(table + 13) << 8
+    device = get8(table + 7)
+    last_cmd <- cmd
+    last_lba <- lba
+    last_count <- count
+    last_prds <- prds
+    if fail_next then
+        fail_next <- false
+        set_reg(port_off(p, 0x20), 0x0451)
+        set_reg(port_off(p, 0x10), reg(port_off(p, 0x10)) | 0x40000000)
+        return
+    end
+    var moved: u64 = 0
+    if cmd == 0xEC then
+        if write or prds == 0 then bad <- 6 end
+        build_identify(kinds[p])
+        moved <- prd_copy(table, prds, &ident[0], 512, true)
+        if moved != 512 then bad <- 7 end
+    elif cmd == 0x25 or cmd == 0x35 then
+        if p != 0 or device != 0x40 or count == 0 or lba + count > DISK_SECTORS then
+            bad <- 8
+            return
+        end
+        if write != (cmd == 0x35) then bad <- 9 end
+        moved <- prd_copy(table, prds, &disk[lba * 512], count * 512, cmd == 0x25)
+        if moved != count * 512 then bad <- 12 end
+    elif cmd == 0xEA then
+        if prds != 0 or write then bad <- 13 end
+    else
+        bad <- 14
+    end
+    p_hdr = trust @u32 (clb + 4)
+    p_hdr^ <- moved as u32
+    set_reg(port_off(p, 0x20), 0x50)
+    set_reg(port_off(p, 0x10), reg(port_off(p, 0x10)) | 1)
+    set_reg(port_off(p, 0x38), reg(port_off(p, 0x38)) & ~1)
+end
+
+proc fake_rd(addr: u64) -> u32 in fs
+    if addr < FAKE_ABAR or addr >= FAKE_ABAR + 0x1100 or addr & 3 != 0 then
+        bad <- 20
+        return 0
+    end
+    return reg(addr - FAKE_ABAR)
+end
+
+proc fake_wr(addr: u64, v: u32) in fs
+    if addr < FAKE_ABAR or addr >= FAKE_ABAR + 0x1100 or addr & 3 != 0 then
+        bad <- 21
+        return
+    end
+    off = addr - FAKE_ABAR
+    if off < 0x100 then
+        if off == 0x28 and v & 2 != 0 then
+            set_reg(off, (v & ~0x11) | 2)
+        elif off == 0x08 then
+            set_reg(off, reg(off) & ~v)
+        else
+            set_reg(off, v)
+        end
+        return
+    end
+    p = (off - 0x100) / 0x80
+    r = (off - 0x100) % 0x80
+    if r == 0x10 or r == 0x30 then
+        set_reg(off, reg(off) & ~v)
+    elif r == 0x18 then
+        var c = v & ~(0x4000 | 0x8000)
+        if v & 1 != 0 then c <- c | 0x8000 end
+        if v & 0x10 != 0 then c <- c | 0x4000 end
+        if v & 1 == 0 then set_reg(port_off(p, 0x38), 0) end
+        set_reg(off, c)
+    elif r == 0x2C then
+        set_reg(off, v)
+        if v & 0xF == 1 then
+            comresets <- comresets + 1
+            set_reg(port_off(p, 0x28), 0)
+            set_reg(port_off(p, 0x20), 0x80)
+        elif kinds[p] != KIND_NONE then
+            set_reg(port_off(p, 0x28), 0x113)
+            set_reg(port_off(p, 0x20), 0x50)
+        end
+    elif r == 0x38 then
+        if reg(port_off(p, 0x18)) & 1 == 0 then
+            bad <- 22
+            return
+        end
+        set_reg(off, reg(off) | v)
+        if not hang then process(p) end
+    else
+        set_reg(off, v)
+    end
+end
+
+-- An HBA in BIOS ownership with four ports: a 512-byte disk left running by the firmware, an empty port, a 4 KiB disk and an ATAPI drive.
+proc setup_model() in fs
+    mem.set(trust @u8 &regs[0], 0, 1088 * 4)
+    set_reg(0x00, 0x80001F03)
+    set_reg(0x0C, 0xF)
+    set_reg(0x24, 1)
+    set_reg(0x28, 0x11)
+    kinds[0] <- KIND_ATA
+    kinds[1] <- KIND_NONE
+    kinds[2] <- KIND_ATA_4K
+    kinds[3] <- KIND_ATAPI
+    for p in 0 .. FAKE_PORTS do
+        if kinds[p] != KIND_NONE then
+            set_reg(port_off(p, 0x28), 0x113)
+            set_reg(port_off(p, 0x20), 0x50)
+            set_reg(port_off(p, 0x24), 0x101)
+        end
+    end
+    set_reg(port_off(3, 0x24), 0xEB140101)
+    set_reg(port_off(0, 0x18), 0x1 | 0x10 | 0x4000 | 0x8000)
+    set_reg(port_off(0, 0x38), 1)
+    for k in 0 .. DISK_BYTES do
+        disk[k] <- (k * 7 + k / 512) as u8
+    end
+end
+
+proc same(a: @u8, b: @u8, n: u64) -> bool in fs
+    for k in 0 .. n do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+proc t_part0() -> u64 in fs
+    ahci_rd <- fake_rd
+    ahci_wr <- fake_wr
+    ahci_map <- fake_map
+    ahci_clock <- fake_clock
+    ahci_log <- cap_log
+    return 0
+end
+
+proc t_part1() -> u64 in fs
+    if not log_is("ahci: none\n") then return 2 end
+    if ahci_count() != 0 or ahci_read(0, 0, 1, &dst[0]) then return 3 end
+
+    setup_model()
+    return 0
+end
+
+proc t_part2() -> u64 in fs
+    log_len <- 0
+    return 0
+end
+
+proc t_part3() -> u64 in fs
+    if bad != 0 then return 100 + bad end
+    if not log_is("ahci: port 0 disk QEMU HARDDISK, 1024 sectors\nahci: port 2 sector size 4096, not offered\n") then return 5 end
+    if mapped_base != FAKE_ABAR or mapped_size < 0x180 then return 6 end
+    return 0
+end
+
+proc t_part4() -> u64 in fs
+    if reg(0x04) & 0x80000000 == 0 then return 8 end
+    if reg(0x28) & 0x13 != 0x02 then return 9 end
+    -- Port 0 runs on the driver's command list, the refused ports are stopped, and nothing is pending.
+    if reg(port_off(0, 0x18)) & 0x8011 != 0x8011 then return 10 end
+    if reg(port_off(0, 0x00)) & 0x3FF != 0 or reg(port_off(0, 0x08)) & 0xFF != 0 then return 11 end
+    if reg(port_off(0, 0x38)) != 0 then return 12 end
+    if reg(port_off(2, 0x18)) & 0xC011 != 0 then return 13 end
+    if reg(port_off(3, 0x18)) & 0xC011 != 0 then return 14 end
+    if last_cmd != 0xEC or commands != 2 then return 15 end
+    if ahci_count() != 1 or ahci_sectors(0) != DISK_SECTORS or ahci_sectors(1) != 0 then return 16 end
+
+    var name: [u8; 64]
+    if ahci_model(0, &name[0], 64) != 13 or not same(&name[0], &MODEL.bytes[0], 13) then return 17 end
+    if ahci_model(0, &name[0], 4) != 4 or ahci_model(1, &name[0], 64) != 0 then return 18 end
+
+    -- 600 sectors from an odd address go out in pieces of 256, 256 and 88 sectors.
+    for k in 0 .. BIG_BYTES + 16 do
+        src[k] <- (k * 13 + 5) as u8
+    end
+    commands <- 0
+    if not ahci_write(0, 100, BIG, &src[1]) then return 20 end
+    if bad != 0 then return 100 + bad end
+    if commands != 3 or last_cmd != 0x35 or last_lba != 612 or last_count != 88 or last_prds != 3 then return 21 end
+    if not same(&disk[100 * 512], &src[1], BIG_BYTES) then return 22 end
+    if disk[100 * 512 - 1] != ((100 * 512 - 1) * 7 + 99) as u8 then return 23 end
+    if not ahci_read(0, 100, BIG, &dst[3]) then return 24 end
+    if not same(&dst[3], &src[1], BIG_BYTES) then return 25 end
+    if last_cmd != 0x25 or last_lba != 612 then return 26 end
+    if not ahci_read(0, 0, 256, &dst[5]) or last_prds != 8 then return 27 end
+    if not same(&dst[5], &disk[0], 256 * 512) then return 28 end
+    if not ahci_read(0, DISK_SECTORS - 1, 1, &dst[7]) or last_prds != 1 then return 29 end
+    if not same(&dst[7], &disk[(DISK_SECTORS - 1) * 512], 512) then return 30 end
+    if bad != 0 then return 100 + bad end
+
+    -- Requests outside the disk or the interface's limits are refused without a command.
+    commands <- 0
+    if ahci_read(0, DISK_SECTORS - 1, 2, &dst[0]) then return 31 end
+    if ahci_read(0, DISK_SECTORS, 1, &dst[0]) then return 32 end
+    if ahci_read(0, 0, 0, &dst[0]) or ahci_read(0, 0, 65536, &dst[0]) then return 33 end
+    if ahci_write(1, 0, 1, &dst[0]) or ahci_flush(1) then return 34 end
+    if commands != 0 then return 35 end
+
+    if not ahci_flush(0) or last_cmd != 0xEA or bad != 0 then return 36 end
+
+    -- A task-file error fails the request, is logged and resets the port, which then works again.
+    log_len <- 0
+    fail_next <- true
+    if ahci_read(0, 5, 1, &dst[0]) then return 40 end
+    if not log_is("ahci: port 0 error, status 0x51, error 0x04\n") then return 41 end
+    if comresets != 1 then return 42 end
+    if reg(port_off(0, 0x18)) & 0x8011 != 0x8011 or reg(port_off(0, 0x30)) != 0 then return 43 end
+    if not ahci_read(0, 5, 1, &dst[0]) or not same(&dst[0], &disk[5 * 512], 512) then return 44 end
+
+    -- A model that never completes times out after 5 s of ticks, logs once and recovers after the reset.
+    log_len <- 0
+    hang <- true
+    before = clock
+    if ahci_write(0, 7, 3, &src[0]) then return 50 end
+    if clock - before < 500 then return 51 end
+    if not log_is("ahci: port 0 timeout\n") then return 52 end
+    if comresets != 2 then return 53 end
+    hang <- false
+    if not ahci_write(0, 7, 3, &src[0]) or not same(&disk[7 * 512], &src[0], 3 * 512) then return 54 end
+    if bad != 0 then return 100 + bad end
+    return 0
+    return 0
+end
+
+-- The model and the checks run inside the domain fs, the driver's boot procedures and the PCI fakes outside.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_part0()
+    end
+    if r != 0 then return r end
+    pci_cfg_read <- fake_cfg_read
+    pci_cfg_write <- fake_cfg_write
+    pci_device_count <- 0
+    if ahci_init() != 0 then return 1 end
+    enter fs do
+        r <- t_part1()
+    end
+    if r != 0 then return r end
+    d = &pci_devices[0]
+    d.class <- 0x01
+    d.subclass <- 0x06
+    d.prog_if <- 0x01
+    d.header <- 0
+    d.bar[5] <- FAKE_ABAR as u32
+    pci_device_count <- 1
+    enter fs do
+        r <- t_part2()
+    end
+    if r != 0 then return r end
+    if ahci_init() != 1 then return 4 end
+    enter fs do
+        r <- t_part3()
+    end
+    if r != 0 then return r end
+    if pci_command & 6 != 6 then return 7 end
+    enter fs do
+        r <- t_part4()
+    end
+    if r != 0 then return r end
+    return 0
+end

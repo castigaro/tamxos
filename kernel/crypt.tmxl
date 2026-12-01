@@ -1,0 +1,688 @@
+-- Encrypted volume behind the block hooks: ChaCha20-Poly1305 per 4 KiB block, a tag table and a header at the end of the file-system area.
+
+use "blk.tmxl"
+use "fs.tmxl"
+use "crypto/aead.tmxl"
+use "crypto/pbkdf2.tmxl"
+use "ssh/random.tmxl"
+
+const CRYPT_NONE: u64 = 0
+const CRYPT_LOCKED: u64 = 1
+const CRYPT_OPEN: u64 = 2
+
+const CRYPT_E_NONE: u64 = 0
+const CRYPT_E_IO: u64 = 1
+const CRYPT_E_HEADER: u64 = 2
+const CRYPT_E_PASS: u64 = 3
+const CRYPT_E_TAMPERED: u64 = 4
+const CRYPT_E_STATE: u64 = 5
+const CRYPT_E_SMALL: u64 = 6
+const CRYPT_E_SPACE: u64 = 7
+
+const CRYPT_MAGIC: str = "TAMCRYPT"
+const CRYPT_VERSION: u32 = 1
+const CRYPT_CIPHER_CHACHA20_POLY1305: u32 = 1
+const CRYPT_KDF_PBKDF2_SHA256: u32 = 1
+-- About 0.96 s on the home server, which runs 40000 iterations in 0.24 s, and 0.69 s on the developer machine.
+const CRYPT_ITERATIONS: u64 = 160000
+const CRYPT_BLOCK: u64 = 4096
+const CRYPT_BLOCK_SECTORS: u64 = CRYPT_BLOCK / BLK_SECTOR
+const CRYPT_ENTRY: u64 = 64
+const CRYPT_ENTRIES_PER_BLOCK: u64 = CRYPT_BLOCK / CRYPT_ENTRY
+const CRYPT_ENTRIES_PER_SECTOR: u64 = BLK_SECTOR / CRYPT_ENTRY
+const CRYPT_HEADER_LEN: u64 = 176
+const CRYPT_WRAP_AAD: u64 = 80
+const CRYPT_MAC_AAD: u64 = 160
+const CRYPT_SALT_LEN: u64 = 16
+-- Block numbers must leave 0xFFFFFFFF free, the nonce word of the header MAC.
+const CRYPT_MAX_AREA: u64 = 0xFFFFFFFF
+const CRYPT_MIN_VOLUME: u64 = 64
+const CRYPT_PROGRESS_EVERY: u64 = 256
+const CRYPT_TAG_CACHE: u64 = 16
+const CRYPT_NO_BLOCK: u64 = 0xFFFFFFFFFFFFFFFF
+const CRYPT_STEP_FAILED: u64 = 0xFFFFFFFFFFFFFFFF
+const CRYPT_MSG_CAP: u64 = 80
+
+-- One tag table entry: the current and the previous tag with their write counters; counter 0 and an empty tag mean never written.
+record CryptEntry
+    tag          : [u8; 16]
+    counter      : u64
+    prev_tag     : [u8; 16]
+    prev_counter : u64
+    reserved     : [u8; 16]
+end
+
+-- The header in the first sector of the last block of the area; the rest of the sector is zero.
+record CryptHeader
+    magic         : [u8; 8]
+    version       : u32
+    cipher        : u32
+    kdf           : u32
+    flags         : u32
+    iterations    : u64
+    area_blocks   : u64
+    volume_blocks : u64
+    tag_start     : u64
+    tag_blocks    : u64
+    salt          : [u8; 16]
+    wrap_nonce    : [u8; 12]
+    pad           : u32
+    wrapped_key   : [u8; 32]
+    wrap_tag      : [u8; 16]
+    progress      : u64
+    seq           : u64
+    mac           : [u8; 16]
+end
+
+-- What crypt_info reports; the counts are 0 without a header.
+record CryptInfo
+    state         : u64
+    cipher        : u64
+    kdf           : u64
+    iterations    : u64
+    volume_blocks : u64
+    tag_blocks    : u64
+    progress      : u64
+end
+
+proc crypt_tail_free_unset(blocks: u64) -> bool in fs
+    return false
+end
+
+-- Frees and cuts off the last blocks of the mounted file system for a conversion; the lead sets it to fs_tail_free.
+static crypt_tail_free : proc(u64) -> bool in fs in fs = crypt_tail_free_unset
+
+-- Iterations for new headers; host tests lower it to keep their many unlocks fast.
+static crypt_iterations : u64 in fs = CRYPT_ITERATIONS
+
+static crypt_raw_read : proc(u64, u64, @u8) -> bool in fs in fs = blk_read_unset
+static crypt_raw_write : proc(u64, u64, @u8) -> bool in fs in fs = blk_write_unset
+static crypt_is_open : bool in fs
+static crypt_err : u64 in fs
+static crypt_key : [secret u8; 32] in fs
+static crypt_base : u64 in fs
+static crypt_dev_sectors : u64 in fs
+static crypt_area : u64 in fs
+static crypt_volume : u64 in fs
+static crypt_tag_start : u64 in fs
+static crypt_tag_blocks : u64 in fs
+static crypt_progress : u64 in fs
+static crypt_hdr : [u8; 512] in fs
+static crypt_sector : [u8; 512] in fs
+static crypt_buf : [u8; 4096] in fs
+static crypt_tag_data : [u8; 65536] in fs
+static crypt_tag_index : [u64; 16] in fs
+static crypt_tag_valid : [bool; 16] in fs
+-- A block whose data on disk is the version with crypt_known_counter although the entry may name another one as current.
+static crypt_known_block : u64 in fs = 0xFFFFFFFFFFFFFFFF
+static crypt_known_counter : u64 in fs
+static crypt_msg : [u8; 80] in fs
+static crypt_msg_len : u64 in fs
+static crypt_failures : u64 in fs
+
+proc crypt_header() -> @CryptHeader in fs
+    return trust @CryptHeader &crypt_hdr[0]
+end
+
+proc crypt_error() -> u64 in fs
+    return crypt_err
+end
+
+proc crypt_error_text(code: u64) -> str in any
+    if code == CRYPT_E_NONE then return "no error" end
+    if code == CRYPT_E_IO then return "device error" end
+    if code == CRYPT_E_HEADER then return "no valid volume header" end
+    if code == CRYPT_E_PASS then return "wrong passphrase" end
+    if code == CRYPT_E_TAMPERED then return "volume header was changed" end
+    if code == CRYPT_E_STATE then return "not possible in this state" end
+    if code == CRYPT_E_SMALL then return "area too small" end
+    if code == CRYPT_E_SPACE then return "file system uses the blocks the tag table needs" end
+    return "unknown error"
+end
+
+-- Number of blocks that failed authentication since boot.
+proc crypt_auth_failures() -> u64 in fs
+    return crypt_failures
+end
+
+proc crypt_fail(code: u64) -> bool in fs
+    crypt_err <- code
+    return false
+end
+
+proc crypt_put64(p: @u8, v: u64) in fs
+    for i in 0 .. 8 do
+        p[i] <- (v >> (8 * i)) as u8
+    end
+end
+
+proc crypt_all_zero(p: @u8, n: u64) -> bool in fs
+    var d: u8 = 0
+    for i in 0 .. n do
+        d <- d | p[i]
+    end
+    return d == 0
+end
+
+proc crypt_msg_str(s: str) in fs
+    for i in 0 .. s.len do
+        if crypt_msg_len < CRYPT_MSG_CAP then
+            crypt_msg[crypt_msg_len] <- s.bytes[i]
+            crypt_msg_len <- crypt_msg_len + 1
+        end
+    end
+end
+
+proc crypt_msg_dec(v: u64) in fs
+    var digits: [u8; 20]
+    var x = v
+    var d: u64 = 20
+    loop
+        d <- d - 1
+        digits[d] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    for i in d .. 20 do
+        if crypt_msg_len < CRYPT_MSG_CAP then
+            crypt_msg[crypt_msg_len] <- digits[i]
+            crypt_msg_len <- crypt_msg_len + 1
+        end
+    end
+end
+
+-- Sets the area from the file-system base and the device size when the volume is not attached.
+proc crypt_layout() in fs
+    if crypt_is_open then return end
+    crypt_base <- fs_base_sector()
+    crypt_dev_sectors <- blk_sectors
+    var a: u64 = 0
+    if blk_sectors > crypt_base then a <- (blk_sectors - crypt_base) / CRYPT_BLOCK_SECTORS end
+    if a > CRYPT_MAX_AREA then a <- CRYPT_MAX_AREA end
+    crypt_area <- a
+end
+
+-- Tag blocks for an area of a blocks: 64 entries each for the a - 1 - k volume blocks.
+proc crypt_tags_for(a: u64) -> u64 in fs
+    if a < 2 then return 0 end
+    return (a - 1 + CRYPT_ENTRIES_PER_BLOCK) / (CRYPT_ENTRIES_PER_BLOCK + 1)
+end
+
+proc crypt_header_sector() -> u64 in fs
+    return crypt_base + (crypt_area - 1) * CRYPT_BLOCK_SECTORS
+end
+
+-- Reads the header sector of the device into crypt_hdr through the device hook.
+proc crypt_read_header() -> bool in fs
+    if crypt_area < 2 then return crypt_fail(CRYPT_E_HEADER) end
+    var ok = false
+    if crypt_is_open then
+        ok <- crypt_raw_read(crypt_header_sector(), 1, &crypt_hdr[0])
+    else
+        ok <- blk_read(crypt_header_sector(), 1, &crypt_hdr[0])
+    end
+    if not ok then return crypt_fail(CRYPT_E_IO) end
+    return true
+end
+
+proc crypt_magic_ok() -> bool in fs
+    m = CRYPT_MAGIC
+    for i in 0 .. 8 do
+        if crypt_hdr[i] != m.bytes[i] then return false end
+    end
+    return true
+end
+
+-- Checks the fields of the header in crypt_hdr against the area, without the key.
+proc crypt_header_valid() -> bool in fs
+    if not crypt_magic_ok() then return false end
+    h = crypt_header()
+    if h.version != CRYPT_VERSION or h.cipher != CRYPT_CIPHER_CHACHA20_POLY1305 or h.kdf != CRYPT_KDF_PBKDF2_SHA256 or h.flags != 0 or h.pad != 0 then return false end
+    if h.iterations == 0 or h.iterations > PBKDF2_ITERATIONS_MAX then return false end
+    if h.area_blocks != crypt_area or h.tag_blocks != crypt_tags_for(crypt_area) then return false end
+    if h.volume_blocks + h.tag_blocks + 1 != crypt_area or h.tag_start != h.volume_blocks then return false end
+    if h.progress > h.volume_blocks then return false end
+    return crypt_all_zero(&crypt_hdr[CRYPT_HEADER_LEN], BLK_SECTOR - CRYPT_HEADER_LEN)
+end
+
+-- Writes the MAC of the header bytes before it with the master key under the nonce 0xFFFFFFFF and the sequence number.
+proc crypt_header_mac(out: @u8) in fs
+    var nonce: [u8; 12]
+    h = crypt_header()
+    for i in 0 .. 4 do
+        nonce[i] <- 0xFF
+    end
+    crypt_put64(&nonce[4], h.seq)
+    aead_seal(&crypt_key[0], &nonce[0], &crypt_hdr[0], CRYPT_MAC_AAD, &crypt_hdr[0], 0, out)
+end
+
+proc crypt_header_mac_ok() -> bool in fs
+    var nonce: [u8; 12]
+    h = crypt_header()
+    for i in 0 .. 4 do
+        nonce[i] <- 0xFF
+    end
+    crypt_put64(&nonce[4], h.seq)
+    return aead_open(&crypt_key[0], &nonce[0], &crypt_hdr[0], CRYPT_MAC_AAD, &crypt_hdr[0], 0, &h.mac[0])
+end
+
+-- Bumps the sequence number, signs crypt_hdr and writes its sector through the device hook.
+proc crypt_write_header() -> bool in fs
+    h = crypt_header()
+    h.seq <- h.seq + 1
+    crypt_header_mac(&h.mac[0])
+    var ok = false
+    if crypt_is_open then
+        ok <- crypt_raw_write(crypt_header_sector(), 1, &crypt_hdr[0])
+    else
+        ok <- blk_write(crypt_header_sector(), 1, &crypt_hdr[0])
+    end
+    if not ok then return crypt_fail(CRYPT_E_IO) end
+    return true
+end
+
+-- Wraps key with the key derived from the passphrase under a fresh salt and nonce into crypt_hdr.
+proc crypt_wrap(pass: @u8, len: u64, key: secret@u8) in fs
+    var kek: [secret u8; 32]
+    h = crypt_header()
+    random_bytes(&h.salt[0], CRYPT_SALT_LEN)
+    random_bytes(&h.wrap_nonce[0], AEAD_NONCE_LEN)
+    pbkdf2_sha256(pass, len, &h.salt[0], CRYPT_SALT_LEN, h.iterations, &kek[0], 32)
+    mem.copy(&h.wrapped_key[0], key, 32)
+    aead_seal(&kek[0], &h.wrap_nonce[0], &crypt_hdr[0], CRYPT_WRAP_AAD, &h.wrapped_key[0], 32, &h.wrap_tag[0])
+    for i in 0 .. 32 do
+        kek[i] <- 0
+    end
+end
+
+-- Unwraps the master key of crypt_hdr with the passphrase into out; false for a wrong passphrase.
+proc crypt_unwrap(pass: @u8, len: u64, out: secret@u8) -> bool in fs
+    var kek: [secret u8; 32]
+    h = crypt_header()
+    pbkdf2_sha256(pass, len, &h.salt[0], CRYPT_SALT_LEN, h.iterations, &kek[0], 32)
+    mem.copy(out, &h.wrapped_key[0], 32)
+    ok = aead_open(&kek[0], &h.wrap_nonce[0], &crypt_hdr[0], CRYPT_WRAP_AAD, out, 32, &h.wrap_tag[0])
+    for i in 0 .. 32 do
+        kek[i] <- 0
+    end
+    if not ok then
+        for i in 0 .. 32 do
+            out[i] <- 0
+        end
+    end
+    return ok
+end
+
+-- Fills crypt_hdr with a fresh header for the current area and the given progress.
+proc crypt_new_header(progress: u64) in fs
+    mem.set(&crypt_hdr[0], 0, BLK_SECTOR)
+    h = crypt_header()
+    m = CRYPT_MAGIC
+    mem.copy(&h.magic[0], &m.bytes[0], 8)
+    h.version <- CRYPT_VERSION
+    h.cipher <- CRYPT_CIPHER_CHACHA20_POLY1305
+    h.kdf <- CRYPT_KDF_PBKDF2_SHA256
+    h.iterations <- crypt_iterations
+    h.area_blocks <- crypt_area
+    h.tag_blocks <- crypt_tags_for(crypt_area)
+    h.volume_blocks <- crypt_area - 1 - h.tag_blocks
+    h.tag_start <- h.volume_blocks
+    h.progress <- progress
+end
+
+proc crypt_wipe_key() in fs
+    for i in 0 .. 32 do
+        crypt_key[i] <- 0
+    end
+end
+
+proc crypt_tag_forget() in fs
+    for i in 0 .. CRYPT_TAG_CACHE do
+        crypt_tag_valid[i] <- false
+    end
+end
+
+-- The cached copy of tag block t (0 is the first one), loaded on a miss; 0 on a device error.
+proc crypt_tag_block(t: u64) -> @u8 in fs
+    slot = t % CRYPT_TAG_CACHE
+    p = &crypt_tag_data[slot * CRYPT_BLOCK]
+    if crypt_tag_valid[slot] and crypt_tag_index[slot] == t then return p end
+    crypt_tag_valid[slot] <- false
+    if not crypt_raw_read(crypt_base + (crypt_tag_start + t) * CRYPT_BLOCK_SECTORS, CRYPT_BLOCK_SECTORS, p) then return 0 end
+    crypt_tag_index[slot] <- t
+    crypt_tag_valid[slot] <- true
+    return p
+end
+
+proc crypt_entry(n: u64) -> @CryptEntry in fs
+    p = crypt_tag_block(n / CRYPT_ENTRIES_PER_BLOCK)
+    if p == 0 then return trust @CryptEntry 0 end
+    return trust @CryptEntry &p[(n % CRYPT_ENTRIES_PER_BLOCK) * CRYPT_ENTRY]
+end
+
+-- Writes the sector of the tag table that holds the entry of block n from the cache; a failure drops the cached block.
+proc crypt_entry_flush(n: u64) -> bool in fs
+    t = n / CRYPT_ENTRIES_PER_BLOCK
+    s = (n % CRYPT_ENTRIES_PER_BLOCK) / CRYPT_ENTRIES_PER_SECTOR
+    p = crypt_tag_block(t)
+    if p == 0 then return false end
+    if crypt_raw_write(crypt_base + (crypt_tag_start + t) * CRYPT_BLOCK_SECTORS + s, 1, &p[s * BLK_SECTOR]) then return true end
+    crypt_tag_valid[t % CRYPT_TAG_CACHE] <- false
+    return false
+end
+
+proc crypt_nonce(nonce: @u8, n: u64, counter: u64) in fs
+    for i in 0 .. 4 do
+        nonce[i] <- (n >> (8 * i)) as u8
+    end
+    crypt_put64(&nonce[4], counter)
+end
+
+-- Decrypts block n in place when it authenticates under the tag and counter; data stays untouched otherwise.
+proc crypt_open_with(n: u64, data: @u8, tag: @u8, counter: u64) -> bool in fs
+    var nonce: [u8; 12]
+    var aad: [u8; 8]
+    crypt_nonce(&nonce[0], n, counter)
+    crypt_put64(&aad[0], n)
+    return aead_open(&crypt_key[0], &nonce[0], &aad[0], 8, data, CRYPT_BLOCK, tag)
+end
+
+proc crypt_seal_with(n: u64, data: @u8, tag: @u8, counter: u64) in fs
+    var nonce: [u8; 12]
+    var aad: [u8; 8]
+    crypt_nonce(&nonce[0], n, counter)
+    crypt_put64(&aad[0], n)
+    aead_seal(&crypt_key[0], &nonce[0], &aad[0], 8, data, CRYPT_BLOCK, tag)
+end
+
+proc crypt_report(n: u64) in fs
+    crypt_failures <- crypt_failures + 1
+    crypt_msg_len <- 0
+    crypt_msg_str("fs: block ")
+    crypt_msg_dec(n)
+    crypt_msg_str(" failed authentication")
+    fs_log(&crypt_msg[0], crypt_msg_len)
+end
+
+-- Decrypts the ciphertext of block n in data: the current version first, then a previous one that was written; a block never written reads as zeros.
+proc crypt_decrypt(n: u64, data: @u8, report: bool) -> bool in fs
+    e = crypt_entry(n)
+    if e == 0 then return false end
+    if e.counter == 0 and crypt_all_zero(&e.tag[0], 16) then
+        mem.set(data, 0, CRYPT_BLOCK)
+        return true
+    end
+    if crypt_open_with(n, data, &e.tag[0], e.counter) then return true end
+    if e.prev_counter != 0 and crypt_open_with(n, data, &e.prev_tag[0], e.prev_counter) then
+        crypt_known_block <- n
+        crypt_known_counter <- e.prev_counter
+        return true
+    end
+    if report then crypt_report(n) end
+    return false
+end
+
+proc crypt_read_block(n: u64, buf: @u8) -> bool in fs
+    if not crypt_raw_read(crypt_base + n * CRYPT_BLOCK_SECTORS, CRYPT_BLOCK_SECTORS, buf) then return false end
+    if n >= crypt_progress then return true end
+    return crypt_decrypt(n, buf, true)
+end
+
+-- Seals data as the next version of block n: the entry first, with the version on disk as previous, then the block.
+proc crypt_write_block(n: u64, data: @u8) -> bool in fs
+    if n >= crypt_progress then return crypt_raw_write(crypt_base + n * CRYPT_BLOCK_SECTORS, CRYPT_BLOCK_SECTORS, data) end
+    e = crypt_entry(n)
+    if e == 0 then return false end
+    var keep_prev = false
+    if crypt_known_block == n and e.counter != crypt_known_counter and e.prev_counter == crypt_known_counter then keep_prev <- true end
+    if not keep_prev then
+        mem.copy(&e.prev_tag[0], &e.tag[0], 16)
+        e.prev_counter <- e.counter
+    end
+    e.counter <- e.counter + 1
+    mem.copy(&crypt_buf[0], data, CRYPT_BLOCK)
+    crypt_seal_with(n, &crypt_buf[0], &e.tag[0], e.counter)
+    crypt_known_block <- n
+    crypt_known_counter <- e.prev_counter
+    if not crypt_entry_flush(n) then return false end
+    if not crypt_raw_write(crypt_base + n * CRYPT_BLOCK_SECTORS, CRYPT_BLOCK_SECTORS, &crypt_buf[0]) then return false end
+    crypt_known_block <- CRYPT_NO_BLOCK
+    return true
+end
+
+-- Read hook: the boot area and the sectors behind the partition pass through, the file-system area takes whole aligned blocks of the volume.
+proc crypt_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count <= crypt_base or sector >= crypt_dev_sectors then return crypt_raw_read(sector, count, buf) end
+    if sector < crypt_base then return false end
+    rel = sector - crypt_base
+    if rel % CRYPT_BLOCK_SECTORS != 0 or count % CRYPT_BLOCK_SECTORS != 0 then return false end
+    first = rel / CRYPT_BLOCK_SECTORS
+    blocks = count / CRYPT_BLOCK_SECTORS
+    if first + blocks > crypt_volume then return false end
+    for i in 0 .. blocks do
+        if not crypt_read_block(first + i, &buf[i * CRYPT_BLOCK]) then return false end
+    end
+    return true
+end
+
+proc crypt_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count <= crypt_base or sector >= crypt_dev_sectors then return crypt_raw_write(sector, count, buf) end
+    if sector < crypt_base then return false end
+    rel = sector - crypt_base
+    if rel % CRYPT_BLOCK_SECTORS != 0 or count % CRYPT_BLOCK_SECTORS != 0 then return false end
+    first = rel / CRYPT_BLOCK_SECTORS
+    blocks = count / CRYPT_BLOCK_SECTORS
+    if first + blocks > crypt_volume then return false end
+    for i in 0 .. blocks do
+        if not crypt_write_block(first + i, &buf[i * CRYPT_BLOCK]) then return false end
+    end
+    return true
+end
+
+-- Installs the hooks over the device's for the header in crypt_hdr; the key must be in crypt_key.
+proc crypt_attach() in fs
+    if crypt_is_open then return end
+    h = crypt_header()
+    crypt_volume <- h.volume_blocks
+    crypt_tag_start <- h.tag_start
+    crypt_tag_blocks <- h.tag_blocks
+    crypt_progress <- h.progress
+    crypt_known_block <- CRYPT_NO_BLOCK
+    crypt_tag_forget()
+    crypt_raw_read <- blk_read
+    crypt_raw_write <- blk_write
+    blk_read <- crypt_read
+    blk_write <- crypt_write
+    blk_sectors <- crypt_base + crypt_volume * CRYPT_BLOCK_SECTORS
+    crypt_is_open <- true
+    fs_cache_clear()
+end
+
+-- Puts the device's hooks back and wipes the key, as a reboot would; the file system must be remounted after it.
+proc crypt_lock() in fs
+    if not crypt_is_open then return end
+    blk_read <- crypt_raw_read
+    blk_write <- crypt_raw_write
+    blk_sectors <- crypt_dev_sectors
+    crypt_is_open <- false
+    crypt_wipe_key()
+    crypt_tag_forget()
+    fs_cache_clear()
+end
+
+-- CRYPT_NONE without a header at the end of the area, CRYPT_LOCKED with one, CRYPT_OPEN once unlocked.
+proc crypt_detect() -> u64 in fs
+    if crypt_is_open then return CRYPT_OPEN end
+    crypt_layout()
+    if not crypt_read_header() then return CRYPT_NONE end
+    if crypt_magic_ok() then return CRYPT_LOCKED end
+    return CRYPT_NONE
+end
+
+-- True when block n of a conversion is already sealed: it authenticates under a version with a nonzero counter.
+proc crypt_converted(n: u64) -> bool in fs
+    e = crypt_entry(n)
+    if e == 0 then return false end
+    if not crypt_raw_read(crypt_base + n * CRYPT_BLOCK_SECTORS, CRYPT_BLOCK_SECTORS, &crypt_buf[0]) then return false end
+    if e.counter == 0 and crypt_all_zero(&e.tag[0], 16) then return false end
+    if crypt_open_with(n, &crypt_buf[0], &e.tag[0], e.counter) then return true end
+    if e.prev_counter == 0 then return false end
+    return crypt_open_with(n, &crypt_buf[0], &e.prev_tag[0], e.prev_counter)
+end
+
+-- Derives the key, unwraps the master key, checks the header and attaches; an unfinished conversion resumes at the first block that is still plain.
+proc crypt_unlock(pass: @u8, len: u64) -> bool in fs
+    crypt_err <- CRYPT_E_NONE
+    if crypt_is_open then return crypt_fail(CRYPT_E_STATE) end
+    crypt_layout()
+    if not crypt_read_header() then return false end
+    if not crypt_header_valid() then return crypt_fail(CRYPT_E_HEADER) end
+    if not crypt_unwrap(pass, len, &crypt_key[0]) then return crypt_fail(CRYPT_E_PASS) end
+    if not crypt_header_mac_ok() then
+        crypt_wipe_key()
+        return crypt_fail(CRYPT_E_TAMPERED)
+    end
+    crypt_attach()
+    while crypt_progress < crypt_volume and crypt_converted(crypt_progress) do
+        crypt_progress <- crypt_progress + 1
+    end
+    return true
+end
+
+-- Sets up a fresh volume over the whole area with a random master key and salt: the tag table is zeroed, then the header written.
+proc crypt_create(pass: @u8, len: u64) -> bool in fs
+    crypt_err <- CRYPT_E_NONE
+    if crypt_is_open then return crypt_fail(CRYPT_E_STATE) end
+    crypt_layout()
+    crypt_new_header(0)
+    h = crypt_header()
+    if crypt_area < 2 or h.volume_blocks < CRYPT_MIN_VOLUME then return crypt_fail(CRYPT_E_SMALL) end
+    h.progress <- h.volume_blocks
+    mem.set(&crypt_buf[0], 0, CRYPT_BLOCK)
+    for t in 0 .. h.tag_blocks do
+        if not blk_write(crypt_base + (h.tag_start + t) * CRYPT_BLOCK_SECTORS, CRYPT_BLOCK_SECTORS, &crypt_buf[0]) then return crypt_fail(CRYPT_E_IO) end
+    end
+    random_bytes(&crypt_key[0], 32)
+    crypt_wrap(pass, len, &crypt_key[0])
+    if not crypt_write_header() then
+        crypt_wipe_key()
+        return false
+    end
+    crypt_attach()
+    return true
+end
+
+-- Rewraps the master key under a new passphrase after checking the old one; no data block is touched.
+proc crypt_change_pass(old: @u8, old_len: u64, new: @u8, new_len: u64) -> bool in fs
+    var key: [secret u8; 32]
+    crypt_err <- CRYPT_E_NONE
+    crypt_layout()
+    if not crypt_read_header() then return false end
+    if not crypt_header_valid() then return crypt_fail(CRYPT_E_HEADER) end
+    if not crypt_unwrap(old, old_len, &key[0]) then return crypt_fail(CRYPT_E_PASS) end
+    var d: secret u8 = 0
+    for i in 0 .. 32 do
+        d <- d | (key[i] xor crypt_key[i])
+    end
+    was_open = crypt_is_open
+    if was_open and (trust u8 d) != 0 then
+        for i in 0 .. 32 do
+            key[i] <- 0
+        end
+        return crypt_fail(CRYPT_E_TAMPERED)
+    end
+    for i in 0 .. 32 do
+        crypt_key[i] <- key[i]
+    end
+    var ok = crypt_header_mac_ok()
+    if not ok then crypt_err <- CRYPT_E_TAMPERED end
+    if ok then
+        crypt_wrap(new, new_len, &key[0])
+        ok <- crypt_write_header()
+    end
+    for i in 0 .. 32 do
+        key[i] <- 0
+    end
+    if not was_open then crypt_wipe_key() end
+    return ok
+end
+
+-- Starts encrypting the mounted plain file system in place: the file system gives up the tail for the tag table and the header, then the header is written with progress 0 and the volume attached.
+proc crypt_convert_begin(pass: @u8, len: u64) -> u64 in fs
+    crypt_err <- CRYPT_E_NONE
+    if crypt_detect() != CRYPT_NONE then return CRYPT_E_STATE end
+    crypt_new_header(0)
+    h = crypt_header()
+    if crypt_area < 2 or h.volume_blocks < CRYPT_MIN_VOLUME then return CRYPT_E_SMALL end
+    if not crypt_tail_free(crypt_area - h.volume_blocks) then return CRYPT_E_SPACE end
+    random_bytes(&crypt_key[0], 32)
+    crypt_wrap(pass, len, &crypt_key[0])
+    mem.set(&crypt_buf[0], 0, CRYPT_BLOCK)
+    if not blk_write(crypt_header_sector(), CRYPT_BLOCK_SECTORS, &crypt_buf[0]) or not crypt_write_header() then
+        crypt_wipe_key()
+        return CRYPT_E_IO
+    end
+    crypt_attach()
+    return CRYPT_E_NONE
+end
+
+-- Seals up to max more plain blocks of a conversion and returns how many remain, or CRYPT_STEP_FAILED on a device error; progress reaches the header every 256 blocks and at the end.
+proc crypt_convert_step(max: u64) -> u64 in fs
+    if not crypt_is_open then return CRYPT_STEP_FAILED end
+    var done: u64 = 0
+    while done < max and crypt_progress < crypt_volume do
+        n = crypt_progress
+        if not crypt_raw_read(crypt_base + n * CRYPT_BLOCK_SECTORS, CRYPT_BLOCK_SECTORS, &crypt_buf[0]) then return CRYPT_STEP_FAILED end
+        e = crypt_entry(n)
+        if e == 0 then return CRYPT_STEP_FAILED end
+        mem.set(&e.prev_tag[0], 0, 16)
+        e.prev_counter <- 0
+        mem.set(&e.reserved[0], 0, 16)
+        e.counter <- 1
+        crypt_seal_with(n, &crypt_buf[0], &e.tag[0], 1)
+        if not crypt_entry_flush(n) then return CRYPT_STEP_FAILED end
+        if not crypt_raw_write(crypt_base + n * CRYPT_BLOCK_SECTORS, CRYPT_BLOCK_SECTORS, &crypt_buf[0]) then return CRYPT_STEP_FAILED end
+        crypt_progress <- n + 1
+        if crypt_progress % CRYPT_PROGRESS_EVERY == 0 or crypt_progress == crypt_volume then
+            crypt_header().progress <- crypt_progress
+            if not crypt_write_header() then return CRYPT_STEP_FAILED end
+        end
+        done <- done + 1
+    end
+    return crypt_volume - crypt_progress
+end
+
+-- Sectors the file system may use: the volume when attached, otherwise the whole area.
+proc crypt_volume_sectors() -> u64 in fs
+    if crypt_is_open then return crypt_volume * CRYPT_BLOCK_SECTORS end
+    crypt_layout()
+    return crypt_area * CRYPT_BLOCK_SECTORS
+end
+
+proc crypt_info(out: @CryptInfo) in fs
+    mem.set(trust @u8 out, 0, sizeof(CryptInfo))
+    out.state <- crypt_detect()
+    if out.state == CRYPT_NONE then return end
+    if not crypt_is_open and not crypt_read_header() then return end
+    h = crypt_header()
+    out.cipher <- h.cipher as u64
+    out.kdf <- h.kdf as u64
+    out.iterations <- h.iterations
+    out.volume_blocks <- h.volume_blocks
+    out.tag_blocks <- h.tag_blocks
+    out.progress <- h.progress
+    if crypt_is_open then out.progress <- crypt_progress end
+end
+
+-- Reads and writes sectors below the volume, for the swap (ADR 0076), which seals its pages itself.
+proc crypt_below_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > blk_sectors then return false end
+    if crypt_is_open then return crypt_raw_read(sector, count, buf) end
+    return blk_read(sector, count, buf)
+end
+
+proc crypt_below_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > blk_sectors then return false end
+    if crypt_is_open then return crypt_raw_write(sector, count, buf) end
+    return blk_write(sector, count, buf)
+end

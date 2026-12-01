@@ -1,0 +1,170 @@
+-- The guest's virtio-blk device (M60a, ADR 0086): no features, the capacity as its configuration, and requests of one header, data buffers and a status byte served from the disk image of vmdisk.tmxl; since M61 a request's chain is read once into a copy, which is checked whole and then served.
+
+use "vmvirtq.tmxl"
+use "vmdisk.tmxl"
+use "vmvirtio.tmxl"
+use "guestmem.tmxl"
+
+-- Request types: read, write, flush and the device's id string.
+const VMBLK_T_IN: u64 = 0
+const VMBLK_T_OUT: u64 = 1
+const VMBLK_T_FLUSH: u64 = 4
+const VMBLK_T_GET_ID: u64 = 8
+-- Status bytes: done, failed, not supported.
+const VMBLK_S_OK: u64 = 0
+const VMBLK_S_IOERR: u64 = 1
+const VMBLK_S_UNSUPP: u64 = 2
+-- The bytes of a request header, of a sector, of a piece moved through the bounce buffer, and of the id buffer.
+const VMBLK_HEADER: u64 = 16
+const VMBLK_SECTOR: u64 = 512
+const VMBLK_PIECE: u64 = 4096
+const VMBLK_ID_LEN: u64 = 20
+
+-- Byte off of the configuration: the capacity in sectors as a u64 at offset 0, zeros after it.
+proc vmblk_config(g: @Guest, d: @VmPciDev, off: u64) -> u8 in any
+    if off >= 8 then return 0 end
+    return ((vmdisk_sectors(g) >> (off * 8)) & 0xFF) as u8
+end
+
+-- Writes the status byte into the last descriptor; false when it cannot.
+proc vmblk_status(g: @Guest, last: @VmvqDesc, status: u64) -> bool in any
+    if last.flags & VMVQ_F_WRITE == 0 or last.len == 0 then return false end
+    b = trust guest@u8 last.addr
+    return gm_wr8(g, b, status)
+end
+
+-- Reads the data descriptors (1 to n - 2) of the copied chain from the disk into the guest from sector on, through a bounce buffer piece by piece; the bytes written into the guest, with ok^ false on a failure.
+proc vmblk_read(g: @Guest, chain: @VmvqDesc, n: u64, sector: u64, ok: @bool) -> u64 in any
+    var buf: [u8; 4096]
+    var written: u64 = 0
+    var s = sector
+    for i in 1 .. n - 1 do
+        dsc = &chain[i]
+        var off: u64 = 0
+        while off < dsc.len do
+            var piece = dsc.len - off
+            if piece > VMBLK_PIECE then piece <- VMBLK_PIECE end
+            b = trust guest@u8 (dsc.addr + off)
+            if not vmdisk_read(g, s, &buf[0], piece) or not gm_copy_out(g, b, &buf[0], piece) then
+                ok^ <- false
+                return written
+            end
+            written <- written + piece
+            s <- s + piece / VMBLK_SECTOR
+            off <- off + piece
+        end
+    end
+    return written
+end
+
+-- Writes the data descriptors (1 to n - 2) of the copied chain from the guest to the disk from sector on, through a bounce buffer piece by piece; false on a failure.
+proc vmblk_write(g: @Guest, chain: @VmvqDesc, n: u64, sector: u64) -> bool in any
+    var buf: [u8; 4096]
+    var s = sector
+    for i in 1 .. n - 1 do
+        dsc = &chain[i]
+        var off: u64 = 0
+        while off < dsc.len do
+            var piece = dsc.len - off
+            if piece > VMBLK_PIECE then piece <- VMBLK_PIECE end
+            b = trust guest@u8 (dsc.addr + off)
+            if not gm_copy_in(g, b, &buf[0], piece) or not vmdisk_write(g, s, &buf[0], piece) then return false end
+            s <- s + piece / VMBLK_SECTOR
+            off <- off + piece
+        end
+    end
+    return true
+end
+
+-- Writes the id "tamxos", NUL-padded to 20 bytes, into the first data descriptor; the bytes written, with ok^ false on a failure.
+proc vmblk_get_id(g: @Guest, first: @VmvqDesc, ok: @bool) -> u64 in any
+    var buf: [u8; 20]
+    id = "tamxos"
+    for k in 0 .. id.len do buf[k % VMBLK_ID_LEN] <- id.bytes[k] end
+    var n = first.len
+    if n > VMBLK_ID_LEN then n <- VMBLK_ID_LEN end
+    b = trust guest@u8 first.addr
+    if not gm_copy_out(g, b, &buf[0], n) then
+        ok^ <- false
+        return 0
+    end
+    return n
+end
+
+-- Checks the data descriptors (1 to n - 2) of the copied chain: writable ones for a read or the id, readable ones for a write, whole sectors for both transfers; false when one does not fit, which makes the chain malformed.
+proc vmblk_data_ok(chain: @VmvqDesc, n: u64, kind: u64) -> bool in any
+    for i in 1 .. n - 1 do
+        dsc = &chain[i]
+        writable = dsc.flags & VMVQ_F_WRITE != 0
+        if kind == VMBLK_T_IN or kind == VMBLK_T_GET_ID then
+            if not writable then return false end
+        elif kind == VMBLK_T_OUT then
+            if writable then return false end
+        end
+        if (kind == VMBLK_T_IN or kind == VMBLK_T_OUT) and dsc.len % VMBLK_SECTOR != 0 then return false end
+    end
+    return true
+end
+
+-- Serves the request chain from head and returns the bytes written into its device-writable descriptors; the chain is copied once, checked whole and served from the copy, and a malformed one gets status 1 where it can and the length 0.
+proc vmblk_request(g: @Guest, q: @VmVirtq, head: u64) -> u64 in any
+    var chain: [VmvqDesc; 128]
+    n = vmvq_chain(g, q, head, &chain[0], VMPCI_QUEUE_SIZE)
+    if n == VMVQ_NONE or n == 0 then
+        g.blk.errors <- g.blk.errors + 1
+        return 0
+    end
+    first = &chain[0]
+    last = &chain[(n - 1) % VMPCI_QUEUE_SIZE]
+    if n < 2 or first.len < VMBLK_HEADER or first.flags & VMVQ_F_WRITE != 0 or last.flags & VMVQ_F_WRITE == 0 or last.len == 0 then
+        g.blk.errors <- g.blk.errors + 1
+        if n >= 2 then vmblk_status(g, last, VMBLK_S_IOERR) end
+        return 0
+    end
+    h = trust guest@VirtioBlkReqG first.addr
+    var kind: u64 = 0
+    var sector: u64 = 0
+    if not gm_rd32(g, &h.kind, &kind) or not gm_rd64(g, &h.sector, &sector) then
+        g.blk.errors <- g.blk.errors + 1
+        vmblk_status(g, last, VMBLK_S_IOERR)
+        return 0
+    end
+    if not vmblk_data_ok(&chain[0], n, kind) or (kind == VMBLK_T_GET_ID and n < 3) then
+        g.blk.errors <- g.blk.errors + 1
+        vmblk_status(g, last, VMBLK_S_IOERR)
+        return 0
+    end
+    var ok = true
+    var written: u64 = 0
+    var status = VMBLK_S_OK
+    if kind == VMBLK_T_IN then
+        g.blk.reads <- g.blk.reads + 1
+        written <- vmblk_read(g, &chain[0], n, sector, &ok)
+    elif kind == VMBLK_T_OUT then
+        g.blk.writes <- g.blk.writes + 1
+        ok <- vmblk_write(g, &chain[0], n, sector)
+    elif kind == VMBLK_T_FLUSH then
+        ok <- vmdisk_flush(g)
+    elif kind == VMBLK_T_GET_ID then
+        written <- vmblk_get_id(g, &chain[1], &ok)
+    else
+        status <- VMBLK_S_UNSUPP
+    end
+    if not ok then
+        status <- VMBLK_S_IOERR
+        g.blk.errors <- g.blk.errors + 1
+    end
+    if not vmblk_status(g, last, status) then return written end
+    return written + 1
+end
+
+-- Serves every chain the guest made available on the disk's queue, each handed back with its length and an interrupt.
+proc vmblk_kick(g: @Guest, d: @VmPciDev, q: @VmVirtq) in any
+    for k in 0 .. q.size do
+        head = vmvq_next(g, q)
+        if head == VMVQ_NONE then return end
+        len = vmblk_request(g, q, head)
+        vmvq_push(g, q, head, len)
+        vmvirtio_interrupt(g, d, q)
+    end
+end

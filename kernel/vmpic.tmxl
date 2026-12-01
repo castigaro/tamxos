@@ -1,0 +1,164 @@
+-- The pair of 8259s of a guest (M59b): the master at 0x20 and 0x21, the slave at 0xA0 and 0xA1 behind the master's line 2, their initialization words, masks, EOIs and the register reads Linux uses, edge-triggered lines and fixed priority.
+
+use "guest.tmxl"
+
+-- The answer of vmpic_pending when no line would be delivered, and of vmpic_ack then.
+const VMPIC_NONE: u64 = 16
+const VMPIC_NO_VECTOR: u64 = 256
+-- The master's line the slave is wired to.
+const VMPIC_CASCADE: u64 = 2
+-- The steps of a chip's initialization: working, waiting for ICW2, ICW3 or ICW4.
+const VMPIC_READY: u64 = 0
+const VMPIC_ICW2: u64 = 2
+const VMPIC_ICW3: u64 = 3
+const VMPIC_ICW4: u64 = 4
+
+-- Puts both chips into their state after power on: working, nothing masked, requested or in service, vector bases 0x08 and 0x70.
+proc vmpic_reset(g: @Guest) in any
+    p = &g.pic
+    for c in 0 .. 2 do
+        p.icw_step[c] <- VMPIC_READY
+        p.icw4[c] <- 0
+        p.imr[c] <- 0
+        p.irr[c] <- 0
+        p.isr[c] <- 0
+        p.auto_eoi[c] <- 0
+        p.read_isr[c] <- 0
+        p.lines[c] <- 0
+        p.single[c] <- 0
+    end
+    p.base[0] <- 0x08
+    p.base[1] <- 0x70
+end
+
+-- The line (0 to 7) of the highest-priority bit in bits, 8 when there is none.
+proc vmpic_first(bits: u64) -> u64 in any
+    for i in 0 .. 8 do
+        if bits & (1 << i) != 0 then return i end
+    end
+    return 8
+end
+
+-- The line (0 to 7) chip c would raise from the requests in reqs: the highest-priority unmasked one that no in-service line of the same or higher priority blocks, 8 when none.
+proc vmpic_chip_line(p: @VmPic, c: u64, reqs: u64) -> u64 in any
+    k = c & 1
+    line = vmpic_first(reqs & ~p.imr[k] & 0xFF)
+    if line == 8 then return 8 end
+    if p.isr[k] & ((2 << line) - 1) != 0 then return 8 end
+    return line
+end
+
+-- The line (0 to 15) the pair would deliver now, VMPIC_NONE when none.
+proc vmpic_pending(g: @Guest) -> u64 in any
+    p = &g.pic
+    slave = vmpic_chip_line(p, 1, p.irr[1])
+    var reqs = p.irr[0]
+    if slave != 8 then reqs <- reqs | (1 << VMPIC_CASCADE) end
+    line = vmpic_chip_line(p, 0, reqs)
+    if line == 8 then return VMPIC_NONE end
+    if line == VMPIC_CASCADE and slave != 8 and p.irr[0] & (1 << VMPIC_CASCADE) == 0 then return 8 + slave end
+    return line
+end
+
+-- Acknowledges line bit of chip c as an INTA cycle does: the request goes and, without auto EOI, the line is in service.
+proc vmpic_ack_chip(p: @VmPic, c: u64, bit: u64) in any
+    k = c & 1
+    p.irr[k] <- p.irr[k] & ~bit
+    if p.auto_eoi[k] == 0 then p.isr[k] <- p.isr[k] | bit end
+end
+
+-- Delivers the line vmpic_pending names and answers its vector, the chip's base plus the line within the chip; a slave line puts the master's line 2 in service too; VMPIC_NO_VECTOR when none is pending.
+proc vmpic_ack(g: @Guest) -> u64 in any
+    p = &g.pic
+    line = vmpic_pending(g)
+    if line == VMPIC_NONE then return VMPIC_NO_VECTOR end
+    if line >= 8 then
+        s = line - 8
+        vmpic_ack_chip(p, 1, 1 << s)
+        vmpic_ack_chip(p, 0, 1 << VMPIC_CASCADE)
+        return (p.base[1] + s) & 0xFF
+    end
+    vmpic_ack_chip(p, 0, 1 << line)
+    return (p.base[0] + line) & 0xFF
+end
+
+-- Sets the level of line irq (0 to 15, 8 to 15 on the slave); a rising edge requests an interrupt.
+proc vmpic_set_line(g: @Guest, irq: u64, high: bool) in any
+    p = &g.pic
+    k = (irq >> 3) & 1
+    bit = (1 as u64) << (irq & 7)
+    if high then
+        if p.lines[k] & bit == 0 then p.irr[k] <- p.irr[k] | bit end
+        p.lines[k] <- p.lines[k] | bit
+    else
+        p.lines[k] <- p.lines[k] & ~bit
+    end
+end
+
+-- A write to the command port of chip c: ICW1 starts the initialization and clears the mask and both registers, OCW3 picks what a read gives, OCW2 ends an interrupt (non-specific: the highest-priority line in service; specific: the line in bits 2:0); rotations and priority changes are ignored.
+proc vmpic_command(p: @VmPic, c: u64, v: u64) in any
+    k = c & 1
+    if v & 0x10 != 0 then
+        p.icw_step[k] <- VMPIC_ICW2
+        p.icw4[k] <- v & 1
+        p.single[k] <- (v >> 1) & 1
+        p.imr[k] <- 0
+        p.irr[k] <- 0
+        p.isr[k] <- 0
+        p.read_isr[k] <- 0
+        p.auto_eoi[k] <- 0
+    elif v & 0x08 != 0 then
+        if v & 0x02 != 0 then p.read_isr[k] <- v & 1 end
+    elif v & 0x20 != 0 then
+        if v & 0x40 != 0 then
+            p.isr[k] <- p.isr[k] & ~(1 << (v & 7))
+        else
+            line = vmpic_first(p.isr[k])
+            if line != 8 then p.isr[k] <- p.isr[k] & ~(1 << line) end
+        end
+    end
+end
+
+-- A write to the data port of chip c: the next initialization word while one is expected (ICW2 the vector base, ICW3 ignored, ICW4 its auto EOI bit), else OCW1, the mask.
+proc vmpic_data(p: @VmPic, c: u64, v: u64) in any
+    k = c & 1
+    step = p.icw_step[k]
+    if step == VMPIC_ICW2 then
+        p.base[k] <- v & 0xF8
+        if p.single[k] == 0 then
+            p.icw_step[k] <- VMPIC_ICW3
+        elif p.icw4[k] != 0 then
+            p.icw_step[k] <- VMPIC_ICW4
+        else
+            p.icw_step[k] <- VMPIC_READY
+        end
+    elif step == VMPIC_ICW3 then
+        if p.icw4[k] != 0 then p.icw_step[k] <- VMPIC_ICW4 else p.icw_step[k] <- VMPIC_READY end
+    elif step == VMPIC_ICW4 then
+        p.auto_eoi[k] <- (v >> 1) & 1
+        p.icw_step[k] <- VMPIC_READY
+    else
+        p.imr[k] <- v & 0xFF
+    end
+end
+
+-- A guest's write of the byte v to port 0x20, 0x21, 0xA0 or 0xA1.
+proc vmpic_out(g: @Guest, port: u64, v: u64) in any
+    var c: u64 = 0
+    if port >= 0xA0 then c <- 1 end
+    if port & 1 == 0 then
+        vmpic_command(&g.pic, c, v & 0xFF)
+    else
+        vmpic_data(&g.pic, c, v & 0xFF)
+    end
+end
+
+-- A guest's read of port 0x20, 0x21, 0xA0 or 0xA1: the command port gives the request or the in-service register as OCW3 chose, the data port the mask.
+proc vmpic_in(g: @Guest, port: u64) -> u64 in any
+    p = &g.pic
+    var k: u64 = 0
+    if port >= 0xA0 then k <- 1 end
+    if port & 1 != 0 then return p.imr[k] end
+    if p.read_isr[k] != 0 then return p.isr[k] end
+    return p.irr[k]
+end

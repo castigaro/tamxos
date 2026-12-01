@@ -1,0 +1,447 @@
+-- Host test of mbr.tmxl, parts.tmxl and the partition root of blkdev.tmxl over a RAM disk laid out like Debian's on the Lenovo and a stick.
+
+use "../parts.tmxl"
+
+-- Device 0 is sd0, the shared disk; device 1 is ub0, the stick TamXOs runs from.
+const SD_SECTORS: u64 = 32768
+const UB_SECTORS: u64 = 16384
+const POOL_SECTORS: u64 = 49152
+const LOG_CAP: u64 = 1024
+const STAGE1_MSG: str = "TamXOs: stage 2 read failed"
+-- sd0: p1 linux 2048-8191, the gap 8192-24575, p2 extended 24576-32767 with p5 swap 26624-32767.
+const P1_FIRST: u64 = 2048
+const P1_SECTORS: u64 = 6144
+const GAP_FIRST: u64 = 8192
+const GAP_SECTORS: u64 = 16384
+const EXT_FIRST: u64 = 24576
+const EXT_SECTORS: u64 = 8192
+const P5_FIRST: u64 = 26624
+const P5_SECTORS: u64 = 6144
+
+static pool : [u8; 25165824] in fs
+static dev_first : [u64; 2] in fs
+static dev_size : [u64; 2] in fs
+static dev_flushes : [u64; 2] in fs
+static sec : [u8; 512] in fs
+static grub0 : [u8; 512] in fs
+static log_text : [u8; 1024] in fs
+static log_len : u64 in fs
+static bootg : [u8; 16] in fs
+
+proc dev_at(d: u64, sector: u64) -> @u8 in fs
+    return &pool[(dev_first[d] + sector) * BLK_SECTOR]
+end
+
+proc dev_read(d: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > dev_size[d] then return false end
+    mem.copy(b, dev_at(d, sector), count * BLK_SECTOR)
+    return true
+end
+
+proc dev_write(d: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > dev_size[d] then return false end
+    mem.copy(dev_at(d, sector), b, count * BLK_SECTOR)
+    return true
+end
+
+proc no_virtio() -> bool in fs
+    return false
+end
+
+proc no_count() -> u64 in fs
+    return 0
+end
+
+proc one() -> u64 in fs
+    return 1
+end
+
+proc fa_sectors(i: u64) -> u64 in fs
+    return dev_size[0]
+end
+
+proc fa_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_read(0, sector, count, b)
+end
+
+proc fa_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_write(0, sector, count, b)
+end
+
+proc fa_flush(i: u64) -> bool in fs
+    dev_flushes[0] <- dev_flushes[0] + 1
+    return true
+end
+
+proc fu_sectors(i: u64) -> u64 in fs
+    return dev_size[1]
+end
+
+proc fu_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_read(1, sector, count, b)
+end
+
+proc fu_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_write(1, sector, count, b)
+end
+
+proc fu_flush(i: u64) -> bool in fs
+    dev_flushes[1] <- dev_flushes[1] + 1
+    return true
+end
+
+proc no_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return 0
+end
+
+proc capture_log(p: @u8, n: u64) in fs
+    log_len <- 0
+    for i in 0 .. n do
+        if log_len < LOG_CAP then
+            log_text[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+end
+
+proc bytes_is(p: @u8, n: u64, s: str) -> bool in fs
+    if n != s.len then return false end
+    for i in 0 .. n do
+        if p[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- True when the report holds s as a whole line.
+proc has_line(s: str) -> bool in fs
+    n = parts_len
+    p = parts_text()
+    var start: u64 = 0
+    for i in 0 .. n do
+        if p[i] == 10 then
+            if bytes_is(&p[start], i - start, s) then return true end
+            start <- i + 1
+        end
+    end
+    return false
+end
+
+proc put32(p: @u8, at: u64, v: u64) in fs
+    mbr_put32(p, at, v)
+end
+
+proc entry(p: @u8, slot: u64, kind: u8, active: bool, first: u64, sectors: u64) in fs
+    e = MBR_TABLE + (slot - 1) * 16
+    if active then p[e] <- 0x80 end
+    p[e + 4] <- kind
+    put32(p, e + 8, first)
+    put32(p, e + 12, sectors)
+end
+
+-- Debian's disk: GRUB's code in sector 0 and the sectors before the first MiB, an ext4 root, an extended partition with a swap.
+proc make_sd0() in fs
+    mem.set(dev_at(0, 0), 0, SD_SECTORS * BLK_SECTOR)
+    p = dev_at(0, 0)
+    for i in 0 .. 0x1B8 do p[i] <- (i * 7 + 3) as u8 end
+    put32(p, MBR_SIGNATURE, 0x1A2B3C4D)
+    entry(p, 1, 0x83, true, P1_FIRST, P1_SECTORS)
+    entry(p, 2, 0x05, false, EXT_FIRST, EXT_SECTORS)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    mem.copy(&grub0[0], p, 512)
+    for s in 1 .. P1_FIRST do
+        q = dev_at(0, s)
+        for i in 0 .. 512 do q[i] <- (s + i) as u8 end
+    end
+    sb = dev_at(0, P1_FIRST)
+    sb[1080] <- 0x53
+    sb[1081] <- 0xEF
+    sb[1024 + 0x60] <- 0x40
+    label = "debian"
+    mem.copy(&sb[1024 + 0x78], &label.bytes[0], label.len)
+    for k in 0 .. 16 do sb[1024 + 0x68 + k] <- (0x10 + k) as u8 end
+    ebr = dev_at(0, EXT_FIRST)
+    entry(ebr, 1, 0x82, false, P5_FIRST - EXT_FIRST, P5_SECTORS)
+    ebr[510] <- 0x55
+    ebr[511] <- 0xAA
+    sw = dev_at(0, P5_FIRST)
+    tag = "SWAPSPACE2"
+    mem.copy(&sw[4086], &tag.bytes[0], tag.len)
+    -- Old contents in the gap show that install-part zeroes what it must.
+    mem.set(dev_at(0, GAP_FIRST), 0x5A, GAP_SECTORS * BLK_SECTOR)
+end
+
+-- The stick: stage 1 with its message and, when tagged, the part_base tag; a protective entry; a boot area with a pattern.
+proc make_ub0(tagged: bool) in fs
+    mem.set(dev_at(1, 0), 0, UB_SECTORS * BLK_SECTOR)
+    p = dev_at(1, 0)
+    p[0] <- 0xE9
+    mem.copy(&p[0x40], &STAGE1_MSG.bytes[0], STAGE1_MSG.len)
+    if tagged then
+        t = PARTS_TAG
+        mem.copy(&p[0x1A4], &t.bytes[0], t.len)
+    end
+    p[0x1B0] <- 0x20
+    put32(p, MBR_SIGNATURE, 0x99887766)
+    entry(p, 1, 0xEE, false, 1, UB_SECTORS - 1)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    for s in 34 .. 8192 do
+        q = dev_at(1, s)
+        for i in 0 .. 512 do q[i] <- (s * 3 + i) as u8 end
+    end
+end
+
+proc setup() in fs
+    dev_first[0] <- 0
+    dev_size[0] <- SD_SECTORS
+    dev_first[1] <- SD_SECTORS
+    dev_size[1] <- UB_SECTORS
+    blkdev_virtio_ready <- no_virtio
+    blkdev_nvme_count <- no_count
+    blkdev_ahci_count <- one
+    blkdev_ahci_sectors <- fa_sectors
+    blkdev_ahci_read <- fa_read
+    blkdev_ahci_write <- fa_write
+    blkdev_ahci_flush <- fa_flush
+    blkdev_ahci_model <- no_model
+    blkdev_usb_count <- one
+    blkdev_usb_sectors <- fu_sectors
+    blkdev_usb_read <- fu_read
+    blkdev_usb_write <- fu_write
+    blkdev_usb_flush <- fu_flush
+    blkdev_usb_model <- no_model
+    blkdev_log <- capture_log
+    parts_min_sectors <- 10240
+end
+
+proc plan(disk: str, size: str) -> u64 in fs
+    return partinst_plan(&disk.bytes[0], disk.len, &size.bytes[0], size.len)
+end
+
+proc check_mbr() -> u64 in fs
+    if mbr_scan(blkdev_read, 0, SD_SECTORS) != MBR_OK then return 100 end
+    if mbr_count != 3 or mbr_disk_signature != 0x1A2B3C4D then return 101 end
+    a = &mbr_parts[0]
+    if a.number != 1 or a.kind != 0x83 or a.active != 1 or a.first != P1_FIRST or a.sectors != P1_SECTORS then return 102 end
+    b = &mbr_parts[1]
+    if b.number != 2 or not mbr_is_extended(b.kind) or b.first != EXT_FIRST then return 103 end
+    c = &mbr_parts[2]
+    if c.number != 5 or c.kind != 0x82 or c.first != P5_FIRST or c.sectors != P5_SECTORS then return 104 end
+    if mbr_gaps != 1 or mbr_gap_first[0] != GAP_FIRST or mbr_gap_sectors[0] != GAP_SECTORS then return 105 end
+    if mbr_free_slot() != 3 then return 106 end
+    if mbr_tamxos_at(GAP_FIRST) != MBR_MAX then return 107 end
+    -- A logical partition beyond its container and two primaries that overlap are refused.
+    ebr = dev_at(0, EXT_FIRST)
+    put32(ebr, MBR_TABLE + 12, EXT_SECTORS)
+    if mbr_scan(blkdev_read, 0, SD_SECTORS) != MBR_BAD then return 108 end
+    put32(ebr, MBR_TABLE + 12, P5_SECTORS)
+    p = dev_at(0, 0)
+    entry(p, 4, 0x83, false, 8000, 1000)
+    if mbr_scan(blkdev_read, 0, SD_SECTORS) != MBR_BAD then return 109 end
+    mem.set(&p[MBR_TABLE + 48], 0, 16)
+    -- A protective entry means the disk has no MBR table of its own.
+    if mbr_scan(blkdev_read, 1, UB_SECTORS) != MBR_NONE then return 110 end
+    return 0
+end
+
+proc check_report() -> u64 in fs
+    parts_report()
+    if not has_line("sd0 ahci 16 MiB mbr signature 1a2b3c4d") then return 200 end
+    if not has_line("  sd0p1 2048-8191 3 MiB linux active ext4 label \"debian\" uuid 10111213-1415-1617-1819-1a1b1c1d1e1f") then return 201 end
+    if not has_line("  sd0p2 24576-32767 4 MiB extended") then return 202 end
+    if not has_line("  sd0p5 26624-32767 3 MiB swap swap") then return 203 end
+    if not has_line("  free 8192-24575 8 MiB") then return 204 end
+    if not has_line("  free primary slots: 3 4") then return 205 end
+    if not has_line("ub0 usb 8 MiB root gpt unreadable, left alone") then return 206 end
+    return 0
+end
+
+proc check_plan() -> u64 in fs
+    blkdev_root_index <- BLKDEV_NONE
+    if plan("sd0", "rest") != PARTS_E_NOT_STICK then return 300 end
+    if not blkdev_use_root(1) then return 301 end
+    if plan("sd9", "rest") != PARTS_E_DEVICE then return 302 end
+    if plan("ub0", "rest") != PARTS_E_ROOT then return 303 end
+    if plan("sd0", "lots") != PARTS_E_USAGE then return 304 end
+    if plan("sd0", "4M") != PARTS_E_SMALL then return 305 end
+    if plan("sd0", "100M") != PARTS_E_SPACE then return 306 end
+    if plan("sd0", "6M") != PARTS_OK or partinst_size() != 12288 then return 307 end
+    if plan("sd0", "rest") != PARTS_OK then return 308 end
+    if partinst_first_sector() != GAP_FIRST or partinst_size() != GAP_SECTORS or partinst_number() != 3 then return 309 end
+    n = partinst_name(&sec[0], 16)
+    if not bytes_is(&sec[0], n, "sd0p3") then return 310 end
+    return 0
+end
+
+proc check_run() -> u64 in fs
+    make_ub0(false)
+    if partinst_run() != PARTS_E_BOOT then return 400 end
+    if not bytes_is(dev_at(0, 0), 512, "") and dev_at(0, 0)[MBR_TABLE + 32 + 4] != 0 then return 401 end
+    make_ub0(true)
+    if partinst_run() != PARTS_OK then return 402 end
+    v = dev_at(0, GAP_FIRST)
+    if not gpt_stage1(v) or v[0x1A4] != 'T' then return 403 end
+    if mbr_u32(v, 0x1A8) != GAP_FIRST or mbr_u32(v, 0x1AC) != 0 or v[0x1B0] != 0x20 then return 404 end
+    for i in 0x1B8 .. 0x1FE do
+        if v[i] != 0 then return 405 end
+    end
+    if not gpt_zero(dev_at(0, GAP_FIRST + 1), 33 * BLK_SECTOR) then return 406 end
+    -- The boot area comes from the stick, all but its mode sector, which an installed system does not have.
+    for s in 34 .. 8192 do
+        q = dev_at(0, GAP_FIRST + s)
+        for i in 0 .. 512 do
+            if s == LIVE_MODE_SECTOR and q[i] != 0 then return 407 end
+            if s != LIVE_MODE_SECTOR and q[i] != (s * 3 + i) as u8 then return 407 end
+        end
+    end
+    if not gpt_zero(dev_at(0, GAP_FIRST + 8192), 8 * BLK_SECTOR) then return 408 end
+    if not gpt_zero(dev_at(0, GAP_FIRST + GAP_SECTORS - 8), 8 * BLK_SECTOR) then return 409 end
+    if dev_at(0, GAP_FIRST + 8200)[0] != 0x5A then return 410 end
+    -- Sector 0 differs from before only in the third entry; GRUB's sectors and the other partitions stay.
+    p = dev_at(0, 0)
+    for i in 0 .. 512 do
+        if (i < MBR_TABLE + 32 or i >= MBR_TABLE + 48) and p[i] != grub0[i] then return 411 end
+    end
+    e = MBR_TABLE + 32
+    if p[e] != 0 or p[e + 4] != 0x7F or mbr_u32(p, e + 8) != GAP_FIRST or mbr_u32(p, e + 12) != GAP_SECTORS then return 412 end
+    for s in 1 .. P1_FIRST do
+        q = dev_at(0, s)
+        for i in 0 .. 512 do
+            if q[i] != (s + i) as u8 then return 413 end
+        end
+    end
+    if dev_flushes[0] < 2 then return 414 end
+    if partinst_run() != PARTS_E_SLOT then return 415 end
+    parts_report()
+    if not has_line("  sd0p3 8192-24575 8 MiB tamxos tamxos") then return 416 end
+    if not has_line("  free primary slots: 4") then return 417 end
+    return 0
+end
+
+proc check_root() -> u64 in fs
+    mem.set(&bootg[0], 0, 16)
+    put32(&bootg[0], 0, 0x1A2B3C4D)
+    put32(&bootg[0], 8, GAP_FIRST)
+    blkdev_set_boot(BLKDEV_BOOT_MBR, &bootg[0])
+    if not blkdev_boot_found() then return 500 end
+    blkdev_choose_root()
+    if blkdev_root() != 0 or not blkdev_root_partition() then return 501 end
+    if blkdev_root_first() != GAP_FIRST or blkdev_root_part_number() != 3 then return 502 end
+    if blk_sectors != GAP_SECTORS or blk_device_sectors != GAP_SECTORS then return 503 end
+    if not blk_read(0, 1, &sec[0]) or not gpt_stage1(&sec[0]) then return 504 end
+    if blk_read(GAP_SECTORS - 1, 2, &sec[0]) then return 505 end
+    if not blk_read(GAP_SECTORS - 1, 1, &sec[0]) then return 506 end
+    if not bytes_is(&log_text[0], log_len, "kernel: root disk sd0 partition 3 (ahci, sectors 8192+16384, boot partition)") then return 507 end
+    parts_report()
+    if not has_line("  sd0p3 8192-24575 8 MiB tamxos root tamxos") then return 508 end
+    -- Another signature, or no TamXOs boot sector at that place, leaves the partition alone.
+    put32(&bootg[0], 0, 0x1A2B3C4E)
+    blkdev_set_boot(BLKDEV_BOOT_MBR, &bootg[0])
+    blkdev_choose_root()
+    if blkdev_root_partition() then return 509 end
+    put32(&bootg[0], 0, 0x1A2B3C4D)
+    blkdev_set_boot(BLKDEV_BOOT_MBR, &bootg[0])
+    dev_at(0, GAP_FIRST)[510] <- 0
+    blkdev_choose_root()
+    if blkdev_root_partition() then return 510 end
+    return 0
+end
+
+proc run() -> u64 in fs
+    setup()
+    make_sd0()
+    make_ub0(true)
+    blkdev_scan()
+    if blkdev_count() != 2 then return 1 end
+    r1 = check_mbr()
+    if r1 != 0 then return r1 end
+    blkdev_use_root(1)
+    r2 = check_report()
+    if r2 != 0 then return r2 end
+    r3 = check_plan()
+    if r3 != 0 then return r3 end
+    r4 = check_run()
+    if r4 != 0 then return r4 end
+    r5 = check_root()
+    if r5 != 0 then return r5 end
+    return check_bitlocker()
+end
+
+-- 520-522: parts_bitlocker names a sector that starts like a BitLocker volume and nothing else (M76).
+proc check_bitlocker() -> u64 in fs
+    mem.set(&sec[0], 0, 512)
+    tag = "-FVE-FS-"
+    mem.copy(&sec[3], &tag.bytes[0], tag.len)
+    if not dev_write(0, P5_FIRST + 64, 1, &sec[0]) then return 520 end
+    if not parts_bitlocker(0, P5_FIRST + 64) then return 520 end
+    if parts_bitlocker(0, P1_FIRST) then return 521 end
+    -- 522: an exFAT boot sector is named exfat (M76b).
+    mem.set(&sec[0], 0, 512)
+    ex = "EXFAT   "
+    mem.copy(&sec[3], &ex.bytes[0], ex.len)
+    if not dev_write(0, P1_FIRST, 1, &sec[0]) then return 522 end
+    mem.set(&sec[0], 0, 512)
+    for k in 1 .. 8 do
+        if not dev_write(0, P1_FIRST + k, 1, &sec[0]) then return 522 end
+    end
+    n = parts_report()
+    t = parts_text()
+    var found = false
+    for i in 0 .. n do
+        if i + 6 <= n and t[i] == ' ' and t[i + 1] == 'e' and t[i + 2] == 'x' and t[i + 3] == 'f' and t[i + 4] == 'a' and t[i + 5] == 't' then found <- true end
+    end
+    if not found then return 522 end
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in fs
+    saved_read = blk_read
+    saved_write = blk_write
+    saved_sectors = blk_sectors
+    saved_device = blk_device_sectors
+    r = run()
+    blk_read <- saved_read
+    blk_write <- saved_write
+    blk_sectors <- saved_sectors
+    blk_device_sectors <- saved_device
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_virtio_sectors <- virtio_blk_sectors
+    blkdev_virtio_read <- virtio_blk_read
+    blkdev_virtio_write <- virtio_blk_write
+    blkdev_virtio_flush <- virtio_blk_flush
+    blkdev_nvme_count <- nvme_count
+    blkdev_nvme_sectors <- nvme_sectors
+    blkdev_nvme_read <- nvme_read
+    blkdev_nvme_write <- nvme_write
+    blkdev_nvme_flush <- nvme_flush
+    blkdev_nvme_model <- nvme_model
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_usb_count <- msc_count
+    blkdev_usb_sectors <- msc_sectors
+    blkdev_usb_read <- msc_read
+    blkdev_usb_write <- msc_write
+    blkdev_usb_flush <- msc_flush
+    blkdev_usb_model <- msc_model
+    blkdev_log <- fs_klog
+    blkdev_entries <- 0
+    blkdev_root_index <- BLKDEV_NONE
+    blkdev_root_part <- false
+    blkdev_boot_match <- BLKDEV_BOOT_NONE
+    parts_min_sectors <- 131072
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

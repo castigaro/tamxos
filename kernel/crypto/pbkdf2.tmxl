@@ -1,0 +1,215 @@
+-- PBKDF2 with HMAC-SHA256 (RFC 8018 section 5.2): the pad states are hashed once per password and every iteration compresses two prepared blocks.
+
+use "sha2.tmxl"
+
+-- The SHA-256 compression of sha2.tmxl with the rotations inline and the working variables in locals, which makes a password check more than twice as fast.
+proc pbkdf2_compress(state: @u32, block: @u8, w: @u32) in any
+    for i in 0 .. 16 do
+        w[i] <- block[4 * i] as u32 << 24 | block[4 * i + 1] as u32 << 16 | block[4 * i + 2] as u32 << 8 | block[4 * i + 3] as u32
+    end
+    for i in 16 .. 64 do
+        x = w[i - 15]
+        y = w[i - 2]
+        w[i] <- w[i - 16] + ((x >> 7 | x << 25) xor (x >> 18 | x << 14) xor x >> 3) + w[i - 7] + ((y >> 17 | y << 15) xor (y >> 19 | y << 13) xor y >> 10)
+    end
+    var a = state[0]
+    var b = state[1]
+    var c = state[2]
+    var d = state[3]
+    var e = state[4]
+    var f = state[5]
+    var g = state[6]
+    var h = state[7]
+    for i in 0 .. 64 do
+        t1 = h + ((e >> 6 | e << 26) xor (e >> 11 | e << 21) xor (e >> 25 | e << 7)) + (e & f xor ~e & g) + sha256_k[i] + w[i]
+        t2 = ((a >> 2 | a << 30) xor (a >> 13 | a << 19) xor (a >> 22 | a << 10)) + (a & b xor a & c xor b & c)
+        h <- g
+        g <- f
+        f <- e
+        e <- d + t1
+        d <- c
+        c <- b
+        b <- a
+        a <- t1 + t2
+    end
+    state[0] <- state[0] + a
+    state[1] <- state[1] + b
+    state[2] <- state[2] + c
+    state[3] <- state[3] + d
+    state[4] <- state[4] + e
+    state[5] <- state[5] + f
+    state[6] <- state[6] + g
+    state[7] <- state[7] + h
+end
+
+-- Compresses the prepared block on a copy of the pad state and writes the digest over the first 32 bytes of the block.
+proc pbkdf2_step(pad: @Sha256, block: @u8, work: @u32) in any
+    for i in 0 .. 8 do
+        work[i] <- pad.state[i]
+    end
+    pbkdf2_compress(work, block, &work[8])
+    for i in 0 .. 8 do
+        sha256_store(&block[4 * i], work[i])
+    end
+end
+
+-- Derives out_len bytes from the password and the salt with the given iteration count (at least 1).
+proc pbkdf2_sha256(pw: @u8, pw_len: u64, salt: @u8, salt_len: u64, iterations: u64, out: @u8, out_len: u64) in any
+    var k0: [u8; 64]
+    var pad: [u8; 64]
+    var block: [u8; 64]
+    var t: [u8; 32]
+    var ctr: [u8; 4]
+    var work: [u32; 72]
+    var inner: Sha256
+    var outer: Sha256
+    var first: Sha256
+    if pw_len > 64 then
+        sha256(pw, pw_len, &k0[0])
+    else
+        mem.copy(&k0[0], pw, pw_len)
+    end
+    for i in 0 .. 64 do
+        pad[i] <- k0[i] xor 0x36
+    end
+    sha256_init(&inner)
+    sha256_update(&inner, &pad[0], 64)
+    for i in 0 .. 64 do
+        pad[i] <- k0[i] xor 0x5c
+    end
+    sha256_init(&outer)
+    sha256_update(&outer, &pad[0], 64)
+    -- A 32-byte message after the 64-byte pad block: 0x80, zeros and the bit length 768.
+    block[32] <- 0x80
+    block[62] <- 0x03
+    var index: u64 = 1
+    var done: u64 = 0
+    while done < out_len do
+        ctr[0] <- (index >> 24) as u8
+        ctr[1] <- (index >> 16) as u8
+        ctr[2] <- (index >> 8) as u8
+        ctr[3] <- index as u8
+        sha256_init(&first)
+        for i in 0 .. 8 do
+        first.state[i] <- inner.state[i]
+        end
+        first.total <- 64
+        sha256_update(&first, salt, salt_len)
+        sha256_update(&first, &ctr[0], 4)
+        sha256_final(&first, &block[0])
+        pbkdf2_step(&outer, &block[0], &work[0])
+        mem.copy(&t[0], &block[0], 32)
+        var round: u64 = 1
+        while round < iterations do
+        pbkdf2_step(&inner, &block[0], &work[0])
+        pbkdf2_step(&outer, &block[0], &work[0])
+        for i in 0 .. 32 do
+            t[i] <- t[i] xor block[i]
+        end
+        round <- round + 1
+        end
+        var n = out_len - done
+        if n > 32 then n <- 32 end
+        mem.copy(&out[done], &t[0], n)
+        done <- done + n
+        index <- index + 1
+    end
+    mem.set(&k0[0], 0, 64)
+    mem.set(&pad[0], 0, 64)
+    mem.set(&block[0], 0, 64)
+    mem.set(&t[0], 0, 32)
+end
+
+const PBKDF2_SALT_LEN: u64 = 16
+const PBKDF2_HASH_LEN: u64 = 32
+const PBKDF2_TEXT_MAX: u64 = 128
+-- A higher count would stall the single kernel loop for seconds on every check.
+const PBKDF2_ITERATIONS_MAX: u64 = 1000000
+const PBKDF2_PREFIX: str = "pbkdf2-sha256$"
+const PBKDF2_HEX: str = "0123456789abcdef"
+
+-- The value of a lowercase hex digit, 16 for any other byte.
+proc pbkdf2_hex_value(c: u8) -> u64 in any
+    if c >= '0' and c <= '9' then return (c - '0') as u64 end
+    if c >= 'a' and c <= 'f' then return (c - 'a') as u64 + 10 end
+    return 16
+end
+
+-- Decodes exactly 2 * n lowercase hex digits at text into out; false for any other byte.
+proc pbkdf2_hex_decode(text: @u8, n: u64, out: @u8) -> bool in any
+    for i in 0 .. n do
+        hi = pbkdf2_hex_value(text[2 * i])
+        lo = pbkdf2_hex_value(text[2 * i + 1])
+        if hi == 16 or lo == 16 then return false end
+        out[i] <- (hi << 4 | lo) as u8
+    end
+    return true
+end
+
+-- Parses "pbkdf2-sha256$<iterations>$<32 hex digits of salt>$<64 hex digits of hash>" with 1 to PBKDF2_ITERATIONS_MAX iterations written without leading zeros; false for any other text, "*" included.
+proc pbkdf2_parse(text: @u8, len: u64, iterations: @u64, salt: @u8, hash: @u8) -> bool in any
+    p = PBKDF2_PREFIX
+    if len < p.len + 1 + 1 + 32 + 1 + 64 or len > PBKDF2_TEXT_MAX then return false end
+    for i in 0 .. p.len do
+        if text[i] != p.bytes[i] then return false end
+    end
+    var i = p.len
+    var count: u64 = 0
+    start = i
+    while i < len and text[i] >= '0' and text[i] <= '9' do
+        if i - start >= 7 then return false end
+        count <- count * 10 + (text[i] - '0') as u64
+        i <- i + 1
+    end
+    if i == start or text[start] == '0' or count > PBKDF2_ITERATIONS_MAX then return false end
+    if len - i != 1 + 32 + 1 + 64 or text[i] != '$' or text[i + 33] != '$' then return false end
+    if not pbkdf2_hex_decode(&text[i + 1], PBKDF2_SALT_LEN, salt) then return false end
+    if not pbkdf2_hex_decode(&text[i + 34], PBKDF2_HASH_LEN, hash) then return false end
+    iterations^ <- count
+    return true
+end
+
+proc pbkdf2_put_hex(out: @u8, at: u64, data: @u8, n: u64) -> u64 in any
+    for i in 0 .. n do
+        out[at + 2 * i] <- PBKDF2_HEX.bytes[(data[i] >> 4) as u64]
+        out[at + 2 * i + 1] <- PBKDF2_HEX.bytes[(data[i] & 15) as u64]
+    end
+    return at + 2 * n
+end
+
+-- Writes the hash string of the iteration count, the 16-byte salt and the 32-byte hash into out (room for PBKDF2_TEXT_MAX bytes) and returns its length.
+proc pbkdf2_format(iterations: u64, salt: @u8, hash: @u8, out: @u8) -> u64 in any
+    p = PBKDF2_PREFIX
+    mem.copy(out, &p.bytes[0], p.len)
+    var digits: [u8; 20]
+    var v = iterations
+    var d: u64 = 20
+    loop
+        d <- d - 1
+        digits[d] <- (v % 10) as u8 + '0'
+        v <- v / 10
+        if v == 0 then break end
+    end
+    mem.copy(&out[p.len], &digits[d], 20 - d)
+    var at = p.len + 20 - d
+    out[at] <- '$'
+    at <- pbkdf2_put_hex(out, at + 1, salt, PBKDF2_SALT_LEN)
+    out[at] <- '$'
+    return pbkdf2_put_hex(out, at + 1, hash, PBKDF2_HASH_LEN)
+end
+
+-- Checks a password against a hash string in constant time over the hash bytes; false for "*" and malformed strings.
+proc pbkdf2_verify(text: @u8, len: u64, pw: @u8, pw_len: u64) -> bool in any
+    var count: u64 = 0
+    var salt: [u8; 16]
+    var want: [u8; 32]
+    var got: [u8; 32]
+    if not pbkdf2_parse(text, len, &count, &salt[0], &want[0]) then return false end
+    pbkdf2_sha256(pw, pw_len, &salt[0], PBKDF2_SALT_LEN, count, &got[0], PBKDF2_HASH_LEN)
+    var diff: u8 = 0
+    for i in 0 .. PBKDF2_HASH_LEN do
+        diff <- diff | (got[i] xor want[i])
+    end
+    mem.set(&got[0], 0, 32)
+    return diff == 0
+end

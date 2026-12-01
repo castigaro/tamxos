@@ -1,0 +1,632 @@
+-- USB HID reports turned into scan code set 1 bytes for keymap.tmxl, mouse moves and tablet positions, with a small report descriptor parser.
+
+const HID_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const HID_RING: u64 = 256
+const HID_RING_MASK: u64 = 255
+-- Device indices of usb.tmxl's table and the keyboards that keep a previous report.
+const HID_DEVS: u64 = 32
+const HID_KEYBOARDS: u64 = 4
+-- A boot keyboard report: modifier byte, reserved byte, six key usages.
+const HID_KEY_REPORT: u64 = 8
+const HID_KEY_FIRST: u64 = 2
+-- Usages 1 to 3 are the error codes of a keyboard (rollover, POST fail, undefined); real keys start at 4.
+const HID_USAGE_ERROR_MAX: u8 = 3
+const HID_USAGE_FIRST_KEY: u8 = 4
+const HID_USAGES: u8 = 0x66
+
+-- A table entry holds the set 1 make code in bits 0 to 6 and the E0 prefix in bit 7; 0 means no code.
+const HID_SC_E0: u8 = 0x80
+const HID_SC_CODE: u8 = 0x7F
+const HID_SC_BREAK: u8 = 0x80
+-- Marks the pause key, which sends E1 1D 45 E1 9D C5 on press and nothing on release.
+const HID_SC_PAUSE: u8 = 0xFF
+const HID_PAUSE_LEN: u64 = 6
+
+-- Key repeat in timer ticks of 10 ms: 500 ms delay, then every 30 ms, the nearest tick to 33 ms.
+const HID_REPEAT_DELAY: u64 = 50
+const HID_REPEAT_EVERY: u64 = 3
+
+const HID_MOUSE_BUTTONS: u8 = 0x07
+
+-- Report descriptor items: the long item prefix, the item types and the tags this parser reads.
+const HID_ITEM_LONG: u8 = 0xFE
+const HID_TYPE_MAIN: u8 = 0
+const HID_TYPE_GLOBAL: u8 = 1
+const HID_TYPE_LOCAL: u8 = 2
+const HID_MAIN_INPUT: u8 = 0x8
+const HID_GLOBAL_PAGE: u8 = 0x0
+const HID_GLOBAL_LMIN: u8 = 0x1
+const HID_GLOBAL_LMAX: u8 = 0x2
+const HID_GLOBAL_SIZE: u8 = 0x7
+const HID_GLOBAL_ID: u8 = 0x8
+const HID_GLOBAL_COUNT: u8 = 0x9
+const HID_GLOBAL_PUSH: u8 = 0xA
+const HID_GLOBAL_POP: u8 = 0xB
+const HID_LOCAL_USAGE: u8 = 0x0
+const HID_LOCAL_UMIN: u8 = 0x1
+const HID_LOCAL_UMAX: u8 = 0x2
+-- Input item flags: constant (padding), variable (not an array), relative.
+const HID_INPUT_CONSTANT: u64 = 0x1
+const HID_INPUT_VARIABLE: u64 = 0x2
+const HID_INPUT_RELATIVE: u64 = 0x4
+const HID_PAGE_DESKTOP: u64 = 0x01
+const HID_PAGE_BUTTON: u64 = 0x09
+const HID_USAGE_X: u64 = (0x01 << 16) | 0x30
+const HID_USAGE_Y: u64 = (0x01 << 16) | 0x31
+const HID_USAGE_WHEEL: u64 = (0x01 << 16) | 0x38
+const HID_USAGE_BUTTON1: u64 = (0x09 << 16) | 0x01
+const HID_MAX_BUTTONS: u64 = 8
+const HID_MAX_AXIS_BITS: u64 = 32
+-- Bounds that keep the bit offsets far from overflow; a descriptor beyond them is refused.
+const HID_MAX_SIZE: u64 = 256
+const HID_MAX_COUNT: u64 = 4096
+const HID_MAX_LOCAL_USAGES: u64 = 16
+const HID_STACK: u64 = 4
+const HID_REPORT_IDS: u64 = 256
+
+-- One pointer event: relative travel (down is positive) for a mouse, or an absolute position in 0 .. x_max and 0 .. y_max of its layout for a tablet.
+record HidPointer
+    dx       : i64
+    dy       : i64
+    x        : u64
+    y        : u64
+    buttons  : u8
+    absolute : bool
+    -- Wheel notches, positive towards the user (HID counts them away from the user, so the sign is turned).
+    wheel    : i64
+end
+
+-- Where a mouse's or tablet's report keeps its fields; offsets are in bits after the report ID byte, x_max and y_max are the logical maximum minus the logical minimum, report_bytes is the longest input report with its ID byte.
+record HidLayout
+    valid        : bool
+    relative     : bool
+    uses_ids     : bool
+    report_id    : u8
+    report_bytes : u64
+    buttons_off : u64
+    buttons     : u64
+    x_off       : u64
+    x_size      : u64
+    x_min       : i64
+    x_max       : u64
+    y_off       : u64
+    y_size      : u64
+    y_min       : i64
+    y_max       : u64
+    -- The wheel of a mouse in the pointer's report; wheel_size 0 without one.
+    wheel_off   : u64
+    wheel_size  : u64
+    wheel_min   : i64
+end
+
+-- The key bytes for the decoder: the producer appends at head, the consumer takes at tail, both count up and wrap through the mask.
+record HidRing
+    head    : u64
+    tail    : u64
+    dropped : u64
+    bytes   : [u8; 256]
+end
+
+-- The global items of the descriptor parser; lmax keeps its raw bytes until the sign of lmin is known.
+record HidGlobals
+    page       : u64
+    lmin       : i64
+    lmax_raw   : u64
+    lmax_bytes : u64
+    size       : u64
+    count      : u64
+    id         : u64
+end
+
+-- Set 1 entries by keyboard usage 0x00 to 0x65.
+static hid_usage_codes : [u8; 256] in usb = [
+    0, 0, 0, 0, 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26,
+    0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C, 0x02, 0x03,
+    0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A,
+    0x1B, 0x2B, 0x2B, 0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40,
+    0x41, 0x42, 0x43, 0x44, 0x57, 0x58, 0xB7, 0x46, 0xFF, 0xD2, 0xC7, 0xC9, 0xD3, 0xCF, 0xD1, 0xCD,
+    0xCB, 0xD0, 0xC8, 0x45, 0xB5, 0x37, 0x4A, 0x4E, 0x9C, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47,
+    0x48, 0x49, 0x52, 0x53, 0x56, 0xDD]
+-- Set 1 entries of the modifier bits 0 to 7 (usages E0 to E7): left Ctrl, Shift, Alt, GUI, right Ctrl, Shift, Alt (AltGr), GUI.
+static hid_mod_codes : [u8; 8] in usb = [0x1D, 0x2A, 0x38, 0xDB, 0x9D, 0x36, 0xB8, 0xDC]
+
+static hid_ring : HidRing in usb
+-- Device index plus one of the keyboard in each slot, 0 for a free slot, and the slot's previous report.
+static hid_slot_owner : [u64; 4] in usb
+static hid_prev : [u8; 32] in usb
+-- The repeating key: its slot (HID_NONE for none), usage and next tick (HID_NONE until the first tick after the press).
+static hid_rep_slot : u64 in usb = HID_NONE
+static hid_rep_usage : u8 in usb
+static hid_rep_due : u64 in usb = HID_NONE
+
+-- Descriptor parser state.
+static hid_g : HidGlobals in usb
+static hid_gstack : [HidGlobals; 4] in usb
+static hid_gdepth : u64 in usb
+static hid_usages : [u64; 16] in usb
+static hid_usage_count : u64 in usb
+static hid_umin : u64 in usb
+static hid_umax : u64 in usb
+static hid_has_umin : bool in usb
+static hid_has_umax : bool in usb
+static hid_offs : [u64; 256] in usb
+
+-- Ring
+
+proc hid_ring_room() -> u64 in usb
+    return HID_RING - (hid_ring.head - hid_ring.tail)
+end
+
+proc hid_ring_put(b: u8) in usb
+    hid_ring.bytes[hid_ring.head & HID_RING_MASK] <- b
+    hid_ring.head <- hid_ring.head + 1
+end
+
+proc hid_key_byte(out: @u8) -> bool in usb
+    if hid_ring.tail == hid_ring.head then return false end
+    out^ <- hid_ring.bytes[hid_ring.tail & HID_RING_MASK]
+    hid_ring.tail <- hid_ring.tail + 1
+    return true
+end
+
+-- Bytes the ring dropped because a whole key sequence did not fit.
+proc hid_dropped() -> u64 in usb
+    return hid_ring.dropped
+end
+
+-- Puts the make or break sequence of a table entry, whole or not at all.
+proc hid_put_key(entry: u8, release: bool) in usb
+    if entry == 0 then return end
+    if entry == HID_SC_PAUSE then
+        if release then return end
+        if hid_ring_room() < HID_PAUSE_LEN then
+            hid_ring.dropped <- hid_ring.dropped + HID_PAUSE_LEN
+            return
+        end
+        hid_ring_put(0xE1)
+        hid_ring_put(0x1D)
+        hid_ring_put(0x45)
+        hid_ring_put(0xE1)
+        hid_ring_put(0x9D)
+        hid_ring_put(0xC5)
+        return
+    end
+    var code = entry & HID_SC_CODE
+    if release then code <- code | HID_SC_BREAK end
+    var n: u64 = 1
+    if entry & HID_SC_E0 != 0 then n <- 2 end
+    if hid_ring_room() < n then
+        hid_ring.dropped <- hid_ring.dropped + n
+        return
+    end
+    if n == 2 then hid_ring_put(0xE0) end
+    hid_ring_put(code)
+end
+
+-- Keyboard
+
+proc hid_usage_entry(u: u8) -> u8 in usb
+    if u >= HID_USAGES then return 0 end
+    return hid_usage_codes[u]
+end
+
+-- Forgets every keyboard, the repeat and the ring.
+proc hid_reset() in usb
+    hid_ring.head <- 0
+    hid_ring.tail <- 0
+    hid_ring.dropped <- 0
+    for i in 0 .. HID_KEYBOARDS do hid_slot_owner[i] <- 0 end
+    for i in 0 .. HID_KEYBOARDS * HID_KEY_REPORT do hid_prev[i] <- 0 end
+    hid_rep_slot <- HID_NONE
+    hid_rep_usage <- 0
+    hid_rep_due <- HID_NONE
+end
+
+-- The slot of a keyboard, a free one when alloc is set and it has none yet, HID_NONE when all are taken.
+proc hid_slot(dev: u64, alloc: bool) -> u64 in usb
+    for i in 0 .. HID_KEYBOARDS do
+        if hid_slot_owner[i] == dev + 1 then return i end
+    end
+    if not alloc then return HID_NONE end
+    for i in 0 .. HID_KEYBOARDS do
+        if hid_slot_owner[i] == 0 then
+            hid_slot_owner[i] <- dev + 1
+            for k in 0 .. HID_KEY_REPORT do hid_prev[i * HID_KEY_REPORT + k] <- 0 end
+            return i
+        end
+    end
+    return HID_NONE
+end
+
+-- True when usage u is in the key slots from .. to of report r.
+proc hid_has(r: @u8, from: u64, to: u64, u: u8) -> bool in usb
+    for i in from .. to do
+        if r[i] == u then return true end
+    end
+    return false
+end
+
+-- Puts the breaks of the keys and then the modifiers that prev holds and now lacks, then the makes of the modifiers and then the keys now adds; now 0 releases everything.
+proc hid_diff(slot: u64, prev: @u8, now: @u8) in usb
+    var old_mods: u8 = prev[0]
+    var new_mods: u8 = 0
+    if now != 0 then new_mods <- now[0] end
+    for i in HID_KEY_FIRST .. HID_KEY_REPORT do
+        u = prev[i]
+        if u >= HID_USAGE_FIRST_KEY and not hid_has(prev, HID_KEY_FIRST, i, u) then
+            if now == 0 or not hid_has(now, HID_KEY_FIRST, HID_KEY_REPORT, u) then
+                hid_put_key(hid_usage_entry(u), true)
+                if hid_rep_slot == slot and hid_rep_usage == u then hid_rep_slot <- HID_NONE end
+            end
+        end
+    end
+    for b in 0 .. 8 do
+        bit = (1 as u8) << b
+        if old_mods & bit != 0 and new_mods & bit == 0 then hid_put_key(hid_mod_codes[b], true) end
+    end
+    for b in 0 .. 8 do
+        bit = (1 as u8) << b
+        if old_mods & bit == 0 and new_mods & bit != 0 then hid_put_key(hid_mod_codes[b], false) end
+    end
+    if now == 0 then return end
+    for i in HID_KEY_FIRST .. HID_KEY_REPORT do
+        u = now[i]
+        if u >= HID_USAGE_FIRST_KEY and not hid_has(now, HID_KEY_FIRST, i, u) and not hid_has(prev, HID_KEY_FIRST, HID_KEY_REPORT, u) then
+            entry = hid_usage_entry(u)
+            hid_put_key(entry, false)
+            if entry != 0 and entry != HID_SC_PAUSE then
+                hid_rep_slot <- slot
+                hid_rep_usage <- u
+                hid_rep_due <- HID_NONE
+            end
+        end
+    end
+end
+
+-- A boot keyboard report of device dev (0 to 31); shorter than 8 bytes, a rollover error or a fifth keyboard is ignored.
+proc hid_keyboard_report(dev: u64, report: @u8, len: u64) in usb
+    if dev >= HID_DEVS or len < HID_KEY_REPORT then return end
+    for i in HID_KEY_FIRST .. HID_KEY_REPORT do
+        if report[i] != 0 and report[i] <= HID_USAGE_ERROR_MAX then return end
+    end
+    slot = hid_slot(dev, true)
+    if slot == HID_NONE then return end
+    prev = &hid_prev[slot * HID_KEY_REPORT]
+    hid_diff(slot, prev, report)
+    for i in 0 .. HID_KEY_REPORT do prev[i] <- report[i] end
+end
+
+-- Releases a keyboard's slot and puts the breaks of its held keys, so that no key stays down after an unplug.
+proc hid_forget(dev: u64) in usb
+    if dev >= HID_DEVS then return end
+    slot = hid_slot(dev, false)
+    if slot == HID_NONE then return end
+    prev = &hid_prev[slot * HID_KEY_REPORT]
+    hid_diff(slot, prev, 0)
+    if hid_rep_slot == slot then hid_rep_slot <- HID_NONE end
+    for i in 0 .. HID_KEY_REPORT do prev[i] <- 0 end
+    hid_slot_owner[slot] <- 0
+end
+
+-- Key repeat with now in timer ticks of 10 ms; the delay counts from the first tick after the press, and a late tick never repeats in a burst.
+proc hid_tick(now: u64) in usb
+    if hid_rep_slot == HID_NONE then return end
+    if hid_rep_due == HID_NONE then
+        hid_rep_due <- now + HID_REPEAT_DELAY
+        return
+    end
+    if now < hid_rep_due then return end
+    hid_put_key(hid_usage_entry(hid_rep_usage), false)
+    hid_rep_due <- hid_rep_due + HID_REPEAT_EVERY
+    if hid_rep_due <= now then hid_rep_due <- now + HID_REPEAT_EVERY end
+end
+
+-- Mouse
+
+proc hid_signed8(b: u8) -> i64 in any
+    var v = b as i64
+    if v >= 128 then v <- v - 256 end
+    return v
+end
+
+-- A boot mouse report: buttons in bits 0 to 2, dx and dy as signed bytes with down positive, and a fourth byte, when there is one, with the wheel.
+proc hid_mouse_report(report: @u8, len: u64, out: @HidPointer) -> bool in usb
+    if len < 3 then return false end
+    out.buttons <- report[0] & HID_MOUSE_BUTTONS
+    out.dx <- hid_signed8(report[1])
+    out.dy <- hid_signed8(report[2])
+    out.x <- 0
+    out.y <- 0
+    out.absolute <- false
+    out.wheel <- 0
+    if len >= 4 then out.wheel <- 0 - hid_signed8(report[3]) end
+    return true
+end
+
+-- Report descriptor
+
+-- Sign-extends the low bits of v.
+proc hid_sext(v: u64, bits: u64) -> i64 in any
+    if bits == 0 or bits >= 64 then return v as i64 end
+    one = 1 as u64
+    if v & (one << (bits - 1)) != 0 then return (v | ~((one << bits) - 1)) as i64 end
+    return (v & ((one << bits) - 1)) as i64
+end
+
+proc hid_globals_copy(dst: @HidGlobals, src: @HidGlobals) in usb
+    dst.page <- src.page
+    dst.lmin <- src.lmin
+    dst.lmax_raw <- src.lmax_raw
+    dst.lmax_bytes <- src.lmax_bytes
+    dst.size <- src.size
+    dst.count <- src.count
+    dst.id <- src.id
+end
+
+proc hid_locals_clear() in usb
+    hid_usage_count <- 0
+    hid_has_umin <- false
+    hid_has_umax <- false
+    hid_umin <- 0
+    hid_umax <- 0
+end
+
+-- A usage with its page in the upper 16 bits; a four-byte usage item carries its own page.
+proc hid_full_usage(raw: u64) -> u64 in usb
+    if raw > 0xFFFF then return raw end
+    return (hid_g.page << 16) | raw
+end
+
+-- The usage of field i of the current main item, 0 for none: the listed usages (the last one repeats), else the range from usage minimum.
+proc hid_field_usage(i: u64) -> u64 in usb
+    if hid_usage_count > 0 then
+        var k = i
+        if k >= hid_usage_count then k <- hid_usage_count - 1 end
+        return hid_full_usage(hid_usages[k])
+    end
+    if not hid_has_umin then return 0 end
+    var u = hid_umin + i
+    if hid_has_umax and u > hid_umax then u <- hid_umax end
+    return hid_full_usage(u)
+end
+
+-- The logical maximum, unsigned when the logical minimum is not negative.
+proc hid_lmax() -> i64 in usb
+    if hid_g.lmin >= 0 then return hid_g.lmax_raw as i64 end
+    return hid_sext(hid_g.lmax_raw, hid_g.lmax_bytes * 8)
+end
+
+-- Parses a report descriptor for X and Y on the generic desktop page, both absolute or both relative and in the report of the first such axis, with the buttons of that report; a truncated item ends the walk, impossible sizes or IDs refuse it.
+proc hid_parse_pointer(desc: @u8, len: u64, out: @HidLayout) -> bool in usb
+    out.valid <- false
+    out.relative <- false
+    out.uses_ids <- false
+    out.report_id <- 0
+    out.report_bytes <- 0
+    out.buttons_off <- 0
+    out.buttons <- 0
+    out.x_off <- 0
+    out.x_size <- 0
+    out.x_min <- 0
+    out.x_max <- 0
+    out.y_off <- 0
+    out.y_size <- 0
+    out.y_min <- 0
+    out.y_max <- 0
+    out.wheel_off <- 0
+    out.wheel_size <- 0
+    out.wheel_min <- 0
+    hid_g.page <- 0
+    hid_g.lmin <- 0
+    hid_g.lmax_raw <- 0
+    hid_g.lmax_bytes <- 0
+    hid_g.size <- 0
+    hid_g.count <- 0
+    hid_g.id <- 0
+    hid_gdepth <- 0
+    hid_locals_clear()
+    for k in 0 .. HID_REPORT_IDS do hid_offs[k] <- 0 end
+    var ptr_id = HID_NONE
+    var have_x = false
+    var have_y = false
+    var have_btn = false
+    var btn_id: u64 = 0
+    var wheel_id = HID_NONE
+    var x_lmax: i64 = 0
+    var y_lmax: i64 = 0
+    var i: u64 = 0
+    while i < len do
+        b = desc[i]
+        if b == HID_ITEM_LONG then
+            if i + 1 >= len then break end
+            i <- i + 3 + desc[i + 1] as u64
+            continue
+        end
+        var sz = (b & 3) as u64
+        if sz == 3 then sz <- 4 end
+        if i + 1 + sz > len then break end
+        var raw: u64 = 0
+        for k in 0 .. sz do raw <- raw | (desc[i + 1 + k] as u64) << (k * 8) end
+        kind = (b >> 2) & 3
+        tag = b >> 4
+        i <- i + 1 + sz
+        if kind == HID_TYPE_GLOBAL then
+            if tag == HID_GLOBAL_PAGE then
+                hid_g.page <- raw
+            elif tag == HID_GLOBAL_LMIN then
+                hid_g.lmin <- hid_sext(raw, sz * 8)
+            elif tag == HID_GLOBAL_LMAX then
+                hid_g.lmax_raw <- raw
+                hid_g.lmax_bytes <- sz
+            elif tag == HID_GLOBAL_SIZE then
+                if raw > HID_MAX_SIZE then return false end
+                hid_g.size <- raw
+            elif tag == HID_GLOBAL_COUNT then
+                if raw > HID_MAX_COUNT then return false end
+                hid_g.count <- raw
+            elif tag == HID_GLOBAL_ID then
+                if raw == 0 or raw >= HID_REPORT_IDS then return false end
+                hid_g.id <- raw
+                out.uses_ids <- true
+            elif tag == HID_GLOBAL_PUSH then
+                if hid_gdepth < HID_STACK then
+                    hid_globals_copy(&hid_gstack[hid_gdepth], &hid_g)
+                    hid_gdepth <- hid_gdepth + 1
+                end
+            elif tag == HID_GLOBAL_POP then
+                if hid_gdepth > 0 then
+                    hid_gdepth <- hid_gdepth - 1
+                    hid_globals_copy(&hid_g, &hid_gstack[hid_gdepth])
+                end
+            end
+        elif kind == HID_TYPE_LOCAL then
+            if tag == HID_LOCAL_USAGE then
+                if hid_usage_count < HID_MAX_LOCAL_USAGES then
+                    hid_usages[hid_usage_count] <- raw
+                    hid_usage_count <- hid_usage_count + 1
+                end
+            elif tag == HID_LOCAL_UMIN then
+                hid_umin <- raw
+                hid_has_umin <- true
+            elif tag == HID_LOCAL_UMAX then
+                hid_umax <- raw
+                hid_has_umax <- true
+            end
+        elif kind == HID_TYPE_MAIN then
+            if tag == HID_MAIN_INPUT then
+                id = hid_g.id
+                base = hid_offs[id]
+                size = hid_g.size
+                count = hid_g.count
+                flags = raw
+                data = flags & HID_INPUT_CONSTANT == 0 and flags & HID_INPUT_VARIABLE != 0
+                if data and count > 0 and size > 0 then
+                    first = hid_field_usage(0)
+                    -- Buttons of a report without axes give way to those of the pointer's report.
+                    btn_free = not have_btn or (btn_id != id and btn_id != ptr_id and (ptr_id == HID_NONE or ptr_id == id))
+                    if btn_free and first == HID_USAGE_BUTTON1 and size == 1 then
+                        have_btn <- true
+                        btn_id <- id
+                        out.buttons_off <- base
+                        var n = count
+                        if n > HID_MAX_BUTTONS then n <- HID_MAX_BUTTONS end
+                        out.buttons <- n
+                    end
+                    if size <= HID_MAX_AXIS_BITS then
+                        rel = flags & HID_INPUT_RELATIVE != 0
+                        for f in 0 .. count do
+                            u = hid_field_usage(f)
+                            if (u == HID_USAGE_X or u == HID_USAGE_Y) and (ptr_id == HID_NONE or (ptr_id == id and rel == out.relative)) then
+                                if ptr_id == HID_NONE then out.relative <- rel end
+                                ptr_id <- id
+                                if u == HID_USAGE_X and not have_x then
+                                    have_x <- true
+                                    out.x_off <- base + f * size
+                                    out.x_size <- size
+                                    out.x_min <- hid_g.lmin
+                                    x_lmax <- hid_lmax()
+                                elif u == HID_USAGE_Y and not have_y then
+                                    have_y <- true
+                                    out.y_off <- base + f * size
+                                    out.y_size <- size
+                                    out.y_min <- hid_g.lmin
+                                    y_lmax <- hid_lmax()
+                                end
+                            elif u == HID_USAGE_WHEEL and rel and wheel_id == HID_NONE then
+                                wheel_id <- id
+                                out.wheel_off <- base + f * size
+                                out.wheel_size <- size
+                                out.wheel_min <- hid_g.lmin
+                            end
+                        end
+                    end
+                end
+                hid_offs[id] <- base + size * count
+            end
+            hid_locals_clear()
+        end
+    end
+    if not have_x or not have_y then return false end
+    if x_lmax <= out.x_min or y_lmax <= out.y_min then return false end
+    out.x_max <- (x_lmax - out.x_min) as u64
+    out.y_max <- (y_lmax - out.y_min) as u64
+    if not have_btn or btn_id != ptr_id then
+        out.buttons_off <- 0
+        out.buttons <- 0
+    end
+    -- A wheel counts only in the report of a relative pointer.
+    if wheel_id != ptr_id or not out.relative then
+        out.wheel_off <- 0
+        out.wheel_size <- 0
+        out.wheel_min <- 0
+    end
+    var longest: u64 = 0
+    for k in 0 .. HID_REPORT_IDS do
+        if hid_offs[k] > longest then longest <- hid_offs[k] end
+    end
+    out.report_bytes <- (longest + 7) / 8
+    if out.uses_ids then out.report_bytes <- out.report_bytes + 1 end
+    out.report_id <- ptr_id as u8
+    out.valid <- true
+    return true
+end
+
+-- The little-endian bit field of size bits (at most 64) at bit offset off.
+proc hid_bits(report: @u8, off: u64, size: u64) -> u64 in usb
+    var v: u64 = 0
+    for k in 0 .. size do
+        bit = off + k
+        if (report[bit >> 3] >> (bit & 7)) & 1 != 0 then v <- v | (1 as u64) << k end
+    end
+    return v
+end
+
+-- An axis value moved to 0 .. range, read signed when its logical minimum is negative.
+proc hid_axis(report: @u8, off: u64, size: u64, lmin: i64, range: u64) -> u64 in usb
+    raw = hid_bits(report, off, size)
+    var v = raw as i64
+    if lmin < 0 then v <- hid_sext(raw, size) end
+    v <- v - lmin
+    if v < 0 then return 0 end
+    if v as u64 > range then return range end
+    return v as u64
+end
+
+-- A relative axis, signed when its logical minimum is negative.
+proc hid_rel(report: @u8, off: u64, size: u64, lmin: i64) -> i64 in usb
+    raw = hid_bits(report, off, size)
+    if lmin < 0 then return hid_sext(raw, size) end
+    return raw as i64
+end
+
+-- A mouse or tablet report read with its layout: dx and dy for relative axes, x and y for absolute ones; false for an invalid layout, a report of another ID or one too short for its fields.
+proc hid_pointer_report(layout: @HidLayout, report: @u8, len: u64, out: @HidPointer) -> bool in usb
+    if not layout.valid then return false end
+    var base: u64 = 0
+    if layout.uses_ids then
+        if len < 1 or report[0] != layout.report_id then return false end
+        base <- 8
+    end
+    bits = len * 8
+    if base + layout.x_off + layout.x_size > bits or base + layout.y_off + layout.y_size > bits then return false end
+    if base + layout.buttons_off + layout.buttons > bits then return false end
+    out.buttons <- hid_bits(report, base + layout.buttons_off, layout.buttons) as u8
+    out.wheel <- 0
+    if layout.relative then
+        out.dx <- hid_rel(report, base + layout.x_off, layout.x_size, layout.x_min)
+        out.dy <- hid_rel(report, base + layout.y_off, layout.y_size, layout.y_min)
+        if layout.wheel_size > 0 and base + layout.wheel_off + layout.wheel_size <= bits then
+            out.wheel <- 0 - hid_rel(report, base + layout.wheel_off, layout.wheel_size, layout.wheel_min)
+        end
+        out.x <- 0
+        out.y <- 0
+        out.absolute <- false
+        return true
+    end
+    out.x <- hid_axis(report, base + layout.x_off, layout.x_size, layout.x_min, layout.x_max)
+    out.y <- hid_axis(report, base + layout.y_off, layout.y_size, layout.y_min, layout.y_max)
+    out.dx <- 0
+    out.dy <- 0
+    out.absolute <- true
+    return true
+end

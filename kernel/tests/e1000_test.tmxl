@@ -1,0 +1,553 @@
+-- Host test of e1000.tmxl against a model of the chip in memory: probe per family, reset and its timeout, the MAC from RAL/RAH and EERD, the PCH power-up, both rings with wrap-around, a full ring, link and the interrupt cause.
+
+use "../net/e1000.tmxl"
+
+const FAKE_BAR: u64 = 0xFEBC0000
+const BAR_WORDS: u64 = 32768
+
+-- EEPROM formats of the model's EERD.
+const EERD_NONE: u64 = 0
+const EERD_OLD: u64 = 1
+const EERD_NEW: u64 = 2
+
+static regs : [u32; 32768] in net
+static eeprom : [u16; 64] in net
+static eerd_mode : u64 in net
+static log_buf : [u8; 1024] in net
+static log_len : u64 in net
+static clock : u64 in net
+static mapped_base : u64 in net
+static mapped_size : u64 in net
+static pci_command : u32
+-- The model's PCI device, which the domain's part of the probe gets instead of the first core's table.
+static dev0 : PciDevice in net
+
+-- Model state: the MAC the chip has in RAL/RAH after a reset, the faults to inject, and what it saw.
+static model_mac : [u8; 6] in net
+static model_av : bool in net
+static model_pch : bool in net
+static hang_reset : bool in net
+static tx_hang : bool in net
+static bad : u64 in net
+static resets : u64 in net
+static lanphypc_toggles : u64 in net
+static tx_seen : u64 in net
+static tx_last_len : u64 in net
+static tx_last : [u8; 2048] in net
+static frame : [u8; 2048] in net
+static got : [u8; 2048] in net
+
+proc fake_clock() -> u64 in net
+    clock <- clock + 1
+    return clock
+end
+
+proc fake_map(base: u64, size: u64) -> bool in net
+    mapped_base <- base
+    mapped_size <- size
+    return true
+end
+
+proc fake_cfg_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
+    if offset == 4 then return pci_command | 0x00100000 end
+    return 0
+end
+
+proc fake_cfg_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
+    if offset == 4 then pci_command <- value end
+end
+
+proc cap_log(p: @u8, n: u64) in net
+    for i in 0 .. n do
+        if log_len < 1024 then
+            log_buf[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < 1024 then
+        log_buf[log_len] <- 10
+        log_len <- log_len + 1
+    end
+end
+
+proc log_is(text: str) -> bool in net
+    if log_len != text.len then return false end
+    for i in 0 .. text.len do
+        if log_buf[i] != text.bytes[i] then return false end
+    end
+    return true
+end
+
+proc reg(off: u64) -> u32 in net
+    return regs[off / 4]
+end
+
+proc set_reg(off: u64, v: u32) in net
+    regs[off / 4] <- v
+end
+
+proc get8(addr: u64) -> u8 in net
+    p = trust @u8 addr
+    return p^
+end
+
+proc get16(addr: u64) -> u64 in net
+    p = trust @u16 addr
+    return p^ as u64
+end
+
+proc get64(addr: u64) -> u64 in net
+    p = trust @u64 addr
+    return p^
+end
+
+proc put8(addr: u64, v: u8) in net
+    p = trust @u8 addr
+    p^ <- v
+end
+
+proc put16(addr: u64, v: u16) in net
+    p = trust @u16 addr
+    p^ <- v
+end
+
+proc ring_base(low: u64) -> u64 in net
+    return reg(low) as u64 | (reg(low + 4) as u64) << 32
+end
+
+-- The chip's state after CTRL.RST: interrupts masked and clear, receive and transmit off, the MAC from the EEPROM when the firmware puts it there.
+proc model_reset() in net
+    resets <- resets + 1
+    set_reg(0x0000, reg(0x0000) & ~0x84000000)
+    set_reg(0x00C0, 0)
+    set_reg(0x00D0, 0)
+    set_reg(0x0100, 0)
+    set_reg(0x0400, 0)
+    set_reg(0x0010, 0x200)
+    if model_pch then set_reg(0x0008, reg(0x0008) | 0x200) end
+    if model_av then
+        set_reg(0x5400, model_mac[0] as u32 | (model_mac[1] as u32) << 8 | (model_mac[2] as u32) << 16 | (model_mac[3] as u32) << 24)
+        set_reg(0x5404, model_mac[4] as u32 | (model_mac[5] as u32) << 8 | 0x80000000)
+    else
+        set_reg(0x5400, 0)
+        set_reg(0x5404, 0)
+    end
+end
+
+-- Sends every descriptor between TDH and TDT as the chip does: checks the command, keeps the frame and writes DD back.
+proc model_tx() in net
+    count = (reg(0x3808) / 16) as u64
+    if count == 0 then
+        bad <- 30
+        return
+    end
+    base = ring_base(0x3800)
+    while reg(0x3810) != reg(0x3818) do
+        h = reg(0x3810) as u64
+        d = base + h * 16
+        len = get16(d + 8)
+        if get8(d + 11) != 0x0B then bad <- 31 end
+        if len == 0 or len > 1514 then bad <- 32 end
+        mem.copy(&tx_last[0], trust @u8 get64(d), len)
+        tx_last_len <- len
+        tx_seen <- tx_seen + 1
+        put8(d + 12, 1)
+        set_reg(0x3810, ((h + 1) % count) as u32)
+    end
+end
+
+-- Delivers a frame into the descriptor at RDH as the chip does; false when the driver has given it no descriptor.
+proc model_rx(data: @u8, len: u64) -> bool in net
+    count = (reg(0x2808) / 16) as u64
+    if count == 0 or reg(0x0100) & 2 == 0 then return false end
+    h = reg(0x2810) as u64
+    if h == reg(0x2818) as u64 then return false end
+    d = ring_base(0x2800) + h * 16
+    buf = get64(d)
+    if buf == 0 then
+        bad <- 40
+        return false
+    end
+    mem.copy(trust @u8 buf, data, len)
+    put16(d + 8, len as u16)
+    put8(d + 13, 0)
+    put8(d + 12, 3)
+    set_reg(0x2810, ((h + 1) % count) as u32)
+    set_reg(0x00C0, reg(0x00C0) | 0x80)
+    return true
+end
+
+proc fake_rd(addr: u64) -> u32 in net
+    if addr < FAKE_BAR or addr >= FAKE_BAR + BAR_WORDS * 4 or addr & 3 != 0 then
+        bad <- 20
+        return 0
+    end
+    off = addr - FAKE_BAR
+    v = reg(off)
+    -- ICR clears on read.
+    if off == 0x00C0 then set_reg(off, 0) end
+    return v
+end
+
+proc fake_wr(addr: u64, v: u32) in net
+    if addr < FAKE_BAR or addr >= FAKE_BAR + BAR_WORDS * 4 or addr & 3 != 0 then
+        bad <- 21
+        return
+    end
+    off = addr - FAKE_BAR
+    if off == 0x0000 then
+        old = reg(off)
+        set_reg(off, v)
+        if v & 0x04000000 != 0 and not hang_reset then model_reset() end
+        -- Dropping the LANPHYPC override with the value low power-cycles the PHY, which then reports LPCD.
+        if old & 0x10000 != 0 and v & 0x10000 == 0 and old & 0x20000 == 0 then
+            lanphypc_toggles <- lanphypc_toggles + 1
+            set_reg(0x0018, reg(0x0018) | 0x4)
+        end
+    elif off == 0x0014 then
+        if v & 1 == 0 then
+            set_reg(off, v)
+        elif eerd_mode == EERD_OLD then
+            set_reg(off, (eeprom[((v >> 8) & 0xFF) as u64 % 64] as u32) << 16 | (v & 0xFF00) | 0x10)
+        elif eerd_mode == EERD_NEW then
+            set_reg(off, (eeprom[((v >> 2) & 0x3FFF) as u64 % 64] as u32) << 16 | (v & 0xFFFC) | 0x2)
+        else
+            set_reg(off, v)
+        end
+    elif off == 0x00C0 then
+        set_reg(off, reg(off) & ~v)
+    elif off == 0x00D0 then
+        set_reg(off, reg(off) | v)
+    elif off == 0x00D8 then
+        set_reg(0x00D0, reg(0x00D0) & ~v)
+    elif off == 0x5B50 then
+        set_reg(off, v)
+        -- The ME takes the PHY out of ULP and clears ULP_CFG_DONE when the driver enforces the settings.
+        if v & 0x1000 != 0 and v & 0x800 == 0 then set_reg(0x5B54, reg(0x5B54) & ~0x400) end
+    elif off == 0x3818 then
+        set_reg(off, v)
+        if not tx_hang then model_tx() end
+    else
+        set_reg(off, v)
+    end
+end
+
+-- A fresh chip of the given ID at function func, with the MAC in RAL/RAH or only in the EEPROM.
+proc setup_model(device: u16, func: u8, av: bool, mode: u64, pch: bool) in net
+    mem.set(trust @u8 &regs[0], 0, BAR_WORDS * 4)
+    model_av <- av
+    eerd_mode <- mode
+    model_pch <- pch
+    hang_reset <- false
+    tx_hang <- false
+    resets <- 0
+    lanphypc_toggles <- 0
+    tx_seen <- 0
+    model_reset()
+    resets <- 0
+    -- A firmware that left receive and transmit running and the interrupts open.
+    set_reg(0x0100, 0x2)
+    set_reg(0x0400, 0x2)
+    set_reg(0x00D0, 0xFFFF)
+    d = &dev0
+    d.vendor <- 0x8086
+    d.device <- device
+    d.func <- func
+    d.class <- 0x02
+    d.header <- 0
+    d.bar[0] <- FAKE_BAR as u32
+    d.bar[1] <- 0
+    log_len <- 0
+end
+
+-- The probe's part in the domain on the model's device; like the probe at boot it forgets an earlier card first.
+proc t_probe() -> bool in net
+    e1000_present <- false
+    kind = e1000_lookup(dev0.vendor, dev0.device)
+    if kind == 0 then return false end
+    return e1000_start(&dev0, kind)
+end
+
+proc t_hooks() in net
+    e1000_read32 <- fake_rd
+    e1000_write32 <- fake_wr
+    e1000_map <- fake_map
+    e1000_clock <- fake_clock
+    e1000_log <- cap_log
+    model_mac[0] <- 0x52
+    model_mac[1] <- 0x54
+    model_mac[2] <- 0x00
+    model_mac[3] <- 0x12
+    model_mac[4] <- 0x34
+    model_mac[5] <- 0x56
+end
+
+proc same(a: @u8, b: @u8, n: u64) -> bool in net
+    for k in 0 .. n do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+proc fill(len: u64, seed: u64) in net
+    for k in 0 .. len do
+        frame[k] <- (k * 7 + seed * 13 + 1) as u8
+    end
+end
+
+proc mac_is(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8) -> bool in net
+    return net_mac[0] == a and net_mac[1] == b and net_mac[2] == c and net_mac[3] == d and net_mac[4] == e and net_mac[5] == f
+end
+
+-- The rings as the probe leaves them: 256-byte aligned bases, 256 receive and 32 transmit descriptors, every receive descriptor with the card.
+proc rings_ok() -> u64 in net
+    if ring_base(0x2800) & 0xFF != 0 or ring_base(0x2800) == 0 then return 1 end
+    if reg(0x2808) != 4096 or reg(0x2810) != 0 or reg(0x2818) != 255 then return 2 end
+    if ring_base(0x3800) & 0xFF != 0 or ring_base(0x3800) == 0 or ring_base(0x3800) == ring_base(0x2800) then return 3 end
+    if reg(0x3808) != 512 or reg(0x3810) != 0 or reg(0x3818) != 0 then return 4 end
+    rx = ring_base(0x2800)
+    for i in 0 .. 256 do
+        buf = get64(rx + i * 16)
+        if buf == 0 or buf & 0xFF != 0 or get8(rx + i * 16 + 12) != 0 then return 5 end
+        if i > 0 and buf != get64(rx + (i - 1) * 16) + 2048 then return 6 end
+    end
+    -- Receive with broadcast, multicast and CRC stripping at 2048 bytes; transmit with padding, CT 15 and COLD 63.
+    if reg(0x0100) != 0x04008012 then return 7 end
+    if reg(0x0400) != 0x0003F0FA then return 8 end
+    if reg(0x00D0) != 0xDC then return 9 end
+    if reg(0x0000) & 0x40 == 0 or reg(0x0000) & 0x84001888 != 0 then return 10 end
+    for i in 0 .. 128 do
+        if reg(0x5200 + i * 4) != 0 then return 11 end
+    end
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in net
+    t_hooks()
+
+    -- Without a card, and with only an unknown Intel ID (the 82576), there is nothing to set up.
+    dev0.vendor <- 0
+    log_len <- 0
+    if t_probe() then return 1 end
+    if not log_is("") then return 2 end
+    setup_model(0x10C9, 0, true, EERD_NONE, false)
+    if t_probe() then return 3 end
+    if not log_is("") or resets != 0 then return 4 end
+    if e1000_selftest() or e1000_link_up() or e1000_device() != 0 then return 5 end
+    drops0 = e1000_tx_dropped()
+    e1000_send(&frame[0], 60)
+    if e1000_tx_dropped() != drops0 + 1 or e1000_recv(&got[0], 2048) != 0 then return 6 end
+
+    -- QEMU's e1000: an 82540EM with the MAC in RAL0/RAH0.
+    setup_model(0x100E, 0, true, EERD_OLD, false)
+    if not t_probe() then return 10 end
+    if bad != 0 then return 100 + bad end
+    if not log_is("e1000: e1000 82540EM 8086:100e mac 52:54:00:12:34:56\n") then return 11 end
+    if mapped_base != FAKE_BAR or mapped_size < 0x5B60 then return 12 end
+    if resets != 1 then return 14 end
+    r = rings_ok()
+    if r != 0 then return 20 + r end
+    if reg(0x0410) != 0x0060200A then return 15 end
+    if not mac_is(0x52, 0x54, 0x00, 0x12, 0x34, 0x56) then return 16 end
+    if e1000_device() != &dev0 or not e1000_selftest() then return 17 end
+    name = e1000_name()
+    if name.len != 13 or not same(&name.bytes[0], &"e1000 82540EM".bytes[0], 13) then return 18 end
+    if reg(0x0018) & 0x10000000 != 0 then return 19 end
+
+    -- Link follows STATUS.LU.
+    if e1000_link_up() then return 40 end
+    set_reg(0x0008, 0x2)
+    if not e1000_link_up() then return 41 end
+    set_reg(0x0008, 0)
+    if e1000_link_up() then return 42 end
+
+    -- The interrupt cause is read once and thereby cleared.
+    set_reg(0x00C0, 0x84)
+    acks = e1000_acks
+    e1000_ack()
+    if reg(0x00C0) != 0 or e1000_acks != acks + 1 then return 43 end
+
+    -- One sent frame: its bytes and length, the tail one past it.
+    fill(60, 1)
+    e1000_send(&frame[0], 60)
+    if bad != 0 then return 100 + bad end
+    if tx_seen != 1 or tx_last_len != 60 or not same(&tx_last[0], &frame[0], 60) then return 44 end
+    if reg(0x3818) != 1 or reg(0x3810) != 1 then return 45 end
+    drops = e1000_tx_dropped()
+    e1000_send(&frame[0], 1515)
+    e1000_send(&frame[0], 0)
+    if e1000_tx_dropped() != drops + 2 or tx_seen != 1 then return 46 end
+    fill(1514, 2)
+    e1000_send(&frame[0], 1514)
+    if tx_seen != 2 or tx_last_len != 1514 or not same(&tx_last[0], &frame[0], 1514) then return 47 end
+
+    -- One received frame, then none; the descriptor goes back as the new tail.
+    if e1000_recv(&got[0], 2048) != 0 then return 50 end
+    fill(100, 3)
+    if not model_rx(&frame[0], 100) then return 51 end
+    if e1000_recv(&got[0], 2048) != 100 or not same(&got[0], &frame[0], 100) then return 52 end
+    if reg(0x2818) != 0 or e1000_recv(&got[0], 2048) != 0 then return 53 end
+
+    -- A frame longer than max is cut to max and consumed.
+    fill(200, 4)
+    if not model_rx(&frame[0], 200) then return 54 end
+    if e1000_recv(&got[0], 50) != 50 or not same(&got[0], &frame[0], 50) then return 55 end
+    if reg(0x2818) != 1 or e1000_recv(&got[0], 2048) != 0 then return 56 end
+
+    -- 600 frames each way wrap both rings more than twice.
+    for i in 0 .. 600 do
+        len = 60 + (i * 17) % 1400
+        fill(len, i + 10)
+        e1000_send(&frame[0], len)
+        if tx_last_len != len or not same(&tx_last[0], &frame[0], len) then return 60 end
+        if not model_rx(&frame[0], len + 1) then return 61 end
+        if e1000_recv(&got[0], 2048) != len + 1 or not same(&got[0], &frame[0], len + 1) then return 62 end
+    end
+    if bad != 0 then return 100 + bad end
+    if tx_seen != 602 or reg(0x3818) != 602 % 32 or reg(0x2818) != 601 % 256 then return 63 end
+
+    -- Frames queued faster than they are read wait in the ring; the card stops when it has no descriptor left.
+    for i in 0 .. 255 do
+        fill(64, i)
+        if not model_rx(&frame[0], 64) then return 64 end
+    end
+    if model_rx(&frame[0], 64) then return 65 end
+    for i in 0 .. 255 do
+        fill(64, i)
+        if e1000_recv(&got[0], 2048) != 64 or not same(&got[0], &frame[0], 64) then return 66 end
+    end
+    if e1000_recv(&got[0], 2048) != 0 then return 67 end
+
+    -- A card that does not send fills the ring after 31 frames, and the next one is dropped.
+    tx_hang <- true
+    drops2 = e1000_tx_dropped()
+    seen = tx_seen
+    for i in 0 .. 31 do
+        e1000_send(&frame[0], 64)
+    end
+    if e1000_tx_dropped() != drops2 then return 70 end
+    e1000_send(&frame[0], 64)
+    if e1000_tx_dropped() != drops2 + 1 then return 71 end
+    tx_hang <- false
+    model_tx()
+    if tx_seen != seen + 31 then return 72 end
+    fill(80, 77)
+    e1000_send(&frame[0], 80)
+    if e1000_tx_dropped() != drops2 + 1 or tx_last_len != 80 or not same(&tx_last[0], &frame[0], 80) then return 73 end
+    if bad != 0 then return 100 + bad end
+
+    -- Promiscuous mode sets UPE and MPE beside the receiver's bits and clears only UPE again.
+    rctl = reg(0x0100)
+    if rctl != 0x04008012 then return 74 end
+    e1000_promisc(true)
+    if reg(0x0100) != 0x0400801A then return 75 end
+    e1000_promisc(false)
+    if reg(0x0100) != 0x04008012 then return 76 end
+
+    -- An 82540EM without RAH0.AV: the MAC from EEPROM words 0 to 2 in the old EERD format, written back to RAL0/RAH0.
+    setup_model(0x100E, 0, false, EERD_OLD, false)
+    eeprom[0] <- 0x5452
+    eeprom[1] <- 0x5600
+    eeprom[2] <- 0x0A78
+    if not t_probe() then return 80 end
+    if not mac_is(0x52, 0x54, 0x00, 0x56, 0x78, 0x0A) then return 81 end
+    if reg(0x5400) != 0x56005452 or reg(0x5404) != 0x80000A78 then return 82 end
+    if not log_is("e1000: e1000 82540EM 8086:100e mac 52:54:00:56:78:0a\n") then return 83 end
+
+    -- The second port of an 82546 flips the last bit of the EEPROM's address.
+    setup_model(0x1010, 1, false, EERD_OLD, false)
+    if not t_probe() or not mac_is(0x52, 0x54, 0x00, 0x56, 0x78, 0x0B) then return 84 end
+
+    -- QEMU's e1000e: an 82574L reading its EEPROM in the new EERD format, with e1000e's TIPG, TXDCTL and DRV_LOAD.
+    setup_model(0x10D3, 0, false, EERD_NEW, false)
+    eeprom[2] <- 0x9A78
+    if not t_probe() then return 90 end
+    if bad != 0 then return 100 + bad end
+    if not log_is("e1000: e1000e 82574L 8086:10d3 mac 52:54:00:56:78:9a\n") then return 91 end
+    r2 = rings_ok()
+    if r2 != 0 then return 20 + r2 end
+    if reg(0x0410) != 0x00702008 or reg(0x3828) != 0x01410000 then return 92 end
+    if reg(0x0018) & 0x10000000 == 0 or reg(0x0F00) & 0x20 != 0 then return 93 end
+    fill(70, 5)
+    e1000_send(&frame[0], 70)
+    if tx_last_len != 70 or not same(&tx_last[0], &frame[0], 70) then return 94 end
+    if not model_rx(&frame[0], 70) or e1000_recv(&got[0], 2048) != 70 then return 95 end
+
+    -- Without EERD (the model never sets DONE) the 82574L has no address and the probe fails.
+    setup_model(0x10D3, 0, false, EERD_NONE, false)
+    if t_probe() then return 96 end
+    if not log_is("e1000: no mac address\n") or e1000_selftest() then return 97 end
+
+    -- An I219-LM with the ME running: ULP leaves through H2ME, the MAC comes from RAL0/RAH0.
+    setup_model(0x15B7, 0, true, EERD_NONE, true)
+    set_reg(0x5B54, 0x8000 | 0x400 | 0x40)
+    set_reg(0x5B50, 0x800)
+    if not t_probe() then return 110 end
+    if not log_is("e1000: e1000e I219-LM 8086:15b7 mac 52:54:00:12:34:56\n") then return 111 end
+    if reg(0x5B54) & 0x400 != 0 or reg(0x5B50) & 0x1800 != 0 then return 112 end
+    if lanphypc_toggles != 0 or reg(0x0008) & 0x200 != 0 then return 113 end
+    r3 = rings_ok()
+    if r3 != 0 then return 20 + r3 end
+
+    -- An I219-V without the ME: the PHY is power-cycled through LANPHYPC and the MAC leaves SMBus mode.
+    setup_model(0x15B8, 0, true, EERD_NONE, true)
+    set_reg(0x5B54, 0x40)
+    set_reg(0x0018, 0x800)
+    set_reg(0x00E4, 0x20)
+    if not t_probe() then return 114 end
+    if not log_is("e1000: e1000e I219-V 8086:15b8 mac 52:54:00:12:34:56\n") then return 115 end
+    if lanphypc_toggles != 1 or reg(0x003C) & 0x0C000000 != 0x08000000 then return 116 end
+    if reg(0x0018) & 0x800 != 0 or reg(0x00E4) & 0x20 != 0 then return 117 end
+    if reg(0x0000) & 0x30000 != 0 then return 118 end
+
+    -- An I217-LM skips the ULP exit; without RAH0.AV a PCH part has no address the driver can read.
+    setup_model(0x153A, 0, false, EERD_NONE, true)
+    if t_probe() then return 119 end
+    if not log_is("e1000: no mac address\n") or lanphypc_toggles != 0 then return 120 end
+
+    -- An 82579LM skips the ULP exit and the LANPHYPC cycle even without the ME, and takes the MAC from RAL0/RAH0.
+    setup_model(0x1502, 0, true, EERD_NONE, true)
+    set_reg(0x5B54, 0x40)
+    if not t_probe() then return 125 end
+    if not log_is("e1000: e1000e 82579LM 8086:1502 mac 52:54:00:12:34:56\n") or lanphypc_toggles != 0 then return 126 end
+    r4 = rings_ok()
+    if r4 != 0 then return 20 + r4 end
+    setup_model(0x1503, 0, true, EERD_NONE, true)
+    if not t_probe() or not log_is("e1000: e1000e 82579V 8086:1503 mac 52:54:00:12:34:56\n") then return 127 end
+
+    -- A reset that never ends fails the probe after a second of ticks.
+    setup_model(0x100E, 0, true, EERD_OLD, false)
+    hang_reset <- true
+    before = clock
+    if t_probe() then return 121 end
+    if clock - before < 100 then return 122 end
+    if not log_is("e1000: reset timeout\n") or e1000_selftest() then return 123 end
+    e1000_ack()
+    if e1000_recv(&got[0], 2048) != 0 then return 124 end
+    if bad != 0 then return 100 + bad end
+    return 0
+end
+
+-- The probe's PCI part runs on the first core and turns on memory and bus mastering of the card it finds; the rest of the test runs inside the domain net.
+proc kmain(u: u64) -> u64 in boot
+    pci_cfg_read <- fake_cfg_read
+    pci_cfg_write <- fake_cfg_write
+    enter net do
+        t_hooks()
+        setup_model(0x100E, 0, true, EERD_OLD, false)
+    end
+    d = &pci_devices[0]
+    d.vendor <- 0x8086
+    d.device <- 0x100E
+    d.class <- 0x02
+    d.bar[0] <- FAKE_BAR as u32
+    pci_device_count <- 1
+    pci_command <- 0
+    if not e1000_probe() then return 9 end
+    if pci_command & 6 != 6 then return 13 end
+    var r: u64 = 0
+    enter net do
+        r <- t_main(u)
+    end
+    return r
+end

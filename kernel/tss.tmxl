@@ -1,0 +1,82 @@
+-- Task state segments (M49): every core gets one with stacks of its own for page faults and double faults, since programs run in ring 0 and a fault on an overflowed stack could not push its frame there.
+
+use "gdt.tmxl"
+use "idt.tmxl"
+use "pmm.tmxl"
+
+-- The GDT's first three entries stay; core k's TSS descriptor follows at TSS_FIRST + 16 * k, the first core's is k = 0.
+const TSS_FIRST: u64 = 0x18
+const TSS_STACK: u64 = 16384
+-- Interrupt stack 1 takes page faults, 2 double faults.
+const TSS_IST_PF: u8 = 1
+const TSS_IST_DF: u8 = 2
+
+record Tss
+    reserved0 : u32
+    rsp0      : u64
+    rsp1      : u64
+    rsp2      : u64
+    reserved1 : u64
+    ist1      : u64
+    ist2      : u64
+    ist3      : u64
+    ist4      : u64
+    ist5      : u64
+    ist6      : u64
+    ist7      : u64
+    reserved2 : u64
+    reserved3 : u16
+    iomap     : u16
+end
+
+-- The GDT with the TSS descriptors and the segments, from frames; 0 until tss_init.
+static tss_gdt : @u64
+static tss_count : u64
+static tss_table : @Tss
+
+-- Builds a GDT with a TSS for each of cpus cores, each with two interrupt stacks, loads it and the first core's TSS, and points vectors 14 and 8 of the first core's IDT at the stacks; false without frames.
+proc tss_init(cpus: u64) -> bool in boot
+    entries = 3 + 2 * cpus
+    gdt_bytes = entries * 8
+    tss_bytes = cpus * sizeof(Tss)
+    stacks = cpus * 2 * TSS_STACK
+    pages = (gdt_bytes + tss_bytes + FRAME_SIZE - 1) / FRAME_SIZE
+    room = pmm_alloc_contiguous(pages)
+    stack_room = pmm_alloc_contiguous(stacks / FRAME_SIZE)
+    if room == 0 or stack_room == 0 then return false end
+    mem.set(trust @u8 room, 0, pages * FRAME_SIZE)
+    tss_gdt <- trust @u64 room
+    tss_table <- trust @Tss (room + ((gdt_bytes + 15) & ~15))
+    tss_count <- cpus
+    for i in 0 .. 3 do tss_gdt[i] <- gdt_table[i] end
+    for k in 0 .. cpus do
+        t = &tss_table[k]
+        t.ist1 <- stack_room + (2 * k + 1) * TSS_STACK
+        t.ist2 <- stack_room + (2 * k + 2) * TSS_STACK
+        t.iomap <- sizeof(Tss) as u16
+        base = trust u64 t
+        limit = sizeof(Tss) - 1
+        tss_gdt[3 + 2 * k] <- (limit & 0xFFFF) | ((base & 0xFFFFFF) << 16) | (0x89 << 40) | (((limit >> 16) & 0xF) << 48) | (((base >> 24) & 0xFF) << 56)
+        tss_gdt[4 + 2 * k] <- base >> 32
+    end
+    gdtr.limit <- (gdt_bytes - 1) as u16
+    gdtr.base <- room
+    cpu.lgdt(trust u64 &gdtr)
+    tss_load(TSS_FIRST)
+    idt[14].ist <- TSS_IST_PF
+    idt[8].ist <- TSS_IST_DF
+    return true
+end
+
+-- Marks core k's TSS available again, since ltr refuses one that an earlier start of the core left busy.
+proc tss_unbusy(k: u64) in any
+    if k >= tss_count then return end
+    tss_gdt[3 + 2 * k] <- tss_gdt[3 + 2 * k] & ~(0x2 << 40)
+end
+
+-- Loads the task register with sel; ltr ax is written out, since the assemblers do not know it.
+asm proc tss_load(sel: u64)
+    mov rax, [rsp + 8]
+    db 0x0F, 0x00, 0xD8
+    ret
+end

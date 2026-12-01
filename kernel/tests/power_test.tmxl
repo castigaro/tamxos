@@ -1,0 +1,291 @@
+-- Host test of power.tmxl: the reboot and power off deadlines in ticks, the file system sync, the reports and the ACPI power off sequence, with the reset, the power off, the ports and the line output stubbed so no port is touched.
+
+use "../power.tmxl"
+
+const DISK_SIZE: u64 = 1048576
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+const LOG_MAX: u64 = 256
+
+static disk : [u8; DISK_SIZE] in fs
+static log_buf : [u8; 256]
+static log_len : u64
+static resets : u64
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write_broken(sector: u64, count: u64, buf: @u8) -> bool in fs
+    return false
+end
+
+-- The RAM disk behind the block hooks, formatted; false when the format fails.
+proc disk_format() -> bool in any
+    var ok = false
+    enter fs do
+        blk_sectors <- DISK_SECTORS
+        blk_read <- ram_read
+        blk_write <- ram_write
+        ok <- fs_format(DISK_SECTORS)
+    end
+    return ok
+end
+
+-- Marks the superblock dirty, so a sync writes it, and returns the writes so far.
+proc disk_dirty() -> u64 in any
+    var n: u64 = 0
+    enter fs do
+        fs_super_dirty <- true
+        n <- blk_write_count
+    end
+    return n
+end
+
+-- True when the superblock was written since disk_dirty and the writes are one more.
+proc disk_synced(writes: u64) -> bool in any
+    var ok = false
+    enter fs do
+        ok <- not fs_super_dirty and blk_write_count == writes + 1
+    end
+    return ok
+end
+
+proc disk_broken(broken: bool) in any
+    enter fs do
+        if broken then blk_write <- ram_write_broken else blk_write <- ram_write end
+    end
+end
+
+-- Collects the reported lines, each ended by a newline.
+proc cap_log(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if log_len < LOG_MAX then
+            log_buf[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < LOG_MAX then
+        log_buf[log_len] <- 10
+        log_len <- log_len + 1
+    end
+end
+
+proc stub_reset() in any
+    resets <- resets + 1
+end
+
+static offs : u64
+static out_port : [u64; 8]
+static out_val : [u16; 8]
+static out_count : u64
+static post_writes : u64
+static pm1a_state : u16
+static pm1b_state : u16
+-- SMI_CMD writes that turn SCI_EN on; 0 leaves it off, like firmware that ignores the command.
+static smi_sets_sci : bool
+
+proc stub_off() in any
+    offs <- offs + 1
+end
+
+-- Records every write except those to the POST port, which only count.
+proc stub_out8(port: u64, v: u8) in any
+    if port == 0x80 then
+        post_writes <- post_writes + 1
+        return
+    end
+    if out_count < 8 then
+        out_port[out_count] <- port
+        out_val[out_count] <- v as u16
+        out_count <- out_count + 1
+    end
+    if port == acpi_smi_cmd and smi_sets_sci then pm1a_state <- pm1a_state | 1 end
+end
+
+proc stub_out16(port: u64, v: u16) in any
+    if out_count < 8 then
+        out_port[out_count] <- port
+        out_val[out_count] <- v
+        out_count <- out_count + 1
+    end
+end
+
+proc stub_in16(port: u64) -> u16 in any
+    if port == acpi_pm1a_cnt then return pm1a_state end
+    if port == acpi_pm1b_cnt then return pm1b_state end
+    return 0xFFFF
+end
+
+proc out_is(i: u64, port: u64, v: u16) -> bool in any
+    return i < out_count and out_port[i] == port and out_val[i] == v
+end
+
+proc off_setup(sci: u16) in any
+    out_count <- 0
+    post_writes <- 0
+    pm1a_state <- sci
+    pm1b_state <- 0
+    acpi_pm1a_cnt <- 0x604
+    acpi_pm1b_cnt <- 0
+    acpi_smi_cmd <- 0xB2
+    acpi_enable_value <- 0xF1
+    acpi_s5_found <- true
+    acpi_s5_typa <- 5
+    acpi_s5_typb <- 0
+end
+
+proc log_is(s: str) -> bool in any
+    if log_len != s.len then return false end
+    for i in 0 .. s.len do
+        if log_buf[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc kmain(u: u64) -> u64 in boot
+    power_log <- cap_log
+    power_reset_hook <- stub_reset
+
+    -- 1: nothing is armed at the start, so a poll neither reports nor resets.
+    atomic.store(&pit_tick_count, 1000)
+    power_poll()
+    if power_pending() or resets != 0 or log_len != 0 then return 1 end
+
+    -- 2: a request arms the deadline that many ticks ahead, and polls before it do nothing.
+    power_request_reboot(50)
+    if not power_pending() or power_due != 1050 then return 2 end
+    power_poll()
+    atomic.store(&pit_tick_count, 1049)
+    power_poll()
+    if resets != 0 or log_len != 0 or not power_pending() then return 2 end
+
+    -- 3: at the deadline the poll writes a dirty cached block back, reports and resets once; public file calls flush on their own, so the test marks the superblock dirty itself.
+    if not disk_format() then return 3 end
+    writes = disk_dirty()
+    atomic.store(&pit_tick_count, 1050)
+    power_poll()
+    if resets != 1 or not log_is("kernel: rebooting\n") or power_pending() then return 3 end
+    if not disk_synced(writes) then return 3 end
+
+    -- 4: once the reset was tried, later polls do nothing.
+    atomic.store(&pit_tick_count, 5000)
+    power_poll()
+    if resets != 1 or log_len != 18 then return 4 end
+
+    -- 5: a later request cannot delay a pending reboot but can bring it forward.
+    power_request_reboot(10)
+    power_request_reboot(100)
+    if power_due != 5010 then return 5 end
+    power_request_reboot(3)
+    if power_due != 5003 then return 5 end
+    atomic.store(&pit_tick_count, 5002)
+    power_poll()
+    if resets != 1 then return 5 end
+    atomic.store(&pit_tick_count, 5003)
+    power_poll()
+    if resets != 2 then return 5 end
+
+    -- 6: a request of zero ticks fires at the next poll, and a poll long after the deadline fires too.
+    power_request_reboot(0)
+    power_poll()
+    if resets != 3 then return 6 end
+    power_request_reboot(1)
+    atomic.store(&pit_tick_count, 90000)
+    power_poll()
+    if resets != 4 then return 6 end
+
+    -- 7: a failed sync is reported before the reboot line, and the reset still follows.
+    disk_dirty()
+    disk_broken(true)
+    log_len <- 0
+    power_request_reboot(5)
+    atomic.store(&pit_tick_count, 90005)
+    power_poll()
+    if resets != 5 or not log_is("kernel: file system sync failed before the reboot\nkernel: rebooting\n") then return 7 end
+    disk_broken(false)
+
+    -- 8: a power off request polls like a reboot but syncs, reports and calls the power off instead of the reset; the file system is formatted afresh, since the failed sync of step 7 stays failed.
+    power_off_hook <- stub_off
+    if not disk_format() then return 8 end
+    log_len <- 0
+    writes8 = disk_dirty()
+    power_request_off(5)
+    atomic.store(&pit_tick_count, 90009)
+    power_poll()
+    if offs != 0 or not power_pending() then return 8 end
+    atomic.store(&pit_tick_count, 90010)
+    power_poll()
+    if offs != 1 or resets != 5 or power_pending() or not log_is("kernel: powering off\n") then return 8 end
+    if not disk_synced(writes8) then return 8 end
+
+    -- 16: a failed sync is reported before the power off line, and the power off still follows.
+    disk_dirty()
+    disk_broken(true)
+    log_len <- 0
+    power_request_off(0)
+    power_poll()
+    if offs != 2 or resets != 5 or not log_is("kernel: file system sync failed before the power off\nkernel: powering off\n") then return 16 end
+    disk_broken(false)
+    if not disk_format() then return 16 end
+
+    -- 9: a power off takes over a pending reboot and keeps its earlier deadline; the request after it is a reboot again.
+    power_request_reboot(3)
+    power_request_off(50)
+    if power_due != 90013 then return 9 end
+    atomic.store(&pit_tick_count, 90013)
+    power_poll()
+    if offs != 3 or resets != 5 then return 9 end
+    power_request_reboot(0)
+    power_poll()
+    if offs != 3 or resets != 6 then return 9 end
+
+    -- 10: with SCI_EN set, power_off writes SLP_TYPa, then SLP_TYPa with SLP_EN to PM1a_CNT, keeps the other bits and resets when it comes back.
+    power_out8 <- stub_out8
+    power_out16 <- stub_out16
+    power_in16 <- stub_in16
+    off_setup(0x0001)
+    power_off()
+    if out_count != 2 or not out_is(0, 0x604, 0x1401) or not out_is(1, 0x604, 0x3401) or resets != 7 then return 10 end
+
+    -- 11: with SCI_EN clear, the enable value goes to SMI_CMD first and SCI_EN is polled until it is set.
+    off_setup(0)
+    smi_sets_sci <- true
+    acpi_s5_typa <- 0
+    power_off()
+    if out_count != 3 or not out_is(0, 0xB2, 0xF1) or not out_is(2, 0x604, 0x2001) or resets != 8 then return 11 end
+
+    -- 12: firmware that ignores the enable command is waited for a bounded time, and the sleep values are written anyway.
+    off_setup(0)
+    smi_sets_sci <- false
+    power_off()
+    if out_count != 3 or not out_is(2, 0x604, 0x3400) or post_writes < POWER_SCI_POLLS or resets != 9 then return 12 end
+
+    -- 13: a PM1b block gets SLP_TYPb, and SLP_EN goes to PM1b before PM1a.
+    off_setup(1)
+    acpi_pm1b_cnt <- 0x608
+    acpi_s5_typb <- 7
+    pm1b_state <- 0x0200
+    power_off()
+    if out_count != 4 or not out_is(0, 0x608, 0x1E00) or not out_is(1, 0x604, 0x1401) then return 13 end
+    if not out_is(2, 0x608, 0x3E00) or not out_is(3, 0x604, 0x3401) or resets != 10 then return 13 end
+
+    -- 14: without _S5_ or without SMI_CMD the sequence differs: no _S5_ resets at once, no SMI_CMD skips the enable.
+    off_setup(1)
+    acpi_s5_found <- false
+    power_off()
+    if out_count != 0 or resets != 11 then return 14 end
+    off_setup(0)
+    acpi_smi_cmd <- 0
+    power_off()
+    if out_count != 2 or not out_is(1, 0x604, 0x3400) or resets != 12 then return 14 end
+
+    -- 15: the slp value clears old sleep bits and cuts the type to three bits.
+    if power_slp_value(0xFFFF, 0) != 0xC3FF or power_slp_value(0, 9) != 0x0400 then return 15 end
+    return 0
+end

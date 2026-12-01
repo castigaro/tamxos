@@ -1,0 +1,504 @@
+-- Network glue: driver setup, DHCP at boot, frame delivery into the stack, timers, the TCP loss switch and the link-level self-test.
+
+use "config.tmxl"
+use "link.tmxl"
+use "nic.tmxl"
+use "eth.tmxl"
+use "arp.tmxl"
+use "ip.tmxl"
+use "icmp.tmxl"
+use "udp.tmxl"
+use "dhcp.tmxl"
+use "tcp.tmxl"
+use "../ssh/random.tmxl"
+use "../klog.tmxl"
+use "tlssock.tmxl"
+use "vmtap.tmxl"
+use "../pit.tmxl"
+
+static net_up : bool in net
+-- The tick at which the pump last ran the timers; the cores read it to see when the next pump is due.
+static net_pump_tick : u64 shared
+static net_rx_frame : [u8; 1536] in net
+static net_rx_unhandled : u64 in net
+static net_gateway_mac : [u8; 6] in net
+static net_link_test_replies : u64 in net
+-- Loss switch: drop probability for TCP segments in per mille, the xorshift64 state and the segments dropped on receive and on send.
+static net_loss_rate : u64 in net
+static net_loss_state : u64 in net
+static net_loss_in : u64 in net
+static net_loss_out : u64 in net
+
+const NET_LINE_CAP: u64 = 160
+-- Diagnostic lines for net_print and the shell's net command.
+static net_line : [u8; 160] in net
+
+proc net_line_put(n: u64, s: str) -> u64 in net
+    var l = n
+    for i in 0 .. s.len do
+        if l < NET_LINE_CAP then
+            net_line[l] <- s.bytes[i]
+            l <- l + 1
+        end
+    end
+    return l
+end
+
+proc net_line_dec(n: u64, v: u64) -> u64 in net
+    var digits: [u8; 20]
+    var k: u64 = 0
+    var x = v
+    loop
+        digits[k] <- (x % 10) as u8 + '0'
+        k <- k + 1
+        x <- x / 10
+        if x == 0 then break end
+    end
+    var l = n
+    while k > 0 do
+        k <- k - 1
+        if l < NET_LINE_CAP then
+            net_line[l] <- digits[k]
+            l <- l + 1
+        end
+    end
+    return l
+end
+
+-- Writes the dropped received frames by reason into net_line and returns its length.
+proc net_drops_line() -> u64 in net
+    var n = net_line_dec(net_line_put(0, "drops not-us "), eth_stat_not_us)
+    n <- net_line_dec(net_line_put(n, " mcast "), eth_stat_mcast)
+    n <- net_line_dec(net_line_put(n, " other-type "), eth_stat_unknown)
+    n <- net_line_dec(net_line_put(n, " short "), eth_stat_short + ip_stat_bad_len + udp_stat_bad_len)
+    n <- net_line_dec(net_line_put(n, " ip-sum "), ip_stat_bad_sum)
+    n <- net_line_dec(net_line_put(n, " frag "), ip_stat_frag)
+    n <- net_line_dec(net_line_put(n, " ip-not-us "), ip_stat_not_us)
+    n <- net_line_dec(net_line_put(n, " udp-sum "), udp_stat_bad_sum)
+    n <- net_line_dec(net_line_put(n, " udp-port "), udp_stat_no_port)
+    return n
+end
+
+-- Writes the DHCP client's state and counters into net_line and returns its length.
+proc net_dhcp_line() -> u64 in net
+    var n = net_line_put(net_line_put(0, "dhcp "), dhcp_state_name(dhcp_state))
+    n <- net_line_dec(net_line_put(n, " sent "), dhcp_stat_sent)
+    n <- net_line_dec(net_line_put(n, " rx "), dhcp_stat_rx)
+    n <- net_line_dec(net_line_put(n, " offers "), dhcp_stat_offers)
+    n <- net_line_dec(net_line_put(n, " acks "), dhcp_stat_acks)
+    n <- net_line_dec(net_line_put(n, " naks "), dhcp_stat_naks)
+    n <- net_line_dec(net_line_put(n, " ignored "), dhcp_stat_ignored)
+    return n
+end
+
+-- Writes the card driver's diagnostics after "nic " into net_line; 0 when the driver has none.
+proc net_nic_line() -> u64 in net
+    n = net_line_put(0, "nic ")
+    d = nic_diag(&net_line[n], NET_LINE_CAP - n)
+    if d == 0 then return 0 end
+    return n + d
+end
+
+proc net_rx_unset(frame: @u8, len: u64) in net
+    net_rx_unhandled <- net_rx_unhandled + 1
+end
+
+static net_rx_hook : proc(@u8, u64) in net in net = net_rx_unset
+
+proc net_init() -> bool in boot
+    if not nic_init() then
+        return false
+    end
+    var ok = false
+    enter net do
+        ok <- net_start()
+    end
+    return ok
+end
+
+-- The stack behind the card: hooks, the echo's port, and DHCP, which waits for a lease at boot.
+proc net_start() -> bool in net
+    net_rx_hook <- eth_input
+    tcp_random <- net_random_u32
+    tcp_output <- net_tcp_output
+    ip_tcp_input <- net_tcp_input
+    tcp_listen(7)
+    net_up <- true
+    dhcp_init()
+    dhcp_random <- net_random_u32
+    dhcp_link_up <- nic_link_up
+    dhcp_log <- net_klog
+    dhcp_clock <- net_ticks
+    dhcp_pump <- net_dhcp_pump
+    dhcp_boot()
+    return true
+end
+
+-- One round of the wait for a lease at boot: deliver what arrived, then sleep until the next interrupt.
+proc net_dhcp_pump() in net
+    net_poll()
+    cpu.hlt()
+end
+
+-- One pass of whoever holds the domain (ADR 0071): the card's causes, the frames, the timers once per tick, the echo and the TLS sessions; returns the frames and records it moved.
+proc net_pump() -> u64 in net
+    if not net_up then return 0 end
+    atomic.store(&net_kick, 0)
+    nic_ack()
+    var moved = net_poll()
+    now = pit_ticks()
+    if now != atomic.load(&net_pump_tick) then
+        atomic.store(&net_pump_tick, now)
+        tcp_tick(now)
+        dhcp_poll(now)
+    end
+    moved <- moved + tlssock_pump()
+    return moved
+end
+
+-- Drains received frames into the guests' taps and the stack; a unicast for a guest does not reach the stack; returns how many were delivered.
+proc net_poll() -> u64 in net
+    if not net_up then return 0 end
+    var delivered: u64 = 0
+    loop
+        len = nic_recv(&net_rx_frame[0], 1536)
+        if len == 0 then break end
+        if not vmtap_input(&net_rx_frame[0], len) then
+            net_rx_hook(&net_rx_frame[0], len)
+        end
+        delivered <- delivered + 1
+    end
+    tcp_echo_poll()
+    return delivered
+end
+
+proc net_random_u32() -> u32 in net
+    var b: [u8; 4]
+    random_bytes(&b[0], 4)
+    return b[0] as u32 | b[1] as u32 << 8 | b[2] as u32 << 16 | b[3] as u32 << 24
+end
+
+-- Sets the loss switch to per_mille, at most 1000, and 0 turns it off; the generator is seeded from the time-stamp counter when first needed.
+proc net_loss_set(per_mille: u64) in net
+    var n = per_mille
+    if n > 1000 then n <- 1000 end
+    if n != 0 and net_loss_state == 0 then net_loss_state <- cpu.rdtsc() | 1 end
+    net_loss_rate <- n
+end
+
+proc net_loss_get() -> u64 in net
+    return net_loss_rate
+end
+
+-- Steps the xorshift64 generator; true with probability net_loss_rate per mille.
+proc net_loss_drop() -> bool in net
+    if net_loss_rate == 0 then return false end
+    var x = net_loss_state
+    x <- x xor (x << 13)
+    x <- x xor (x >> 7)
+    x <- x xor (x << 17)
+    net_loss_state <- x
+    return x % 1000 < net_loss_rate
+end
+
+-- Target of ip_tcp_input: hands a received segment to TCP unless the loss switch drops it.
+proc net_tcp_input(src: u32, dst: u32, seg: @u8, len: u64) in net
+    if net_loss_drop() then
+        net_loss_in <- net_loss_in + 1
+        return
+    end
+    tcp_input(src, dst, seg, len)
+end
+
+-- Target of tcp_output: passes a segment to IP unless the loss switch drops it, which TCP then counts as sent.
+proc net_tcp_output(dst: u32, seg: @u8, len: u64) -> bool in net
+    if net_loss_drop() then
+        net_loss_out <- net_loss_out + 1
+        return true
+    end
+    return ip_send_tcp(dst, seg, len)
+end
+
+-- Pings the gateway through the whole stack and waits for the reply.
+proc net_icmp_test() -> bool in net
+    if not net_up then return false end
+    before = icmp_reply_count()
+    deadline = pit_ticks() + 200
+    var sent = false
+    while pit_ticks() < deadline do
+        if not sent then
+            sent <- icmp_ping(net_gateway, 7)
+        end
+        net_poll()
+        if icmp_reply_count() > before and icmp_last_reply_seq() == 7 then
+            return true
+        end
+        cpu.hlt()
+    end
+    return false
+end
+
+-- A raw ARP request for the gateway, addresses filled in when sent; the reply proves transmit and receive work.
+static net_arp_probe : [u8; 42] in net = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0x08, 0x06,
+    0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+proc net_is_arp_reply_from_gateway(frame: @u8, len: u64) -> bool in net
+    if len < 42 then return false end
+    if frame[12] != 0x08 or frame[13] != 0x06 then return false end
+    if frame[20] != 0 or frame[21] != 2 then return false end
+    for i in 0 .. 4 do
+        if frame[28 + i] != (net_gateway >> (24 - i as u32 * 8)) as u8 then return false end
+    end
+    return true
+end
+
+proc net_link_test() -> bool in net
+    if not net_up then return false end
+    for i in 0 .. 6 do
+        net_arp_probe[6 + i] <- net_mac[i]
+        net_arp_probe[22 + i] <- net_mac[i]
+    end
+    for i in 0 .. 4 do
+        net_arp_probe[28 + i] <- (net_ip >> (24 - i as u32 * 8)) as u8
+        net_arp_probe[38 + i] <- (net_gateway >> (24 - i as u32 * 8)) as u8
+    end
+    link_send_frame(&net_arp_probe[0], 42)
+    deadline = pit_ticks() + 100
+    while pit_ticks() < deadline do
+        len = nic_recv(&net_rx_frame[0], 1536)
+        if len != 0 then
+            if net_is_arp_reply_from_gateway(&net_rx_frame[0], len) then
+                for i in 0 .. 6 do
+                    net_gateway_mac[i] <- net_rx_frame[6 + i]
+                end
+                net_link_test_replies <- net_link_test_replies + 1
+                return true
+            end
+            net_rx_hook(&net_rx_frame[0], len)
+        end
+        cpu.hlt()
+    end
+    return false
+end
+
+-- Text for the boot log and the shell's net command, written into a caller's buffer with lines ended by 10.
+record NetText
+    buf : @u8
+    cap : u64
+    n   : u64
+end
+
+proc net_text_byte(w: @NetText, c: u8) in any
+    if w.n < w.cap then
+        w.buf[w.n] <- c
+        w.n <- w.n + 1
+    end
+end
+
+proc net_text_str(w: @NetText, s: str) in any
+    for i in 0 .. s.len do net_text_byte(w, s.bytes[i]) end
+end
+
+proc net_text_bytes(w: @NetText, p: @u8, len: u64) in any
+    for i in 0 .. len do net_text_byte(w, p[i]) end
+end
+
+proc net_text_dec(w: @NetText, v: u64) in any
+    var digits: [u8; 20]
+    var k: u64 = 0
+    var x = v
+    loop
+        digits[k] <- (x % 10) as u8 + '0'
+        k <- k + 1
+        x <- x / 10
+        if x == 0 then break end
+    end
+    while k > 0 do
+        k <- k - 1
+        net_text_byte(w, digits[k])
+    end
+end
+
+proc net_text_hex(w: @NetText, v: u64, digits: u64) in any
+    hex = "0123456789abcdef"
+    var k = digits
+    while k > 0 do
+        k <- k - 1
+        net_text_byte(w, hex.bytes[(v >> (k * 4)) & 15])
+    end
+end
+
+proc net_text_mac(w: @NetText, mac: @u8) in any
+    for i in 0 .. 6 do
+        if i != 0 then net_text_byte(w, ':') end
+        net_text_hex(w, mac[i] as u64, 2)
+    end
+end
+
+proc net_text_ip(w: @NetText, ip: u32) in any
+    for i in 0 .. 4 do
+        if i != 0 then net_text_byte(w, '.') end
+        net_text_dec(w, ((ip >> (24 - i as u32 * 8)) & 0xFF) as u64)
+    end
+end
+
+-- Appends the first n bytes of net_line after prefix as a line, nothing when n is 0.
+proc net_text_line(w: @NetText, prefix: str, n: u64) in net
+    if n == 0 then return end
+    net_text_str(w, prefix)
+    net_text_bytes(w, &net_line[0], n)
+    net_text_byte(w, 10)
+end
+
+-- The lines the boot log shows after the selftest.
+proc net_boot_text(w: @NetText) in net
+    if not net_up then
+        -- Reason 1 means there is no virtio-net device at all; the others name the step where a present one failed.
+        if virtio_fail_reason == 1 then return end
+        net_text_str(w, "net: virtio-net init failed, reason ")
+        net_text_dec(w, virtio_fail_reason)
+        net_text_str(w, " bar0 0x")
+        net_text_hex(w, virtio_bar0 as u64, 16)
+        net_text_str(w, " rx size ")
+        net_text_dec(w, virtio_rx_size_seen)
+        net_text_str(w, " tx size ")
+        net_text_dec(w, virtio_tx_size_seen)
+        net_text_byte(w, 10)
+        return
+    end
+    net_text_str(w, "net: mac ")
+    net_text_mac(w, &net_mac[0])
+    net_text_str(w, " ip ")
+    net_text_ip(w, net_ip)
+    net_text_byte(w, '/')
+    net_text_dec(w, net_prefix_len(net_netmask))
+    net_text_str(w, " gateway ")
+    net_text_ip(w, net_gateway)
+    if net_link_test_replies != 0 then
+        net_text_str(w, " at ")
+        net_text_mac(w, &net_gateway_mac[0])
+    end
+    if net_source == NET_SOURCE_DHCP then net_text_str(w, " dhcp") else net_text_str(w, " fixed") end
+    net_text_byte(w, 10)
+    net_text_str(w, "net: ")
+    net_text_str(w, nic_name())
+    net_text_str(w, " tx ")
+    net_text_dec(w, link_tx_count)
+    net_text_str(w, " drops ")
+    net_text_dec(w, nic_tx_dropped())
+    net_text_str(w, " irq ")
+    net_text_dec(w, nic_irq_count())
+    net_text_str(w, " link ")
+    if nic_link_up() then net_text_str(w, "up") else net_text_str(w, "down") end
+    net_text_byte(w, 10)
+    net_text_str(w, "net: eth rx ")
+    net_text_dec(w, eth_rx_count())
+    net_text_str(w, " arp entries ")
+    net_text_dec(w, arp_entry_count())
+    net_text_str(w, " ip rx ")
+    net_text_dec(w, ip_rx_count())
+    net_text_str(w, " icmp replies ")
+    net_text_dec(w, icmp_reply_count())
+    net_text_str(w, " udp echoes ")
+    net_text_dec(w, udp_echo_count())
+    net_text_str(w, " tcp rx ")
+    net_text_dec(w, tcp_rx_count())
+    net_text_str(w, " tx ")
+    net_text_dec(w, tcp_tx_count())
+    net_text_str(w, " retransmits ")
+    net_text_dec(w, tcp_retransmits())
+    net_text_byte(w, 10)
+    net_text_line(w, "net: ", net_drops_line())
+    net_text_line(w, "net: ", net_dhcp_line())
+    net_text_line(w, "net: ", net_nic_line())
+end
+
+-- The shell's net command: the card, the address, the counters of every layer, the TLS sessions and the drivers' diagnostics.
+proc net_status_text(w: @NetText, tick_hz: u64) in net
+    net_text_str(w, "nic ")
+    net_text_str(w, nic_name())
+    if nic_link_up() then net_text_str(w, " link up") else net_text_str(w, " link down") end
+    net_text_str(w, " ip ")
+    net_text_ip(w, net_ip)
+    net_text_byte(w, '/')
+    net_text_dec(w, net_prefix_len(net_netmask))
+    net_text_str(w, " gateway ")
+    net_text_ip(w, net_gateway)
+    if net_source == NET_SOURCE_DHCP then net_text_str(w, " dhcp") else net_text_str(w, " fixed") end
+    net_text_byte(w, 10)
+    net_text_str(w, "eth rx ")
+    net_text_dec(w, eth_rx_count())
+    net_text_str(w, " ip rx ")
+    net_text_dec(w, ip_rx_count())
+    net_text_str(w, " icmp replies ")
+    net_text_dec(w, icmp_reply_count())
+    net_text_str(w, " udp echoes ")
+    net_text_dec(w, udp_echo_count())
+    net_text_str(w, " tcp rx ")
+    net_text_dec(w, tcp_rx_count())
+    net_text_str(w, " tx ")
+    net_text_dec(w, tcp_tx_count())
+    net_text_str(w, " retransmits ")
+    net_text_dec(w, tcp_retransmits())
+    net_text_str(w, " tx drops ")
+    net_text_dec(w, nic_tx_dropped())
+    net_text_str(w, " irq ")
+    net_text_dec(w, nic_irq_count())
+    net_text_byte(w, 10)
+    net_text_str(w, "tcp timeouts ")
+    net_text_dec(w, tcp_timeouts())
+    net_text_str(w, " fast retransmits ")
+    net_text_dec(w, tcp_fast_retransmits())
+    net_text_str(w, " probes ")
+    net_text_dec(w, tcp_probes())
+    net_text_str(w, " largest rto ")
+    net_text_dec(w, tcp_rto_largest() * 1000 / tick_hz)
+    net_text_str(w, " ms")
+    net_text_byte(w, 10)
+    net_text_str(w, "tls sessions ")
+    net_text_dec(w, tlssock_sessions)
+    net_text_str(w, " failed ")
+    net_text_dec(w, tlssock_failures)
+    net_text_byte(w, 10)
+    net_text_str(w, "taps ")
+    net_text_dec(w, vmtap_open_count())
+    if nic_promisc_state() then net_text_str(w, " promisc on") else net_text_str(w, " promisc off") end
+    net_text_byte(w, 10)
+    net_text_line(w, "", net_drops_line())
+    net_text_line(w, "", net_dhcp_line())
+    net_text_line(w, "", net_nic_line())
+end
+
+-- Sets the loss switch when v is at most 1000 and writes the setting and the dropped segments.
+proc net_loss_text(w: @NetText, v: u64) in net
+    if v <= 1000 then net_loss_set(v) end
+    net_text_str(w, "netloss ")
+    net_text_dec(w, net_loss_get())
+    net_text_str(w, " per mille, dropped in ")
+    net_text_dec(w, net_loss_in)
+    net_text_str(w, " out ")
+    net_text_dec(w, net_loss_out)
+    net_text_byte(w, 10)
+end
+
+static net_print_buf : [u8; 1024] in net
+
+-- Logs the boot lines through klog, line by line.
+proc net_print() in net
+    var w: NetText
+    w.buf <- &net_print_buf[0]
+    w.cap <- 1024
+    w.n <- 0
+    net_boot_text(&w)
+    var start: u64 = 0
+    for i in 0 .. w.n do
+        if net_print_buf[i] == 10 then
+            klog_bytes(&net_print_buf[start], i - start)
+            start <- i + 1
+        end
+    end
+end

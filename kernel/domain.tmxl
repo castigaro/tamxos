@@ -1,0 +1,98 @@
+-- Domains (ADR 0069): the static of a domain holds who is inside, the GS base of a core or 1 for the first core.
+
+-- The kernel's domains and their order (ADR 0070): a domain entered inside another names it after after, like the order of locks.
+domain mem
+domain rand
+domain efi
+domain usb after mem
+domain win after mem
+domain fs after mem, rand, usb, efi, win
+domain net after mem, rand
+domain desk after mem, usb, fs
+domain compile after fs, mem, win
+
+const IA32_GS_BASE_DOMAIN: u32 = 0xC0000101
+const DOMAIN_KNOWN_MAX: u64 = 16
+
+-- The statics of the domains entered so far, so the first core can free those a stopped core held.
+static domain_known : [u64; 16] shared
+-- 1 once the kernel runs with its own GS base, 0 on the host, where rdmsr faults.
+static domain_msr : u64 shared
+-- The domain the first core waits for, which the cores leave to it.
+static domain_first_waits : u64 shared
+
+-- Clears the first core's GS base and lets domain_owner read it; the cores set theirs to their mailboxes.
+proc domain_boot() in boot
+    cpu.wrmsr(IA32_GS_BASE_DOMAIN, 0)
+    atomic.store(&domain_msr, 1)
+end
+
+-- Who enters: a core's mailbox address, or 1 on the first core and on the host.
+proc domain_owner() -> u64 in any
+    if atomic.load(&domain_msr) == 0 then return 1 end
+    me = cpu.rdmsr(IA32_GS_BASE_DOMAIN)
+    if me == 0 then return 1 end
+    return me
+end
+
+-- The lock of locked in the kernel (ADR 0066): a spin on the word, held for short sections that enter no domain.
+proc lock_take(m: @u64) in any
+    loop
+        if atomic.cas(m, 0, 1) then return end
+        cpu.pause()
+    end
+end
+
+proc lock_give(m: @u64) in any
+    atomic.store(m, 0)
+end
+
+-- Waits until the domain is free and takes it; the first core goes before the cores.
+proc domain_enter(d: @u64) in any
+    me = domain_owner()
+    a = trust u64 d
+    if me == 1 then
+        loop
+            if atomic.cas(d, 0, me) then break end
+            atomic.store(&domain_first_waits, a)
+            cpu.pause()
+        end
+        atomic.store(&domain_first_waits, 0)
+    else
+        loop
+            if atomic.load(&domain_first_waits) != a and atomic.cas(d, 0, me) then break end
+            cpu.pause()
+        end
+    end
+    domain_note(a)
+end
+
+proc domain_leave(d: @u64) in any
+    atomic.store(d, 0)
+end
+
+-- Takes the domain when it is free; false when someone is inside.
+proc domain_try(d: @u64) -> bool in any
+    if not atomic.cas(d, 0, domain_owner()) then return false end
+    domain_note(trust u64 d)
+    return true
+end
+
+-- Keeps the address of a domain's static once.
+proc domain_note(a: u64) in any
+    for i in 0 .. DOMAIN_KNOWN_MAX do
+        v = atomic.load(&domain_known[i])
+        if v == a then return end
+        if v == 0 and atomic.cas(&domain_known[i], 0, a) then return end
+    end
+end
+
+-- Frees every domain the owner holds, for a core that stopped inside one; the number freed.
+proc domain_free_owner(owner: u64) -> u64 in any
+    var n: u64 = 0
+    for i in 0 .. DOMAIN_KNOWN_MAX do
+        a = atomic.load(&domain_known[i])
+        if a != 0 and atomic.cas(trust @u64 a, owner, 0) then n <- n + 1 end
+    end
+    return n
+end

@@ -1,0 +1,122 @@
+-- Host test of input.tmxl's routing: reports of one USB device go to the keyboard, mouse or tablet path by the kind of the interface that sent them, and a mouse with a parsed layout is read with it.
+
+use "../input.tmxl"
+
+static rep : [u8; 8]
+-- A Razer-style mouse: five buttons, two vendor bytes, a wheel byte, X and Y relative 16 bit.
+static razer : [u8; 79] = [
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x05, 0x81, 0x02, 0x75, 0x03, 0x95, 0x01, 0x81, 0x01,
+    0x06, 0x00, 0xFF, 0x09, 0x40, 0x75, 0x08, 0x95, 0x02, 0x15, 0x81, 0x25, 0x7F, 0x81, 0x02, 0x05,
+    0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0x09, 0x30, 0x09,
+    0x31, 0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0xC0, 0xC0]
+
+-- Hands one report of device 3 to usb.tmxl's consumer inside the domain, as usb_done does.
+proc report(kind: u64, n: u64) in any
+    r = &rep[0]
+    enter usb do
+        usb_report(3, kind, r, n)
+    end
+end
+
+-- The kernel procedures the test calls, each through the domain usb.
+proc t_hid_key_byte(out: @u8) -> bool in any
+    var r: bool = false
+    enter usb do
+        r <- hid_key_byte(out)
+    end
+    return r
+end
+
+proc t_input_removed(i: u64) in any
+    enter usb do
+        input_removed(i)
+    end
+end
+
+proc t_usb_pointer_layout(i: u64) -> @HidLayout in any
+    var r: @HidLayout = trust @HidLayout 0
+    enter usb do
+        r <- usb_pointer_layout(i)
+    end
+    return r
+end
+
+proc t_hid_parse_pointer(desc: @u8, len: u64, out: @HidLayout) -> bool in any
+    var r: bool = false
+    enter usb do
+        r <- hid_parse_pointer(desc, len, out)
+    end
+    return r
+end
+
+proc kmain(u: u64) -> u64 in boot
+    enter usb do
+        hid_reset()
+        input_head <- 0
+        input_tail <- 0
+        input_screen_w <- 100
+        input_screen_h <- 100
+        -- The hook type of usb.tmxl takes input_report as it is.
+        usb_report <- input_report
+    end
+
+    -- A keyboard report of device 3: the make code of A in set 1, no pointer event.
+    mem.set(&rep[0], 0, 8)
+    rep[2] <- 0x04
+    report(USB_KIND_KEYBOARD, 8)
+    var b: u8 = 0
+    if not t_hid_key_byte(&b) or b != 0x1E or t_hid_key_byte(&b) then return 1 end
+    var p: InputPointer
+    if input_pointer(&p) then return 2 end
+
+    -- A mouse report of the same device: a relative move with its buttons, no key byte.
+    rep[0] <- 0x01
+    rep[1] <- 5
+    rep[2] <- 0xFD
+    report(USB_KIND_MOUSE, 4)
+    if t_hid_key_byte(&b) then return 3 end
+    if not input_pointer(&p) or p.absolute or p.dx != 5 or p.dy != -3 or p.buttons != 1 then return 4 end
+
+    -- The keyboard path still holds A down: its release comes from the next keyboard report.
+    mem.set(&rep[0], 0, 8)
+    report(USB_KIND_KEYBOARD, 8)
+    if not t_hid_key_byte(&b) or b != 0x9E then return 5 end
+
+    -- A removed device releases a held key.
+    rep[2] <- 0x05
+    report(USB_KIND_KEYBOARD, 8)
+    if not t_hid_key_byte(&b) or b != 0x30 then return 6 end
+    t_input_removed(3)
+    if not t_hid_key_byte(&b) or b != 0xB0 then return 7 end
+
+    -- A tablet report without a parsed layout is dropped, and an unknown kind too.
+    report(USB_KIND_TABLET, 6)
+    report(USB_KIND_HUB, 1)
+    if input_pointer(&p) or t_hid_key_byte(&b) then return 8 end
+
+    -- A mouse with a relative layout: the report is read with it, not as a boot report.
+    l = t_usb_pointer_layout(3)
+    if not t_hid_parse_pointer(&razer[0], 79, l) then return 9 end
+    mem.set(&rep[0], 0, 8)
+    rep[6] <- 0xFF
+    rep[7] <- 0xFF
+    report(USB_KIND_MOUSE, 8)
+    if not input_pointer(&p) or p.absolute or p.dx != 0 or p.dy != -1 or p.buttons != 0 then return 10 end
+    rep[0] <- 0x03
+    rep[1] <- 0x7F
+    rep[4] <- 0x2C
+    rep[5] <- 0x01
+    rep[6] <- 0xF6
+    report(USB_KIND_MOUSE, 8)
+    if not input_pointer(&p) or p.dx != 300 or p.dy != -10 or p.buttons != 3 then return 11 end
+    -- A short report gives no event; a tablet report with this relative layout neither.
+    report(USB_KIND_MOUSE, 6)
+    report(USB_KIND_TABLET, 8)
+    if input_pointer(&p) then return 12 end
+    -- Without the layout the same device is a boot mouse again.
+    l.valid <- false
+    report(USB_KIND_MOUSE, 8)
+    if not input_pointer(&p) or p.dx != 127 or p.dy != 0 or p.buttons != 3 then return 13 end
+    return 0
+end

@@ -1,0 +1,97 @@
+-- HPET main counter as a nanosecond clock; the comparators stay untouched.
+
+use "acpi.tmxl"
+use "lapic.tmxl"
+
+-- Byte offsets of the general capabilities, the general configuration and the main counter.
+const HPET_CAP: u64 = 0x000
+const HPET_CONFIG: u64 = 0x010
+const HPET_COUNTER: u64 = 0x0F0
+const HPET_CAP_64BIT: u32 = 0x2000
+const HPET_ENABLE: u32 = 0x1
+-- The specification allows a period of at most 100 ns, given in femtoseconds.
+const HPET_PERIOD_MAX: u32 = 100000000
+const HPET_FS_PER_NS: u64 = 1000000
+
+static hpet_base : u64
+static hpet_ready : bool
+static hpet_period_fs : u32
+static hpet_wide : bool
+-- A 32-bit counter is extended in software: the last value read and the wraps seen so far.
+static hpet_last_low : u32
+static hpet_wraps : u64
+
+proc hpet_mmio_read32(offset: u64) -> u32 in any
+    if hpet_base == 0 then return 0 end
+    p = trust mmio@u32 (hpet_base + offset)
+    return p^
+end
+
+proc hpet_mmio_write32(offset: u64, value: u32) in any
+    if hpet_base == 0 then return end
+    p = trust mmio@u32 (hpet_base + offset)
+    p^ <- value
+end
+
+-- Register access and mapping; tests stub them, since a test also runs inside the live kernel.
+static hpet_read32 : proc(u64) -> u32 = hpet_mmio_read32
+static hpet_write32 : proc(u64, u32) = hpet_mmio_write32
+static hpet_map : proc(u64) -> bool = apic_map_uncached
+
+-- Maps the HPET from the ACPI table, checks its period and starts the main counter; false without a usable HPET.
+proc hpet_init() -> bool in boot
+    hpet_ready <- false
+    if acpi_hpet_base == 0 then return false end
+    if not hpet_map(acpi_hpet_base) then return false end
+    hpet_base <- acpi_hpet_base
+    cap = hpet_read32(HPET_CAP)
+    period = hpet_read32(HPET_CAP + 4)
+    if period == 0 or period > HPET_PERIOD_MAX then return false end
+    hpet_period_fs <- period
+    hpet_wide <- cap & HPET_CAP_64BIT != 0
+    hpet_last_low <- 0
+    hpet_wraps <- 0
+    hpet_write32(HPET_CONFIG, hpet_read32(HPET_CONFIG) | HPET_ENABLE)
+    hpet_ready <- true
+    return true
+end
+
+-- Converts counter ticks to nanoseconds in two parts, so the product never exceeds 64 bits before the result does.
+proc hpet_ticks_to_ns(ticks: u64, period_fs: u32) -> u64 in any
+    p = period_fs as u64
+    return (ticks / HPET_FS_PER_NS) * p + (ticks % HPET_FS_PER_NS) * p / HPET_FS_PER_NS
+end
+
+-- Reads the main counter; the high half is read before and after the low half, so a carry between the two reads is caught.
+proc hpet_counter() -> u64 in any
+    if hpet_wide then
+        loop
+            high = hpet_read32(HPET_COUNTER + 4)
+            low = hpet_read32(HPET_COUNTER)
+            if hpet_read32(HPET_COUNTER + 4) == high then
+                return (high as u64) << 32 | low as u64
+            end
+        end
+    end
+    low = hpet_read32(HPET_COUNTER)
+    if low < hpet_last_low then hpet_wraps <- hpet_wraps + 1 end
+    hpet_last_low <- low
+    return hpet_wraps << 32 | low as u64
+end
+
+-- Nanoseconds since the counter started, 0 without an HPET.
+proc hpet_ns() -> u64 in any
+    if not hpet_ready then return 0 end
+    return hpet_ticks_to_ns(hpet_counter(), hpet_period_fs)
+end
+
+-- When an HPET is in use its counter moves; without one there is nothing to check.
+proc hpet_selftest() -> bool in any
+    if not hpet_ready then return true end
+    before = hpet_counter()
+    for i in 0 .. 1000000 do
+        if hpet_counter() != before then return true end
+        cpu.pause()
+    end
+    return false
+end

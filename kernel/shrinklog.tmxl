@@ -1,0 +1,272 @@
+-- The undo logs of shrink as files /var/shrink/<partition>.log in TamFS on the stick, or on a live stick (M52b) as one log written straight into the stick's TamFS partition, which the session's RAM disk leaves free; and the check at boot for one left unfinished.
+
+use "shrink.tmxl"
+use "fs.tmxl"
+
+const SHRINKLOG_DIR: str = "/var/shrink"
+const SHRINKLOG_STOP: str = "/var/shrink/stop-after"
+const SHRINKLOG_MAX: u64 = 4
+
+static shrinklog_path : [u8; 96] in fs
+static shrinklog_path_len : u64 in fs
+-- The unfinished logs found at boot: the disk signature, the partition's first sector and its name.
+static shrinklog_sig : [u64; 4] in fs
+static shrinklog_first : [u64; 4] in fs
+static shrinklog_names : [u8; 64] in fs
+static shrinklog_name_len : [u64; 4] in fs
+static shrinklog_count : u64 in fs
+static shrinklog_entry : FsEntry in fs
+static shrinklog_num : [u8; 24] in fs
+
+-- The raw log of a live stick: a header sector at the partition's start, the log's bytes from the 4 KiB block after it; only one log at a time.
+const SHRINKLOG_RAW_MAGIC: str = "TAMXOS-SHRINKLOG"
+const SHRINKLOG_RAW_DATA: u64 = 8
+static shrinklog_raw : bool in fs
+static shrinklog_raw_lo : u64 in fs
+static shrinklog_raw_hi : u64 in fs
+static shrinklog_raw_hdr : [u8; 512] in fs
+static shrinklog_raw_sec : [u8; 512] in fs
+static shrinklog_raw_read : proc(u64, u64, @u8) -> bool in fs in fs = blk_read_unset
+static shrinklog_raw_write : proc(u64, u64, @u8) -> bool in fs in fs = blk_write_unset
+static shrinklog_raw_flush : proc() -> bool in fs in fs = shrinklog_no_flush
+
+proc shrinklog_no_flush() -> bool in fs
+    return true
+end
+
+-- Keeps the undo log in sectors [lo, hi) of the stick through read and write, past the RAM disk.
+proc shrinklog_use_raw(lo: u64, hi: u64, read: proc(u64, u64, @u8) -> bool in fs, write: proc(u64, u64, @u8) -> bool in fs, flush: proc() -> bool in fs) in fs
+    shrinklog_raw <- true
+    shrinklog_raw_lo <- lo
+    shrinklog_raw_hi <- hi
+    shrinklog_raw_read <- read
+    shrinklog_raw_write <- write
+    shrinklog_raw_flush <- flush
+end
+
+-- Reads the raw header; true when it holds a log, whose name and length it keeps in shrinklog_raw_hdr.
+proc shrinklog_raw_load() -> bool in fs
+    if not shrinklog_raw_read(shrinklog_raw_lo, 1, &shrinklog_raw_hdr[0]) then return false end
+    m = SHRINKLOG_RAW_MAGIC
+    for i in 0 .. m.len do
+        if shrinklog_raw_hdr[i] != m.bytes[i] then return false end
+    end
+    n = shrinklog_raw_hdr[16] as u64
+    return n > 0 and n <= 16
+end
+
+-- The length of the raw log in the header.
+proc shrinklog_raw_len() -> u64 in fs
+    w = trust @u64 &shrinklog_raw_hdr[40]
+    return w^
+end
+
+-- Writes the header with the current name and the length.
+proc shrinklog_raw_store(len: u64) -> bool in fs
+    mem.set(&shrinklog_raw_hdr[0], 0, 512)
+    m = SHRINKLOG_RAW_MAGIC
+    mem.copy(&shrinklog_raw_hdr[0], &m.bytes[0], m.len)
+    -- The name is the partition's: the path without its directory and .log.
+    d = SHRINKLOG_DIR
+    n = shrinklog_path_len - d.len - 1 - 4
+    shrinklog_raw_hdr[16] <- n as u8
+    mem.copy(&shrinklog_raw_hdr[24], &shrinklog_path[d.len + 1], n)
+    w = trust @u64 &shrinklog_raw_hdr[40]
+    w^ <- len
+    return shrinklog_raw_write(shrinklog_raw_lo, 1, &shrinklog_raw_hdr[0])
+end
+
+-- Copies n bytes at byte offset at of the raw log off the stick, or with write onto it, a sector at a time where it is not whole.
+proc shrinklog_raw_move(at: u64, p: @u8, n: u64, write: bool) -> bool in fs
+    first = shrinklog_raw_lo + SHRINKLOG_RAW_DATA
+    if first + (at + n + 511) / 512 > shrinklog_raw_hi then return false end
+    var done: u64 = 0
+    while done < n do
+        pos = at + done
+        s = first + pos / 512
+        off = pos % 512
+        var take = 512 - off
+        if take > n - done then take <- n - done end
+        if off == 0 and take == 512 then
+            -- Whole sectors go in one transfer.
+            whole = (n - done) / 512
+            if write then
+                if not shrinklog_raw_write(s, whole, &p[done]) then return false end
+            elif not shrinklog_raw_read(s, whole, &p[done]) then
+                return false
+            end
+            done <- done + whole * 512
+        else
+            if not shrinklog_raw_read(s, 1, &shrinklog_raw_sec[0]) then return false end
+            if write then
+                mem.copy(&shrinklog_raw_sec[off], &p[done], take)
+                if not shrinklog_raw_write(s, 1, &shrinklog_raw_sec[0]) then return false end
+            else
+                mem.copy(&p[done], &shrinklog_raw_sec[off], take)
+            end
+            done <- done + take
+        end
+    end
+    return true
+end
+
+proc shrinklog_raw_put(at: u64, p: @u8, n: u64) -> bool in fs
+    var len: u64 = 0
+    if shrinklog_raw_load() then len <- shrinklog_raw_len() end
+    if not shrinklog_raw_move(at, p, n, true) then return false end
+    if at + n > len then len <- at + n end
+    if not shrinklog_raw_store(len) then return false end
+    return shrinklog_raw_flush()
+end
+
+proc shrinklog_raw_get(at: u64, p: @u8, n: u64) -> u64 in fs
+    if not shrinklog_raw_load() then return 0 end
+    len = shrinklog_raw_len()
+    if at >= len then return 0 end
+    var take = n
+    if take > len - at then take <- len - at end
+    if not shrinklog_raw_move(at, p, take, false) then return 0 end
+    return take
+end
+
+proc shrinklog_raw_reset() -> bool in fs
+    if not shrinklog_raw_store(0) then return false end
+    return shrinklog_raw_flush()
+end
+
+-- True while the raw log of a live stick holds bytes, so the stick's partition must not be taken.
+proc shrinklog_raw_busy() -> bool in fs
+    return shrinklog_raw and shrinklog_raw_load() and shrinklog_raw_len() > 0
+end
+
+
+proc shrinklog_put(at: u64, p: @u8, n: u64) -> bool in fs
+    if not fs_is_mounted then return false end
+    if not fs_write(&shrinklog_path[0], shrinklog_path_len, at, p, n) then return false end
+    return blkdev_flush(blkdev_root())
+end
+
+proc shrinklog_get(at: u64, p: @u8, n: u64) -> u64 in fs
+    if not fs_is_mounted then return 0 end
+    return fs_read(&shrinklog_path[0], shrinklog_path_len, at, p, n)
+end
+
+proc shrinklog_reset() -> bool in fs
+    if not fs_is_mounted then return false end
+    return fs_truncate(&shrinklog_path[0], shrinklog_path_len, 0)
+end
+
+-- Halts the machine without another write, as the crash test of scripts/dualboot-test.ps1 wants it.
+proc shrinklog_halt() in fs
+    fs_halt_line("shrink: stopped for the test")
+    loop
+        cpu.cli()
+        cpu.hlt()
+    end
+end
+
+-- Points the undo log at the file of the partition with that name.
+proc shrinklog_use(name: @u8, n: u64) in fs
+    var len = blkdev_put_str(&shrinklog_path[0], 96, 0, SHRINKLOG_DIR)
+    len <- blkdev_put_str(&shrinklog_path[0], 96, len, "/")
+    len <- blkdev_put_bytes(&shrinklog_path[0], 96, len, name, n)
+    shrinklog_path_len <- blkdev_put_str(&shrinklog_path[0], 96, len, ".log")
+    if shrinklog_raw then
+        shrink_log_put <- shrinklog_raw_put
+        shrink_log_get <- shrinklog_raw_get
+        shrink_log_reset <- shrinklog_raw_reset
+    else
+        shrink_log_put <- shrinklog_put
+        shrink_log_get <- shrinklog_get
+        shrink_log_reset <- shrinklog_reset
+    end
+    shrink_stop <- shrinklog_halt
+end
+
+-- Reads the test's stop file, if there is one, into shrink_stop_after and removes it, so it counts for one shrink.
+proc shrinklog_stop_file() in fs
+    shrink_stop_after <- 0
+    if not fs_is_mounted then return end
+    p = SHRINKLOG_STOP
+    got = fs_read(&p.bytes[0], p.len, 0, &shrinklog_num[0], 20)
+    if got == 0 then return end
+    var v: u64 = 0
+    for i in 0 .. got do
+        c = shrinklog_num[i]
+        if c >= '0' and c <= '9' then v <- v * 10 + (c - '0') as u64 end
+    end
+    fs_delete(&p.bytes[0], p.len)
+    shrink_stop_after <- v
+end
+
+-- Looks for undo logs that are not finished and names each in the boot log; their disks take no shrink or install-part until shrink undo.
+proc shrinklog_boot() in fs
+    shrinklog_count <- 0
+    if shrinklog_raw then
+        if shrinklog_raw_load() and shrinklog_raw_len() > 0 then
+            n = shrinklog_raw_hdr[16] as u64
+            mem.copy(&shrinklog_entry.name[0], &shrinklog_raw_hdr[24], n)
+            shrinklog_found(n)
+        end
+        return
+    end
+    if not fs_is_mounted then return end
+    d = SHRINKLOG_DIR
+    var index: u64 = 0
+    while shrinklog_count < SHRINKLOG_MAX and fs_list(&d.bytes[0], d.len, index, &shrinklog_entry) do
+        index <- index + 1
+        e = &shrinklog_entry
+        n = e.name_len
+        if n > 4 and n <= 20 and e.name[n - 4] == '.' and e.name[n - 3] == 'l' and e.name[n - 2] == 'o' and e.name[n - 1] == 'g' then
+            shrinklog_found(n - 4)
+        end
+    end
+end
+
+-- Names the log of the partition whose name is the first n bytes of shrinklog_entry.name when it is unfinished, and keeps it.
+proc shrinklog_found(n: u64) in fs
+    e = &shrinklog_entry
+    shrinklog_use(&e.name[0], n)
+    if shrink_log_read_header() and shrink_log_phase() == SH_LOG_WRITING then
+        k = shrinklog_count
+        shrinklog_sig[k] <- shrink_log_signature()
+        shrinklog_first[k] <- shrink_log_first()
+        mem.copy(&shrinklog_names[k * 16], &e.name[0], n)
+        shrinklog_name_len[k] <- n
+        shrinklog_count <- k + 1
+        fsl_str("shrink: unfinished on ")
+        fsl_bytes(&e.name[0], n)
+        fsl_str(", run shrink undo ")
+        fsl_bytes(&e.name[0], n)
+        fsl_line("")
+    end
+end
+
+-- The name of an unfinished shrink on the disk with that MBR signature, 0 length when there is none.
+proc shrinklog_blocking(signature: u64, out: @u8) -> u64 in fs
+    for k in 0 .. shrinklog_count do
+        if shrinklog_sig[k] == signature then
+            n = shrinklog_name_len[k]
+            mem.copy(out, &shrinklog_names[k * 16], n)
+            return n
+        end
+    end
+    return 0
+end
+
+-- Forgets an unfinished shrink once shrink undo has put its disk back.
+proc shrinklog_cleared(signature: u64, first: u64) in fs
+    var k: u64 = 0
+    while k < shrinklog_count do
+        if shrinklog_sig[k] == signature and shrinklog_first[k] == first then
+            last = shrinklog_count - 1
+            shrinklog_sig[k] <- shrinklog_sig[last]
+            shrinklog_first[k] <- shrinklog_first[last]
+            mem.copy(&shrinklog_names[k * 16], &shrinklog_names[last * 16], 16)
+            shrinklog_name_len[k] <- shrinklog_name_len[last]
+            shrinklog_count <- last
+        else
+            k <- k + 1
+        end
+    end
+end

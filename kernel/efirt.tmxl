@@ -1,0 +1,431 @@
+-- UEFI runtime services in physical mode for the firmware's boot entries; TamXOs never calls SetVirtualAddressMap.
+
+use "domain.tmxl"
+use "boot_info.tmxl"
+use "paging.tmxl"
+
+const EFIRT_ST_SIGNATURE: u64 = 0x5453595320494249
+const EFIRT_RT_SIGNATURE: u64 = 0x56524553544E5552
+const EFIRT_ST_RUNTIME: u64 = 88
+const EFIRT_RT_GET_VARIABLE: u64 = 72
+const EFIRT_RT_SET_VARIABLE: u64 = 88
+const EFIRT_NOT_FOUND: u64 = 0x800000000000000E
+-- Non-volatile, boot service and runtime access, as the boot variables need.
+const EFIRT_ATTRS: u64 = 7
+const EFIRT_LOW_LIMIT: u64 = 0x100000000
+const EFIRT_HIGH_MAX: u64 = 8
+-- A runtime range above 4 GiB is mapped only up to this size.
+const EFIRT_HIGH_CAP: u64 = 0x4000000
+const EFIRT_VAR_CAP: u64 = 4096
+const EFIRT_NAME_CAP: u64 = 64
+-- Results of efirt_get_variable besides the size.
+const EFIRT_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const EFIRT_FAIL: u64 = 0xFFFFFFFFFFFFFFFE
+-- Boot#### numbers that efirt_boot_add and the listing look at.
+const EFIRT_BOOT_SCAN: u64 = 256
+const EFIRT_LOAD_ACTIVE: u64 = 1
+const EFIRT_HD_NODE: u64 = 42
+const EFIRT_OUT_CAP: u64 = 4096
+const EFIRT_DESC_CAP: u64 = 48
+
+-- EFI_GLOBAL_VARIABLE, 8BE4DF61-93CA-11D2-AA0D-00E098032B8C, in its byte order.
+static efirt_global : [u8; 16] in efi = [0x61, 0xDF, 0xE4, 0x8B, 0xCA, 0x93, 0xD2, 0x11, 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C]
+
+static efirt_system : u64 in efi
+static efirt_runtime : u64 in efi
+static efirt_ok : bool in efi
+static efirt_high_lo : [u64; 8] in efi
+static efirt_high_hi : [u64; 8] in efi
+static efirt_high_count : u64 in efi
+
+-- Variable access behind hooks: the name in UCS-2, the data, its size; host tests replace them with a RAM store.
+static efirt_get_variable : proc(@u8, @u8, u64) -> u64 in efi in efi = efirt_fw_get
+static efirt_set_variable : proc(@u8, @u8, u64) -> bool in efi in efi = efirt_fw_set
+
+static efirt_name : [u8; 64] in efi
+static efirt_var : [u8; 4096] in efi
+static efirt_order : [u8; 4096] in efi
+static efirt_size : u64 in efi
+static efirt_out : [u8; 4096] in efi
+static efirt_out_len : u64 in efi
+
+-- Calls the firmware function fn with the Microsoft x64 convention: five arguments, interrupts off, SSE allowed, a 16-byte aligned stack with 32 bytes of shadow space.
+asm proc efirt_call(fn: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 in efi
+    push rbp
+    mov rbp, rsp
+    push rbx
+    db 0x9C
+    cli
+    mov rax, cr0
+    push rax
+    mov rax, cr4
+    push rax
+    or rax, 0x600
+    mov cr4, rax
+    mov rax, cr0
+    and rax, -13
+    or rax, 2
+    mov cr0, rax
+    mov rbx, rsp
+    and rsp, -16
+    sub rsp, 48
+    mov rax, [rbp + 16]
+    mov [rsp + 32], rax
+    mov rcx, [rbp + 48]
+    mov rdx, [rbp + 40]
+    mov r8, [rbp + 32]
+    mov r9, [rbp + 24]
+    mov rax, [rbp + 56]
+    call rax
+    mov rsp, rbx
+    pop rcx
+    mov cr4, rcx
+    pop rcx
+    mov cr0, rcx
+    db 0x9D
+    pop rbx
+    pop rbp
+    ret
+end
+
+proc efirt_r64(at: u64) -> u64 in any
+    return (trust @u64 at)^
+end
+
+-- Takes the system table and the reserved ranges above 4 GiB from the loader's BootInfo; kmain calls it before pmm may reuse that page.
+proc efirt_set_in(info: @BootInfo) in efi
+    efirt_system <- 0
+    efirt_high_count <- 0
+    if info.firmware != BOOT_FIRMWARE_UEFI then return end
+    efirt_system <- info.efi_system
+    for i in 0 .. boot_map_count(info) do
+        e = boot_map_at(info, i)
+        if e.kind == E820_RESERVED and e.base >= EFIRT_LOW_LIMIT and e.length <= EFIRT_HIGH_CAP and efirt_high_count < EFIRT_HIGH_MAX then
+            efirt_high_lo[efirt_high_count] <- e.base
+            efirt_high_hi[efirt_high_count] <- e.base + e.length
+            efirt_high_count <- efirt_high_count + 1
+        end
+    end
+end
+
+proc efirt_set(info: @BootInfo) in any
+    enter efi do
+        efirt_set_in(info)
+    end
+end
+
+-- Maps the runtime ranges above 4 GiB and checks the signatures of the system and runtime tables; true when the variable services can be called.
+proc efirt_init() -> bool in boot
+    var lo: [u64; 8]
+    var hi: [u64; 8]
+    var n: u64 = 0
+    var system: u64 = 0
+    enter efi do
+        efirt_ok <- false
+        system <- efirt_system
+        n <- efirt_high_count
+        for i in 0 .. n do
+            lo[i % 8] <- efirt_high_lo[i % 8]
+            hi[i % 8] <- efirt_high_hi[i % 8]
+        end
+    end
+    if system < PAGE_SIZE then return false end
+    -- The mapping is the first core's page tables; the checks and the services then belong to the domain.
+    for i in 0 .. n do
+        if not paging_map_range(lo[i % 8], lo[i % 8], hi[i % 8] - lo[i % 8], PAGE_PRESENT | PAGE_WRITE) then return false end
+    end
+    var ok = false
+    enter efi do
+        ok <- efirt_check()
+    end
+    return ok
+end
+
+-- Checks the signatures of the system and runtime tables; true when the variable services can be called.
+proc efirt_check() -> bool in efi
+    if efirt_system >= EFIRT_LOW_LIMIT or efirt_r64(efirt_system) != EFIRT_ST_SIGNATURE then return false end
+    rt = efirt_r64(efirt_system + EFIRT_ST_RUNTIME)
+    if rt < PAGE_SIZE or rt >= EFIRT_LOW_LIMIT or efirt_r64(rt) != EFIRT_RT_SIGNATURE then return false end
+    efirt_runtime <- rt
+    efirt_ok <- true
+    return true
+end
+
+-- Where the runtime services are, 0 before efirt_init found them.
+proc efirt_runtime_at() -> u64 in any
+    var r: u64 = 0
+    enter efi do
+        r <- efirt_runtime
+    end
+    return r
+end
+
+proc efirt_ready_in() -> bool in efi
+    return efirt_ok
+end
+
+proc efirt_ready() -> bool in any
+    var r: bool = false
+    enter efi do
+        r <- efirt_ready_in()
+    end
+    return r
+end
+
+-- GetVariable of the global vendor GUID into buf; the size, EFIRT_NONE when it does not exist or EFIRT_FAIL.
+proc efirt_fw_get(name: @u8, buf: @u8, cap: u64) -> u64 in efi
+    if not efirt_ok then return EFIRT_FAIL end
+    efirt_size <- cap
+    r = efirt_call(efirt_r64(efirt_runtime + EFIRT_RT_GET_VARIABLE), trust u64 name, trust u64 &efirt_global[0], 0, trust u64 &efirt_size, trust u64 buf)
+    if r == EFIRT_NOT_FOUND then return EFIRT_NONE end
+    if r != 0 then return EFIRT_FAIL end
+    return efirt_size
+end
+
+-- SetVariable of the global vendor GUID, non-volatile; size 0 deletes the variable.
+proc efirt_fw_set(name: @u8, data: @u8, size: u64) -> bool in efi
+    if not efirt_ok then return false end
+    r = efirt_call(efirt_r64(efirt_runtime + EFIRT_RT_SET_VARIABLE), trust u64 name, trust u64 &efirt_global[0], EFIRT_ATTRS, size, trust u64 data)
+    return r == 0 or (size == 0 and r == EFIRT_NOT_FOUND)
+end
+
+-- Bytes
+
+proc efirt_put16(p: @u8, at: u64, v: u64) in any
+    p[at] <- (v & 0xFF) as u8
+    p[at + 1] <- ((v >> 8) & 0xFF) as u8
+end
+
+proc efirt_get16(p: @u8, at: u64) -> u64 in any
+    return p[at] as u64 | (p[at + 1] as u64 << 8)
+end
+
+proc efirt_put_n(p: @u8, at: u64, v: u64, n: u64) in any
+    for k in 0 .. n do
+        p[at + k] <- ((v >> (8 * k) as u32) & 0xFF) as u8
+    end
+end
+
+proc efirt_hex(d: u64) -> u8 in any
+    if d < 10 then return d as u8 + '0' end
+    return d as u8 - 10 + 'A'
+end
+
+-- Writes s in UCS-2 with its terminating zero at p[at]; returns the offset behind it.
+proc efirt_ucs2(p: @u8, at: u64, s: str) -> u64 in any
+    for k in 0 .. s.len do efirt_put16(p, at + 2 * k, s.bytes[k] as u64) end
+    efirt_put16(p, at + 2 * s.len, 0)
+    return at + 2 * s.len + 2
+end
+
+-- The UCS-2 name of the variable prefix followed by the number in four hex digits, as Boot0003, in efirt_name.
+proc efirt_numbered(prefix: str, number: u64) -> @u8 in efi
+    var at: u64 = 0
+    for k in 0 .. prefix.len do
+        efirt_put16(&efirt_name[0], at, prefix.bytes[k] as u64)
+        at <- at + 2
+    end
+    for k in 0 .. 4 do
+        efirt_put16(&efirt_name[0], at, efirt_hex((number >> (12 - 4 * k) as u32) & 0xF) as u64)
+        at <- at + 2
+    end
+    efirt_put16(&efirt_name[0], at, 0)
+    return &efirt_name[0]
+end
+
+proc efirt_named(s: str) -> @u8 in efi
+    efirt_ucs2(&efirt_name[0], 0, s)
+    return &efirt_name[0]
+end
+
+-- Load options
+
+-- Builds an EFI_LOAD_OPTION in out: active, the description, a hard-drive node of the GPT partition and the file node of path, no optional data; returns its size.
+proc efirt_load_option(out: @u8, desc: str, number: u64, first: u64, sectors: u64, guid: @u8, path: str) -> u64 in efi
+    file_node = 4 + 2 * (path.len + 1)
+    efirt_put_n(out, 0, EFIRT_LOAD_ACTIVE, 4)
+    efirt_put16(out, 4, EFIRT_HD_NODE + file_node + 4)
+    var at = efirt_ucs2(out, 6, desc)
+    out[at] <- 4
+    out[at + 1] <- 1
+    efirt_put16(out, at + 2, EFIRT_HD_NODE)
+    efirt_put_n(out, at + 4, number, 4)
+    efirt_put_n(out, at + 8, first, 8)
+    efirt_put_n(out, at + 16, sectors, 8)
+    mem.copy(&out[at + 24], guid, 16)
+    -- Partition format GPT, signature type GUID.
+    out[at + 40] <- 2
+    out[at + 41] <- 2
+    at <- at + EFIRT_HD_NODE
+    out[at] <- 4
+    out[at + 1] <- 4
+    efirt_put16(out, at + 2, file_node)
+    at <- efirt_ucs2(out, at + 4, path)
+    out[at] <- 0x7F
+    out[at + 1] <- 0xFF
+    efirt_put16(out, at + 2, 4)
+    return at + 4
+end
+
+-- The description of the load option in efirt_var of size n, as ASCII into out; returns its length.
+proc efirt_option_desc(n: u64, out: @u8, cap: u64) -> u64 in efi
+    var len: u64 = 0
+    var at: u64 = 6
+    while at + 1 < n do
+        c = efirt_get16(&efirt_var[0], at)
+        if c == 0 then break end
+        if len < cap then
+            if c >= 32 and c < 127 then out[len] <- c as u8 else out[len] <- '?' end
+            len <- len + 1
+        end
+        at <- at + 2
+    end
+    return len
+end
+
+proc efirt_desc_is(n: u64, s: str) -> bool in efi
+    var buf: [u8; 48]
+    len = efirt_option_desc(n, &buf[0], EFIRT_DESC_CAP)
+    if len != s.len then return false end
+    for k in 0 .. len do
+        if buf[k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+-- Boot entries
+
+-- Writes the load option as the Boot#### whose description equals desc, else as the first free number, and appends it to BootOrder; the number or EFIRT_NONE.
+proc efirt_boot_add_in(desc: str, number: u64, first: u64, sectors: u64, guid: @u8, path: str) -> u64 in efi
+    var pick = EFIRT_NONE
+    var free = EFIRT_NONE
+    for k in 0 .. EFIRT_BOOT_SCAN do
+        n = efirt_get_variable(efirt_numbered("Boot", k), &efirt_var[0], EFIRT_VAR_CAP)
+        if n == EFIRT_NONE then
+            if free == EFIRT_NONE then free <- k end
+        elif n != EFIRT_FAIL and n >= 6 and efirt_desc_is(n, desc) then
+            pick <- k
+            break
+        end
+    end
+    if pick == EFIRT_NONE then pick <- free end
+    if pick == EFIRT_NONE then return EFIRT_NONE end
+    size = efirt_load_option(&efirt_var[0], desc, number, first, sectors, guid, path)
+    if not efirt_set_variable(efirt_numbered("Boot", pick), &efirt_var[0], size) then return EFIRT_NONE end
+    if not efirt_order_append(pick) then return EFIRT_NONE end
+    return pick
+end
+
+proc efirt_boot_add(desc: str, number: u64, first: u64, sectors: u64, guid: @u8, path: str) -> u64 in any
+    var r: u64 = 0
+    enter efi do
+        r <- efirt_boot_add_in(desc, number, first, sectors, guid, path)
+    end
+    return r
+end
+
+-- Appends the number to BootOrder unless it is there already, so the system that booted first so far still does.
+proc efirt_order_append(number: u64) -> bool in efi
+    var n = efirt_get_variable(efirt_named("BootOrder"), &efirt_order[0], EFIRT_VAR_CAP)
+    if n == EFIRT_FAIL then return false end
+    if n == EFIRT_NONE then n <- 0 end
+    n <- n / 2 * 2
+    for k in 0 .. n / 2 do
+        if efirt_get16(&efirt_order[0], 2 * k) == number then return true end
+    end
+    if n + 2 > EFIRT_VAR_CAP then return false end
+    efirt_put16(&efirt_order[0], n, number)
+    return efirt_set_variable(efirt_named("BootOrder"), &efirt_order[0], n + 2)
+end
+
+-- Sets BootNext, so the next start boots the entry once; false when there is no such Boot####.
+proc efirt_boot_next_in(number: u64) -> bool in efi
+    n = efirt_get_variable(efirt_numbered("Boot", number), &efirt_var[0], EFIRT_VAR_CAP)
+    if n == EFIRT_NONE or n == EFIRT_FAIL then return false end
+    var v: [u8; 2]
+    efirt_put16(&v[0], 0, number)
+    return efirt_set_variable(efirt_named("BootNext"), &v[0], 2)
+end
+
+proc efirt_boot_next(number: u64) -> bool in any
+    var r: bool = false
+    enter efi do
+        r <- efirt_boot_next_in(number)
+    end
+    return r
+end
+
+-- Listing
+
+proc efirt_s(s: str) in efi
+    for k in 0 .. s.len do
+        if efirt_out_len < EFIRT_OUT_CAP then
+            efirt_out[efirt_out_len] <- s.bytes[k]
+            efirt_out_len <- efirt_out_len + 1
+        end
+    end
+end
+
+proc efirt_c(c: u8) in efi
+    if efirt_out_len < EFIRT_OUT_CAP then
+        efirt_out[efirt_out_len] <- c
+        efirt_out_len <- efirt_out_len + 1
+    end
+end
+
+proc efirt_h4(v: u64) in efi
+    for k in 0 .. 4 do efirt_c(efirt_hex((v >> (12 - 4 * k) as u32) & 0xF)) end
+end
+
+-- Lists BootOrder, BootNext and every Boot#### with its number, * when active, and its description; returns the length of the text in efirt_text.
+proc efirt_boot_list_in() -> u64 in efi
+    efirt_out_len <- 0
+    n = efirt_get_variable(efirt_named("BootOrder"), &efirt_order[0], EFIRT_VAR_CAP)
+    efirt_s("BootOrder:")
+    if n != EFIRT_NONE and n != EFIRT_FAIL then
+        for k in 0 .. n / 2 do
+            efirt_c(' ')
+            efirt_h4(efirt_get16(&efirt_order[0], 2 * k))
+        end
+    end
+    efirt_c('\n')
+    var v: [u8; 2]
+    if efirt_get_variable(efirt_named("BootNext"), &v[0], 2) == 2 then
+        efirt_s("BootNext: ")
+        efirt_h4(efirt_get16(&v[0], 0))
+        efirt_c('\n')
+    end
+    var desc: [u8; 48]
+    for k in 0 .. EFIRT_BOOT_SCAN do
+        m = efirt_get_variable(efirt_numbered("Boot", k), &efirt_var[0], EFIRT_VAR_CAP)
+        if m != EFIRT_NONE and m != EFIRT_FAIL and m >= 6 then
+            efirt_s("Boot")
+            efirt_h4(k)
+            if efirt_var[0] & 1 != 0 then efirt_s(" * ") else efirt_s("   ") end
+            len = efirt_option_desc(m, &desc[0], EFIRT_DESC_CAP)
+            for i in 0 .. len do efirt_c(desc[i]) end
+            efirt_c('\n')
+        end
+    end
+    return efirt_out_len
+end
+
+proc efirt_boot_list() -> u64 in any
+    var r: u64 = 0
+    enter efi do
+        r <- efirt_boot_list_in()
+    end
+    return r
+end
+
+proc efirt_text_in() -> @u8 in efi
+    return &efirt_out[0]
+end
+
+proc efirt_text() -> @u8 in any
+    var r: @u8 = trust @u8 0
+    enter efi do
+        r <- efirt_text_in()
+    end
+    return r
+end

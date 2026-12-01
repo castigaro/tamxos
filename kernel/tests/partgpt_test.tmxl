@@ -1,0 +1,727 @@
+-- Host test of install-part on a GPT disk, the firmware boot entry, the GPT shrink step and the shared ESP, over sparse RAM disks laid out like a UEFI PC's and a stick.
+
+use "../parts.tmxl"
+use "../shrink.tmxl"
+
+-- Device 0 is sd0, the UEFI PC's disk; device 1 is ub0, the stick TamXOs runs from.
+const SD_SECTORS: u64 = 2097152
+const UB_SECTORS: u64 = 524288
+const STAGE1_MSG: str = "TamXOs: stage 2 read failed"
+-- sd0: p1 ESP, p2 linux, the gap, p3 swap, and a second gap up to the backup GPT.
+const P1_FIRST: u64 = 2048
+const P1_SECTORS: u64 = 73728
+const P2_FIRST: u64 = 75776
+const P2_SECTORS: u64 = 409600
+const GAP_FIRST: u64 = 485376
+const P3_FIRST: u64 = 1048576
+const P3_SECTORS: u64 = 262144
+const GAP_SECTORS: u64 = 563200
+const SERIAL: u64 = 0x1A2B3C4D
+const LOADER_SIZE: u64 = 300000
+
+-- The disks keep only the 32 KiB pages written so far; the rest reads as zeros.
+const PAGE_SECTORS: u64 = 64
+const PAGE_BYTES: u64 = 32768
+const SLOTS: u64 = 256
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+static pool : [u8; 8388608] in fs
+static slot_dev : [u64; 256] in fs
+static slot_page : [u64; 256] in fs
+static slots : u64 in fs
+static dev_size : [u64; 2] in fs
+static dev_flushes : [u64; 2] in fs
+static grub0 : [u8; 512] in fs
+static gh : [u8; 512] in fs
+static ga : [u8; 16384] in fs
+static keep : [u8; 34816] in fs
+static back : [u8; 34816] in fs
+static loader : [u8; 300000] in fs
+static readback : [u8; 300000] in fs
+static opt : [u8; 512] in fs
+static sec : [u8; 512] in fs
+static rnd : u64 in fs
+static esp_guid : [u8; 16] in fs
+
+-- The firmware's variables in RAM: up to 16, each a UCS-2 name and up to 4 KiB of data.
+static var_name : [u8; 1024] in efi
+static var_data : [u8; 65536] in efi
+static var_size : [u64; 16] in efi
+static var_used : [bool; 16] in efi
+
+static ulog : [u8; 1048576] in fs
+static ulog_len : u64 in fs
+static work : [u8; 4194304] in fs
+static work_used : u64 in fs
+static work_out : u64 in fs
+
+-- Sparse disks
+
+proc slot_of(d: u64, page: u64, make: bool) -> u64 in fs
+    for k in 0 .. slots do
+        if slot_dev[k] == d and slot_page[k] == page then return k end
+    end
+    if not make or slots == SLOTS then return NONE end
+    k = slots
+    slots <- slots + 1
+    slot_dev[k] <- d
+    slot_page[k] <- page
+    mem.set(&pool[k * PAGE_BYTES], 0, PAGE_BYTES)
+    return k
+end
+
+-- The sector's bytes, its page made when it has none yet.
+proc sec_at(d: u64, s: u64) -> @u8 in fs
+    k = slot_of(d, s / PAGE_SECTORS, true)
+    return &pool[k * PAGE_BYTES + (s % PAGE_SECTORS) * BLK_SECTOR]
+end
+
+proc dev_read(d: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > dev_size[d] then return false end
+    for i in 0 .. count do
+        s = sector + i
+        k = slot_of(d, s / PAGE_SECTORS, false)
+        if k == NONE then
+            mem.set(&b[i * BLK_SECTOR], 0, BLK_SECTOR)
+        else
+            mem.copy(&b[i * BLK_SECTOR], &pool[k * PAGE_BYTES + (s % PAGE_SECTORS) * BLK_SECTOR], BLK_SECTOR)
+        end
+    end
+    return true
+end
+
+proc dev_write(d: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > dev_size[d] then return false end
+    for i in 0 .. count do
+        s = sector + i
+        k = slot_of(d, s / PAGE_SECTORS, true)
+        if k == NONE then return false end
+        mem.copy(&pool[k * PAGE_BYTES + (s % PAGE_SECTORS) * BLK_SECTOR], &b[i * BLK_SECTOR], BLK_SECTOR)
+    end
+    return true
+end
+
+proc no_virtio() -> bool in fs
+    return false
+end
+
+proc no_count() -> u64 in fs
+    return 0
+end
+
+proc one() -> u64 in fs
+    return 1
+end
+
+proc fa_sectors(i: u64) -> u64 in fs
+    return dev_size[0]
+end
+
+proc fa_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_read(0, sector, count, b)
+end
+
+proc fa_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_write(0, sector, count, b)
+end
+
+proc fa_flush(i: u64) -> bool in fs
+    dev_flushes[0] <- dev_flushes[0] + 1
+    return true
+end
+
+proc fu_sectors(i: u64) -> u64 in fs
+    return dev_size[1]
+end
+
+proc fu_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_read(1, sector, count, b)
+end
+
+proc fu_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_write(1, sector, count, b)
+end
+
+proc fu_flush(i: u64) -> bool in fs
+    dev_flushes[1] <- dev_flushes[1] + 1
+    return true
+end
+
+proc sd_write(sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_write(0, sector, count, b)
+end
+
+proc sd_read(sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_read(0, sector, count, b)
+end
+
+proc no_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return 0
+end
+
+proc no_log(p: @u8, n: u64) in fs
+    return
+end
+
+proc fixed_random(out: @u8, n: u64) in fs
+    for i in 0 .. n do
+        rnd <- rnd + 1
+        out[i] <- (rnd * 37 + 11) as u8
+    end
+end
+
+proc take_frames(n: u64) -> u64 in fs
+    if (work_used + n) * FRAME_SIZE > 4194304 then return 0 end
+    a = trust u64 &work[work_used * FRAME_SIZE]
+    work_used <- work_used + n
+    work_out <- work_out + n
+    return a
+end
+
+proc give_frame(a: u64) in fs
+    if work_out > 0 then work_out <- work_out - 1 end
+    if work_out == 0 then work_used <- 0 end
+end
+
+proc log_put(at: u64, p: @u8, n: u64) -> bool in fs
+    if at + n > 1048576 then return false end
+    mem.copy(&ulog[at], p, n)
+    if at + n > ulog_len then ulog_len <- at + n end
+    return true
+end
+
+proc log_reset() -> bool in fs
+    ulog_len <- 0
+    return true
+end
+
+proc log_get(at: u64, p: @u8, n: u64) -> u64 in fs
+    if at >= ulog_len then return 0 end
+    var m = n
+    if at + m > ulog_len then m <- ulog_len - at end
+    mem.copy(p, &ulog[at], m)
+    return m
+end
+
+-- Firmware variables
+
+-- The size of the UCS-2 name with its terminating zero.
+proc name_bytes(name: @u8) -> u64 in efi
+    var n: u64 = 0
+    while name[n] != 0 or name[n + 1] != 0 do n <- n + 2 end
+    return n + 2
+end
+
+proc var_find(name: @u8) -> u64 in efi
+    n = name_bytes(name)
+    for k in 0 .. 16 do
+        if var_used[k] then
+            var same = true
+            for i in 0 .. n do
+                if var_name[k * 64 + i] != name[i] then same <- false end
+            end
+            if same then return k end
+        end
+    end
+    return NONE
+end
+
+proc fake_get(name: @u8, buf: @u8, cap: u64) -> u64 in efi
+    k = var_find(name)
+    if k == NONE then return EFIRT_NONE end
+    if var_size[k] > cap then return EFIRT_FAIL end
+    mem.copy(buf, &var_data[k * 4096], var_size[k])
+    return var_size[k]
+end
+
+proc fake_set(name: @u8, data: @u8, size: u64) -> bool in efi
+    var k = var_find(name)
+    if size == 0 then
+        if k != NONE then var_used[k] <- false end
+        return true
+    end
+    if size > 4096 then return false end
+    if k == NONE then
+        for j in 0 .. 16 do
+            if k == NONE and not var_used[j] then k <- j end
+        end
+        if k == NONE then return false end
+        mem.set(&var_name[k * 64], 0, 64)
+        mem.copy(&var_name[k * 64], name, name_bytes(name))
+        var_used[k] <- true
+    end
+    mem.copy(&var_data[k * 4096], data, size)
+    var_size[k] <- size
+    return true
+end
+
+-- The firmware's variables through the domain efi, by number or by name.
+proc set_boot(n: u64, data: @u8, size: u64) -> bool in any
+    var ok = false
+    enter efi do
+        ok <- fake_set(efirt_numbered("Boot", n), data, size)
+    end
+    return ok
+end
+
+proc set_named(name: str, data: @u8, size: u64) -> bool in any
+    var ok = false
+    enter efi do
+        ok <- fake_set(efirt_named(name), data, size)
+    end
+    return ok
+end
+
+proc get_boot(n: u64, buf: @u8, cap: u64) -> u64 in any
+    var r: u64 = 0
+    enter efi do
+        r <- fake_get(efirt_numbered("Boot", n), buf, cap)
+    end
+    return r
+end
+
+proc get_named(name: str, buf: @u8, cap: u64) -> u64 in any
+    var r: u64 = 0
+    enter efi do
+        r <- fake_get(efirt_named(name), buf, cap)
+    end
+    return r
+end
+
+proc load_option(out: @u8, desc: str, number: u64, first: u64, sectors: u64, guid: @u8, path: str) -> u64 in any
+    var r: u64 = 0
+    enter efi do
+        r <- efirt_load_option(out, desc, number, first, sectors, guid, path)
+    end
+    return r
+end
+
+proc efi_on(on: bool) in any
+    enter efi do
+        efirt_ok <- on
+        if on then
+            efirt_get_variable <- fake_get
+            efirt_set_variable <- fake_set
+        else
+            efirt_get_variable <- efirt_fw_get
+            efirt_set_variable <- efirt_fw_set
+        end
+    end
+end
+
+-- The disks
+
+proc put_entry(k: u64, kind: @u8, first: u64, sectors: u64, name: str) in fs
+    e = trust @GptEntry &ga[k * GPT_ENTRY_SIZE]
+    mem.copy(&e.type_guid[0], kind, 16)
+    for i in 0 .. 16 do e.part_guid[i] <- (k * 16 + i + 1) as u8 end
+    e.first <- first
+    e.last <- first + sectors - 1
+    for i in 0 .. name.len do e.name[i * 2] <- name.bytes[i] end
+end
+
+-- Writes ga as the primary and the backup GPT of sd0.
+proc write_gpt() in fs
+    gpt_build_header(&gh[0], &ga[0], SD_SECTORS - 1)
+    dev_write(0, 2, GPT_ARRAY_SECTORS, &ga[0])
+    dev_write(0, 1, 1, &gh[0])
+    gpt_write_backup_on(&gh[0], &ga[0], SD_SECTORS - 1, sd_write)
+end
+
+-- Points the FAT layer at a device of the test for a while.
+proc fat_on_sd() in fs
+    fat_unmount()
+    fat_dev_read <- sd_read
+    fat_dev_write <- sd_write
+end
+
+proc fat_back() in fs
+    fat_unmount()
+    fat_dev_read <- blk_read_raw
+    fat_dev_write <- blk_write_raw
+end
+
+proc boot_put(path: str, data: @u8, n: u64) -> bool in fs
+    return boot_write_file(&path.bytes[0], path.len, data, n)
+end
+
+-- The PC's disk: GRUB's protective MBR, a GPT with an ESP that holds GRUB and Debian's files, a linux and a swap partition, old bytes in the gap.
+proc make_sd0() -> bool in fs
+    p = sec_at(0, 0)
+    for i in 0 .. 0x1BE do p[i] <- (i * 7 + 3) as u8 end
+    p[MBR_TABLE + 4] <- 0xEE
+    mbr_put32(p, MBR_TABLE + 8, 1)
+    mbr_put32(p, MBR_TABLE + 12, 0xFFFFFFFF)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    mem.copy(&grub0[0], p, 512)
+    mem.set(&ga[0], 0, GPT_ARRAY_BYTES)
+    put_entry(0, &gpt_type_esp[0], P1_FIRST, P1_SECTORS, "EFI System")
+    put_entry(1, &parts_guid_linux[0], P2_FIRST, P2_SECTORS, "debian")
+    put_entry(2, &parts_guid_swap[0], P3_FIRST, P3_SECTORS, "swap")
+    write_gpt()
+    first_entry = trust @GptEntry &ga[0]
+    mem.copy(&esp_guid[0], &first_entry.part_guid[0], 16)
+    fat_on_sd()
+    if not fat_format(P1_FIRST, P1_SECTORS) then return false end
+    b = sec_at(0, P1_FIRST)
+    mbr_put32(b, 67, SERIAL)
+    t = "grub for uefi"
+    if not boot_put("/boot/EFI/BOOT/BOOTX64.EFI", &t.bytes[0], t.len) then return false end
+    if not boot_put("/boot/EFI/debian/grubx64.efi", &t.bytes[0], t.len) then return false end
+    fat_sync()
+    fat_back()
+    for s in GAP_FIRST .. GAP_FIRST + 16 do mem.set(sec_at(0, s), 0x5A, 512) end
+    for s in GAP_FIRST + GAP_SECTORS - 16 .. GAP_FIRST + GAP_SECTORS do mem.set(sec_at(0, s), 0x5A, 512) end
+    sw = sec_at(0, P3_FIRST + 7)
+    tag = "SWAPSPACE2"
+    mem.copy(&sw[4086 - 3584], &tag.bytes[0], tag.len)
+    return true
+end
+
+-- The stick: TamXOs's stage 1 in sector 0 and nothing else; the boot sets up its GPT and ESP, then the loader goes onto it.
+proc make_ub0() -> bool in fs
+    p = sec_at(1, 0)
+    p[0] <- 0xE9
+    mem.copy(&p[0x40], &STAGE1_MSG.bytes[0], STAGE1_MSG.len)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    if not blkdev_use_root(1) then return false end
+    gpt_init()
+    gpt_setup()
+    if not gpt_present or gpt_esp_sectors == 0 then return false end
+    gpt_window()
+    esp_init()
+    if not fat_mounted() then return false end
+    for i in 0 .. LOADER_SIZE do loader[i] <- (i * 13 + i / 256) as u8 end
+    return boot_put("/boot/EFI/BOOT/BOOTX64.EFI", &loader[0], LOADER_SIZE)
+end
+
+proc setup() in fs
+    dev_size[0] <- SD_SECTORS
+    dev_size[1] <- UB_SECTORS
+    blkdev_virtio_ready <- no_virtio
+    blkdev_nvme_count <- no_count
+    blkdev_ahci_count <- one
+    blkdev_ahci_sectors <- fa_sectors
+    blkdev_ahci_read <- fa_read
+    blkdev_ahci_write <- fa_write
+    blkdev_ahci_flush <- fa_flush
+    blkdev_ahci_model <- no_model
+    blkdev_usb_count <- one
+    blkdev_usb_sectors <- fu_sectors
+    blkdev_usb_read <- fu_read
+    blkdev_usb_write <- fu_write
+    blkdev_usb_flush <- fu_flush
+    blkdev_usb_model <- no_model
+    blkdev_log <- no_log
+    fs_log <- no_log
+    gpt_random <- fixed_random
+    e4_alloc <- take_frames
+    e4_free <- give_frame
+    shrink_log_put <- log_put
+    shrink_log_get <- log_get
+    shrink_log_reset <- log_reset
+end
+
+proc plan(disk: str, size: str) -> u64 in fs
+    return partinst_plan(&disk.bytes[0], disk.len, &size.bytes[0], size.len)
+end
+
+-- Keeps both GPT copies of sd0, sectors 1 to 33 and the last 33.
+proc save_gpt(out: @u8) in fs
+    dev_read(0, 1, 34, out)
+    dev_read(0, SD_SECTORS - 34, 34, &out[34 * BLK_SECTOR])
+end
+
+proc same_bytes(a: @u8, b: @u8, n: u64) -> bool in fs
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+proc bytes_is(p: @u8, n: u64, s: str) -> bool in fs
+    if n != s.len then return false end
+    return same_bytes(p, &s.bytes[0], n)
+end
+
+-- True when the text holds s as a whole line.
+proc has_line(p: @u8, n: u64, s: str) -> bool in fs
+    var start: u64 = 0
+    for i in 0 .. n do
+        if p[i] == 10 then
+            if bytes_is(&p[start], i - start, s) then return true end
+            start <- i + 1
+        end
+    end
+    return false
+end
+
+-- The plan and its refusals
+
+proc check_plan() -> u64 in fs
+    if plan("sd0", "4M") != PARTS_E_SMALL then return 100 end
+    if plan("sd0", "500M") != PARTS_E_SPACE then return 101 end
+    if plan("sd0", "100M") != PARTS_OK or partinst_size() != 204800 or partinst_first_sector() != GAP_FIRST then return 102 end
+    if plan("sd0", "rest") != PARTS_OK or not partinst_gpt then return 103 end
+    if partinst_first_sector() != GAP_FIRST or partinst_size() != GAP_SECTORS or partinst_number() != 4 then return 104 end
+    if partinst_esp_number != 1 or partinst_esp_first != P1_FIRST or partinst_esp_sectors != P1_SECTORS then return 105 end
+    if partinst_serial != SERIAL or partinst_loader_size != LOADER_SIZE then return 106 end
+    if not same_bytes(&partinst_esp_guid[0], &esp_guid[0], 16) then return 107 end
+    n = partinst_name(&sec[0], 16)
+    if not bytes_is(&sec[0], n, "sd0p4") then return 108 end
+    -- A backup that no longer matches the primary is refused.
+    save_gpt(&keep[0])
+    b = sec_at(0, SD_SECTORS - 1)
+    b[60] <- b[60] xor 1
+    if plan("sd0", "rest") != PARTS_E_TABLE then return 109 end
+    b[60] <- b[60] xor 1
+    -- A second ESP, and none at all, are refused.
+    put_entry(5, &gpt_type_esp[0], 1900000, 8192, "second")
+    write_gpt()
+    if plan("sd0", "rest") != PARTS_E_ESP then return 110 end
+    mem.set(&ga[5 * GPT_ENTRY_SIZE], 0, GPT_ENTRY_SIZE)
+    mem.set(&ga[0], 0, GPT_ENTRY_SIZE)
+    write_gpt()
+    if plan("sd0", "rest") != PARTS_E_ESP then return 111 end
+    put_entry(0, &gpt_type_esp[0], P1_FIRST, P1_SECTORS, "EFI System")
+    -- An ESP that is not FAT32 is refused.
+    write_gpt()
+    e = sec_at(0, P1_FIRST)
+    e[82] <- 'X'
+    if plan("sd0", "rest") != PARTS_E_FAT then return 112 end
+    e[82] <- 'F'
+    -- The table as it was, with the same disk GUID.
+    dev_write(0, 1, 34, &keep[0])
+    dev_write(0, SD_SECTORS - 34, 34, &keep[34 * BLK_SECTOR])
+    if plan("sd0", "rest") != PARTS_OK then return 113 end
+    return 0
+end
+
+-- install-part writes the loader, the partition and the boot entry
+
+proc check_run() -> u64 in fs
+    save_gpt(&keep[0])
+    -- The firmware knows Debian's entry already.
+    gh_n = load_option(&opt[0], "debian", 1, P1_FIRST, P1_SECTORS, &esp_guid[0], "\\EFI\\debian\\grubx64.efi")
+    set_boot(0, &opt[0], gh_n)
+    var order: [u8; 2]
+    order[0] <- 0
+    order[1] <- 0
+    set_named("BootOrder", &order[0], 2)
+    efi_on(true)
+    stick_esp = gpt_esp_start
+    if partinst_run() != PARTS_OK then return 200 end
+    -- Both copies of the GPT are sound, carry the new entry and otherwise the old table.
+    if not parts_gpt_both(0) then return 201 end
+    e = parts_gpt_entry(3)
+    if gpt_kind(e) != GPT_KIND_TAMFS or e.first != GAP_FIRST or e.last != GAP_FIRST + GAP_SECTORS - 1 then return 202 end
+    if e.name[0] != 'T' or e.name[2] != 'a' or e.name[10] != 's' or e.name[12] != 0 then return 203 end
+    if gpt_zero(&e.part_guid[0], 16) or e.part_guid[7] & 0xF0 != 0x40 then return 204 end
+    for k in 0 .. 3 do
+        if not same_bytes(&parts_ga[k * GPT_ENTRY_SIZE], &ga[k * GPT_ENTRY_SIZE], GPT_ENTRY_SIZE) then return 205 end
+    end
+    now_h = trust @GptHeader &parts_gh[0]
+    old_h = trust @GptHeader &keep[0]
+    if not same_bytes(&now_h.disk_guid[0], &old_h.disk_guid[0], 16) then return 206 end
+    -- Sector 0 with GRUB's protective MBR stays, the new partition's ends are zero, its middle keeps its old bytes.
+    if not same_bytes(sec_at(0, 0), &grub0[0], 512) then return 207 end
+    dev_read(0, GAP_FIRST, 1, &sec[0])
+    if not gpt_zero(&sec[0], 512) then return 208 end
+    dev_read(0, GAP_FIRST + 7, 1, &sec[0])
+    if not gpt_zero(&sec[0], 512) then return 209 end
+    dev_read(0, GAP_FIRST + 8, 1, &sec[0])
+    if sec[0] != 0x5A then return 210 end
+    dev_read(0, GAP_FIRST + GAP_SECTORS - 8, 8, &keep[0])
+    if not gpt_zero(&keep[0], 4096) then return 211 end
+    -- The stick's ESP is mounted again.
+    if not esp_mounted() or gpt_esp_start != stick_esp then return 212 end
+    l = PARTS_LOADER
+    if boot_size(&l.bytes[0], l.len) != LOADER_SIZE then return 213 end
+    -- sd0's ESP holds the loader below EFI/TamXOs and Debian's files as before.
+    fat_on_sd()
+    if not fat_mount(P1_FIRST, P1_SECTORS) then return 214 end
+    s = INSTALL_EFI_SHARED
+    if boot_read(&s.bytes[0], s.len, 0, &readback[0], LOADER_SIZE) != LOADER_SIZE then return 215 end
+    if not same_bytes(&readback[0], &loader[0], LOADER_SIZE) then return 216 end
+    g = "/boot/EFI/debian/grubx64.efi"
+    if boot_read(&g.bytes[0], g.len, 0, &readback[0], 64) != 13 or not bytes_is(&readback[0], 13, "grub for uefi") then return 217 end
+    fat_back()
+    fat_mount(gpt_esp_start, gpt_esp_sectors)
+    -- The boot entry: Boot0001 after Debian's Boot0000, with the ESP's hard-drive node and the loader's path.
+    if partinst_boot != 1 then return 218 end
+    n = get_boot(1, &readback[0], 4096)
+    if n != 116 then return 219 end
+    r = &readback[0]
+    if r[0] != 1 or efirt_get16(r, 4) != 96 or efirt_get16(r, 6) != 'T' as u64 or efirt_get16(r, 16) != 's' as u64 or efirt_get16(r, 18) != 0 then return 220 end
+    if r[20] != 4 or r[21] != 1 or efirt_get16(r, 22) != 42 or r[24] != 1 or mbr_u32(r, 28) != P1_FIRST or mbr_u32(r, 36) != P1_SECTORS then return 221 end
+    if not same_bytes(&r[44], &esp_guid[0], 16) or r[60] != 2 or r[61] != 2 then return 222 end
+    if r[62] != 4 or r[63] != 4 or efirt_get16(r, 64) != 50 or efirt_get16(r, 66) != '\\' as u64 or efirt_get16(r, 68) != 'E' as u64 or efirt_get16(r, 110) != 0 then return 223 end
+    if r[112] != 0x7F or r[113] != 0xFF or efirt_get16(r, 114) != 4 then return 224 end
+    if get_named("BootOrder", &readback[0], 4096) != 4 or efirt_get16(r, 0) != 0 or efirt_get16(r, 2) != 1 then return 225 end
+    -- BootNext and the listing.
+    if efirt_boot_next(5) then return 226 end
+    if not efirt_boot_next(1) then return 227 end
+    if get_named("BootNext", &readback[0], 4096) != 2 or efirt_get16(r, 0) != 1 then return 228 end
+    t = efirt_boot_list()
+    if not has_line(efirt_text(), t, "BootOrder: 0000 0001") or not has_line(efirt_text(), t, "BootNext: 0001") then return 229 end
+    if not has_line(efirt_text(), t, "Boot0000 * debian") or not has_line(efirt_text(), t, "Boot0001 * TamXOs") then return 230 end
+    -- Another install-part finds TamFS there; a second boot entry with the same description reuses the number.
+    if plan("sd0", "rest") != PARTS_E_HAS then return 231 end
+    if efirt_boot_add(PARTS_GPT_NAME, 1, P1_FIRST, P1_SECTORS, &esp_guid[0], PARTS_FW_PATH) != 1 then return 232 end
+    if get_named("BootOrder", &readback[0], 4096) != 4 then return 233 end
+    parts_report()
+    if not has_line(parts_text(), parts_len, "  sd0p4 485376-1048575 275 MiB tamfs empty") then return 234 end
+    return 0
+end
+
+-- The shrink's last step on a GPT: both copies shortened, and the undo puts them back
+
+proc check_shrink() -> u64 in fs
+    if parts_resolve(&"sd0p2".bytes[0], 5) != PARTS_OK or not partsel_gpt or not partsel_primary then return 300 end
+    if partsel_first != P2_FIRST or partsel_sectors != P2_SECTORS then return 301 end
+    if partsel_signature != parts_signature(0) or partsel_signature == 0 then return 302 end
+    if parts_hibernated(0) then return 303 end
+    save_gpt(&keep[0])
+    sh_dev <- 0
+    sh_number <- 2
+    sh_first <- P2_FIRST
+    sh_sectors <- P2_SECTORS
+    sh_new_sectors <- 204800
+    sh_signature <- partsel_signature
+    sh_gpt <- true
+    if not shrink_log_planned() or not sh_log_header(SH_LOG_WRITING) then return 304 end
+    sh_log_off <- SH_LOG_FIRST
+    if not sh_shorten() then return 305 end
+    if not parts_gpt_both(0) then return 306 end
+    e = parts_gpt_entry(1)
+    if e.first != P2_FIRST or e.last != P2_FIRST + 204800 - 1 then return 307 end
+    if not shrink_undo(0) then return 308 end
+    save_gpt(&back[0])
+    if not same_bytes(&back[0], &keep[0], 34816) then return 309 end
+    -- A table that changed under the shrink is refused.
+    sh_first <- P2_FIRST + 2048
+    sh_log_header(SH_LOG_WRITING)
+    if sh_shorten() then return 310 end
+    sh_gpt <- false
+    -- A hibernated swap on a GPT disk is found.
+    sw = sec_at(0, P3_FIRST + 7)
+    tag = "S1SUSPEND"
+    mem.copy(&sw[4086 - 3584], &tag.bytes[0], tag.len)
+    if not parts_hibernated(0) then return 311 end
+    return 0
+end
+
+-- Booted from sd0's ESP: the disk is the root, shared, and the ESP takes writes only below EFI/TamXOs
+
+proc check_shared() -> u64 in fs
+    blkdev_set_boot(BLKDEV_BOOT_PART, &esp_guid[0])
+    blkdev_choose_root()
+    if blkdev_root() != 0 or blkdev_root_partition() then return 400 end
+    fat_unmount()
+    gpt_init()
+    if not gpt_present or not gpt_shared then return 401 end
+    if gpt_fs_start != GAP_FIRST or gpt_fs_sectors != GAP_SECTORS or gpt_esp_start != P1_FIRST then return 402 end
+    gpt_window()
+    if fs_base_sector() != GAP_FIRST or blk_sectors != GAP_FIRST + GAP_SECTORS then return 403 end
+    esp_init()
+    if not fat_mounted() or not vfs_boot_jail then return 404 end
+    t = "x"
+    if boot_put("/boot/EFI/debian/other.efi", &t.bytes[0], 1) or fat_error() != FAT_E_DENIED then return 405 end
+    if boot_put("/boot/EFI/TamXOs2/x", &t.bytes[0], 1) then return 406 end
+    g = "/boot/EFI/debian/grubx64.efi"
+    if boot_remove(&g.bytes[0], g.len) or fat_error() != FAT_E_DENIED then return 407 end
+    m = "/boot/notes"
+    if boot_mkdir(&m.bytes[0], m.len) then return 408 end
+    if not boot_put("/boot/EFI/TamXOs/BOOTLOG.TXT", &t.bytes[0], 1) then return 409 end
+    if not boot_put("/boot/efi/tamxos/other.txt", &t.bytes[0], 1) then return 410 end
+    l = "/boot/efi/tamxos/other.txt"
+    if not boot_remove(&l.bytes[0], l.len) then return 411 end
+    if boot_read(&g.bytes[0], g.len, 0, &readback[0], 64) != 13 then return 412 end
+    -- Another system's blank ESP is not formatted.
+    fat_unmount()
+    for s in 0 .. 8 do mem.set(sec_at(0, P1_FIRST + s), 0, 512) end
+    for s in P1_SECTORS - 8 .. P1_SECTORS do mem.set(sec_at(0, P1_FIRST + s), 0, 512) end
+    esp_init()
+    if fat_mounted() then return 413 end
+    return 0
+end
+
+proc run() -> u64 in fs
+    setup()
+    if not make_sd0() then return 1 end
+    blkdev_scan()
+    if blkdev_count() != 2 then return 2 end
+    if not make_ub0() then return 3 end
+    r1 = check_plan()
+    if r1 != 0 then return r1 end
+    r2 = check_run()
+    if r2 != 0 then return r2 end
+    r3 = check_shrink()
+    if r3 != 0 then return r3 end
+    return check_shared()
+end
+
+proc t_main(u: u64) -> u64 in fs
+    saved_read = blk_read
+    saved_write = blk_write
+    saved_sectors = blk_sectors
+    saved_device = blk_device_sectors
+    r = run()
+    blk_read <- saved_read
+    blk_write <- saved_write
+    blk_sectors <- saved_sectors
+    blk_device_sectors <- saved_device
+    fat_unmount()
+    fat_dev_read <- blk_read_raw
+    fat_dev_write <- blk_write_raw
+    vfs_boot_jail <- false
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_virtio_sectors <- virtio_blk_sectors
+    blkdev_virtio_read <- virtio_blk_read
+    blkdev_virtio_write <- virtio_blk_write
+    blkdev_virtio_flush <- virtio_blk_flush
+    blkdev_nvme_count <- nvme_count
+    blkdev_nvme_sectors <- nvme_sectors
+    blkdev_nvme_read <- nvme_read
+    blkdev_nvme_write <- nvme_write
+    blkdev_nvme_flush <- nvme_flush
+    blkdev_nvme_model <- nvme_model
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_usb_count <- msc_count
+    blkdev_usb_sectors <- msc_sectors
+    blkdev_usb_read <- msc_read
+    blkdev_usb_write <- msc_write
+    blkdev_usb_flush <- msc_flush
+    blkdev_usb_model <- msc_model
+    blkdev_log <- fs_klog
+    blkdev_entries <- 0
+    blkdev_root_index <- BLKDEV_NONE
+    blkdev_root_part <- false
+    blkdev_boot_match <- BLKDEV_BOOT_NONE
+    gpt_random <- fs_random
+    gpt_reset()
+    efi_on(false)
+    e4_alloc <- fs_frames
+    e4_free <- fs_frame_free
+    shrink_log_put <- shrink_log_none_put
+    shrink_log_get <- shrink_log_none_get
+    shrink_log_reset <- shrink_log_none_reset
+    sh_gpt <- false
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

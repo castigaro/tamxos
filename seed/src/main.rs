@@ -1,0 +1,36 @@
+//! Command-line entry point of the seed compiler.
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args.first().map(String::as_str) {
+        Some("build") => match tamxlc::build::run_build(&args[1..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
+        },
+        Some("stick") => match tamxlc::stick::run_stick(&args[1..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
+        },
+        Some(cmd @ ("check" | "run")) => match tamxlc::build::run_host(&args[1..], cmd == "run") {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
+        },
+        _ => {
+            eprintln!("usage: tamxlc build <manifest.toml> [--out <dir>] [--no-kernel]");
+            eprintln!("       tamxlc stick <manifest.toml> [--size <MiB>] [--out <dir>] [--no-kernel] [--active]   write the USB stick image tamxos-stick.img, default 1024 MiB; --active marks the MBR entry active for picky BIOSes");
+            eprintln!("       tamxlc check [--restricted] <file.tmxl>...   compile for the host without running");
+            eprintln!("       tamxlc run [--restricted] <file.tmxl>...     compile for the host, run kmain, print the result");
+            2
+        }
+    };
+    std::process::exit(code);
+}

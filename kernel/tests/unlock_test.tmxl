@@ -1,0 +1,315 @@
+-- Host test of unlock.tmxl: the hidden line editor, the decision tree with stubbed volume, keys, screen and keyboard, and the drawing of the prompt into a RAM framebuffer.
+
+use "../unlock.tmxl"
+
+const RIGHT: str = "right passphrase"
+
+static script : [u8; 512]
+static script_len : u64
+static script_pos : u64
+static stalls : u64
+static vol_state : u64
+static is_blank_area : bool
+static has_keys_file : bool
+static has_console : bool
+static has_ssh_keys : bool
+static create_ok : bool = true
+static env_pass : [u8; 128]
+static env_len : u64
+static opens : u64
+static creates : u64
+static created : [u8; 128]
+static created_len : u64
+static shows : u64
+static last_title : str = ""
+static last_hint : str = ""
+static hints : [u64; 16]
+static log_buf : [u8; 1024]
+static log_len : u64
+static pixels : [u32; 12800]
+
+proc same(p: @u8, n: u64, s: str) -> bool in any
+    if n != s.len then return false end
+    for i in 0 .. n do
+        if p[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc str_is(a: str, b: str) -> bool in any
+    return a.len == b.len and same(&a.bytes[0], a.len, b)
+end
+
+proc stub_detect() -> u64 in any
+    return vol_state
+end
+
+proc stub_open(pass: @u8, len: u64) -> bool in any
+    opens <- opens + 1
+    return same(pass, len, RIGHT)
+end
+
+proc stub_create(pass: @u8, len: u64) -> bool in any
+    creates <- creates + 1
+    mem.copy(&created[0], pass, len)
+    created_len <- len
+    return create_ok
+end
+
+proc stub_blank() -> bool in any
+    return is_blank_area
+end
+
+-- Hands out the .env passphrase once, as keys_disk_passphrase does.
+proc stub_passphrase(out: @u8, cap: u64) -> u64 in any
+    n = env_len
+    if n == 0 or n > cap then return 0 end
+    mem.copy(out, &env_pass[0], n)
+    mem.set(&env_pass[0], 0, 128)
+    env_len <- 0
+    return n
+end
+
+proc stub_keys_file() -> bool in any
+    return has_keys_file
+end
+
+proc stub_console() -> bool in any
+    return has_console
+end
+
+proc stub_ssh_keys() -> bool in any
+    return has_ssh_keys
+end
+
+proc stub_char(out: @u8) -> bool in any
+    if script_pos >= script_len then return false end
+    out^ <- script[script_pos]
+    script_pos <- script_pos + 1
+    return true
+end
+
+-- A wait with an empty script would hang, so it counts a stall and types Esc.
+proc stub_wait() in any
+    stalls <- stalls + 1
+    script[script_len] <- 27
+    script_len <- script_len + 1
+end
+
+proc stub_show(title: str, hint: str) in any
+    if shows < 16 then
+        if str_is(hint, UNLOCK_HINT_PASS) then hints[shows] <- 1
+        elif str_is(hint, UNLOCK_HINT_WRONG_2) then hints[shows] <- 2
+        elif str_is(hint, UNLOCK_HINT_WRONG_1) then hints[shows] <- 3
+        elif str_is(hint, UNLOCK_HINT_SHORT) then hints[shows] <- 4
+        elif str_is(hint, UNLOCK_HINT_MISMATCH) then hints[shows] <- 5
+        else hints[shows] <- 0
+        end
+    end
+    shows <- shows + 1
+    last_title <- title
+    last_hint <- hint
+end
+
+proc stub_log(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if log_len < 1023 then
+            log_buf[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    log_buf[log_len] <- 10
+    log_len <- log_len + 1
+end
+
+proc log_is(s: str) -> bool in any
+    return same(&log_buf[0], log_len, s)
+end
+
+-- Starts a case: the volume state, what the machine has, the .env passphrase and the typed bytes.
+proc setup(st: u64, is_blank: bool, has_keys: bool, with_console: bool, env: str, typed: str) in any
+    vol_state <- st
+    is_blank_area <- is_blank
+    has_keys_file <- has_keys
+    has_console <- with_console
+    create_ok <- true
+    mem.set(&env_pass[0], 0, 128)
+    mem.copy(&env_pass[0], &env.bytes[0], env.len)
+    env_len <- env.len
+    mem.copy(&script[0], &typed.bytes[0], typed.len)
+    script_len <- typed.len
+    script_pos <- 0
+    stalls <- 0
+    opens <- 0
+    creates <- 0
+    created_len <- 0
+    shows <- 0
+    log_len <- 0
+    last_title <- ""
+    last_hint <- ""
+end
+
+proc wiped() -> bool in any
+    var acc: u8 = 0
+    for i in 0 .. UNLOCK_PASS_MAX do
+        acc <- acc | unlock_line[i] | unlock_first[i]
+    end
+    return acc == 0 and unlock_line_len == 0 and unlock_first_len == 0
+end
+
+proc type_line(s: str) -> u64 in any
+    var r = UNLOCK_KEY_MORE
+    for i in 0 .. s.len do
+        r <- unlock_line_key(s.bytes[i])
+    end
+    return r
+end
+
+-- Reads a pixel of the RAM screen inside the domain desk.
+proc t_read(x: u32, y: u32) -> u32 in any
+    var c: u32 = 0
+    enter desk do
+        c <- fb_read(x, y)
+    end
+    return c
+end
+
+proc kmain(u: u64) -> u64 in boot
+    unlock_detect <- stub_detect
+    unlock_open <- stub_open
+    unlock_create <- stub_create
+    unlock_blank <- stub_blank
+    unlock_passphrase <- stub_passphrase
+    unlock_keys_file <- stub_keys_file
+    unlock_console <- stub_console
+    unlock_ssh_keys <- stub_ssh_keys
+    unlock_char <- stub_char
+    unlock_wait <- stub_wait
+    unlock_show <- stub_show
+    unlock_log <- stub_log
+
+    -- 1-4: the hidden line keeps printable bytes, Backspace and Ctrl-U edit, Enter ends, Esc cancels, other bytes and overflow are dropped.
+    unlock_wipe()
+    if type_line("ab\x01c\x7fd\x08e") != UNLOCK_KEY_MORE or not same(&unlock_line[0], unlock_line_len, "abe") then return 1 end
+    if unlock_line[3] != 0 or unlock_line_key(13) != UNLOCK_KEY_DONE or unlock_line_key(10) != UNLOCK_KEY_DONE then return 2 end
+    if unlock_line_key(27) != UNLOCK_KEY_CANCEL then return 2 end
+    type_line("\x15xy\x08\x08\x08")
+    if unlock_line_len != 0 or unlock_line[0] != 0 then return 3 end
+    for i in 0 .. 200 do unlock_line_key('p') end
+    if unlock_line_len != 128 or unlock_line[127] != 'p' then return 4 end
+    unlock_wipe()
+    if not wiped() then return 4 end
+
+    -- 10-11: a used plain area and an open volume are left alone without a prompt or a line.
+    setup(CRYPT_NONE, false, true, true, "", "")
+    if unlock_boot() != UNLOCK_NONE or shows != 0 or log_len != 0 or opens != 0 or creates != 0 then return 10 end
+    setup(CRYPT_OPEN, false, true, true, "", "")
+    if unlock_boot() != UNLOCK_OPEN or unlock_last() != UNLOCK_OPEN or shows != 0 or log_len != 0 then return 11 end
+
+    -- 12: a locked volume opens with the .env passphrase, without the prompt.
+    setup(CRYPT_LOCKED, false, true, true, RIGHT, "")
+    if unlock_boot() != UNLOCK_FWCFG or opens != 1 or shows != 0 then return 12 end
+    if not log_is("disk: unlocked from fw_cfg\n") or not wiped() then return 12 end
+
+    -- 13: a rejected .env passphrase falls back to the keyboard, where a corrected line unlocks.
+    setup(CRYPT_LOCKED, false, true, true, "wrong passphrase", "right passphrasx\x7fe\r")
+    if unlock_boot() != UNLOCK_KEYBOARD or opens != 2 or stalls != 0 then return 13 end
+    if not log_is("disk: TAMXOS_DISK_PASSPHRASE rejected\ndisk: waiting for the passphrase on the local keyboard\ndisk: unlocked from the keyboard\n") then return 13 end
+    if hints[0] != 1 or not wiped() then return 13 end
+
+    -- 14: three wrong tries leave the volume locked, with the tries left in the hint.
+    setup(CRYPT_LOCKED, false, true, true, "", "one\rtwo\rthree\rright passphrase\r")
+    if unlock_boot() != UNLOCK_LEFT_LOCKED or opens != 3 or script_pos != 14 then return 14 end
+    if hints[0] != 1 or hints[2] != 2 or hints[4] != 3 or shows != 6 then return 14 end
+    if not log_is("disk: waiting for the passphrase on the local keyboard\ndisk: left locked\n") or not wiped() then return 14 end
+
+    -- 15: Esc skips the prompt without a try.
+    setup(CRYPT_LOCKED, false, false, true, "", "secr\x1b")
+    if unlock_boot() != UNLOCK_LEFT_LOCKED or opens != 0 or not wiped() then return 15 end
+    if not log_is("disk: waiting for the passphrase on the local keyboard\ndisk: left locked\n") then return 15 end
+
+    -- 16-17: without a screen and keyboard the volume stays locked: with no passphrase, or after a rejected one.
+    setup(CRYPT_LOCKED, false, true, false, "", "")
+    if unlock_boot() != UNLOCK_NO_PASS or opens != 0 or shows != 0 or not log_is("disk: locked, no passphrase\n") then return 16 end
+    setup(CRYPT_LOCKED, false, true, false, "wrong passphrase", "")
+    if unlock_boot() != UNLOCK_LEFT_LOCKED or opens != 1 or shows != 0 then return 17 end
+    if not log_is("disk: TAMXOS_DISK_PASSPHRASE rejected\ndisk: left locked\n") then return 17 end
+
+    -- 20: a blank area with a .env passphrase becomes an encrypted volume.
+    setup(CRYPT_NONE, true, true, true, RIGHT, "")
+    if unlock_boot() != UNLOCK_CREATED_FWCFG or creates != 1 or not same(&created[0], created_len, RIGHT) or shows != 0 then return 20 end
+    if not log_is("disk: encrypted volume created from fw_cfg\n") or not wiped() then return 20 end
+
+    -- 21-22: a container (keys file, no passphrase) and a machine without a screen format a blank area plain, silently.
+    setup(CRYPT_NONE, true, true, true, "", "y")
+    if unlock_boot() != UNLOCK_PLAIN or creates != 0 or shows != 0 or log_len != 0 or script_pos != 0 then return 21 end
+    setup(CRYPT_NONE, true, false, false, "", "y")
+    if unlock_boot() != UNLOCK_PLAIN or creates != 0 or shows != 0 or log_len != 0 then return 22 end
+
+    -- 23: on a real PC any answer but y keeps the blank disk plain.
+    setup(CRYPT_NONE, true, false, true, "", "\r")
+    if unlock_boot() != UNLOCK_PLAIN or creates != 0 or shows != 1 or not str_is(last_title, UNLOCK_TITLE_ENCRYPT) then return 23 end
+    if not log_is("disk: left plain\n") then return 23 end
+
+    -- 24: yes, a short passphrase, a mismatch, then two matching entries create the volume.
+    setup(CRYPT_NONE, true, false, true, "", "Yshort\rlongpass1\rlongpass2\rlongpass1\rlongpass1\r")
+    if unlock_boot() != UNLOCK_CREATED_KEYBOARD or creates != 1 or not same(&created[0], created_len, "longpass1") then return 24 end
+    if hints[1] != 0 or hints[2] != 4 or hints[4] != 5 or stalls != 0 then return 24 end
+    if not str_is(last_title, UNLOCK_TITLE_CREATE) or not log_is("disk: encrypted volume created from the keyboard\n") or not wiped() then return 24 end
+
+    -- 25: Esc at the repeat keeps the disk plain.
+    setup(CRYPT_NONE, true, false, true, "", "ylongpass1\r\x1b")
+    if unlock_boot() != UNLOCK_PLAIN or creates != 0 or not log_is("disk: left plain\n") or not wiped() then return 25 end
+
+    -- 26: a failed create says so and leaves the area for the plain format.
+    setup(CRYPT_NONE, true, true, true, RIGHT, "")
+    create_ok <- false
+    if unlock_boot() != UNLOCK_PLAIN or creates != 1 then return 26 end
+    if not log_is("disk: cannot create the encrypted volume, the disk stays plain\n") then return 26 end
+
+    -- 30: the passphrase kept by keys.tmxl is wiped even when nothing uses it.
+    if not keys_set_disk_pass(&RIGHT.bytes[0], RIGHT.len) or not keys_disk_passphrase_given() then return 30 end
+    unlock_passphrase <- keys_disk_passphrase
+    setup(CRYPT_NONE, false, true, true, "", "")
+    if unlock_boot() != UNLOCK_NONE or keys_disk_passphrase_given() then return 30 end
+    if not keys_set_disk_pass(&RIGHT.bytes[0], RIGHT.len) then return 30 end
+    setup(CRYPT_LOCKED, false, true, true, "", "")
+    if unlock_boot() != UNLOCK_FWCFG or keys_disk_passphrase_given() then return 30 end
+
+    -- 31-33: the prompt clears a RAM screen to the dark background, draws the title in the middle and no typed bytes.
+    base = trust mmio@u32 &pixels[0]
+    enter desk do
+        fb_init_raw(base, 320 * 4, 320, 40)
+    end
+    unlock_draw(UNLOCK_TITLE_PASS, UNLOCK_HINT_PASS)
+    if t_read(0, 0) != UNLOCK_BG or t_read(319, 39) != UNLOCK_BG or t_read(0, 16) != UNLOCK_BG then return 31 end
+    var lit: u64 = 0
+    for y in 16 .. 24 do
+        for x in 0 .. 320 do
+            if t_read(x as u32, y as u32) == UNLOCK_FG then lit <- lit + 1 end
+        end
+    end
+    if lit == 0 then return 32 end
+    var dim: u64 = 0
+    for x in 0 .. 320 do
+        for y in 32 .. 40 do
+            if t_read(x as u32, y as u32) == UNLOCK_DIM then dim <- dim + 1 end
+        end
+    end
+    if dim == 0 then return 33 end
+    unlock_close()
+    if t_read(160, 20) != 0 then return 33 end
+
+    -- 40-42: with tam's keys from the .env and no passphrase the volume stays locked for an unlock over SSH, without the prompt; a passphrase in the .env still comes first, and a rejected one goes on to the keyboard.
+    unlock_passphrase <- stub_passphrase
+    has_ssh_keys <- true
+    setup(CRYPT_LOCKED, false, true, true, "", "right passphrase\r")
+    if unlock_boot() != UNLOCK_REMOTE or shows != 0 or opens != 0 or script_pos != 0 then return 40 end
+    if not log_is("disk: locked, unlock it over SSH with unlock\n") or not wiped() then return 40 end
+    setup(CRYPT_LOCKED, false, true, true, RIGHT, "")
+    if unlock_boot() != UNLOCK_FWCFG or opens != 1 then return 41 end
+    setup(CRYPT_LOCKED, false, true, true, "wrong passphrase", "right passphrase\r")
+    if unlock_boot() != UNLOCK_KEYBOARD or opens != 2 then return 42 end
+    has_ssh_keys <- false
+    return 0
+end

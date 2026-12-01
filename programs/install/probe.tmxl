@@ -1,0 +1,400 @@
+-- What the installer reads from the shell's answers (M76): machine, disks, parts and pci into one record, and the lines of a running install; no statics, so the host test feeds it text.
+
+const PR_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const PR_DISKS: u64 = 8
+const PR_PARTS: u64 = 32
+const PR_GPUS: u64 = 4
+const PR_NAME: u64 = 16
+const PR_MODEL: u64 = 40
+
+const PR_VMX_NO: u64 = 0
+const PR_VMX_OFF: u64 = 1
+const PR_VMX_PARTIAL: u64 = 2
+const PR_VMX_READY: u64 = 3
+
+-- The file systems the installer tells apart.
+const PR_FS_OTHER: u64 = 0
+const PR_FS_NTFS: u64 = 1
+const PR_FS_EXT: u64 = 2
+const PR_FS_BITLOCKER: u64 = 3
+const PR_FS_TAMXOS: u64 = 4
+const PR_FS_VFAT: u64 = 5
+const PR_FS_HIBERNATED: u64 = 6
+const PR_FS_EMPTY: u64 = 7
+const PR_FS_EXFAT: u64 = 8
+
+-- What a disk holds, as bits.
+const PR_HAS_WINDOWS: u64 = 1
+const PR_HAS_LINUX: u64 = 2
+const PR_HAS_TAMXOS: u64 = 4
+const PR_HAS_OTHER: u64 = 8
+const PR_HAS_BITLOCKER: u64 = 16
+const PR_HAS_HIBERNATED: u64 = 32
+
+record PrDisk
+    name      : [u8; 16]
+    name_len  : u64
+    usb       : bool
+    root      : bool
+    blank     : bool
+    mib       : u64
+    model     : [u8; 40]
+    model_len : u64
+    gpt       : bool
+    has       : u64
+    -- The largest NTFS or ext partition on it, PR_NONE without one, and the largest free gap.
+    best      : u64
+    free_mib  : u64
+    esps      : u64
+end
+
+record PrPart
+    disk     : u64
+    name     : [u8; 16]
+    name_len : u64
+    mib      : u64
+    fs       : u64
+end
+
+record PrGpu
+    bdf    : [u8; 8]
+    vendor : u64
+    device : u64
+end
+
+record PrInfo
+    uefi   : bool
+    cores  : u64
+    memory : u64
+    vmx    : u64
+    iommu  : u64
+    disks  : [PrDisk; 8]
+    ndisks : u64
+    parts  : [PrPart; 32]
+    nparts : u64
+    gpus   : [PrGpu; 4]
+    ngpus  : u64
+end
+
+-- True when the n bytes at p start with s.
+proc pr_starts(p: @u8, n: u64, s: str) -> bool in any
+    if n < s.len then return false end
+    for i in 0 .. s.len do
+        if p[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- The position of s in the n bytes at p from pos on, PR_NONE when it is not there.
+proc pr_find(p: @u8, n: u64, pos: u64, s: str) -> u64 in any
+    if s.len == 0 or n < s.len then return PR_NONE end
+    var i = pos
+    while i + s.len <= n do
+        if pr_starts(&p[i], n - i, s) then return i end
+        i <- i + 1
+    end
+    return PR_NONE
+end
+
+proc pr_has(p: @u8, n: u64, s: str) -> bool in any
+    return pr_find(p, n, 0, s) != PR_NONE
+end
+
+-- The end of the line that starts at pos: the position of its line feed or n.
+proc pr_line_end(p: @u8, n: u64, pos: u64) -> u64 in any
+    var i = pos
+    while i < n and p[i] != '\n' do i <- i + 1 end
+    return i
+end
+
+-- The line's end without a carriage return before it.
+proc pr_trim_end(p: @u8, from: u64, e: u64) -> u64 in any
+    var k = e
+    while k > from and (p[k - 1] == '\r' or p[k - 1] == ' ') do k <- k - 1 end
+    return k
+end
+
+proc pr_skip_blanks(p: @u8, e: u64, pos: u64) -> u64 in any
+    var i = pos
+    while i < e and p[i] == ' ' do i <- i + 1 end
+    return i
+end
+
+proc pr_word_end(p: @u8, e: u64, pos: u64) -> u64 in any
+    var i = pos
+    while i < e and p[i] != ' ' do i <- i + 1 end
+    return i
+end
+
+-- The decimal number at pos, up to the first byte that is not a digit.
+proc pr_dec(p: @u8, e: u64, pos: u64) -> u64 in any
+    var v: u64 = 0
+    var i = pos
+    while i < e and p[i] >= '0' and p[i] <= '9' do
+        v <- v * 10 + (p[i] - '0') as u64
+        i <- i + 1
+    end
+    return v
+end
+
+proc pr_hex_digit(c: u8) -> u64 in any
+    if c >= '0' and c <= '9' then return (c - '0') as u64 end
+    if c >= 'a' and c <= 'f' then return (c - 'a') as u64 + 10 end
+    if c >= 'A' and c <= 'F' then return (c - 'A') as u64 + 10 end
+    return 16
+end
+
+proc pr_hex(p: @u8, e: u64, pos: u64) -> u64 in any
+    var v: u64 = 0
+    var i = pos
+    while i < e and pr_hex_digit(p[i]) < 16 do
+        v <- v * 16 + pr_hex_digit(p[i])
+        i <- i + 1
+    end
+    return v
+end
+
+proc pr_word_is(p: @u8, a: u64, b: u64, s: str) -> bool in any
+    return b - a == s.len and pr_starts(&p[a], b - a, s)
+end
+
+proc pr_copy(out: @u8, cap: u64, p: @u8, a: u64, b: u64) -> u64 in any
+    var n = b - a
+    if n > cap then n <- cap end
+    for i in 0 .. n do out[i] <- p[a + i] end
+    return n
+end
+
+-- The value after "key: " on a line of machine's answer, as the line's bytes [a, e).
+proc pr_machine_line(r: @PrInfo, p: @u8, a: u64, e: u64) in any
+    if pr_starts(&p[a], e - a, "firmware: ") then
+        r.uefi <- pr_starts(&p[a + 10], e - a - 10, "uefi")
+    elif pr_starts(&p[a], e - a, "cores: ") then
+        r.cores <- pr_dec(p, e, a + 7)
+    elif pr_starts(&p[a], e - a, "memory: ") then
+        r.memory <- pr_dec(p, e, a + 8)
+    elif pr_starts(&p[a], e - a, "vmx: ") then
+        v = a + 5
+        if pr_starts(&p[v], e - v, "ready") then
+            r.vmx <- PR_VMX_READY
+        elif pr_starts(&p[v], e - v, "off") then
+            r.vmx <- PR_VMX_OFF
+        elif pr_starts(&p[v], e - v, "no ept") then
+            r.vmx <- PR_VMX_PARTIAL
+        else
+            r.vmx <- PR_VMX_NO
+        end
+    elif pr_starts(&p[a], e - a, "iommu: ") then
+        r.iommu <- pr_dec(p, e, a + 7)
+    end
+end
+
+proc pr_machine(r: @PrInfo, p: @u8, n: u64) in any
+    var pos: u64 = 0
+    while pos < n do
+        e = pr_line_end(p, n, pos)
+        pr_machine_line(r, p, pos, pr_trim_end(p, pos, e))
+        pos <- e + 1
+    end
+end
+
+-- One line of disks: <name> <kind> <sectors> sectors <MiB> MiB <model> <state>, the model possibly with blanks.
+proc pr_disk_line(r: @PrInfo, p: @u8, a: u64, e: u64) in any
+    if r.ndisks >= PR_DISKS then return end
+    w1 = pr_word_end(p, e, a)
+    k = pr_skip_blanks(p, e, w1)
+    ke = pr_word_end(p, e, k)
+    s = pr_skip_blanks(p, e, ke)
+    se = pr_word_end(p, e, s)
+    m1 = pr_skip_blanks(p, e, pr_word_end(p, e, pr_skip_blanks(p, e, se)))
+    m1e = pr_word_end(p, e, m1)
+    mib_unit = pr_skip_blanks(p, e, m1e)
+    mu_e = pr_word_end(p, e, mib_unit)
+    if not pr_word_is(p, mib_unit, mu_e, "MiB") or w1 == a then return end
+    -- The state is the last word, the model all between.
+    var st = e
+    while st > mu_e and p[st - 1] != ' ' do st <- st - 1 end
+    d = &r.disks[r.ndisks]
+    d.name_len <- pr_copy(&d.name[0], PR_NAME, p, a, w1)
+    d.usb <- pr_word_is(p, k, ke, "usb")
+    d.mib <- pr_dec(p, m1e, m1)
+    d.root <- pr_word_is(p, st, e, "root")
+    d.blank <- pr_word_is(p, st, e, "blank")
+    ms = pr_skip_blanks(p, st, mu_e)
+    me = pr_trim_end(p, ms, st)
+    d.model_len <- 0
+    if not pr_word_is(p, ms, me, "-") then d.model_len <- pr_copy(&d.model[0], PR_MODEL, p, ms, me) end
+    d.gpt <- false
+    d.has <- 0
+    d.best <- PR_NONE
+    d.free_mib <- 0
+    d.esps <- 0
+    r.ndisks <- r.ndisks + 1
+end
+
+proc pr_disks(r: @PrInfo, p: @u8, n: u64) in any
+    r.ndisks <- 0
+    var pos: u64 = 0
+    while pos < n do
+        e = pr_line_end(p, n, pos)
+        pr_disk_line(r, p, pos, pr_trim_end(p, pos, e))
+        pos <- e + 1
+    end
+end
+
+-- The disk of that name, PR_NONE when disks did not list it.
+proc pr_disk_named(r: @PrInfo, p: @u8, a: u64, b: u64) -> u64 in any
+    for i in 0 .. r.ndisks do
+        d = &r.disks[i]
+        if d.name_len == b - a then
+            var same = true
+            for k in 0 .. d.name_len do
+                if d.name[k] != p[a + k] then same <- false end
+            end
+            if same then return i end
+        end
+    end
+    return PR_NONE
+end
+
+proc pr_fs_of(p: @u8, a: u64, e: u64) -> u64 in any
+    if pr_has(&p[a], e - a, " bitlocker") then return PR_FS_BITLOCKER end
+    if pr_has(&p[a], e - a, " ntfs") then return PR_FS_NTFS end
+    if pr_has(&p[a], e - a, " ext2") or pr_has(&p[a], e - a, " ext3") or pr_has(&p[a], e - a, " ext4") then return PR_FS_EXT end
+    if pr_has(&p[a], e - a, " tamxos") then return PR_FS_TAMXOS end
+    if pr_has(&p[a], e - a, " swap hibernated") then return PR_FS_HIBERNATED end
+    if pr_has(&p[a], e - a, " vfat") then return PR_FS_VFAT end
+    if pr_has(&p[a], e - a, " exfat") then return PR_FS_EXFAT end
+    if pr_has(&p[a], e - a, " empty") then return PR_FS_EMPTY end
+    return PR_FS_OTHER
+end
+
+-- One line of parts: a disk line opens a disk, an indented one names a partition or a free gap of it.
+proc pr_parts_line(r: @PrInfo, cur: u64, p: @u8, a: u64, e: u64) -> u64 in any
+    if e == a then return cur end
+    if p[a] != ' ' then
+        w = pr_word_end(p, e, a)
+        d = pr_disk_named(r, p, a, w)
+        if d != PR_NONE then r.disks[d].gpt <- pr_has(&p[a], e - a, " gpt disk ") end
+        return d
+    end
+    if cur == PR_NONE then return cur end
+    dk = &r.disks[cur]
+    s = pr_skip_blanks(p, e, a)
+    se = pr_word_end(p, e, s)
+    if pr_word_is(p, s, se, "free") then
+        sz = pr_skip_blanks(p, e, pr_word_end(p, e, pr_skip_blanks(p, e, se)))
+        mib = pr_dec(p, e, sz)
+        if mib > dk.free_mib then dk.free_mib <- mib end
+        return cur
+    end
+    if r.nparts >= PR_PARTS then return cur end
+    sz2 = pr_skip_blanks(p, e, pr_word_end(p, e, pr_skip_blanks(p, e, se)))
+    t = &r.parts[r.nparts]
+    t.disk <- cur
+    t.name_len <- pr_copy(&t.name[0], PR_NAME, p, s, se)
+    t.mib <- pr_dec(p, e, sz2)
+    t.fs <- pr_fs_of(p, se, e)
+    if pr_has(&p[se], e - se, " MiB esp") then dk.esps <- dk.esps + 1 end
+    if t.fs == PR_FS_NTFS then dk.has <- dk.has | PR_HAS_WINDOWS
+    elif t.fs == PR_FS_EXT then dk.has <- dk.has | PR_HAS_LINUX
+    elif t.fs == PR_FS_TAMXOS then dk.has <- dk.has | PR_HAS_TAMXOS
+    elif t.fs == PR_FS_BITLOCKER then dk.has <- dk.has | PR_HAS_BITLOCKER | PR_HAS_WINDOWS
+    elif t.fs == PR_FS_HIBERNATED then dk.has <- dk.has | PR_HAS_HIBERNATED
+    elif t.fs == PR_FS_OTHER or t.fs == PR_FS_EXFAT then dk.has <- dk.has | PR_HAS_OTHER
+    end
+    if t.fs == PR_FS_NTFS or t.fs == PR_FS_EXT then
+        if dk.best == PR_NONE or r.parts[dk.best].mib < t.mib then dk.best <- r.nparts end
+    end
+    r.nparts <- r.nparts + 1
+    return cur
+end
+
+proc pr_parts(r: @PrInfo, p: @u8, n: u64) in any
+    r.nparts <- 0
+    var cur = PR_NONE
+    var pos: u64 = 0
+    while pos < n do
+        e = pr_line_end(p, n, pos)
+        cur <- pr_parts_line(r, cur, p, pos, pr_trim_end(p, pos, e))
+        pos <- e + 1
+    end
+end
+
+-- The display controllers of pci's answer: <bb:dd.f> <vvvv:dddd> class 03/..
+proc pr_pci(r: @PrInfo, p: @u8, n: u64) in any
+    r.ngpus <- 0
+    var pos: u64 = 0
+    while pos < n do
+        e0 = pr_line_end(p, n, pos)
+        e = pr_trim_end(p, pos, e0)
+        c = pr_find(p, e, pos, " class 03/")
+        if c != PR_NONE and r.ngpus < PR_GPUS and e - pos > 18 then
+            g = &r.gpus[r.ngpus]
+            pr_copy(&g.bdf[0], 8, p, pos, pos + 7)
+            g.vendor <- pr_hex(p, e, pos + 8)
+            g.device <- pr_hex(p, e, pos + 13)
+            r.ngpus <- r.ngpus + 1
+        end
+        pos <- e0 + 1
+    end
+end
+
+-- The number after "smallest size: " in the answer of ntfs info or ext4 info, 0 without one.
+proc pr_smallest(p: @u8, n: u64) -> u64 in any
+    k = pr_find(p, n, 0, "smallest size: ")
+    if k == PR_NONE then return 0 end
+    return pr_dec(p, n, k + 15)
+end
+
+-- The last percentage after "<prefix>" followed by digits and " %", PR_NONE without one.
+proc pr_percent(p: @u8, n: u64, prefix: str) -> u64 in any
+    var last = PR_NONE
+    var pos: u64 = 0
+    loop
+        k = pr_find(p, n, pos, prefix)
+        if k == PR_NONE then return last end
+        d = k + prefix.len
+        if d < n and p[d] >= '0' and p[d] <= '9' then
+            v = pr_dec(p, n, d)
+            var q = d
+            while q < n and p[q] >= '0' and p[q] <= '9' do q <- q + 1 end
+            if q + 1 < n and p[q] == ' ' and p[q + 1] == '%' then last <- v end
+        end
+        pos <- k + 1
+    end
+    return last
+end
+
+-- The word between "repeat the command with " and " as its last word" in install-part's plan into out; its length, 0 without one.
+proc pr_confirm_word(p: @u8, n: u64, out: @u8, cap: u64) -> u64 in any
+    k = pr_find(p, n, 0, "repeat the command with ")
+    if k == PR_NONE then return 0 end
+    a = k + 24
+    b = pr_find(p, n, a, " as its last word")
+    if b == PR_NONE then return 0 end
+    return pr_copy(out, cap, p, a, b)
+end
+
+-- The boot entry after "bootnext " that install-part names, PR_NONE without one.
+proc pr_boot_entry(p: @u8, n: u64) -> u64 in any
+    k = pr_find(p, n, 0, "is in BootOrder; bootnext ")
+    if k == PR_NONE then return PR_NONE end
+    a = k + 26
+    if a + 4 > n or pr_hex_digit(p[a]) >= 16 then return PR_NONE end
+    return pr_hex(p, n, a)
+end
+
+-- True when the answer ends with a prompt: a last line with a colon that ends in "$ " or "# ".
+proc pr_prompt(p: @u8, n: u64) -> bool in any
+    if n < 3 or p[n - 1] != ' ' or (p[n - 2] != '#' and p[n - 2] != '$') then return false end
+    var k = n
+    while k > 0 and p[k - 1] != '\n' do k <- k - 1 end
+    return pr_find(p, n, k, ":") != PR_NONE
+end
+
+-- True when the answer ends with the text s, a question of a dialog waiting for its line.
+proc pr_ends(p: @u8, n: u64, s: str) -> bool in any
+    if n < s.len then return false end
+    return pr_starts(&p[n - s.len], s.len, s)
+end

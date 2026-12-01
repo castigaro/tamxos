@@ -1,0 +1,1615 @@
+-- xHCI host controller driver: rings, slots, control, interrupt and bulk transfers and root ports for up to four controllers, polled from the main loop.
+
+use "../pci.tmxl"
+use "../pit.tmxl"
+use "../pmm.tmxl"
+use "../intr.tmxl"
+use "../serial.tmxl"
+use "../klog.tmxl"
+use "../domain.tmxl"
+
+
+const XHCI_CLASS: u8 = 0x0C
+const XHCI_SUBCLASS: u8 = 0x03
+const XHCI_PROG_IF: u8 = 0x30
+const XHCI_MAX_CTRLS: u64 = 4
+const XHCI_MAX_SLOTS: u64 = 16
+const XHCI_MAX_PORTS: u64 = 64
+const XHCI_VECTOR: u8 = 50
+-- Intel's 7 to 9 series chipsets route their ports to EHCI until these PCI registers hand them to xHCI.
+const XHCI_INTEL: u16 = 0x8086
+const XHCI_INTEL_USB2_ROUTE: u8 = 0xD0
+const XHCI_INTEL_USB2_MASK: u8 = 0xD4
+const XHCI_INTEL_USB3_ENABLE: u8 = 0xD8
+const XHCI_INTEL_USB3_MASK: u8 = 0xDC
+-- USB host controllers without a driver: UHCI, OHCI and EHCI by their programming interface.
+const XHCI_OLD_UHCI: u8 = 0x00
+const XHCI_OLD_OHCI: u8 = 0x10
+const XHCI_OLD_EHCI: u8 = 0x20
+
+-- Capability registers, from BAR0.
+const XHCI_CAP_HCSPARAMS1: u64 = 0x04
+const XHCI_CAP_HCSPARAMS2: u64 = 0x08
+const XHCI_CAP_HCCPARAMS1: u64 = 0x10
+const XHCI_CAP_DBOFF: u64 = 0x14
+const XHCI_CAP_RTSOFF: u64 = 0x18
+const XHCI_HCC_AC64: u32 = 0x1
+const XHCI_HCC_CSZ: u32 = 0x4
+const XHCI_HCC_PPC: u32 = 0x8
+
+-- Operational registers, from BAR0 plus CAPLENGTH.
+const XHCI_OP_USBCMD: u64 = 0x00
+const XHCI_OP_USBSTS: u64 = 0x04
+const XHCI_OP_PAGESIZE: u64 = 0x08
+const XHCI_OP_CRCR: u64 = 0x18
+const XHCI_OP_DCBAAP: u64 = 0x30
+const XHCI_OP_CONFIG: u64 = 0x38
+const XHCI_OP_PORTSC: u64 = 0x400
+const XHCI_CMD_RS: u32 = 0x1
+const XHCI_CMD_HCRST: u32 = 0x2
+const XHCI_CMD_INTE: u32 = 0x4
+const XHCI_CMD_HSEE: u32 = 0x8
+const XHCI_STS_HCH: u32 = 0x1
+const XHCI_STS_HSE: u32 = 0x4
+const XHCI_STS_EINT: u32 = 0x8
+const XHCI_STS_CNR: u32 = 0x800
+const XHCI_STS_HCE: u32 = 0x1000
+
+-- PORTSC bits; KEEP holds the read-write bits that a write must carry over (PP, PIC, WCE, WDE, WOE).
+const XHCI_PORT_CCS: u32 = 0x1
+const XHCI_PORT_PED: u32 = 0x2
+const XHCI_PORT_PR: u32 = 0x10
+const XHCI_PORT_PP: u32 = 0x200
+const XHCI_PORT_PLS: u32 = 0x1E0
+const XHCI_PLS_POLLING: u32 = 0xE0
+const XHCI_PORT_CSC: u32 = 0x20000
+const XHCI_PORT_PEC: u32 = 0x40000
+const XHCI_PORT_WRC: u32 = 0x80000
+const XHCI_PORT_PRC: u32 = 0x200000
+const XHCI_PORT_KEEP: u32 = 0x0E00C200
+const XHCI_PORT_CHANGES: u32 = 0x00FE0000
+
+-- Interrupter 0 in the runtime registers.
+const XHCI_RT_IMAN: u64 = 0x20
+const XHCI_RT_IMOD: u64 = 0x24
+const XHCI_RT_ERSTSZ: u64 = 0x28
+const XHCI_RT_ERSTBA: u64 = 0x30
+const XHCI_RT_ERDP: u64 = 0x38
+const XHCI_IMAN_IP: u32 = 0x1
+const XHCI_IMAN_IE: u32 = 0x2
+-- Moderation of 1 ms in 250 ns units.
+const XHCI_IMOD_1MS: u32 = 4000
+const XHCI_ERDP_EHB: u64 = 0x8
+
+-- Extended capabilities: USB Legacy Support and Supported Protocol.
+const XHCI_EXT_LEGACY: u32 = 1
+const XHCI_EXT_PROTOCOL: u32 = 2
+const XHCI_EXT_STEPS: u64 = 64
+const XHCI_LEGACY_BIOS: u32 = 0x10000
+const XHCI_LEGACY_OS: u32 = 0x1000000
+-- USBLEGCTLSTS: the SMI enables cleared and the SMI event bits written 1 to clear, as Linux does.
+const XHCI_LEGACY_KEEP: u32 = 0x000E1FEE
+const XHCI_LEGACY_EVENTS: u32 = 0xE0000000
+
+-- TRB control bits and types.
+const XHCI_TRB_CYCLE: u32 = 0x1
+const XHCI_TRB_TC: u32 = 0x2
+const XHCI_TRB_ISP: u32 = 0x4
+const XHCI_TRB_CHAIN: u32 = 0x10
+const XHCI_TRB_IOC: u32 = 0x20
+const XHCI_TRB_IDT: u32 = 0x40
+const XHCI_TRB_DIR_IN: u32 = 0x10000
+const XHCI_TRB_NORMAL: u32 = 1
+const XHCI_TRB_SETUP: u32 = 2
+const XHCI_TRB_DATA: u32 = 3
+const XHCI_TRB_STATUS: u32 = 4
+const XHCI_TRB_LINK: u32 = 6
+const XHCI_TRB_ENABLE_SLOT: u32 = 9
+const XHCI_TRB_DISABLE_SLOT: u32 = 10
+const XHCI_TRB_ADDRESS: u32 = 11
+const XHCI_TRB_CONFIGURE: u32 = 12
+const XHCI_TRB_EVALUATE: u32 = 13
+const XHCI_TRB_RESET_EP: u32 = 14
+const XHCI_TRB_STOP_EP: u32 = 15
+const XHCI_TRB_SET_DEQ: u32 = 16
+const XHCI_EV_TRANSFER: u32 = 32
+const XHCI_EV_COMMAND: u32 = 33
+const XHCI_EV_PORT: u32 = 34
+
+const XHCI_CC_SUCCESS: u32 = 1
+const XHCI_CC_SHORT: u32 = 13
+const XHCI_CC_STOPPED: u32 = 26
+const XHCI_CC_STOPPED_LEN: u32 = 27
+
+const XHCI_EP_CONTROL: u32 = 4
+const XHCI_EP_INT_OUT: u32 = 3
+const XHCI_EP_INT_IN: u32 = 7
+const XHCI_EP_BULK_OUT: u32 = 2
+const XHCI_EP_BULK_IN: u32 = 6
+const XHCI_EP_CERR: u32 = 6
+
+-- 64 TRBs per ring of 1 KiB, the last one a Link TRB on command and transfer rings.
+const XHCI_TRBS: u64 = 64
+const XHCI_RING_BYTES: u64 = 1024
+const XHCI_RINGS_PER_SLOT: u64 = 3
+-- Rings 3 and 4 of a slot are its bulk endpoints, from a pool of four pairs per controller.
+const XHCI_SLOT_RINGS: u64 = 5
+const XHCI_BULK_RING: u64 = 3
+const XHCI_BULK_PAIRS: u64 = 4
+const XHCI_POOL_NONE: u64 = 0xFF
+const XHCI_BULK_MAX: u64 = 65536
+const XHCI_BULK_AVG: u32 = 3072
+const XHCI_CTRL_MAX: u64 = 1024
+const XHCI_INT_MAX: u64 = 64
+const XHCI_PAGE: u64 = 4096
+const XHCI_DRAIN_MAX: u64 = 256
+
+-- Layout of one controller's 100 KiB area: device contexts, transfer rings, input context, command ring, event ring, bounce buffers, DCBAA, ERST, bulk rings.
+const XHCI_OFF_DEVCTX: u64 = 0
+const XHCI_DEVCTX_BYTES: u64 = 2048
+const XHCI_OFF_RINGS: u64 = 32768
+const XHCI_OFF_INPUT: u64 = 81920
+const XHCI_OFF_CMD: u64 = 86016
+const XHCI_OFF_EVENT: u64 = 87040
+const XHCI_OFF_BOUNCE: u64 = 88064
+const XHCI_OFF_DCBAA: u64 = 89088
+const XHCI_OFF_ERST: u64 = 89344
+const XHCI_OFF_IBOUNCE: u64 = 89408
+const XHCI_OFF_BULK: u64 = 94208
+const XHCI_AREA: u64 = 102400
+const XHCI_DMA_SIZE: u64 = 413696
+const XHCI_MAP_MIN: u64 = 0x10000
+
+const XHCI_COMMAND_MS: u64 = 1000
+const XHCI_CONTROL_MS: u64 = 1000
+const XHCI_BULK_MS: u64 = 5000
+const XHCI_PORT_MS: u64 = 500
+const XHCI_HALT_MS: u64 = 100
+const XHCI_RESET_MS: u64 = 1000
+const XHCI_BIOS_MS: u64 = 1000
+const XHCI_RECOVERY_MS: u64 = 10
+-- Root ports settle after start: 100 ms after a power-on, then until the connected set has held for 100 ms and no USB 3 link still trains, an empty set for 500 ms, at most 1.5 s.
+const XHCI_SETTLE_POWER_MS: u64 = 100
+const XHCI_SETTLE_STABLE_MS: u64 = 100
+const XHCI_SETTLE_EMPTY_MS: u64 = 500
+const XHCI_SETTLE_MAX_MS: u64 = 1500
+-- Polls of all root ports without a tick after which the settle gives up, for the case that the timer does not run.
+const XHCI_SETTLE_SPINS: u64 = 100000
+-- Polls without a tick after which a wait gives up, for the case that the timer does not run.
+const XHCI_SPIN_LIMIT: u64 = 200000000
+const XHCI_MSG_CAP: u64 = 120
+
+record XhciCtrl
+    index     : u64
+    pci_index : u64
+    vendor    : u16
+    device    : u16
+    failed    : bool
+    msi       : bool
+    base      : u64
+    op        : u64
+    rt        : u64
+    db        : u64
+    ports     : u64
+    slots     : u64
+    csz       : u64
+    ac64      : bool
+    usb3      : u64
+    area      : u64
+    cmd_enq   : u64
+    cmd_cycle : u32
+    ev_deq    : u64
+    ev_cycle  : u32
+    cmd_busy  : bool
+    cmd_wait  : u64
+    cmd_done  : bool
+    cmd_code  : u32
+    cmd_slot  : u64
+    ctl_busy  : bool
+    ctl_slot  : u64
+    ctl_data  : u64
+    ctl_stat  : u64
+    ctl_done  : bool
+    ctl_code  : u32
+    ctl_bytes : u64
+    changes   : u64
+    events    : u64
+    bulk_used : u64
+    blk_busy  : bool
+    blk_slot  : u64
+    blk_dci   : u64
+    blk_n     : u64
+    blk_trb   : [u64; 2]
+    blk_len   : [u64; 2]
+    blk_done  : bool
+    blk_code  : u32
+    blk_bytes : u64
+end
+
+-- Ring 0 is endpoint 0, rings 1 and 2 serve interrupt endpoints, rings 3 and 4 bulk endpoints; dci 0 marks a free ring.
+record XhciSlot
+    used   : bool
+    enq    : [u64; 5]
+    cycle  : [u32; 5]
+    dci    : [u64; 5]
+    buf    : [u64; 5]
+    len    : [u64; 5]
+    busy   : [bool; 5]
+    halted : [bool; 5]
+    mps    : [u64; 5]
+    pool   : u64
+end
+
+record XhciWait
+    last  : u64
+    left  : u64
+    spins : u64
+end
+
+static xhci_ctrls : [XhciCtrl; 4] in usb
+static xhci_slots : [XhciSlot; 64] in usb
+static xhci_n : u64 in usb
+static xhci_dma : [u8; 413696] in usb
+static xhci_dma_base : u64 in usb
+static xhci_irqs : u64 shared
+static xhci_msg : [u8; 120] in usb
+static xhci_msg_len : u64 in usb
+
+
+proc xhci_mmio_read(addr: u64) -> u32 in usb
+    p = trust mmio@u32 addr
+    return p[0]
+end
+
+proc xhci_mmio_write(addr: u64, value: u32) in usb
+    p = trust mmio@u32 addr
+    p[0] <- value
+end
+
+proc xhci_done_none(c: u64, slot: u64, dci: u64, bytes: u64, ok: bool) in usb
+end
+
+proc usb_ticks() -> u64 in usb
+    return pit_ticks()
+end
+
+proc usb_klog(p: @u8, n: u64) in usb
+    klog_bytes(p, n)
+end
+
+proc xhci_dma_alloc(pages: u64) -> u64 in usb
+    return pmm_alloc_dma(pages)
+end
+
+-- Mapping and MSI touch the first core's page tables and PCI state; kmain points the hooks at them with trust, since only the boot calls them.
+proc xhci_map_none(phys: u64, size: u64) -> bool in usb
+    return false
+end
+
+proc xhci_msi_none(d: @PciDevice, vector: u8) -> bool in usb
+    return false
+end
+
+-- MSI, or MSI-X entry 0 for interrupter 0 when the controller has only MSI-X, as QEMU's qemu-xhci does.
+proc xhci_msi_or_msix(d: @PciDevice, vector: u8) -> bool in any
+    if pci_msi_enable(d, vector) then return true end
+    return pci_msix_enable(d, 0, vector)
+end
+
+-- Register access, mapping, clock, log, page allocation and MSI sit behind hooks, so the host test runs against a controller model.
+static xhci_read32 : proc(u64) -> u32 in usb in usb = xhci_mmio_read
+static xhci_write32 : proc(u64, u32) in usb in usb = xhci_mmio_write
+static xhci_map : proc(u64, u64) -> bool in usb in usb = xhci_map_none
+static xhci_clock : proc() -> u64 in usb in usb = usb_ticks
+static xhci_log : proc(@u8, u64) in usb in usb = usb_klog
+static xhci_alloc : proc(u64) -> u64 in usb in usb = xhci_dma_alloc
+static xhci_msi : proc(@PciDevice, u8) -> bool in usb in usb = xhci_msi_none
+static xhci_done : proc(u64, u64, u64, u64, bool) in usb in usb = xhci_done_none
+
+handler xhci_msi_irq at 50 (f: @IrqFrame)
+    irq_wake()
+    atomic.add(&xhci_irqs, 1)
+    intr_eoi_vector()
+end
+
+proc xhci_msg_str(s: str) in usb
+    for i in 0 .. s.len do
+        if xhci_msg_len < XHCI_MSG_CAP then
+            xhci_msg[xhci_msg_len] <- s.bytes[i]
+            xhci_msg_len <- xhci_msg_len + 1
+        end
+    end
+end
+
+proc xhci_hex_digit(nibble: u64) -> u8 in usb
+    if nibble < 10 then return (nibble as u8) + '0' end
+    return (nibble - 10) as u8 + 'a'
+end
+
+proc xhci_msg_hex(v: u64, digits: u64) in usb
+    for k in 0 .. digits do
+        if xhci_msg_len < XHCI_MSG_CAP then
+            xhci_msg[xhci_msg_len] <- xhci_hex_digit((v >> ((digits - 1 - k) * 4)) & 0xF)
+            xhci_msg_len <- xhci_msg_len + 1
+        end
+    end
+end
+
+proc xhci_msg_dec(v: u64) in usb
+    var digits: [u8; 20]
+    var d: u64 = 20
+    var x = v
+    loop
+        d <- d - 1
+        digits[d] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    for i in d .. 20 do
+        if xhci_msg_len < XHCI_MSG_CAP then
+            xhci_msg[xhci_msg_len] <- digits[i]
+            xhci_msg_len <- xhci_msg_len + 1
+        end
+    end
+end
+
+-- Starts a message with "usb: xhci vvvv:dddd".
+proc xhci_msg_ctrl(x: @XhciCtrl) in usb
+    xhci_msg_len <- 0
+    xhci_msg_str("usb: xhci ")
+    xhci_msg_hex(x.vendor as u64, 4)
+    xhci_msg_str(":")
+    xhci_msg_hex(x.device as u64, 4)
+end
+
+proc xhci_msg_end() in usb
+    xhci_log(&xhci_msg[0], xhci_msg_len)
+    xhci_msg_len <- 0
+end
+
+-- Marks the controller dead and logs why, once.
+proc xhci_fail(x: @XhciCtrl, why: str) in usb
+    if x.failed then return end
+    x.failed <- true
+    xhci_msg_ctrl(x)
+    xhci_msg_str(" ")
+    xhci_msg_str(why)
+    xhci_msg_end()
+end
+
+-- Timer ticks that cover ms milliseconds in full: one more than the rounded-up count, since the first tick may come at once; 100 Hz when the timer is not set up.
+proc xhci_ticks(ms: u64) -> u64 in any
+    var hz = timer_rate()
+    if hz == 0 then hz <- 100 end
+    return (ms * hz + 999) / 1000 + 1
+end
+
+proc xhci_wait_begin(w: frame@XhciWait, ms: u64) in usb
+    w.last <- xhci_clock()
+    w.left <- xhci_ticks(ms)
+    w.spins <- 0
+end
+
+-- Accounts one poll of a wait; false once its time has passed or the clock stood still for too long.
+proc xhci_wait_step(w: frame@XhciWait) -> bool in usb
+    now = xhci_clock()
+    if now != w.last then
+        elapsed = now - w.last
+        w.last <- now
+        w.spins <- 0
+        if elapsed >= w.left then return false end
+        w.left <- w.left - elapsed
+        return true
+    end
+    w.spins <- w.spins + 1
+    if w.spins > XHCI_SPIN_LIMIT then return false end
+    cpu.pause()
+    return true
+end
+
+-- Waits at least ms milliseconds.
+proc xhci_delay(ms: u64) in usb
+    var w: XhciWait
+    xhci_wait_begin(&w, ms)
+    w.left <- w.left + 1
+    while xhci_wait_step(&w) do
+    end
+end
+
+proc xhci_op_rd(x: @XhciCtrl, off: u64) -> u32 in usb
+    return xhci_read32(x.op + off)
+end
+
+proc xhci_op_wr(x: @XhciCtrl, off: u64, value: u32) in usb
+    xhci_write32(x.op + off, value)
+end
+
+-- Writes a 64-bit register as two dwords, low then high.
+proc xhci_wr64(addr: u64, value: u64) in usb
+    xhci_write32(addr, value as u32)
+    xhci_write32(addr + 4, (value >> 32) as u32)
+end
+
+proc xhci_portsc(x: @XhciCtrl, port: u64) -> u64 in usb
+    return x.op + XHCI_OP_PORTSC + (port - 1) * 16
+end
+
+-- Waits until the masked operational register equals want; false on a timeout.
+proc xhci_wait_op(x: @XhciCtrl, off: u64, mask: u32, want: u32, ms: u64) -> bool in usb
+    var w: XhciWait
+    xhci_wait_begin(&w, ms)
+    loop
+        if xhci_op_rd(x, off) & mask == want then return true end
+        if not xhci_wait_step(&w) then return false end
+    end
+    return false
+end
+
+proc xhci_get(c: u64) -> @XhciCtrl in usb
+    if c >= xhci_n then return 0 end
+    x = &xhci_ctrls[c]
+    if x.failed then return 0 end
+    return x
+end
+
+proc xhci_slot_of(c: u64, slot: u64) -> @XhciSlot in usb
+    x = xhci_get(c)
+    if x == 0 or slot == 0 or slot > x.slots then return 0 end
+    s = &xhci_slots[c * XHCI_MAX_SLOTS + slot - 1]
+    if not s.used then return 0 end
+    return s
+end
+
+proc xhci_ring(x: @XhciCtrl, slot: u64, r: u64) -> u64 in usb
+    if r >= XHCI_BULK_RING then
+        s = &xhci_slots[x.index * XHCI_MAX_SLOTS + slot - 1]
+        return x.area + XHCI_OFF_BULK + (s.pool * 2 + r - XHCI_BULK_RING) * XHCI_RING_BYTES
+    end
+    return x.area + XHCI_OFF_RINGS + ((slot - 1) * XHCI_RINGS_PER_SLOT + r) * XHCI_RING_BYTES
+end
+
+proc xhci_ibounce(x: @XhciCtrl, slot: u64, r: u64) -> u64 in usb
+    return x.area + XHCI_OFF_IBOUNCE + ((slot - 1) * 2 + r - 1) * XHCI_INT_MAX
+end
+
+proc xhci_devctx(x: @XhciCtrl, slot: u64) -> u64 in usb
+    return x.area + XHCI_OFF_DEVCTX + (slot - 1) * XHCI_DEVCTX_BYTES
+end
+
+-- Empties ring r of a slot for a fresh start with cycle 1.
+proc xhci_ring_reset(x: @XhciCtrl, s: @XhciSlot, slot: u64, r: u64) in usb
+    mem.set(trust @u8 xhci_ring(x, slot, r), 0, XHCI_RING_BYTES)
+    s.enq[r] <- 0
+    s.cycle[r] <- 1
+    s.busy[r] <- false
+    s.halted[r] <- false
+end
+
+-- Writes one TRB with the producer cycle, the control dword last, and steps over the Link TRB at the end, which keeps a chained TD's chain bit; returns the TRB's address.
+proc xhci_ring_put(ring: u64, enq: @u64, cycle: @u32, param: u64, status: u32, control: u32) -> u64 in usb
+    idx = enq^
+    at = ring + idx * 16
+    trb = trust @u32 at
+    trb[0] <- param as u32
+    trb[1] <- (param >> 32) as u32
+    trb[2] <- status
+    trb[3] <- control | cycle^
+    var next = idx + 1
+    if next == XHCI_TRBS - 1 then
+        link = trust @u32 (ring + next * 16)
+        link[0] <- ring as u32
+        link[1] <- (ring >> 32) as u32
+        link[2] <- 0
+        link[3] <- XHCI_TRB_LINK << 10 | XHCI_TRB_TC | (control & XHCI_TRB_CHAIN) | cycle^
+        cycle^ <- cycle^ xor 1
+        next <- 0
+    end
+    enq^ <- next
+    return at
+end
+
+proc xhci_doorbell(x: @XhciCtrl, slot: u64, target: u64) in usb
+    xhci_write32(x.db + slot * 4, target as u32)
+end
+
+-- Records the completion of the pending bulk TD: the bytes up to a short packet, or the error that halted the endpoint; a later event of the same TD is ignored.
+proc xhci_bulk_event(x: @XhciCtrl, s: @XhciSlot, p: u64, code: u32, residual: u64) in usb
+    if x.blk_done then return end
+    var before: u64 = 0
+    for k in 0 .. x.blk_n do
+        l = x.blk_len[k]
+        if p == x.blk_trb[k] then
+            if code == XHCI_CC_SUCCESS then
+                if k + 1 < x.blk_n then return end
+                x.blk_bytes <- before + l
+            elif code == XHCI_CC_SHORT then
+                var moved: u64 = 0
+                if residual < l then moved <- l - residual end
+                x.blk_bytes <- before + moved
+            else
+                if code != XHCI_CC_STOPPED and code != XHCI_CC_STOPPED_LEN then
+                    for r in XHCI_BULK_RING .. XHCI_SLOT_RINGS do
+                        if s.dci[r] == x.blk_dci then s.halted[r] <- true end
+                    end
+                end
+                x.blk_code <- code
+                x.blk_done <- true
+                return
+            end
+            x.blk_code <- XHCI_CC_SUCCESS
+            x.blk_done <- true
+            return
+        end
+        before <- before + l
+    end
+end
+
+-- Delivers the completion of a non-zero endpoint to xhci_done; a failed transfer leaves the endpoint halted until the next submit.
+proc xhci_transfer_event(x: @XhciCtrl, p: u64, status: u32, control: u32) in usb
+    slot = (control >> 24) as u64
+    dci = ((control >> 16) & 0x1F) as u64
+    code = status >> 24
+    residual = (status & 0xFFFFFF) as u64
+    if slot == 0 or slot > x.slots then return end
+    s = &xhci_slots[x.index * XHCI_MAX_SLOTS + slot - 1]
+    if not s.used then return end
+    if dci == 1 then
+        if not x.ctl_busy or x.ctl_slot != slot then return end
+        if code == XHCI_CC_SUCCESS then
+            if p == x.ctl_stat then
+                x.ctl_done <- true
+                x.ctl_code <- code
+            end
+        elif code == XHCI_CC_SHORT then
+            if p == x.ctl_data then
+                if residual < x.ctl_bytes then x.ctl_bytes <- x.ctl_bytes - residual else x.ctl_bytes <- 0 end
+            elif p == x.ctl_stat then
+                x.ctl_done <- true
+                x.ctl_code <- XHCI_CC_SUCCESS
+            end
+        else
+            x.ctl_done <- true
+            x.ctl_code <- code
+        end
+        return
+    end
+    if x.blk_busy and x.blk_slot == slot and x.blk_dci == dci then
+        xhci_bulk_event(x, s, p, code, residual)
+        return
+    end
+    for r in 1 .. XHCI_RINGS_PER_SLOT do
+        if s.dci[r] == dci and s.busy[r] then
+            s.busy[r] <- false
+            ok = code == XHCI_CC_SUCCESS or code == XHCI_CC_SHORT
+            var bytes: u64 = 0
+            if ok then
+                if residual < s.len[r] then bytes <- s.len[r] - residual end
+                mem.copy(trust @u8 s.buf[r], trust @u8 xhci_ibounce(x, slot, r), bytes)
+            elif code != XHCI_CC_STOPPED and code != XHCI_CC_STOPPED_LEN then
+                s.halted[r] <- true
+            end
+            xhci_done(x.index, slot, dci, bytes, ok)
+            return
+        end
+    end
+end
+
+-- Notes a connection change of a root port and clears its change bits.
+proc xhci_port_event(x: @XhciCtrl, port: u64) in usb
+    if port == 0 or port > x.ports then return end
+    addr = xhci_portsc(x, port)
+    v = xhci_read32(addr)
+    if v & XHCI_PORT_CSC != 0 then x.changes <- x.changes | 1 << (port - 1) end
+    xhci_write32(addr, (v & XHCI_PORT_KEEP) | (v & XHCI_PORT_CHANGES))
+end
+
+-- Handles the next event of the controller and moves ERDP past it; false when the ring holds none.
+proc xhci_event(x: @XhciCtrl) -> bool in usb
+    ring = x.area + XHCI_OFF_EVENT
+    trb = trust @u32 (ring + x.ev_deq * 16)
+    control = trb[3]
+    if control & XHCI_TRB_CYCLE != x.ev_cycle then return false end
+    p = trb[0] as u64 | (trb[1] as u64) << 32
+    status = trb[2]
+    x.ev_deq <- x.ev_deq + 1
+    if x.ev_deq == XHCI_TRBS then
+        x.ev_deq <- 0
+        x.ev_cycle <- x.ev_cycle xor 1
+    end
+    xhci_wr64(x.rt + XHCI_RT_ERDP, (ring + x.ev_deq * 16) | XHCI_ERDP_EHB)
+    x.events <- x.events + 1
+    kind = (control >> 10) & 0x3F
+    if kind == XHCI_EV_COMMAND then
+        if x.cmd_busy and p == x.cmd_wait then
+            x.cmd_done <- true
+            x.cmd_code <- status >> 24
+            x.cmd_slot <- (control >> 24) as u64
+        end
+    elif kind == XHCI_EV_TRANSFER then
+        xhci_transfer_event(x, p, status, control)
+    elif kind == XHCI_EV_PORT then
+        xhci_port_event(x, (p >> 24) & 0xFF)
+    end
+    return true
+end
+
+proc xhci_drain(x: @XhciCtrl) in usb
+    if x.failed then return end
+    var n: u64 = 0
+    while n < XHCI_DRAIN_MAX and xhci_event(x) do
+        n <- n + 1
+    end
+    if n > 0 then
+        xhci_write32(x.rt + XHCI_RT_IMAN, XHCI_IMAN_IE | XHCI_IMAN_IP)
+        xhci_op_wr(x, XHCI_OP_USBSTS, XHCI_STS_EINT)
+    end
+end
+
+-- Queues one command, rings doorbell 0 and dispatches events until its completion; true on success, the slot ID in cmd_slot.
+proc xhci_command(x: @XhciCtrl, param: u64, control: u32) -> bool in usb
+    if x.failed or x.cmd_busy then return false end
+    x.cmd_wait <- xhci_ring_put(x.area + XHCI_OFF_CMD, &x.cmd_enq, &x.cmd_cycle, param, 0, control)
+    x.cmd_done <- false
+    x.cmd_code <- 0
+    x.cmd_slot <- 0
+    x.cmd_busy <- true
+    xhci_doorbell(x, 0, 0)
+    var w: XhciWait
+    xhci_wait_begin(&w, XHCI_COMMAND_MS)
+    loop
+        xhci_drain(x)
+        if x.cmd_done then break end
+        if not xhci_wait_step(&w) then
+            x.cmd_busy <- false
+            xhci_fail(x, "command timed out")
+            return false
+        end
+    end
+    x.cmd_busy <- false
+    return x.cmd_code == XHCI_CC_SUCCESS
+end
+
+proc xhci_ep_command(kind: u32, slot: u64, dci: u64) -> u32 in usb
+    return kind << 10 | (dci as u32) << 16 | (slot as u32) << 24
+end
+
+-- Points a stopped or halted endpoint at the ring's enqueue position after Reset Endpoint or Stop Endpoint.
+proc xhci_ep_recover(x: @XhciCtrl, s: @XhciSlot, slot: u64, r: u64, dci: u64, stop: bool) -> bool in usb
+    if stop then
+        xhci_command(x, 0, xhci_ep_command(XHCI_TRB_STOP_EP, slot, dci))
+    else
+        xhci_command(x, 0, xhci_ep_command(XHCI_TRB_RESET_EP, slot, dci))
+    end
+    if x.failed then return false end
+    deq = xhci_ring(x, slot, r) + s.enq[r] * 16 | s.cycle[r] as u64
+    if not xhci_command(x, deq, xhci_ep_command(XHCI_TRB_SET_DEQ, slot, dci)) then return false end
+    s.halted[r] <- false
+    s.busy[r] <- false
+    return true
+end
+
+proc xhci_input(x: @XhciCtrl) -> @u32 in usb
+    return trust @u32 (x.area + XHCI_OFF_INPUT)
+end
+
+-- Clears the input context and returns it with its drop and add flags set.
+proc xhci_input_begin(x: @XhciCtrl, drop: u32, add: u32) -> @u32 in usb
+    mem.set(trust @u8 (x.area + XHCI_OFF_INPUT), 0, XHCI_PAGE)
+    ic = xhci_input(x)
+    ic[0] <- drop
+    ic[1] <- add
+    return ic
+end
+
+-- The dwords of entry i of the input context (0 control, 1 slot, 1 + dci an endpoint).
+proc xhci_input_entry(x: @XhciCtrl, i: u64) -> @u32 in usb
+    return trust @u32 (x.area + XHCI_OFF_INPUT + i * x.csz)
+end
+
+-- The dwords of entry i of a slot's output device context (0 slot, dci an endpoint).
+proc xhci_output_entry(x: @XhciCtrl, slot: u64, i: u64) -> @u32 in usb
+    return trust @u32 (xhci_devctx(x, slot) + i * x.csz)
+end
+
+-- Copies the first three dwords of the slot's output slot context into the input slot context.
+proc xhci_input_slot_copy(x: @XhciCtrl, slot: u64) -> @u32 in usb
+    sc = xhci_input_entry(x, 1)
+    out = xhci_output_entry(x, slot, 0)
+    for k in 0 .. 3 do
+        sc[k] <- out[k]
+    end
+    return sc
+end
+
+proc xhci_mps_for(speed: u64) -> u64 in usb
+    if speed == 3 then return 64 end
+    if speed >= 4 then return 512 end
+    return 8
+end
+
+proc xhci_count() -> u64 in usb
+    return xhci_n
+end
+
+proc xhci_ports(c: u64) -> u64 in usb
+    x = xhci_get(c)
+    if x == 0 then return 0 end
+    return x.ports
+end
+
+proc xhci_port_connected(c: u64, port: u64) -> bool in usb
+    x = xhci_get(c)
+    if x == 0 or port == 0 or port > x.ports then return false end
+    return xhci_read32(xhci_portsc(x, port)) & XHCI_PORT_CCS != 0
+end
+
+-- Resets a USB 2 port and waits for PRC, or waits for a USB 3 port to come up enabled; the speed, 0 on failure.
+proc xhci_port_reset(c: u64, port: u64) -> u64 in usb
+    x = xhci_get(c)
+    if x == 0 or port == 0 or port > x.ports then return 0 end
+    addr = xhci_portsc(x, port)
+    var v = xhci_read32(addr)
+    if v & XHCI_PORT_CCS == 0 then return 0 end
+    var w: XhciWait
+    xhci_wait_begin(&w, XHCI_PORT_MS)
+    if x.usb3 & (1 << (port - 1)) != 0 then
+        loop
+            v <- xhci_read32(addr)
+            if v & XHCI_PORT_CCS == 0 then return 0 end
+            if v & XHCI_PORT_PED != 0 then break end
+            if not xhci_wait_step(&w) then return 0 end
+        end
+    else
+        xhci_write32(addr, (v & XHCI_PORT_KEEP) | XHCI_PORT_PR)
+        loop
+            v <- xhci_read32(addr)
+            if v & XHCI_PORT_PRC != 0 then break end
+            if not xhci_wait_step(&w) then return 0 end
+        end
+        xhci_write32(addr, (v & XHCI_PORT_KEEP) | (v & (XHCI_PORT_PRC | XHCI_PORT_PEC | XHCI_PORT_WRC)))
+        if v & XHCI_PORT_PED == 0 then return 0 end
+        xhci_delay(XHCI_RECOVERY_MS)
+    end
+    return ((v >> 10) & 0xF) as u64
+end
+
+-- Bit port - 1 for every root port of controller c whose connection changed since the last call.
+proc xhci_port_changes(c: u64) -> u64 in usb
+    x = xhci_get(c)
+    if x == 0 then return 0 end
+    xhci_drain(x)
+    bits = x.changes
+    x.changes <- 0
+    return bits
+end
+
+proc xhci_slot_enable(c: u64) -> u64 in usb
+    x = xhci_get(c)
+    if x == 0 then return 0 end
+    if not xhci_command(x, 0, XHCI_TRB_ENABLE_SLOT << 10) then return 0 end
+    slot = x.cmd_slot
+    if slot == 0 then return 0 end
+    if slot > x.slots then
+        xhci_command(x, 0, XHCI_TRB_DISABLE_SLOT << 10 | (slot as u32) << 24)
+        return 0
+    end
+    s = &xhci_slots[c * XHCI_MAX_SLOTS + slot - 1]
+    s.used <- true
+    s.pool <- XHCI_POOL_NONE
+    for r in 0 .. XHCI_SLOT_RINGS do
+        s.dci[r] <- 0
+        s.busy[r] <- false
+        s.halted[r] <- false
+        s.mps[r] <- 0
+    end
+    for r in 0 .. XHCI_RINGS_PER_SLOT do
+        xhci_ring_reset(x, s, slot, r)
+    end
+    s.dci[0] <- 1
+    mem.set(trust @u8 xhci_devctx(x, slot), 0, XHCI_DEVCTX_BYTES)
+    dcbaa = trust @u64 (x.area + XHCI_OFF_DCBAA)
+    dcbaa[slot] <- xhci_devctx(x, slot)
+    return slot
+end
+
+proc xhci_slot_disable(c: u64, slot: u64) in usb
+    s = xhci_slot_of(c, slot)
+    if s == 0 then return end
+    x = &xhci_ctrls[c]
+    xhci_command(x, 0, XHCI_TRB_DISABLE_SLOT << 10 | (slot as u32) << 24)
+    s.used <- false
+    for r in 0 .. XHCI_SLOT_RINGS do
+        s.dci[r] <- 0
+        s.busy[r] <- false
+    end
+    if s.pool < XHCI_BULK_PAIRS then x.bulk_used <- x.bulk_used & ~(1 << s.pool) end
+    s.pool <- XHCI_POOL_NONE
+    dcbaa = trust @u64 (x.area + XHCI_OFF_DCBAA)
+    dcbaa[slot] <- 0
+end
+
+-- Address Device with a slot context and endpoint 0 sized by the speed; a TT only for a low- or full-speed device behind a high-speed hub.
+proc xhci_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slot: u64, tt_port: u64) -> bool in usb
+    s = xhci_slot_of(c, slot)
+    if s == 0 or speed == 0 or speed > 15 then return false end
+    x = &xhci_ctrls[c]
+    xhci_ring_reset(x, s, slot, 0)
+    xhci_input_begin(x, 0, 3)
+    sc = xhci_input_entry(x, 1)
+    sc[0] <- (route & 0xFFFFF) | (speed as u32) << 20 | 1 << 27
+    sc[1] <- ((root_port & 0xFF) as u32) << 16
+    if (speed == 1 or speed == 2) and tt_slot != 0 then
+        sc[2] <- (tt_slot & 0xFF) as u32 | ((tt_port & 0xFF) as u32) << 8
+    end
+    ep = xhci_input_entry(x, 2)
+    ring = xhci_ring(x, slot, 0)
+    ep[1] <- XHCI_EP_CERR | XHCI_EP_CONTROL << 3 | (xhci_mps_for(speed) as u32) << 16
+    ep[2] <- ring as u32 | 1
+    ep[3] <- (ring >> 32) as u32
+    ep[4] <- 8
+    return xhci_command(x, x.area + XHCI_OFF_INPUT, XHCI_TRB_ADDRESS << 10 | (slot as u32) << 24)
+end
+
+-- Evaluate Context with endpoint 0's new packet size.
+proc xhci_set_mps0(c: u64, slot: u64, mps: u64) -> bool in usb
+    s = xhci_slot_of(c, slot)
+    if s == 0 or mps == 0 or mps > 0xFFFF then return false end
+    x = &xhci_ctrls[c]
+    xhci_input_begin(x, 0, 2)
+    ep = xhci_input_entry(x, 2)
+    out = xhci_output_entry(x, slot, 1)
+    for k in 0 .. 5 do
+        ep[k] <- out[k]
+    end
+    ep[0] <- ep[0] & ~0x7
+    ep[1] <- (ep[1] & 0xFFFF) | (mps as u32) << 16
+    return xhci_command(x, x.area + XHCI_OFF_INPUT, XHCI_TRB_EVALUATE << 10 | (slot as u32) << 24)
+end
+
+-- Configure Endpoint on the slot context alone, with the hub flag, its port count, MTT and TT think time.
+proc xhci_set_hub(c: u64, slot: u64, ports: u64, mtt: bool, ttt: u64) -> bool in usb
+    s = xhci_slot_of(c, slot)
+    if s == 0 then return false end
+    x = &xhci_ctrls[c]
+    xhci_input_begin(x, 0, 1)
+    sc = xhci_input_slot_copy(x, slot)
+    var dw0 = (sc[0] & ~(1 << 25)) | 1 << 26
+    if mtt then dw0 <- dw0 | 1 << 25 end
+    sc[0] <- dw0
+    sc[1] <- (sc[1] & 0x00FFFFFF) | ((ports & 0xFF) as u32) << 24
+    sc[2] <- (sc[2] & ~(3 << 16)) | ((ttt & 3) as u32) << 16
+    return xhci_command(x, x.area + XHCI_OFF_INPUT, XHCI_TRB_CONFIGURE << 10 | (slot as u32) << 24)
+end
+
+-- Runs a control transfer on endpoint 0 through the bounce buffer; the bytes moved, or -1 on an error, a stall or the timeout.
+proc xhci_control(c: u64, slot: u64, request_type: u8, request: u8, value: u16, index: u16, buf: @u8, len: u64) -> i64 in usb
+    s = xhci_slot_of(c, slot)
+    if s == 0 or len > XHCI_CTRL_MAX then return -1 end
+    x = &xhci_ctrls[c]
+    if x.ctl_busy or x.cmd_busy then return -1 end
+    if s.halted[0] then
+        if not xhci_ep_recover(x, s, slot, 0, 1, false) then return -1 end
+    end
+    dir_in = request_type & 0x80 != 0
+    bounce = x.area + XHCI_OFF_BOUNCE
+    if len > 0 and not dir_in then mem.copy(trust @u8 bounce, buf, len) end
+    ring = xhci_ring(x, slot, 0)
+    var trt: u32 = 0
+    if len > 0 then
+        if dir_in then trt <- 3 else trt <- 2 end
+    end
+    setup = request_type as u64 | (request as u64) << 8 | (value as u64) << 16 | (index as u64) << 32 | len << 48
+    xhci_ring_put(ring, &s.enq[0], &s.cycle[0], setup, 8, XHCI_TRB_SETUP << 10 | XHCI_TRB_IDT | trt << 16)
+    x.ctl_data <- 0
+    if len > 0 then
+        var dctl = XHCI_TRB_DATA << 10
+        if dir_in then dctl <- dctl | XHCI_TRB_DIR_IN | XHCI_TRB_ISP end
+        x.ctl_data <- xhci_ring_put(ring, &s.enq[0], &s.cycle[0], bounce, len as u32, dctl)
+    end
+    var sctl = XHCI_TRB_STATUS << 10 | XHCI_TRB_IOC
+    if len == 0 or not dir_in then sctl <- sctl | XHCI_TRB_DIR_IN end
+    x.ctl_stat <- xhci_ring_put(ring, &s.enq[0], &s.cycle[0], 0, 0, sctl)
+    x.ctl_slot <- slot
+    x.ctl_done <- false
+    x.ctl_code <- 0
+    x.ctl_bytes <- len
+    x.ctl_busy <- true
+    xhci_doorbell(x, slot, 1)
+    var w: XhciWait
+    xhci_wait_begin(&w, XHCI_CONTROL_MS)
+    var timed_out = false
+    loop
+        xhci_drain(x)
+        if x.ctl_done or x.failed then break end
+        if not xhci_wait_step(&w) then
+            timed_out <- true
+            break
+        end
+    end
+    x.ctl_busy <- false
+    if x.failed then return -1 end
+    if timed_out then
+        xhci_ep_recover(x, s, slot, 0, 1, true)
+        return -1
+    end
+    if x.ctl_code != XHCI_CC_SUCCESS then
+        xhci_ep_recover(x, s, slot, 0, 1, false)
+        return -1
+    end
+    if dir_in and x.ctl_bytes > 0 then mem.copy(buf, trust @u8 bounce, x.ctl_bytes) end
+    return x.ctl_bytes as i64
+end
+
+-- The endpoint context interval: 2^n units of 125 us.
+proc xhci_interval(interval: u8, speed: u64) -> u32 in usb
+    if speed >= 3 then
+        if interval == 0 then return 0 end
+        var e = (interval - 1) as u32
+        if e > 15 then e <- 15 end
+        return e
+    end
+    frames = interval as u64 * 8
+    var e: u32 = 0
+    while e < 10 and (2 as u64) << e <= frames do
+        e <- e + 1
+    end
+    if e < 3 then e <- 3 end
+    return e
+end
+
+-- Configure Endpoint for one interrupt endpoint on a free ring; the DCI, 0 on failure.
+proc xhci_open_interrupt(c: u64, slot: u64, address: u8, mps: u64, interval: u8, speed: u64) -> u64 in usb
+    s = xhci_slot_of(c, slot)
+    num = (address & 0xF) as u64
+    if s == 0 or num == 0 or mps == 0 or mps > 0xFFFF then return 0 end
+    x = &xhci_ctrls[c]
+    dir_in = address & 0x80 != 0
+    var dci = num * 2
+    var kind = XHCI_EP_INT_OUT
+    if dir_in then
+        dci <- dci + 1
+        kind <- XHCI_EP_INT_IN
+    end
+    var r: u64 = 0
+    var reopen = false
+    for k in 1 .. XHCI_RINGS_PER_SLOT do
+        if r == 0 and s.dci[k] == dci then
+            r <- k
+            reopen <- true
+        end
+    end
+    for k in 1 .. XHCI_RINGS_PER_SLOT do
+        if r == 0 and s.dci[k] == 0 then r <- k end
+    end
+    if r == 0 then return 0 end
+    xhci_ring_reset(x, s, slot, r)
+    s.dci[r] <- dci
+    dw1 = XHCI_EP_CERR | kind << 3 | (mps as u32) << 16
+    if not xhci_configure_ep(x, slot, r, dci, reopen, xhci_interval(interval, speed) << 16, dw1, (mps as u32) | (mps as u32) << 16) then
+        s.dci[r] <- 0
+        return 0
+    end
+    return dci
+end
+
+-- Configure Endpoint that adds endpoint dci on ring r with the given context dwords 0, 1 and 4, dropping it first when it is reopened.
+proc xhci_configure_ep(x: @XhciCtrl, slot: u64, r: u64, dci: u64, reopen: bool, dw0: u32, dw1: u32, dw4: u32) -> bool in usb
+    var drop: u32 = 0
+    if reopen then drop <- (1 << dci) as u32 end
+    xhci_input_begin(x, drop, (1 | 1 << dci) as u32)
+    sc = xhci_input_slot_copy(x, slot)
+    var entries = ((sc[0] >> 27) & 0x1F) as u64
+    if entries < dci then entries <- dci end
+    sc[0] <- (sc[0] & 0x07FFFFFF) | (entries as u32) << 27
+    ep = xhci_input_entry(x, 1 + dci)
+    ring = xhci_ring(x, slot, r)
+    ep[0] <- dw0
+    ep[1] <- dw1
+    ep[2] <- ring as u32 | 1
+    ep[3] <- (ring >> 32) as u32
+    ep[4] <- dw4
+    return xhci_command(x, x.area + XHCI_OFF_INPUT, XHCI_TRB_CONFIGURE << 10 | (slot as u32) << 24)
+end
+
+-- Configure Endpoint for a bulk IN or OUT endpoint on the slot's bulk rings, with the max burst of its SuperSpeed companion or 0; the DCI, 0 on failure.
+proc xhci_open_bulk(c: u64, slot: u64, address: u8, mps: u64, speed: u64, burst: u64) -> u64 in usb
+    s = xhci_slot_of(c, slot)
+    num = (address & 0xF) as u64
+    if s == 0 or num == 0 or mps == 0 or mps > 0xFFFF or speed == 2 then return 0 end
+    x = &xhci_ctrls[c]
+    dir_in = address & 0x80 != 0
+    var dci = num * 2
+    var kind = XHCI_EP_BULK_OUT
+    if dir_in then
+        dci <- dci + 1
+        kind <- XHCI_EP_BULK_IN
+    end
+    if s.pool == XHCI_POOL_NONE then
+        for k in 0 .. XHCI_BULK_PAIRS do
+            if s.pool == XHCI_POOL_NONE and x.bulk_used & (1 << k) == 0 then
+                s.pool <- k
+                x.bulk_used <- x.bulk_used | 1 << k
+            end
+        end
+        if s.pool == XHCI_POOL_NONE then return 0 end
+    end
+    var r: u64 = 0
+    var reopen = false
+    for k in XHCI_BULK_RING .. XHCI_SLOT_RINGS do
+        if r == 0 and s.dci[k] == dci then
+            r <- k
+            reopen <- true
+        end
+    end
+    for k in XHCI_BULK_RING .. XHCI_SLOT_RINGS do
+        if r == 0 and s.dci[k] == 0 then r <- k end
+    end
+    if r == 0 then return 0 end
+    xhci_ring_reset(x, s, slot, r)
+    s.dci[r] <- dci
+    s.mps[r] <- mps
+    var b = burst
+    if b > 15 then b <- 15 end
+    dw1 = XHCI_EP_CERR | kind << 3 | (b as u32) << 8 | (mps as u32) << 16
+    if not xhci_configure_ep(x, slot, r, dci, reopen, 0, dw1, XHCI_BULK_AVG) then
+        s.dci[r] <- 0
+        return 0
+    end
+    return dci
+end
+
+proc xhci_bulk_ring_of(s: @XhciSlot, dci: u64) -> u64 in usb
+    for k in XHCI_BULK_RING .. XHCI_SLOT_RINGS do
+        if s.dci[k] == dci then return k end
+    end
+    return 0
+end
+
+-- One synchronous bulk transfer of up to 64 KiB straight from buf, in Normal TRBs chained at a 64 KiB boundary; the bytes moved, -1 on an error, a stall or the timeout.
+proc xhci_bulk(c: u64, slot: u64, dci: u64, buf: @u8, len: u64) -> i64 in usb
+    s = xhci_slot_of(c, slot)
+    if s == 0 or dci < 2 or len > XHCI_BULK_MAX then return -1 end
+    if len == 0 then return 0 end
+    x = &xhci_ctrls[c]
+    if x.blk_busy or x.ctl_busy or x.cmd_busy then return -1 end
+    r = xhci_bulk_ring_of(s, dci)
+    if r == 0 then return -1 end
+    if s.halted[r] then
+        if not xhci_ep_recover(x, s, slot, r, dci, false) then return -1 end
+    end
+    dir_in = dci % 2 == 1
+    ring = xhci_ring(x, slot, r)
+    start = trust u64 buf
+    room = XHCI_BULK_MAX - (start & (XHCI_BULK_MAX - 1))
+    var n0 = len
+    if n0 > room then n0 <- room end
+    x.blk_len[0] <- n0
+    x.blk_len[1] <- len - n0
+    x.blk_n <- 1
+    if len > n0 then x.blk_n <- 2 end
+    var mps = s.mps[r]
+    if mps == 0 then mps <- 512 end
+    packets = (len + mps - 1) / mps
+    var sent: u64 = 0
+    for k in 0 .. x.blk_n do
+        l = x.blk_len[k]
+        var ctl = XHCI_TRB_NORMAL << 10
+        if dir_in then ctl <- ctl | XHCI_TRB_ISP end
+        var tds: u64 = 0
+        if k + 1 < x.blk_n then
+            ctl <- ctl | XHCI_TRB_CHAIN
+            tds <- packets - (sent + l) / mps
+            if tds > 31 then tds <- 31 end
+        else
+            ctl <- ctl | XHCI_TRB_IOC
+        end
+        x.blk_trb[k] <- xhci_ring_put(ring, &s.enq[r], &s.cycle[r], start + sent, l as u32 | (tds as u32) << 17, ctl)
+        sent <- sent + l
+    end
+    x.blk_slot <- slot
+    x.blk_dci <- dci
+    x.blk_done <- false
+    x.blk_code <- 0
+    x.blk_bytes <- 0
+    x.blk_busy <- true
+    xhci_doorbell(x, slot, dci)
+    var w: XhciWait
+    xhci_wait_begin(&w, XHCI_BULK_MS)
+    var timed_out = false
+    loop
+        xhci_drain(x)
+        if x.blk_done or x.failed then break end
+        if not xhci_wait_step(&w) then
+            timed_out <- true
+            break
+        end
+    end
+    x.blk_busy <- false
+    if x.failed then return -1 end
+    if timed_out then
+        xhci_ep_recover(x, s, slot, r, dci, true)
+        return -1
+    end
+    if x.blk_code != XHCI_CC_SUCCESS then return -1 end
+    return x.blk_bytes as i64
+end
+
+-- Resets a halted endpoint (Reset Endpoint, Set TR Dequeue); a running one is stopped, dropped and added again, which resets its data toggle too.
+proc xhci_clear_halt(c: u64, slot: u64, dci: u64) -> bool in usb
+    s = xhci_slot_of(c, slot)
+    if s == 0 or dci < 2 then return false end
+    x = &xhci_ctrls[c]
+    if x.blk_busy or x.ctl_busy or x.cmd_busy then return false end
+    var r: u64 = 0
+    for k in 1 .. XHCI_SLOT_RINGS do
+        if s.dci[k] == dci then r <- k end
+    end
+    if r == 0 then return false end
+    if s.halted[r] then return xhci_ep_recover(x, s, slot, r, dci, false) end
+    xhci_command(x, 0, xhci_ep_command(XHCI_TRB_STOP_EP, slot, dci))
+    if x.failed then return false end
+    xhci_ring_reset(x, s, slot, r)
+    xhci_input_begin(x, (1 << dci) as u32, (1 | 1 << dci) as u32)
+    xhci_input_slot_copy(x, slot)
+    ep = xhci_input_entry(x, 1 + dci)
+    out = xhci_output_entry(x, slot, dci)
+    for k in 0 .. 5 do
+        ep[k] <- out[k]
+    end
+    ep[0] <- ep[0] & ~0x7
+    ring = xhci_ring(x, slot, r)
+    ep[2] <- ring as u32 | 1
+    ep[3] <- (ring >> 32) as u32
+    return xhci_command(x, x.area + XHCI_OFF_INPUT, XHCI_TRB_CONFIGURE << 10 | (slot as u32) << 24)
+end
+
+-- Queues one Normal TRB of up to 64 bytes with interrupt on completion; one transfer per endpoint at a time.
+proc xhci_submit(c: u64, slot: u64, dci: u64, buf: @u8, len: u64) -> bool in usb
+    s = xhci_slot_of(c, slot)
+    if s == 0 or dci < 2 or len == 0 or len > XHCI_INT_MAX then return false end
+    x = &xhci_ctrls[c]
+    var r: u64 = 0
+    for k in 1 .. XHCI_RINGS_PER_SLOT do
+        if s.dci[k] == dci then r <- k end
+    end
+    if r == 0 or s.busy[r] then return false end
+    if s.halted[r] then
+        if not xhci_ep_recover(x, s, slot, r, dci, false) then return false end
+    end
+    bounce = xhci_ibounce(x, slot, r)
+    mem.set(trust @u8 bounce, 0, XHCI_INT_MAX)
+    if dci % 2 == 0 then mem.copy(trust @u8 bounce, buf, len) end
+    s.buf[r] <- trust u64 buf
+    s.len[r] <- len
+    s.busy[r] <- true
+    xhci_ring_put(xhci_ring(x, slot, r), &s.enq[r], &s.cycle[r], bounce, len as u32, XHCI_TRB_NORMAL << 10 | XHCI_TRB_IOC | XHCI_TRB_ISP)
+    xhci_doorbell(x, slot, dci)
+    return true
+end
+
+-- Drains every event ring and takes a controller with a host system error offline.
+proc xhci_poll() in usb
+    for c in 0 .. xhci_n do
+        x = &xhci_ctrls[c]
+        if not x.failed then
+            if xhci_op_rd(x, XHCI_OP_USBSTS) & (XHCI_STS_HSE | XHCI_STS_HCE) != 0 then
+                xhci_fail(x, "host system error")
+            else
+                xhci_drain(x)
+            end
+        end
+    end
+end
+
+proc xhci_name(c: u64) -> str in usb
+    return "xhci"
+end
+
+-- The PCI vendor ID in the upper and the device ID in the lower 16 bits, 0 for no such controller.
+proc xhci_ids(c: u64) -> u64 in usb
+    if c >= xhci_n then return 0 end
+    return (xhci_ctrls[c].vendor as u64) << 16 | xhci_ctrls[c].device as u64
+end
+
+-- True when every controller runs without a host system or controller error, and without any controller; a bad status is logged.
+proc xhci_selftest() -> bool in usb
+    var ok = true
+    for c in 0 .. xhci_n do
+        x = &xhci_ctrls[c]
+        if x.failed then ok <- false end
+        status = xhci_op_rd(x, XHCI_OP_USBSTS)
+        if status & (XHCI_STS_HCH | XHCI_STS_HSE | XHCI_STS_HCE) != 0 then
+            xhci_msg_ctrl(x)
+            xhci_msg_str(" status ")
+            xhci_msg_hex(status as u64, 8)
+            xhci_msg_end()
+            ok <- false
+        end
+    end
+    return ok
+end
+
+-- Takes the controller from the BIOS and records which root ports speak USB 3.
+proc xhci_ext_caps(x: @XhciCtrl, first: u64) in usb
+    var at = first
+    for step in 0 .. XHCI_EXT_STEPS do
+        if at == 0 then return end
+        cap = xhci_read32(at)
+        id = cap & 0xFF
+        if id == XHCI_EXT_LEGACY then
+            xhci_write32(at, cap | XHCI_LEGACY_OS)
+            var w: XhciWait
+            xhci_wait_begin(&w, XHCI_BIOS_MS)
+            loop
+                if xhci_read32(at) & XHCI_LEGACY_BIOS == 0 then break end
+                if not xhci_wait_step(&w) then
+                    xhci_msg_ctrl(x)
+                    xhci_msg_str(" bios handoff timed out")
+                    xhci_msg_end()
+                    xhci_write32(at, (xhci_read32(at) & ~XHCI_LEGACY_BIOS) | XHCI_LEGACY_OS)
+                    break
+                end
+            end
+            ctl = xhci_read32(at + 4)
+            xhci_write32(at + 4, (ctl & XHCI_LEGACY_KEEP) | XHCI_LEGACY_EVENTS)
+        elif id == XHCI_EXT_PROTOCOL then
+            major = cap >> 24
+            ports = xhci_read32(at + 8)
+            offset = (ports & 0xFF) as u64
+            count = ((ports >> 8) & 0xFF) as u64
+            if major == 3 then
+                for p in offset .. offset + count do
+                    if p >= 1 and p <= XHCI_MAX_PORTS then x.usb3 <- x.usb3 | 1 << (p - 1) end
+                end
+            end
+        end
+        next = ((cap >> 8) & 0xFF) as u64
+        if next == 0 then return end
+        at <- at + next * 4
+    end
+end
+
+-- Hands one zeroed run of pages to the controller for its scratchpad buffers; false when it asked for some and none were there.
+proc xhci_scratchpads(x: @XhciCtrl, count: u64) -> bool in usb
+    if count == 0 then return true end
+    list_pages = (count * 8 + XHCI_PAGE - 1) / XHCI_PAGE
+    pages = list_pages + count
+    base = xhci_alloc(pages)
+    if base == 0 then return false end
+    if not x.ac64 and base + pages * XHCI_PAGE > 0x100000000 then return false end
+    mem.set(trust @u8 base, 0, pages * XHCI_PAGE)
+    list = trust @u64 base
+    for k in 0 .. count do
+        list[k] <- base + (list_pages + k) * XHCI_PAGE
+    end
+    dcbaa = trust @u64 (x.area + XHCI_OFF_DCBAA)
+    dcbaa[0] <- base
+    return true
+end
+
+-- Brings one controller from the BIOS through halt and reset to running with its rings; false and a log line when it fails.
+proc xhci_setup(n: u64, pci_index: u64, d: @PciDevice) -> bool in usb
+    x = &xhci_ctrls[n]
+    mem.set(trust @u8 x, 0, sizeof(XhciCtrl))
+    for k in 0 .. XHCI_MAX_SLOTS do
+        xhci_slots[n * XHCI_MAX_SLOTS + k].used <- false
+    end
+    x.index <- n
+    x.pci_index <- pci_index
+    x.vendor <- d.vendor
+    x.device <- d.device
+    pci_claim(d)
+    bar = pci_bar_address(d, 0)
+    if bar == 0 then
+        xhci_fail(x, "has no memory BAR")
+        return false
+    end
+    if not xhci_map(bar, XHCI_MAP_MIN) then
+        xhci_fail(x, "cannot be mapped")
+        return false
+    end
+    x.base <- bar
+    caplength = (xhci_read32(bar) & 0xFF) as u64
+    hcs1 = xhci_read32(bar + XHCI_CAP_HCSPARAMS1)
+    hcs2 = xhci_read32(bar + XHCI_CAP_HCSPARAMS2)
+    hcc1 = xhci_read32(bar + XHCI_CAP_HCCPARAMS1)
+    x.op <- bar + caplength
+    x.db <- bar + (xhci_read32(bar + XHCI_CAP_DBOFF) & ~0x3) as u64
+    x.rt <- bar + (xhci_read32(bar + XHCI_CAP_RTSOFF) & ~0x1F) as u64
+    x.ac64 <- hcc1 & XHCI_HCC_AC64 != 0
+    x.csz <- 32
+    if hcc1 & XHCI_HCC_CSZ != 0 then x.csz <- 64 end
+    var slots = (hcs1 & 0xFF) as u64
+    if slots > XHCI_MAX_SLOTS then slots <- XHCI_MAX_SLOTS end
+    var ports = (hcs1 >> 24) as u64
+    if ports > XHCI_MAX_PORTS then ports <- XHCI_MAX_PORTS end
+    x.slots <- slots
+    x.ports <- ports
+    xecp = ((hcc1 >> 16) as u64) * 4
+    var extent = x.op + XHCI_OP_PORTSC + ports * 16
+    if x.rt + 0x40 > extent then extent <- x.rt + 0x40 end
+    if x.db + 4 * (slots + 1) > extent then extent <- x.db + 4 * (slots + 1) end
+    if xecp != 0 and bar + xecp + XHCI_PAGE > extent then extent <- bar + xecp + XHCI_PAGE end
+    if extent - bar > XHCI_MAP_MIN then
+        if not xhci_map(bar, extent - bar) then
+            xhci_fail(x, "cannot be mapped")
+            return false
+        end
+    end
+    if slots == 0 then
+        xhci_fail(x, "has no device slots")
+        return false
+    end
+
+    if xecp != 0 then xhci_ext_caps(x, bar + xecp) end
+
+    cmd = xhci_op_rd(x, XHCI_OP_USBCMD)
+    if cmd & XHCI_CMD_RS != 0 then
+        xhci_op_wr(x, XHCI_OP_USBCMD, cmd & ~(XHCI_CMD_RS | XHCI_CMD_INTE))
+    end
+    if not xhci_wait_op(x, XHCI_OP_USBSTS, XHCI_STS_HCH, XHCI_STS_HCH, XHCI_HALT_MS) then
+        xhci_fail(x, "does not halt")
+        return false
+    end
+    xhci_op_wr(x, XHCI_OP_USBCMD, XHCI_CMD_HCRST)
+    if not xhci_wait_op(x, XHCI_OP_USBCMD, XHCI_CMD_HCRST, 0, XHCI_RESET_MS) or not xhci_wait_op(x, XHCI_OP_USBSTS, XHCI_STS_CNR, 0, XHCI_RESET_MS) then
+        xhci_fail(x, "reset timed out")
+        return false
+    end
+    if xhci_op_rd(x, XHCI_OP_PAGESIZE) & 1 == 0 then
+        xhci_fail(x, "lacks 4 KiB pages")
+        return false
+    end
+
+    x.area <- xhci_dma_base + n * XHCI_AREA
+    mem.set(trust @u8 x.area, 0, XHCI_AREA)
+    sp_count = (((hcs2 >> 21) & 0x1F) << 5 | (hcs2 >> 27) & 0x1F) as u64
+    if not xhci_scratchpads(x, sp_count) then
+        xhci_fail(x, "has no memory for its scratchpads")
+        return false
+    end
+
+    config = xhci_op_rd(x, XHCI_OP_CONFIG)
+    xhci_op_wr(x, XHCI_OP_CONFIG, (config & ~0xFF) | slots as u32)
+    xhci_wr64(x.op + XHCI_OP_DCBAAP, x.area + XHCI_OFF_DCBAA)
+    x.cmd_enq <- 0
+    x.cmd_cycle <- 1
+    xhci_wr64(x.op + XHCI_OP_CRCR, x.area + XHCI_OFF_CMD | 1)
+    event = x.area + XHCI_OFF_EVENT
+    erst = trust @u32 (x.area + XHCI_OFF_ERST)
+    erst[0] <- event as u32
+    erst[1] <- (event >> 32) as u32
+    erst[2] <- XHCI_TRBS as u32
+    x.ev_deq <- 0
+    x.ev_cycle <- 1
+    xhci_write32(x.rt + XHCI_RT_ERSTSZ, 1)
+    xhci_wr64(x.rt + XHCI_RT_ERDP, event)
+    xhci_wr64(x.rt + XHCI_RT_ERSTBA, x.area + XHCI_OFF_ERST)
+    xhci_write32(x.rt + XHCI_RT_IMOD, XHCI_IMOD_1MS)
+    xhci_write32(x.rt + XHCI_RT_IMAN, XHCI_IMAN_IE | XHCI_IMAN_IP)
+    x.msi <- xhci_msi(d, XHCI_VECTOR)
+    xhci_op_wr(x, XHCI_OP_USBCMD, XHCI_CMD_RS | XHCI_CMD_INTE | XHCI_CMD_HSEE)
+    if not xhci_wait_op(x, XHCI_OP_USBSTS, XHCI_STS_HCH, 0, XHCI_HALT_MS) then
+        xhci_fail(x, "does not run")
+        return false
+    end
+    -- Connections present at start are found by xhci_port_connected, so their change bits are dropped.
+    for p in 1 .. ports + 1 do
+        addr = xhci_portsc(x, p)
+        v = xhci_read32(addr)
+        if v & XHCI_PORT_CHANGES != 0 then xhci_write32(addr, (v & XHCI_PORT_KEEP) | (v & XHCI_PORT_CHANGES)) end
+    end
+
+    xhci_msg_ctrl(x)
+    xhci_msg_str(" ports ")
+    xhci_msg_dec(ports)
+    xhci_msg_str(" slots ")
+    xhci_msg_dec(slots)
+    if x.msi then xhci_msg_str(" msi") else xhci_msg_str(" polled") end
+    xhci_msg_end()
+    var powered: u64 = 0
+    if hcc1 & XHCI_HCC_PPC != 0 then powered <- xhci_power_ports(x) end
+    xhci_settle(x, powered)
+    return true
+end
+
+-- Switches on every root port whose power is off; the number switched on.
+proc xhci_power_ports(x: @XhciCtrl) -> u64 in usb
+    var n: u64 = 0
+    for p in 1 .. x.ports + 1 do
+        addr = xhci_portsc(x, p)
+        v = xhci_read32(addr)
+        if v & XHCI_PORT_PP == 0 then
+            xhci_write32(addr, (v & XHCI_PORT_KEEP) | XHCI_PORT_PP)
+            n <- n + 1
+        end
+    end
+    return n
+end
+
+-- The connected root ports as bits port - 1; training is set while a USB 3 port is connected but not enabled or its link polls.
+proc xhci_port_state(x: @XhciCtrl, training: @bool) -> u64 in usb
+    var bits: u64 = 0
+    training^ <- false
+    for p in 1 .. x.ports + 1 do
+        v = xhci_read32(xhci_portsc(x, p))
+        usb3 = x.usb3 & (1 << (p - 1)) != 0
+        if v & XHCI_PORT_CCS != 0 then
+            bits <- bits | 1 << (p - 1)
+            if usb3 and v & XHCI_PORT_PED == 0 then training^ <- true end
+        elif usb3 and v & XHCI_PORT_PLS == XHCI_PLS_POLLING then
+            training^ <- true
+        end
+    end
+    return bits
+end
+
+proc xhci_ms_of(ticks: u64) -> u64 in usb
+    var hz = timer_rate()
+    if hz == 0 then hz <- 100 end
+    return ticks * 1000 / hz
+end
+
+-- Waits until the root ports have settled after start or power-on, clears the change bits this caused and logs "usb: xhciN ports settled, K connected after T ms".
+proc xhci_settle(x: @XhciCtrl, powered: u64) in usb
+    start = xhci_clock()
+    var last = start
+    var changed = start
+    var spins: u64 = 0
+    var training = false
+    var state = xhci_port_state(x, &training)
+    var power_ms: u64 = 0
+    if powered != 0 then power_ms <- XHCI_SETTLE_POWER_MS end
+    loop
+        xhci_drain(x)
+        now = xhci_clock()
+        if now != last then
+            last <- now
+            spins <- 0
+        else
+            spins <- spins + 1
+            if spins > XHCI_SETTLE_SPINS then break end
+            cpu.pause()
+        end
+        var t = false
+        s = xhci_port_state(x, &t)
+        if s != state then
+            state <- s
+            changed <- now
+        end
+        training <- t
+        elapsed = xhci_ms_of(now - start)
+        if elapsed >= XHCI_SETTLE_MAX_MS then break end
+        if elapsed >= power_ms then
+            var since = elapsed - power_ms
+            if changed > start then
+                c = xhci_ms_of(changed - start)
+                if c > power_ms then since <- elapsed - c end
+            end
+            if since >= XHCI_SETTLE_STABLE_MS and not training and (state != 0 or elapsed >= XHCI_SETTLE_EMPTY_MS) then break end
+        end
+    end
+    -- Connections made while settling are found by xhci_port_connected, so their change bits are dropped too.
+    xhci_drain(x)
+    for p in 1 .. x.ports + 1 do
+        addr = xhci_portsc(x, p)
+        v = xhci_read32(addr)
+        if v & XHCI_PORT_CHANGES != 0 then xhci_write32(addr, (v & XHCI_PORT_KEEP) | (v & XHCI_PORT_CHANGES)) end
+    end
+    x.changes <- 0
+    var n: u64 = 0
+    for p in 0 .. x.ports do
+        if state & (1 << p) != 0 then n <- n + 1 end
+    end
+    xhci_msg_len <- 0
+    xhci_msg_str("usb: xhci")
+    xhci_msg_dec(x.index)
+    xhci_msg_str(" ports settled, ")
+    xhci_msg_dec(n)
+    xhci_msg_str(" connected after ")
+    xhci_msg_dec(xhci_ms_of(last - start))
+    xhci_msg_str(" ms")
+    if powered != 0 then
+        xhci_msg_str(", ")
+        xhci_msg_dec(powered)
+        xhci_msg_str(" powered on")
+    end
+    if training then xhci_msg_str(", a usb 3 link still training") end
+    xhci_msg_end()
+end
+
+-- True for the xHCI of Intel's Panther, Lynx and Wildcat Point chipsets, whose ports start on EHCI.
+proc xhci_intel_switchable(vendor: u16, device: u16) -> bool in any
+    if vendor != XHCI_INTEL then return false end
+    return device == 0x1E31 or device == 0x8C31 or device == 0x9C31 or device == 0x8CB1 or device == 0x9CB1
+end
+
+-- Hands every port the chipset allows from EHCI to xHCI and logs the masks.
+proc xhci_intel_switch(d: @PciDevice) in boot
+    usb3 = pci_read32(d.bus, d.dev, d.func, XHCI_INTEL_USB3_MASK)
+    pci_write32(d.bus, d.dev, d.func, XHCI_INTEL_USB3_ENABLE, usb3)
+    usb2 = pci_read32(d.bus, d.dev, d.func, XHCI_INTEL_USB2_MASK)
+    pci_write32(d.bus, d.dev, d.func, XHCI_INTEL_USB2_ROUTE, usb2)
+    vendor = d.vendor
+    device = d.device
+    enter usb do
+        xhci_msg_len <- 0
+        xhci_msg_str("usb: xhci ")
+        xhci_msg_hex(vendor as u64, 4)
+        xhci_msg_str(":")
+        xhci_msg_hex(device as u64, 4)
+        xhci_msg_str(" takes the ports from ehci, usb 3 mask ")
+        xhci_msg_hex(usb3 as u64, 4)
+        xhci_msg_str(", usb 2 mask ")
+        xhci_msg_hex(usb2 as u64, 4)
+        xhci_msg_end()
+    end
+end
+
+-- Logs a USB host controller of an older kind, which TamXOs does not drive.
+proc xhci_note_old(d: @PciDevice) in boot
+    var kind = "ehci"
+    if d.prog_if == XHCI_OLD_UHCI then
+        kind <- "uhci"
+    elif d.prog_if == XHCI_OLD_OHCI then
+        kind <- "ohci"
+    elif d.prog_if != XHCI_OLD_EHCI then
+        return
+    end
+    vendor = d.vendor
+    device = d.device
+    enter usb do
+        xhci_msg_len <- 0
+        xhci_msg_str("usb: ")
+        xhci_msg_str(kind)
+        xhci_msg_str(" ")
+        xhci_msg_hex(vendor as u64, 4)
+        xhci_msg_str(":")
+        xhci_msg_hex(device as u64, 4)
+        xhci_msg_str(" without a driver, its devices stay unseen")
+        xhci_msg_end()
+    end
+end
+
+-- Sets up every xHCI controller, up to four; returns how many run.
+-- The PCI part stays the first core's at boot: memory and bus mastering on, then the controller is set up inside the domain.
+proc xhci_init() -> u64 in boot
+    enter usb do
+        xhci_n <- 0
+        xhci_dma_base <- (trust u64 &xhci_dma[0] + XHCI_PAGE - 1) & ~(XHCI_PAGE - 1)
+    end
+    var n: u64 = 0
+    var found: u64 = 0
+    for i in 0 .. pci_count() do
+        d = pci_device(i)
+        if d.class == XHCI_CLASS and d.subclass == XHCI_SUBCLASS and d.prog_if == XHCI_PROG_IF and n < XHCI_MAX_CTRLS then
+            found <- found + 1
+            command = pci_read32(d.bus, d.dev, d.func, PCI_REG_COMMAND) & 0xFFFF
+            pci_write32(d.bus, d.dev, d.func, PCI_REG_COMMAND, command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE)
+            if xhci_intel_switchable(d.vendor, d.device) then xhci_intel_switch(d) end
+            enter usb do
+                if xhci_setup(xhci_n, i, d) then xhci_n <- xhci_n + 1 end
+                n <- xhci_n
+            end
+        elif d.class == XHCI_CLASS and d.subclass == XHCI_SUBCLASS then
+            xhci_note_old(d)
+        end
+    end
+    if found == 0 then
+        enter usb do
+            xhci_msg_len <- 0
+            xhci_msg_str("usb: no xhci controller")
+            xhci_msg_end()
+        end
+    end
+    return n
+end
+
+-- The xHCI controllers set up at boot.
+proc usb_controllers() -> u64 in any
+    var n: u64 = 0
+    enter usb do
+        n <- xhci_count()
+    end
+    return n
+end

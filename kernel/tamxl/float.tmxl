@@ -1,0 +1,784 @@
+-- IEEE 754 binary32 and binary64 in integers only, for folding floating-point constants on a kernel that never runs floating-point instructions.
+
+const FL_F32: u64 = 1
+const FL_F64: u64 = 2
+
+-- Integer kinds with the numbers of types.tmxl, repeated so that this file needs no other.
+const SF_IK_U8: u64 = 1
+const SF_IK_U16: u64 = 2
+const SF_IK_U32: u64 = 3
+const SF_IK_U64: u64 = 4
+const SF_IK_I32: u64 = 5
+const SF_IK_I64: u64 = 6
+const SF_IK_U16BE: u64 = 7
+const SF_IK_U32BE: u64 = 8
+
+-- Classes of an unpacked value.
+const SF_ZERO: u64 = 0
+const SF_FINITE: u64 = 1
+const SF_INF: u64 = 2
+const SF_NAN: u64 = 3
+
+-- Significant decimal digits a literal keeps; later ones only mark the value as above the kept ones.
+const FL_DIGITS_MAX: u64 = 800
+-- Limbs of 32 bits in a big integer of a decimal literal; 10^1124 and its doubled remainder fit.
+const FL_LIMBS: u64 = 128
+-- Exponents in a literal's text stop growing here, far beyond every finite value.
+const FL_EXP_CAP: i64 = 1099511627776
+
+-- A finite non-zero value is man * 2^exp with bit 62 of man set; sign is 0 or 1.
+record SfVal
+    kind : u64
+    sign : u64
+    exp  : i64
+    man  : u64
+end
+
+proc sf_frac_bits(fmt: u64) -> u64 in any
+    if fmt == FL_F32 then return 23 end
+    return 52
+end
+
+proc sf_exp_bits(fmt: u64) -> u64 in any
+    if fmt == FL_F32 then return 8 end
+    return 11
+end
+
+proc sf_bias(fmt: u64) -> i64 in any
+    if fmt == FL_F32 then return 127 end
+    return 1023
+end
+
+-- The all-ones exponent field of infinities and NaNs.
+proc sf_exp_max(fmt: u64) -> u64 in any
+    if fmt == FL_F32 then return 255 end
+    return 2047
+end
+
+proc sf_sign_bit(fmt: u64) -> u64 in any
+    if fmt == FL_F32 then return 0x80000000 end
+    return 0x8000000000000000
+end
+
+proc sf_frac_mask(fmt: u64) -> u64 in any
+    return (1 << sf_frac_bits(fmt)) - 1
+end
+
+proc sf_quiet_bit(fmt: u64) -> u64 in any
+    return 1 << (sf_frac_bits(fmt) - 1)
+end
+
+-- The NaN that SSE returns for an invalid operation.
+proc sf_default_nan(fmt: u64) -> u64 in any
+    if fmt == FL_F32 then return 0xFFC00000 end
+    return 0xFFF8000000000000
+end
+
+proc sf_inf(fmt: u64, sign: u64) -> u64 in any
+    f = sf_frac_bits(fmt)
+    return (sign << (f + sf_exp_bits(fmt))) | (sf_exp_max(fmt) << f)
+end
+
+proc sf_zero(fmt: u64, sign: u64) -> u64 in any
+    return sign << (sf_frac_bits(fmt) + sf_exp_bits(fmt))
+end
+
+proc sf_is_nan(fmt: u64, a: u64) -> bool in any
+    f = sf_frac_bits(fmt)
+    return (a >> f) & sf_exp_max(fmt) == sf_exp_max(fmt) and a & sf_frac_mask(fmt) != 0
+end
+
+proc sf_is_inf(fmt: u64, a: u64) -> bool in any
+    return a & ~sf_sign_bit(fmt) == sf_inf(fmt, 0)
+end
+
+proc sf_is_zero(fmt: u64, a: u64) -> bool in any
+    return a & ~sf_sign_bit(fmt) == 0
+end
+
+-- The position of the highest set bit of a non-zero word.
+proc sf_top(x: u64) -> u64 in any
+    var v = x
+    var n: u64 = 0
+    if v >> 32 != 0 then
+        v <- v >> 32
+        n <- n + 32
+    end
+    if v >> 16 != 0 then
+        v <- v >> 16
+        n <- n + 16
+    end
+    if v >> 8 != 0 then
+        v <- v >> 8
+        n <- n + 8
+    end
+    if v >> 4 != 0 then
+        v <- v >> 4
+        n <- n + 4
+    end
+    if v >> 2 != 0 then
+        v <- v >> 2
+        n <- n + 2
+    end
+    if v >> 1 != 0 then
+        n <- n + 1
+    end
+    return n
+end
+
+proc sf_unpack(fmt: u64, a: u64, v: @SfVal) in any
+    f = sf_frac_bits(fmt)
+    emax = sf_exp_max(fmt)
+    v.sign <- (a >> (f + sf_exp_bits(fmt))) & 1
+    e = (a >> f) & emax
+    m = a & sf_frac_mask(fmt)
+    v.exp <- 0
+    v.man <- m
+    if e == emax then
+        if m == 0 then
+            v.kind <- SF_INF
+        else
+            v.kind <- SF_NAN
+        end
+        return
+    end
+    if e == 0 and m == 0 then
+        v.kind <- SF_ZERO
+        return
+    end
+    var mm = m
+    var ex: i64 = 1 - sf_bias(fmt) - f as i64
+    if e != 0 then
+        mm <- m | (1 << f)
+        ex <- e as i64 - sf_bias(fmt) - f as i64
+    end
+    s = 62 - sf_top(mm)
+    v.kind <- SF_FINITE
+    v.man <- mm << s
+    v.exp <- ex - s as i64
+end
+
+-- Rounds (m, plus a fraction strictly between 0 and 1 when sticky) * 2^e to nearest-even; overflow gives infinity.
+proc sf_round(fmt: u64, sign: u64, m: u64, e: i64, sticky: bool) -> u64 in any
+    f = sf_frac_bits(fmt)
+    sb = sf_zero(fmt, sign)
+    if m == 0 then return sb end
+    bias = sf_bias(fmt)
+    fi = f as i64
+    var lsb = e + sf_top(m) as i64 - fi
+    if lsb < 1 - bias - fi then lsb <- 1 - bias - fi end
+    shift = lsb - e
+    var q: u64 = 0
+    var half = false
+    var rest = sticky
+    if shift <= 0 then
+        q <- m << (0 - shift) as u64
+    elif shift < 64 then
+        s = shift as u64
+        q <- m >> s
+        half <- (m >> (s - 1)) & 1 == 1
+        if s >= 2 and m & ((1 << (s - 1)) - 1) != 0 then rest <- true end
+    elif shift == 64 then
+        half <- m >> 63 == 1
+        if m << 1 != 0 then rest <- true end
+    else
+        rest <- true
+    end
+    if half and (rest or q & 1 == 1) then q <- q + 1 end
+    if q >> (f + 1) != 0 then
+        q <- q >> 1
+        lsb <- lsb + 1
+    end
+    if q == 0 then return sb end
+    var ef: u64 = 0
+    if q >> f != 0 then
+        x = lsb + fi + bias
+        if x >= sf_exp_max(fmt) as i64 then return sf_inf(fmt, sign) end
+        ef <- x as u64
+    end
+    return sb | (ef << f) | (q & sf_frac_mask(fmt))
+end
+
+-- The NaN an SSE operation returns when an operand is one, or 0 when neither is (0 is never a NaN).
+proc sf_nan_pick(fmt: u64, a: u64, b: u64) -> u64 in any
+    if sf_is_nan(fmt, a) then return a | sf_quiet_bit(fmt) end
+    if sf_is_nan(fmt, b) then return b | sf_quiet_bit(fmt) end
+    return 0
+end
+
+-- Adds a and b, with the sign of b flipped when neg is set.
+proc sf_addsub(fmt: u64, a: u64, b: u64, neg: bool) -> u64 in any
+    n = sf_nan_pick(fmt, a, b)
+    if n != 0 then return n end
+    var bb = b
+    if neg then bb <- b xor sf_sign_bit(fmt) end
+    var x: SfVal
+    var y: SfVal
+    sf_unpack(fmt, a, &x)
+    sf_unpack(fmt, bb, &y)
+    if x.kind == SF_INF then
+        if y.kind == SF_INF and y.sign != x.sign then return sf_default_nan(fmt) end
+        return a
+    end
+    if y.kind == SF_INF then return bb end
+    if x.kind == SF_ZERO then
+        if y.kind == SF_ZERO then return sf_zero(fmt, x.sign & y.sign) end
+        return bb
+    end
+    if y.kind == SF_ZERO then return a end
+    var s1 = x.sign
+    var e1 = x.exp
+    var m1 = x.man
+    var s2 = y.sign
+    var e2 = y.exp
+    var m2 = y.man
+    if e2 > e1 or (e2 == e1 and m2 > m1) then
+        s1 <- y.sign
+        e1 <- y.exp
+        m1 <- y.man
+        s2 <- x.sign
+        e2 <- x.exp
+        m2 <- x.man
+    end
+    d = (e1 - e2) as u64
+    if d >= 64 then
+        m2 <- 1
+    elif d != 0 then
+        lost = m2 & ((1 << d) - 1)
+        m2 <- m2 >> d
+        if lost != 0 then m2 <- m2 | 1 end
+    end
+    if s1 == s2 then
+        return sf_round(fmt, s1, m1 + m2, e1, false)
+    end
+    r = m1 - m2
+    if r == 0 then return 0 end
+    return sf_round(fmt, s1, r, e1, false)
+end
+
+proc sf_add(fmt: u64, a: u64, b: u64) -> u64 in any
+    return sf_addsub(fmt, a, b, false)
+end
+
+proc sf_sub(fmt: u64, a: u64, b: u64) -> u64 in any
+    return sf_addsub(fmt, a, b, true)
+end
+
+-- The high word of the 128-bit product a * b; the low word goes to lo.
+proc sf_mul128(a: u64, b: u64, lo: @u64) -> u64 in any
+    a0 = a & 0xFFFFFFFF
+    a1 = a >> 32
+    b0 = b & 0xFFFFFFFF
+    b1 = b >> 32
+    p00 = a0 * b0
+    p01 = a0 * b1
+    p10 = a1 * b0
+    mid = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+    lo^ <- (p00 & 0xFFFFFFFF) | (mid << 32)
+    return a1 * b1 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+end
+
+proc sf_mul(fmt: u64, a: u64, b: u64) -> u64 in any
+    n = sf_nan_pick(fmt, a, b)
+    if n != 0 then return n end
+    var x: SfVal
+    var y: SfVal
+    sf_unpack(fmt, a, &x)
+    sf_unpack(fmt, b, &y)
+    sign = x.sign xor y.sign
+    if x.kind == SF_INF or y.kind == SF_INF then
+        if x.kind == SF_ZERO or y.kind == SF_ZERO then return sf_default_nan(fmt) end
+        return sf_inf(fmt, sign)
+    end
+    if x.kind == SF_ZERO or y.kind == SF_ZERO then return sf_zero(fmt, sign) end
+    var lo: u64 = 0
+    hi = sf_mul128(x.man, y.man, &lo)
+    return sf_round(fmt, sign, hi, x.exp + y.exp + 64, lo != 0)
+end
+
+proc sf_div(fmt: u64, a: u64, b: u64) -> u64 in any
+    n = sf_nan_pick(fmt, a, b)
+    if n != 0 then return n end
+    var x: SfVal
+    var y: SfVal
+    sf_unpack(fmt, a, &x)
+    sf_unpack(fmt, b, &y)
+    sign = x.sign xor y.sign
+    if x.kind == SF_INF then
+        if y.kind == SF_INF then return sf_default_nan(fmt) end
+        return sf_inf(fmt, sign)
+    end
+    if y.kind == SF_INF then return sf_zero(fmt, sign) end
+    if y.kind == SF_ZERO then
+        if x.kind == SF_ZERO then return sf_default_nan(fmt) end
+        return sf_inf(fmt, sign)
+    end
+    if x.kind == SF_ZERO then return sf_zero(fmt, sign) end
+    var r = x.man
+    var e = x.exp - y.exp
+    d = y.man
+    if r < d then
+        r <- r << 1
+        e <- e - 1
+    end
+    -- d <= r < 2d holds before every step, so 63 steps give a quotient with bit 62 set.
+    var q: u64 = 0
+    for i in 0 .. 63 do
+        q <- q << 1
+        if r >= d then
+            r <- r - d
+            q <- q | 1
+        end
+        r <- r << 1
+    end
+    return sf_round(fmt, sign, q, e - 62, r != 0)
+end
+
+proc sf_sqrt(fmt: u64, a: u64) -> u64 in any
+    if sf_is_nan(fmt, a) then return a | sf_quiet_bit(fmt) end
+    var x: SfVal
+    sf_unpack(fmt, a, &x)
+    if x.kind == SF_ZERO then return a end
+    if x.sign == 1 then return sf_default_nan(fmt) end
+    if x.kind == SF_INF then return a end
+    -- The radicand man * 2^k lies below 2^122 with an even exponent, so its root has 61 bits.
+    var k: u64 = 59
+    if (x.exp - 59) & 1 != 0 then k <- 58 end
+    hi = x.man >> (64 - k)
+    lo = x.man << k
+    var r: u64 = 0
+    var q: u64 = 0
+    var j: u64 = 61
+    while j > 0 do
+        j <- j - 1
+        pos = 2 * j
+        var dd: u64 = 0
+        if pos >= 64 then
+            dd <- (hi >> (pos - 64)) & 3
+        else
+            dd <- (lo >> pos) & 3
+        end
+        r <- (r << 2) | dd
+        t = (q << 2) | 1
+        if r >= t then
+            r <- r - t
+            q <- (q << 1) | 1
+        else
+            q <- q << 1
+        end
+    end
+    return sf_round(fmt, 0, q, (x.exp - k as i64) / 2, r != 0)
+end
+
+proc sf_eq(fmt: u64, a: u64, b: u64) -> bool in any
+    if sf_is_nan(fmt, a) or sf_is_nan(fmt, b) then return false end
+    if sf_is_zero(fmt, a) and sf_is_zero(fmt, b) then return true end
+    return a == b
+end
+
+proc sf_lt(fmt: u64, a: u64, b: u64) -> bool in any
+    if sf_is_nan(fmt, a) or sf_is_nan(fmt, b) then return false end
+    if sf_is_zero(fmt, a) and sf_is_zero(fmt, b) then return false end
+    sb = sf_sign_bit(fmt)
+    na = a & sb != 0
+    nb = b & sb != 0
+    if na != nb then return na end
+    ma = a & ~sb
+    mb = b & ~sb
+    if na then return ma > mb end
+    return ma < mb
+end
+
+proc sf_le(fmt: u64, a: u64, b: u64) -> bool in any
+    return sf_lt(fmt, a, b) or sf_eq(fmt, a, b)
+end
+
+-- Rounds a 64-bit integer, an i64 when signed is set, to the format.
+proc sf_from_int(fmt: u64, v: u64, signed: bool) -> u64 in any
+    if signed and v >> 63 == 1 then
+        return sf_round(fmt, 1, 0 - v, 0, false)
+    end
+    return sf_round(fmt, 0, v, 0, false)
+end
+
+-- The largest value of an integer kind, as a magnitude.
+proc sf_int_max(ik: u64) -> u64 in any
+    if ik == SF_IK_U8 then return 0xFF end
+    if ik == SF_IK_U16 or ik == SF_IK_U16BE then return 0xFFFF end
+    if ik == SF_IK_U32 or ik == SF_IK_U32BE then return 0xFFFFFFFF end
+    if ik == SF_IK_I32 then return 0x7FFFFFFF end
+    if ik == SF_IK_I64 then return 0x7FFFFFFFFFFFFFFF end
+    return 0xFFFFFFFFFFFFFFFF
+end
+
+-- Truncates toward zero and saturates like Rust's as; NaN gives 0 and i32 results are sign-extended.
+proc sf_to_int(fmt: u64, v: u64, ik: u64) -> u64 in any
+    var x: SfVal
+    sf_unpack(fmt, v, &x)
+    if x.kind == SF_NAN then return 0 end
+    var mag: u64 = 0
+    var big = x.kind == SF_INF
+    if x.kind == SF_FINITE then
+        if x.exp >= 2 then
+            big <- true
+        elif x.exp >= 0 then
+            mag <- x.man << x.exp as u64
+        else
+            s = (0 - x.exp) as u64
+            if s < 64 then mag <- x.man >> s end
+        end
+    end
+    max = sf_int_max(ik)
+    if ik == SF_IK_I32 or ik == SF_IK_I64 then
+        if x.sign == 1 then
+            if big or mag > max then return 0 - (max + 1) end
+            return 0 - mag
+        end
+        if big or mag > max then return max end
+        return mag
+    end
+    if x.sign == 1 then return 0 end
+    if big or mag > max then return max end
+    return mag
+end
+
+-- Converts between the formats like cvtss2sd and cvtsd2ss: NaNs keep their sign and top payload bits and become quiet.
+proc sf_convert(from: u64, to: u64, v: u64) -> u64 in any
+    if from == to then return v end
+    if sf_is_nan(from, v) then
+        if from == FL_F32 then
+            return ((v >> 31) & 1) << 63 | 0x7FF8000000000000 | (v & 0x7FFFFF) << 29
+        end
+        return (v >> 63) << 31 | 0x7FC00000 | (v & 0xFFFFFFFFFFFFF) >> 29
+    end
+    var x: SfVal
+    sf_unpack(from, v, &x)
+    if x.kind == SF_ZERO then return sf_zero(to, x.sign) end
+    if x.kind == SF_INF then return sf_inf(to, x.sign) end
+    return sf_round(to, x.sign, x.man, x.exp, false)
+end
+
+-- Big integers of literals: little-endian 32-bit limbs, and a length without zero limbs on top.
+
+-- Sets a to a * k + c, both below 2^32; returns the new length.
+proc fl_bn_muladd(a: @u32, n: u64, k: u64, c: u64) -> u64 in any
+    var carry = c
+    for i in 0 .. n do
+        t = (a[i] as u64) * k + carry
+        a[i] <- t as u32
+        carry <- t >> 32
+    end
+    if carry != 0 then
+        a[n] <- carry as u32
+        return n + 1
+    end
+    return n
+end
+
+proc fl_bn_bits(a: @u32, n: u64) -> u64 in any
+    if n == 0 then return 0 end
+    return (n - 1) * 32 + sf_top(a[n - 1] as u64) + 1
+end
+
+-- Shifts a left by s bits; returns the new length.
+proc fl_bn_shl(a: @u32, n: u64, s: u64) -> u64 in any
+    if n == 0 then return 0 end
+    w = s / 32
+    b = s % 32
+    var i = n
+    var len = n + w
+    if b == 0 then
+        while i > 0 do
+            i <- i - 1
+            a[i + w] <- a[i]
+        end
+    else
+        a[n + w] <- ((a[n - 1] as u64) >> (32 - b)) as u32
+        while i > 1 do
+            i <- i - 1
+            a[i + w] <- ((a[i] as u64) << b | (a[i - 1] as u64) >> (32 - b)) as u32
+        end
+        a[w] <- ((a[0] as u64) << b) as u32
+        len <- len + 1
+    end
+    for j in 0 .. w do
+        a[j] <- 0
+    end
+    while len > 0 and a[len - 1] == 0 do
+        len <- len - 1
+    end
+    return len
+end
+
+-- Returns true when a >= b.
+proc fl_bn_ge(a: @u32, na: u64, b: @u32, nb: u64) -> bool in any
+    if na != nb then return na > nb end
+    var i = na
+    while i > 0 do
+        i <- i - 1
+        if a[i] != b[i] then return a[i] > b[i] end
+    end
+    return true
+end
+
+-- Sets a to a - b for a >= b; returns the new length.
+proc fl_bn_sub(a: @u32, na: u64, b: @u32, nb: u64) -> u64 in any
+    var borrow: u64 = 0
+    for i in 0 .. na do
+        var bi: u64 = 0
+        if i < nb then bi <- b[i] as u64 end
+        t = (a[i] as u64) - bi - borrow
+        a[i] <- t as u32
+        borrow <- t >> 63
+    end
+    var len = na
+    while len > 0 and a[len - 1] == 0 do
+        len <- len - 1
+    end
+    return len
+end
+
+-- The top 64 bits of a non-zero a; low gets the binary weight of the lowest of them and sticky is set when a dropped bit is one.
+proc fl_bn_top(a: @u32, n: u64, low: @i64, sticky: @bool) -> u64 in any
+    bits = fl_bn_bits(a, n)
+    if bits <= 64 then
+        low^ <- 0
+        var v = a[0] as u64
+        if n > 1 then v <- v | (a[1] as u64) << 32 end
+        return v
+    end
+    sh = bits - 64
+    w = sh / 32
+    b = sh % 32
+    var any_low = false
+    for i in 0 .. w do
+        if a[i] != 0 then any_low <- true end
+    end
+    var v: u64 = 0
+    if b == 0 then
+        v <- a[w] as u64 | (a[w + 1] as u64) << 32
+    else
+        v <- (a[w] as u64) >> b | (a[w + 1] as u64) << (32 - b) | (a[w + 2] as u64) << (64 - b)
+        if (a[w] as u64) & ((1 << b) - 1) != 0 then any_low <- true end
+    end
+    low^ <- sh as i64
+    if any_low then sticky^ <- true end
+    return v
+end
+
+proc fl_pow10(k: u64) -> u64 in any
+    var v: u64 = 1
+    for i in 0 .. k do
+        v <- v * 10
+    end
+    return v
+end
+
+proc fl_is_digit(c: u8) -> bool in any
+    return c >= '0' and c <= '9'
+end
+
+-- The value of a hexadecimal digit, or 16 for any other byte.
+proc fl_hex_digit(c: u8) -> u64 in any
+    if c >= '0' and c <= '9' then return (c - '0') as u64 end
+    if c >= 'a' and c <= 'f' then return (c - 'a') as u64 + 10 end
+    if c >= 'A' and c <= 'F' then return (c - 'A') as u64 + 10 end
+    return 16
+end
+
+-- Reads [+|-]digits at p[i ..] into a capped exponent; returns the index after them, or n + 1 without digits.
+proc fl_exponent(p: @u8, n: u64, i: u64, out: @i64) -> u64 in any
+    var j = i
+    var neg = false
+    if j < n and (p[j] == '+' or p[j] == '-') then
+        neg <- p[j] == '-'
+        j <- j + 1
+    end
+    var x: i64 = 0
+    var count: u64 = 0
+    while j < n and fl_is_digit(p[j]) do
+        x <- x * 10 + (p[j] - '0') as i64
+        if x > FL_EXP_CAP then x <- FL_EXP_CAP end
+        count <- count + 1
+        j <- j + 1
+    end
+    if count == 0 then return n + 1 end
+    if neg then x <- 0 - x end
+    out^ <- x
+    return j
+end
+
+-- Writes the rounded bits of (m + sticky) * 2^e with the sign to out; false when they are infinite.
+proc fl_finish(fmt: u64, sign: u64, m: u64, e: i64, sticky: bool, out: @u64) -> bool in any
+    bits = sf_round(fmt, sign, m, e, sticky)
+    if sf_is_inf(fmt, bits) then return false end
+    out^ <- bits
+    return true
+end
+
+-- 0x hexdigits [. hexdigits] (p|P) [+|-] digits, as the seed's hex_literal: digits past 60 bits only mark the value.
+proc fl_hex(p: @u8, n: u64, fmt: u64, out: @u64) -> bool in any
+    var i: u64 = 2
+    var m: u64 = 0
+    var sticky = false
+    var e2: i64 = 0
+    var whole: u64 = 0
+    var frac: u64 = 0
+    var in_frac = false
+    loop
+        if i < n and p[i] == '.' and not in_frac then
+            in_frac <- true
+            i <- i + 1
+        end
+        if i >= n or fl_hex_digit(p[i]) >= 16 then break end
+        v = fl_hex_digit(p[i])
+        if m >> 60 != 0 then
+            if v != 0 then sticky <- true end
+            e2 <- e2 + 4
+        else
+            m <- m << 4 | v
+        end
+        if in_frac then
+            frac <- frac + 1
+        else
+            whole <- whole + 1
+        end
+        i <- i + 1
+    end
+    if whole == 0 or i >= n or (p[i] != 'p' and p[i] != 'P') then return false end
+    var x: i64 = 0
+    i <- fl_exponent(p, n, i + 1, &x)
+    if i != n then return false end
+    if m == 0 then
+        out^ <- 0
+        return true
+    end
+    return fl_finish(fmt, 0, m, e2 + x - 4 * frac as i64, sticky, out)
+end
+
+-- Rounds int(digits) * 10^dexp, the integer already in num, where 10^dexp needs no more than FL_LIMBS limbs.
+proc fl_scale(num: @u32, nn: u64, den: @u32, dexp: i64, sign: u64, sticky: bool, fmt: u64, out: @u64) -> bool in any
+    var nx = nn
+    var st = sticky
+    if dexp >= 0 then
+        var k = dexp as u64
+        while k >= 9 do
+            nx <- fl_bn_muladd(num, nx, 1000000000, 0)
+            k <- k - 9
+        end
+        nx <- fl_bn_muladd(num, nx, fl_pow10(k), 0)
+        var low: i64 = 0
+        m = fl_bn_top(num, nx, &low, &st)
+        return fl_finish(fmt, sign, m, low, st, out)
+    end
+    den[0] <- 1
+    var ny: u64 = 1
+    var k = (0 - dexp) as u64
+    while k >= 9 do
+        ny <- fl_bn_muladd(den, ny, 1000000000, 0)
+        k <- k - 9
+    end
+    ny <- fl_bn_muladd(den, ny, fl_pow10(k), 0)
+    -- Scale both by powers of two until den <= num < 2 den; sh is the binary exponent of that ratio.
+    bx = fl_bn_bits(num, nx)
+    by = fl_bn_bits(den, ny)
+    var sh: i64 = 0
+    if bx < by then
+        nx <- fl_bn_shl(num, nx, by - bx)
+        sh <- 0 - (by - bx) as i64
+    elif bx > by then
+        ny <- fl_bn_shl(den, ny, bx - by)
+        sh <- (bx - by) as i64
+    end
+    if not fl_bn_ge(num, nx, den, ny) then
+        nx <- fl_bn_shl(num, nx, 1)
+        sh <- sh - 1
+    end
+    var q: u64 = 0
+    for i in 0 .. 64 do
+        q <- q << 1
+        if fl_bn_ge(num, nx, den, ny) then
+            nx <- fl_bn_sub(num, nx, den, ny)
+            q <- q | 1
+        end
+        nx <- fl_bn_shl(num, nx, 1)
+    end
+    if nx != 0 then st <- true end
+    return fl_finish(fmt, sign, q, sh - 63, st, out)
+end
+
+-- [+|-] digits [. digits] [(e|E) [+|-] digits] with at least one digit, rounded exactly like Rust's parse.
+proc fl_decimal(p: @u8, n: u64, fmt: u64, out: @u64) -> bool in any
+    var num: [u32; FL_LIMBS]
+    var den: [u32; FL_LIMBS]
+    var nn: u64 = 0
+    var i: u64 = 0
+    var sign: u64 = 0
+    if n > 0 and (p[0] == '+' or p[0] == '-') then
+        if p[0] == '-' then sign <- 1 end
+        i <- 1
+    end
+    var nd: u64 = 0
+    var seen: u64 = 0
+    var dexp: i64 = 0
+    var sticky = false
+    var chunk: u64 = 0
+    var cn: u64 = 0
+    var in_frac = false
+    loop
+        if i < n and p[i] == '.' and not in_frac then
+            in_frac <- true
+            i <- i + 1
+        end
+        if i >= n or not fl_is_digit(p[i]) then break end
+        d = (p[i] - '0') as u64
+        seen <- seen + 1
+        i <- i + 1
+        if nd >= FL_DIGITS_MAX then
+            if d != 0 then sticky <- true end
+            if not in_frac then dexp <- dexp + 1 end
+        else
+            if in_frac then dexp <- dexp - 1 end
+            if nd != 0 or d != 0 then
+                nd <- nd + 1
+                chunk <- chunk * 10 + d
+                cn <- cn + 1
+                if cn == 9 then
+                    nn <- fl_bn_muladd(&num[0], nn, 1000000000, chunk)
+                    chunk <- 0
+                    cn <- 0
+                end
+            end
+        end
+    end
+    if seen == 0 then return false end
+    if i < n and (p[i] == 'e' or p[i] == 'E') then
+        var x: i64 = 0
+        i <- fl_exponent(p, n, i + 1, &x)
+        dexp <- dexp + x
+    end
+    if i != n then return false end
+    if nd == 0 then
+        out^ <- sf_zero(fmt, sign)
+        return true
+    end
+    if cn > 0 then
+        nn <- fl_bn_muladd(&num[0], nn, fl_pow10(cn), chunk)
+    end
+    -- The value lies in [10^(lead - 1), 10^lead): from 10^309 on it overflows, below 10^-325 it rounds to zero.
+    lead = nd as i64 + dexp
+    if lead >= 310 then return false end
+    if lead <= 0 - 325 then
+        out^ <- sf_zero(fmt, sign)
+        return true
+    end
+    return fl_scale(&num[0], nn, &den[0], dexp, sign, sticky, fmt, out)
+end
+
+-- Converts a lexed literal without underscores to the format, rounded to nearest-even; false when malformed or infinite.
+proc fl_literal(p: @u8, n: u64, fmt: u64, out: @u64) -> bool in any
+    if n >= 2 and p[0] == '0' and (p[1] == 'x' or p[1] == 'X') then
+        return fl_hex(p, n, fmt, out)
+    end
+    return fl_decimal(p, n, fmt, out)
+end

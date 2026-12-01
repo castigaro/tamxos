@@ -1,0 +1,76 @@
+-- Host test of fb_release (0.50.0): the screen given to a guest moves its base into frames of a test pmm, keeps its mode and pixels, and later drawing lands in the frames and never on the device.
+
+use "../fb.tmxl"
+
+const W: u32 = 320
+const H: u32 = 200
+const T_FRAMES: u64 = 80
+const T_ARENA_SIZE: u64 = 331776
+const T_TABLE_SIZE: u64 = 8192
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+-- The device's framebuffer and the lent RAM copy.
+static pixels : [u32; 64000] in desk
+static shadow : [u32; 64000] in desk
+
+-- Gives the pmm the arena's first frames as its usable RAM.
+proc t_setup(start: u64, frames: u64) -> bool in boot
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- frames * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    return pmm_init(&t_info, KERNEL_LOAD) and pmm_free_frames() == frames
+end
+
+proc t_main(u: u64) -> u64 in desk
+    -- 1: a screen on the device with a picture and a lent RAM copy.
+    for i in 0 .. 64000 do pixels[i] <- (i * 7) as u32 end
+    fb_init_raw(trust mmio@u32 &pixels[0], W * 4, W, H)
+    if not fb_shadow_lend(&shadow[0], 64000) then return 1 end
+    for i in 0 .. 64000 do shadow[i] <- pixels[i] end
+    free0 = pmm_free_frames()
+    -- 2: the release takes the frames of the mode, moves the base there with the picture, keeps the mode and says so in FbInfo.
+    if not fb_release() then return 2 end
+    base = trust u64 fb_base
+    if base == trust u64 &pixels[0] or free0 - pmm_free_frames() != 63 or fb_released_frames != 63 then return 2 end
+    if fb_width != W or fb_height != H or fb_pitch != W * 4 or fb_scale != 1 or not fb_shadow_ok then return 2 end
+    frames = trust @u32 base
+    for i in 0 .. 64000 do
+        if frames[i] != (i * 7) as u32 then return 2 end
+    end
+    var fi: FbInfo
+    fb_info_in(&fi)
+    if not fi.released or fi.width != W then return 2 end
+    -- 3: drawing afterwards lands in the frames and the copy, the device keeps its picture.
+    fb_pixel(10, 20, 0x123456)
+    if frames[20 * 320 + 10] != 0x123456 or pixels[20 * 320 + 10] != ((20 * 320 + 10) * 7) as u32 or fb_read(10, 20) != 0x123456 then return 3 end
+    fb_rect(0, 0, 4, 4, 0xABCDEF)
+    if frames[3 * 320 + 3] != 0xABCDEF or pixels[3 * 320 + 3] != ((3 * 320 + 3) * 7) as u32 then return 3 end
+    -- 4: a second release changes nothing and takes no frames.
+    if not fb_release() or trust u64 fb_base != base or free0 - pmm_free_frames() != 63 then return 4 end
+    return 0
+end
+
+-- The pmm is set up at boot, the test runs inside the domain desk.
+proc kmain(u: u64) -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    if not t_setup(start, T_FRAMES) then return 1 end
+    var r: u64 = 0
+    enter desk do
+        r <- t_main(u)
+    end
+    return r
+end

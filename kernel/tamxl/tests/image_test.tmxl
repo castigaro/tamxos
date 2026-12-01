@@ -1,0 +1,173 @@
+-- Host test of image.tmxl: the seed's layout, partition-area, marker and PE32+ tests plus the error cases.
+
+use "reset.tmxl"
+use "../image.tmxl"
+
+static s1 : [u8; 512] in compile
+static s2 : [u8; 5000] in compile
+static kern : [u8; 4173000] in compile
+static img : [u8; 4200000] in compile
+static loader : [u8; 8192] in compile
+
+proc le16(b: @u8, at: u64) -> u64 in compile
+    return b[at] as u64 | (b[at + 1] as u64 << 8)
+end
+
+proc le32(b: @u8, at: u64) -> u64 in compile
+    return le16(b, at) | (le16(b, at + 2) << 16)
+end
+
+proc le64(b: @u8, at: u64) -> u64 in compile
+    return le32(b, at) | (le32(b, at + 4) << 32)
+end
+
+proc all(b: @u8, from: u64, to: u64, v: u8) -> bool in compile
+    for i in from .. to do
+        if b[i] != v then
+            return false
+        end
+    end
+    return true
+end
+
+proc reset_stage1() in compile
+    mem.set(&s1[0], 0, 512)
+    s1[510] <- 0x55
+    s1[511] <- 0xAA
+end
+
+-- The seed's layout test, the partition area of stage 1 and the end of the BIOS boot partition.
+proc image_cases() -> u64 in compile
+    diag_reset()
+    reset_stage1()
+    mem.set(&s2[0], 0xAA, 100)
+    mem.set(&kern[0], 0x11, 1000)
+    mem.set(&img[0], 0xEE, 8192 * 4)
+
+    n = image_build(&s1[0], 512, &s2[0], 100, 8, &kern[0], 1000, &img[0], 4200000)
+    if n != (34 + 8 + 2) * 512 then return 1 end
+    if le32(&img[0], 0x1B0) != 2 then return 2 end
+    if le16(&img[0], 0x1B4) != 8 or not all(&img[0], 0x1B6, 0x1FE, 0) then return 3 end
+    if img[510] != 0x55 or img[511] != 0xAA then return 4 end
+    if not all(&img[0], 512, 34 * 512, 0) then return 5 end
+    if img[34 * 512] != 0xAA or img[34 * 512 + 100] != 0 then return 6 end
+    if img[42 * 512] != 0x11 then return 7 end
+    if img[42 * 512 + 1000] != 0 then return 8 end
+    if not diag_ok() then return 9 end
+
+    mem.set(&s1[0], 0, 512)
+    if image_build(&s1[0], 512, &s2[0], 100, 8, &kern[0], 1000, &img[0], 8192) != 0 then return 10 end
+    if diag_ok() or not diag_has("55 AA boot signature") then return 11 end
+    reset_stage1()
+
+    diag_reset()
+    if image_build(&s1[0], 511, &s2[0], 100, 8, &kern[0], 1000, &img[0], 8192) != 0 then return 12 end
+    if not diag_has("stage 1 must be exactly 512 bytes, got 511") then return 13 end
+
+    diag_reset()
+    if image_build(&s1[0], 512, &s2[0], 5000, 8, &kern[0], 1000, &img[0], 32768) != 0 then return 14 end
+    if not diag_has("stage 2 is 5000 bytes, limit is 8 sectors") then return 15 end
+
+    diag_reset()
+    if image_build(&s1[0], 512, &s2[0], 100, 8, &kern[0], 1000, &img[0], 5000) != 0 then return 16 end
+    if diag_ok() or not diag_has("buffer holds 5000") then return 17 end
+
+    diag_reset()
+    m = image_build(&s1[0], 512, &s2[0], 0, 1, &kern[0], 0, &img[0], 32768)
+    if m != 35 * 512 or img[0x1B0] != 0 or img[0x1B4] != 1 then return 18 end
+
+    s1[0x1BE] <- 0x80
+    if image_build(&s1[0], 512, &s2[0], 100, 8, &kern[0], 1000, &img[0], 32768) != 0 then return 19 end
+    if not diag_has("stage 1 must leave 0x1B8-0x1FD zero for the partition table") then return 20 end
+    reset_stage1()
+    diag_reset()
+    s1[0x1B8] <- 1
+    if image_build(&s1[0], 512, &s2[0], 100, 8, &kern[0], 1000, &img[0], 32768) != 0 then return 21 end
+    reset_stage1()
+    diag_reset()
+    s1[0x1B0] <- 0x77
+    s1[0x1B7] <- 0x77
+    if image_build(&s1[0], 512, &s2[0], 100, 8, &kern[0], 1000, &img[0], 32768) == 0 then return 22 end
+    reset_stage1()
+
+    mem.set(&kern[0], 0, 4173000)
+    if image_build(&s1[0], 512, &s2[0], 0, 8, &kern[0], (8191 - 42) * 512, &img[0], 4200000) != 8191 * 512 then return 23 end
+    if image_build(&s1[0], 512, &s2[0], 0, 8, &kern[0], (8191 - 42) * 512 + 1, &img[0], 4200000) != 0 then return 24 end
+    if not diag_has("kernel is 8150 sectors, the BIOS boot partition holds 8149") then return 25 end
+    return 0
+end
+
+-- The test loader of the seed: 0x1234 bytes of int3 with ret at 0x10 and the three fields at 0x200.
+proc fill_loader() in compile
+    mem.set(&loader[0], 0xCC, 0x1234)
+    loader[0x10] <- 0xC3
+end
+
+-- The seed's PE32+ header, patching, alignment and symbol tests.
+proc efi_cases() -> u64 in compile
+    diag_reset()
+    fill_loader()
+    for i in 0 .. 3000 do
+        kern[i] <- (i % 251) as u8
+    end
+    mem.set(&img[0], 0xEE, 0x8000)
+    n = image_build_efi(&loader[0], 0x1234, 0x1010, 0x1200, 0x1208, 0x1210, &kern[0], 3000, 0x9000, &img[0], 4200000)
+    virtual_size = 0x2000 + 3000
+    raw_size = (virtual_size + 511) / 512 * 512
+    e = &img[0]
+    if n != 0x200 + raw_size or n != image_efi_size(0x1234, 3000) then return 101 end
+    if e[0] != 0x4D or e[1] != 0x5A or not all(e, 2, 0x3C, 0) then return 102 end
+    if le32(e, 0x3C) != 0x40 or le32(e, 0x40) != 0x4550 then return 103 end
+    if le16(e, 0x44) != 0x8664 or le16(e, 0x46) != 1 or le32(e, 0x48) != 0 or le32(e, 0x4C) != 0 or le32(e, 0x50) != 0 then return 104 end
+    if le16(e, 0x54) != 240 or le16(e, 0x56) != 0x0022 then return 105 end
+    o = 0x58
+    if le16(e, o) != 0x20B or le32(e, o + 4) != raw_size or le32(e, o + 8) != 0 then return 106 end
+    if le32(e, o + 16) != 0x1010 or le32(e, o + 20) != 0x1000 or le64(e, o + 24) != 0x10000000 then return 107 end
+    if le32(e, o + 32) != 0x1000 or le32(e, o + 36) != 0x200 then return 108 end
+    if le32(e, o + 56) != 0x4000 or le32(e, o + 60) != 0x200 or le32(e, o + 64) != 0 then return 109 end
+    if le16(e, o + 68) != 10 or le16(e, o + 70) != 0 or le32(e, o + 108) != 16 then return 110 end
+    if not all(e, o + 112, o + 240, 0) then return 111 end
+    s = o + 240
+    if s != 0x148 or e[s] != 0x2E or e[s + 1] != 0x74 or e[s + 2] != 0x65 or e[s + 3] != 0x78 or e[s + 4] != 0x74 then return 112 end
+    if not all(e, s + 5, s + 8, 0) then return 113 end
+    if le32(e, s + 8) != virtual_size or le32(e, s + 12) != 0x1000 or le32(e, s + 16) != raw_size or le32(e, s + 20) != 0x200 then return 114 end
+    if not all(e, s + 24, s + 36, 0) or le32(e, s + 36) != 0xE0000060 or not all(e, s + 40, 0x200, 0) then return 115 end
+
+    b = &img[0x200]
+    if b[0x10] != 0xC3 or le64(b, 0x200) != 0x2000 or le64(b, 0x208) != 3000 or le64(b, 0x210) != 0x9000 then return 120 end
+    if b[0x218] != 0xCC or b[0x1233] != 0xCC or not all(b, 0x1234, 0x2000, 0) then return 121 end
+    for i in 0 .. 3000 do
+        if b[0x2000 + i] != (i % 251) as u8 then return 122 end
+    end
+    if not all(b, 0x2000 + 3000, raw_size, 0) or n % 0x200 != 0 or not diag_ok() then return 123 end
+
+    mem.set(&loader[0], 0x90, 0x1000)
+    m = image_build_efi(&loader[0], 0x1000, 0x1000, 0x1FE8, 0x1FF0, 0x1FF8, &kern[0], 0, 0, &img[0], 4200000)
+    if m != 0x200 + 0x1000 or le64(&img[0], 0x200 + 0xFE8) != 0x1000 or le32(&img[0], 0x58 + 56) != 0x2000 then return 124 end
+
+    fill_loader()
+    if image_build_efi(&loader[0], 0x1234, 0x1010, 0x1200, 0x1208, 0x1000 + 0x1234 - 4, &kern[0], 0, 0, &img[0], 4200000) != 0 then return 130 end
+    if not diag_has("the UEFI loader's symbol kernel_memory lies outside its code") then return 131 end
+    diag_reset()
+    if image_build_efi(&loader[0], 0x1234, 0xFFF, 0x1200, 0x1208, 0x1210, &kern[0], 0, 0, &img[0], 4200000) != 0 then return 132 end
+    if not diag_has("efi_main lies outside") then return 133 end
+    diag_reset()
+    if image_build_efi(&loader[0], 0x1234, 0x1010, 0x1200, 0x1208, 0x1210, &kern[0], 3000, 0, &img[0], 0x2000) != 0 then return 134 end
+    if not diag_has("buffer holds 8192") then return 135 end
+    return 0
+end
+
+proc t_main() -> u64 in compile
+    r = image_cases()
+    if r != 0 then return r end
+    return efi_cases()
+end
+
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter compile do
+        t_reset_setup()
+        r <- t_main()
+    end
+    return r
+end

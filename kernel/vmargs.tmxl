@@ -1,0 +1,234 @@
+-- The words of vm start after the guest's name (M65, ADR 0094): the memory, the PCI functions handed over, the shared memory and (M74) the ports forwarded into the guest, read alike from the command line and from /vm/<name>/start, the defaults of the set; a word on the command line replaces the file's of its kind.
+
+use "vm.tmxl"
+
+const VMARGS_OK: u64 = 0
+-- A memory size outside VM_LINUX_MIB_MIN to VM_LINUX_MIB_MAX.
+const VMARGS_MIB: u64 = 1
+-- A shm size vm start does not take, a missing one, or a second shm word.
+const VMARGS_SHM: u64 = 2
+-- A pci word without a bus:dev.fn, a bad one, or more than VM_PASS_MAX of them.
+const VMARGS_PCI: u64 = 3
+-- A word that is neither a size first nor pci nor shm nor forward.
+const VMARGS_WORD: u64 = 4
+-- A forward word without a port, with one outside 1 to 65535, or more than VM_FWD_MAX of them (M74).
+const VMARGS_FORWARD: u64 = 5
+-- The bytes /vm/<name>/start may hold.
+const VMARGS_FILE_MAX: u64 = 256
+
+-- What the words name: the memory in MiB (0 for none named), the devices with the shared memory, and whether a pci word came (pci none sets it with no device).
+record VmStartArgs
+    mib     : u64
+    devs    : VmStartDevs
+    pci_set : bool
+    -- Appended (M74): whether a forward word came (forward none sets it with no port).
+    fwd_set : bool
+end
+
+proc vmargs_init(a: @VmStartArgs) in any
+    a.mib <- 0
+    a.devs.n <- 0
+    a.devs.failed <- 0
+    a.devs.shm_mib <- 0
+    a.devs.shm_bad <- false
+    a.pci_set <- false
+    a.devs.fwd_n <- 0
+    a.fwd_set <- false
+end
+
+proc vmargs_blank(c: u8) -> bool in any
+    return c == ' ' or c == 9 or c == 10 or c == 13
+end
+
+proc vmargs_skip(p: @u8, n: u64, at: u64) -> u64 in any
+    var i = at
+    while i < n and vmargs_blank(p[i]) do i <- i + 1 end
+    return i
+end
+
+proc vmargs_word_end(p: @u8, n: u64, at: u64) -> u64 in any
+    var i = at
+    while i < n and not vmargs_blank(p[i]) do i <- i + 1 end
+    return i
+end
+
+proc vmargs_is(p: @u8, a: u64, e: u64, s: str) -> bool in any
+    if e - a != s.len then return false end
+    for i in 0 .. s.len do
+        if p[a + i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- A decimal word; 0 for an empty one, one with other characters or more than 18 digits.
+proc vmargs_dec(p: @u8, a: u64, e: u64) -> u64 in any
+    if e <= a or e - a > 18 then return 0 end
+    var v: u64 = 0
+    for i in a .. e do
+        c = p[i]
+        if c < '0' or c > '9' then return 0 end
+        v <- v * 10 + (c - '0') as u64
+    end
+    return v
+end
+
+proc vmargs_digits(p: @u8, a: u64, e: u64) -> bool in any
+    if e <= a then return false end
+    for i in a .. e do
+        if p[i] < '0' or p[i] > '9' then return false end
+    end
+    return true
+end
+
+-- Reads the words of p[0 .. n): [<MiB>] [pci <bdf>|none]... [shm <MiB>] [forward <port>|none]..., the size only first; a starts empty and gets what was named; the code of the first fault, with a left as read until there.
+proc vmargs_parse(p: @u8, n: u64, a: @VmStartArgs) -> u64 in any
+    vmargs_init(a)
+    var at = vmargs_skip(p, n, 0)
+    var first = true
+    while at < n do
+        e = vmargs_word_end(p, n, at)
+        if vmargs_is(p, at, e, "pci") then
+            v = vmargs_skip(p, n, e)
+            if v >= n then return VMARGS_PCI end
+            ve = vmargs_word_end(p, n, v)
+            if vmargs_is(p, v, ve, "none") then
+                a.devs.n <- 0
+            else
+                var bus: u64 = 0
+                var dev: u64 = 0
+                var func: u64 = 0
+                if a.devs.n >= VM_PASS_MAX or not pci_parse_bdf(&p[v], ve - v, &bus, &dev, &func) then return VMARGS_PCI end
+                a.devs.bdf[a.devs.n % VM_PASS_MAX] <- bus << 16 | dev << 8 | func
+                a.devs.n <- a.devs.n + 1
+            end
+            a.pci_set <- true
+            at <- vmargs_skip(p, n, ve)
+        elif vmargs_is(p, at, e, "forward") then
+            v = vmargs_skip(p, n, e)
+            if v >= n then return VMARGS_FORWARD end
+            ve = vmargs_word_end(p, n, v)
+            if vmargs_is(p, v, ve, "none") then
+                a.devs.fwd_n <- 0
+            else
+                port = vmargs_dec(p, v, ve)
+                if port == 0 or port > 65535 or a.devs.fwd_n >= VM_FWD_MAX then return VMARGS_FORWARD end
+                a.devs.fwd[a.devs.fwd_n % VM_FWD_MAX] <- port
+                a.devs.fwd_n <- a.devs.fwd_n + 1
+            end
+            a.fwd_set <- true
+            at <- vmargs_skip(p, n, ve)
+        elif vmargs_is(p, at, e, "shm") then
+            v = vmargs_skip(p, n, e)
+            if v >= n or a.devs.shm_mib != 0 then return VMARGS_SHM end
+            ve = vmargs_word_end(p, n, v)
+            mib = vmargs_dec(p, v, ve)
+            if not vmshm_mib_ok(mib) then return VMARGS_SHM end
+            a.devs.shm_mib <- mib
+            at <- vmargs_skip(p, n, ve)
+        elif first and vmargs_digits(p, at, e) then
+            mib = vmargs_dec(p, at, e)
+            if mib < VM_LINUX_MIB_MIN or mib > VM_LINUX_MIB_MAX then return VMARGS_MIB end
+            a.mib <- mib
+            at <- vmargs_skip(p, n, e)
+        else
+            return VMARGS_WORD
+        end
+        first <- false
+    end
+    return VMARGS_OK
+end
+
+-- Lays the command line's words (over) over the file's (base): a size, a pci list, a shm size or a forward list named there replaces the file's.
+proc vmargs_merge(base: @VmStartArgs, over: @VmStartArgs) in any
+    if over.mib != 0 then base.mib <- over.mib end
+    if over.pci_set then
+        base.devs.n <- over.devs.n
+        for i in 0 .. VM_PASS_MAX do
+            base.devs.bdf[i] <- over.devs.bdf[i]
+        end
+        base.pci_set <- true
+    end
+    if over.devs.shm_mib != 0 then base.devs.shm_mib <- over.devs.shm_mib end
+    if over.fwd_set then
+        base.devs.fwd_n <- over.devs.fwd_n
+        for i in 0 .. VM_FWD_MAX do
+            base.devs.fwd[i] <- over.devs.fwd[i]
+        end
+        base.fwd_set <- true
+    end
+end
+
+proc vmargs_text(code: u64) -> str in any
+    if code == VMARGS_MIB then return "bad memory size, 64 to 16384 MiB" end
+    if code == VMARGS_SHM then return "shm 1, 2, 4, 8, 16, 32 or 64 MiB" end
+    if code == VMARGS_PCI then return "bad pci device, at most two as bus:dev.fn" end
+    if code == VMARGS_WORD then return "unknown word" end
+    if code == VMARGS_FORWARD then return "forward 1 to 65535, at most four" end
+    return "ok"
+end
+
+proc vmargs_put(out: @u8, cap: u64, at: u64, s: str) -> u64 in any
+    var i = at
+    for k in 0 .. s.len do
+        if i < cap then out[i] <- s.bytes[k] end
+        i <- i + 1
+    end
+    return i
+end
+
+proc vmargs_put_dec(out: @u8, cap: u64, at: u64, v: u64) -> u64 in any
+    var digits: u64 = 1
+    var rest = v / 10
+    while rest != 0 do
+        digits <- digits + 1
+        rest <- rest / 10
+    end
+    var x = v
+    var k = digits
+    while k > 0 do
+        k <- k - 1
+        if at + k < cap then out[at + k] <- (x % 10) as u8 + '0' end
+        x <- x / 10
+    end
+    return at + digits
+end
+
+proc vmargs_put_hex2(out: @u8, cap: u64, at: u64, v: u64) -> u64 in any
+    hex = "0123456789abcdef"
+    if at < cap then out[at] <- hex.bytes[(v >> 4) & 15] end
+    if at + 1 < cap then out[at + 1] <- hex.bytes[v & 15] end
+    return at + 2
+end
+
+-- Writes the words back in one form, <MiB> pci <bdf>... shm <MiB> forward <port>..., each only when named; the length, cut at cap.
+proc vmargs_format(a: @VmStartArgs, out: @u8, cap: u64) -> u64 in any
+    var at: u64 = 0
+    if a.mib != 0 then at <- vmargs_put_dec(out, cap, at, a.mib) end
+    for i in 0 .. VM_PASS_MAX do
+        if i < a.devs.n then
+            if at > 0 then at <- vmargs_put(out, cap, at, " ") end
+            at <- vmargs_put(out, cap, at, "pci ")
+            bdf = a.devs.bdf[i]
+            at <- vmargs_put_hex2(out, cap, at, bdf >> 16 & 255)
+            at <- vmargs_put(out, cap, at, ":")
+            at <- vmargs_put_hex2(out, cap, at, bdf >> 8 & 255)
+            at <- vmargs_put(out, cap, at, ".")
+            if at < cap then out[at] <- (bdf & 7) as u8 + '0' end
+            at <- at + 1
+        end
+    end
+    if a.devs.shm_mib != 0 then
+        if at > 0 then at <- vmargs_put(out, cap, at, " ") end
+        at <- vmargs_put(out, cap, at, "shm ")
+        at <- vmargs_put_dec(out, cap, at, a.devs.shm_mib)
+    end
+    for i in 0 .. VM_FWD_MAX do
+        if i < a.devs.fwd_n then
+            if at > 0 then at <- vmargs_put(out, cap, at, " ") end
+            at <- vmargs_put(out, cap, at, "forward ")
+            at <- vmargs_put_dec(out, cap, at, a.devs.fwd[i])
+        end
+    end
+    if at > cap then return cap end
+    return at
+end

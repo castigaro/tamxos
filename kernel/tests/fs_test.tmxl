@@ -1,0 +1,503 @@
+-- Host test of fs.tmxl: a 2 MiB RAM disk behind the block hooks carries format, mount, the on-disk layout, files, extents, truncate, delete, paths, limits, exhaustion, device errors and the block cache.
+
+use "../fs.tmxl"
+
+const DISK_SIZE: u64 = 2097152
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+const BUF_SIZE: u64 = 131072
+const BIG_LEN: u64 = 102523
+const PIECE: u64 = 3000
+const FILL_BYTE: u8 = 0xEE
+const T_TABLE: u64 = 2
+-- The journal follows the first table block: 1/8 of the 512 blocks on so small a disk.
+const T_JOURNAL: u64 = 64
+const T_ROOT_DIR: u64 = 3 + T_JOURNAL
+const T_FIRST_DATA: u64 = 4 + T_JOURNAL
+const T_DATA_BLOCKS: u64 = 510
+const MANY: u64 = 300
+const NAME58: str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz123456"
+const NAME59: str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz1234567"
+
+static disk : [u8; DISK_SIZE] in fs
+static disk_broken : bool in fs
+static src : [u8; BUF_SIZE] in fs
+static dst : [u8; BUF_SIZE] in fs
+static name_buf : [u8; 8] in fs
+static out_name : [u8; 256] in fs
+static long_path : [u8; 300] in fs
+static test_ticks : u64 in fs
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+-- Write hook; disk_broken makes every write fail without touching the disk.
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if disk_broken then return false end
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+proc test_clock() -> u64 in fs
+    return test_ticks
+end
+
+proc pattern(i: u64) -> u8 in fs
+    return (i * 31 + (i >> 12) * 17 + (i >> 9)) as u8
+end
+
+proc nw(name: str, offset: u64, data: @u8, n: u64) -> bool in fs
+    return fs_write(&name.bytes[0], name.len, offset, data, n)
+end
+
+proc nws(name: str, offset: u64, text: str) -> bool in fs
+    return fs_write(&name.bytes[0], name.len, offset, &text.bytes[0], text.len)
+end
+
+-- Reads into dst after filling it with FILL_BYTE, so untouched bytes stand out.
+proc nr(name: str, offset: u64, max: u64) -> u64 in fs
+    mem.set(&dst[0], FILL_BYTE, BUF_SIZE)
+    return fs_read(&name.bytes[0], name.len, offset, &dst[0], max)
+end
+
+proc nsize(name: str) -> u64 in fs
+    return fs_size(&name.bytes[0], name.len)
+end
+
+proc nexists(name: str) -> bool in fs
+    return fs_exists(&name.bytes[0], name.len)
+end
+
+proc ndel(name: str) -> bool in fs
+    return fs_delete(&name.bytes[0], name.len)
+end
+
+proc ntrunc(name: str, size: u64) -> bool in fs
+    return fs_truncate(&name.bytes[0], name.len, size)
+end
+
+proc nmv(old: str, new: str) -> bool in fs
+    return fs_rename(&old.bytes[0], old.len, &new.bytes[0], new.len)
+end
+
+proc bytes_are(p: @u8, text: str) -> bool in fs
+    for i in 0 .. text.len do
+        if p[i] != text.bytes[i] then return false end
+    end
+    return true
+end
+
+proc dst_is(at: u64, text: str) -> bool in fs
+    return bytes_are(&dst[at], text)
+end
+
+proc dst_zero(at: u64, n: u64) -> bool in fs
+    for i in 0 .. n do
+        if dst[at + i] != 0 then return false end
+    end
+    return true
+end
+
+-- True when dst[at ..] holds n bytes equal to src[from ..].
+proc dst_same(at: u64, from: u64, n: u64) -> bool in fs
+    for i in 0 .. n do
+        if dst[at + i] != src[from + i] then return false end
+    end
+    return true
+end
+
+proc disk_super() -> @TamSuper in fs
+    return trust @TamSuper &disk[0]
+end
+
+-- Inode n of the first table block on the disk.
+proc disk_inode(n: u64) -> @TamInode in fs
+    return trust @TamInode &disk[T_TABLE * FS_BLOCK + n * FS_INODE_SIZE]
+end
+
+proc disk_entry(block: u64, slot: u64) -> @TamDirEntry in fs
+    return trust @TamDirEntry &disk[block * FS_BLOCK + slot * FS_DIRENT_SIZE]
+end
+
+proc disk_bit(b: u64) -> bool in fs
+    return (disk[FS_BLOCK + b / 8] as u64 >> (b % 8)) & 1 != 0
+end
+
+proc disk_zero(from: u64, n: u64) -> bool in fs
+    for i in 0 .. n do
+        if disk[from + i] != 0 then return false end
+    end
+    return true
+end
+
+-- Blocks the inode table grew by since the format.
+proc table_growth() -> u64 in fs
+    return disk_super().table.size / FS_BLOCK - 1
+end
+
+-- Writes the name f000 to f999 for i into name_buf and returns its length.
+proc gen_name(i: u64) -> u64 in fs
+    name_buf[0] <- 'f'
+    name_buf[1] <- (i / 100 % 10) as u8 + '0'
+    name_buf[2] <- (i / 10 % 10) as u8 + '0'
+    name_buf[3] <- (i % 10) as u8 + '0'
+    return 4
+end
+
+proc t_main(u: u64) -> u64 in fs
+    blk_sectors <- DISK_SECTORS
+    blk_read <- ram_read
+    blk_write <- ram_write
+    fs_clock <- test_clock
+    test_ticks <- 100
+    for i in 0 .. BUF_SIZE do
+        src[i] <- pattern(i)
+    end
+
+    -- 1: nothing is mounted at the start and a zeroed disk does not mount.
+    if fs_mounted() or fs_mount() or fs_mounted() then return 1 end
+
+    -- 2: every call fails cleanly while nothing is mounted.
+    if fs_count() != 0 or fs_free_blocks() != 0 or fs_total_blocks() != 0 then return 2 end
+    if nexists("a") or nws("a", 0, "x") or nsize("a") != FS_NONE or nr("a", 0, 10) != 0 then return 2 end
+    if ntrunc("a", 0) or ndel("a") or fs_name(0, &out_name[0]) != 0 or fs_selftest() then return 2 end
+    if fs_error() != FS_E_IO then return 2 end
+
+    -- 3: format rejects a size beyond the device and a device too small for the table and one data block.
+    if fs_format(DISK_SECTORS + 8) or fs_format(24) or fs_mounted() then return 3 end
+
+    -- 4: format leaves the new file system mounted.
+    if not fs_format(DISK_SECTORS) or not fs_mounted() then return 4 end
+
+    -- 5: an explicit mount works as well.
+    if not fs_mount() or not fs_mounted() then return 5 end
+
+    -- 6: superblock fields; format mounted once and the test once more.
+    sb = disk_super()
+    if not bytes_are(&disk[0], "TAMFS003") then return 6 end
+    if sb.journal_start != T_TABLE + 1 or sb.journal_blocks != T_JOURNAL or sb.journal_head != 0 or sb.journal_seq != 1 then return 6 end
+    if sb.block_count != 512 or sb.bitmap_block != 1 or sb.bitmap_blocks != 1 or sb.data_block != 2 or sb.root != 1 then return 6 end
+    if sb.generation != 2 then return 6 end
+    if sb.table.kind != 1 or sb.table.size != FS_BLOCK or sb.table.extents != 1 or sb.table.indirect != 0 then return 6 end
+    if sb.table.ext[0].logical != 0 or sb.table.ext[0].start != T_TABLE as u32 or sb.table.ext[0].count != 1 then return 6 end
+
+    -- 7: record sizes and the rest of block 0 is zero.
+    if sizeof(TamInode) != 128 or sizeof(TamSuper) != 256 or sizeof(TamDirEntry) != 64 or sizeof(TamExtent) != 12 then return 7 end
+    if not disk_zero(sizeof(TamSuper), FS_BLOCK - sizeof(TamSuper)) or not disk_zero(88, 40) then return 7 end
+
+    -- 8: the bitmap marks the superblock, the bitmap, the table and the journal; the table holds the empty root directory of user 1 only.
+    for i in 0 .. 8 do
+        if disk[FS_BLOCK + i] != 0xFF then return 8 end
+    end
+    if disk[FS_BLOCK + 8] != 0x07 or not disk_zero(FS_BLOCK + 9, FS_BLOCK - 9) then return 8 end
+    root = disk_inode(1)
+    if root.kind != 2 or root.mode != 0b111101 or root.owner != 1 or root.parent != 1 or root.size != 0 or root.extents != 0 then return 8 end
+    if root.stamp != 100 or not disk_zero(T_TABLE * FS_BLOCK, FS_INODE_SIZE) or not disk_zero(T_TABLE * FS_BLOCK + 2 * FS_INODE_SIZE, 30 * FS_INODE_SIZE) then return 8 end
+
+    -- 9: counts on the empty file system.
+    if fs_total_blocks() != T_DATA_BLOCKS or fs_free_blocks() != T_DATA_BLOCKS - 1 - T_JOURNAL or fs_count() != 0 then return 9 end
+
+    -- 10: create a small file.
+    if not nws("hello.txt", 0, "Hello, TamFS!") then return 10 end
+
+    -- 11: size, existence, count, and one block for the root directory and one for the data.
+    if nsize("hello.txt") != 13 or not nexists("hello.txt") or fs_count() != 1 then return 11 end
+    free0 = fs_free_blocks()
+    if free0 != T_DATA_BLOCKS - 3 - T_JOURNAL then return 11 end
+
+    -- 12: inode, directory entry, bitmap and data reached the disk before the call returned.
+    ino = disk_inode(2)
+    if ino.kind != 1 or ino.mode != 0b110100 or ino.owner != 0 or ino.parent != 1 or ino.size != 13 or ino.stamp != 100 then return 12 end
+    if ino.extents != 1 or ino.ext[0].logical != 0 or ino.ext[0].start != T_FIRST_DATA as u32 or ino.ext[0].count != 1 or ino.indirect != 0 then return 12 end
+    if disk_inode(1).size != 64 or disk_inode(1).extents != 1 or disk_inode(1).ext[0].start != T_ROOT_DIR as u32 then return 12 end
+    ent = disk_entry(T_ROOT_DIR, 0)
+    if ent.inode != 2 or ent.kind != 1 or ent.len != 9 or not bytes_are(&ent.name[0], "hello.txt") or ent.name[9] != 0 then return 12 end
+    if not disk_bit(T_ROOT_DIR) or not disk_bit(T_FIRST_DATA) or disk_bit(T_FIRST_DATA + 1) then return 12 end
+    if not bytes_are(&disk[T_FIRST_DATA * FS_BLOCK], "Hello, TamFS!") then return 12 end
+
+    -- 13: read back the whole file.
+    if nr("hello.txt", 0, 100) != 13 or not dst_is(0, "Hello, TamFS!") or dst[13] != FILL_BYTE then return 13 end
+
+    -- 14: read at an offset.
+    if nr("hello.txt", 7, 100) != 6 or not dst_is(0, "TamFS!") or dst[6] != FILL_BYTE then return 14 end
+
+    -- 15: reads are limited by max and by the end of the file; absent files read nothing.
+    if nr("hello.txt", 0, 5) != 5 or not dst_is(0, "Hello") or dst[5] != FILL_BYTE then return 15 end
+    if nr("hello.txt", 13, 10) != 0 or nr("hello.txt", 1000, 10) != 0 or nr("nothere", 0, 10) != 0 then return 15 end
+    if fs_error() != FS_E_NOT_FOUND then return 15 end
+
+    -- 16: overwrite in the middle keeps the size and updates the stamp.
+    test_ticks <- 200
+    if not nws("hello.txt", 7, "tamfs") or nsize("hello.txt") != 13 then return 16 end
+    if nr("hello.txt", 0, 100) != 13 or not dst_is(0, "Hello, tamfs!") then return 16 end
+    if fs_free_blocks() != free0 or disk_inode(2).stamp != 200 then return 16 end
+
+    -- 17: a write past the end zero-fills the gap.
+    if not nws("hello.txt", 20, "X") or nsize("hello.txt") != 21 then return 17 end
+    if nr("hello.txt", 0, 100) != 21 or not dst_is(0, "Hello, tamfs!") or not dst_zero(13, 7) or dst[20] != 'X' then return 17 end
+    if fs_free_blocks() != free0 then return 17 end
+
+    -- 18: grow a file to about 100 KiB in uneven pieces; the blocks follow each other.
+    var pos: u64 = 0
+    while pos < BIG_LEN do
+        var k = PIECE
+        if k > BIG_LEN - pos then k <- BIG_LEN - pos end
+        if not nw("big.bin", pos, &src[pos], k) then return 18 end
+        pos <- pos + k
+    end
+
+    -- 19: 26 data blocks in one extent are in use.
+    if nsize("big.bin") != BIG_LEN or fs_free_blocks() != free0 - 26 then return 19 end
+    big = disk_inode(3)
+    if big.extents != 1 or big.ext[0].count != 26 or big.indirect != 0 or big.size != BIG_LEN then return 19 end
+
+    -- 20: read back the whole file and compare with the pattern.
+    if nr("big.bin", 0, BUF_SIZE) != BIG_LEN or not dst_same(0, 0, BIG_LEN) or dst[BIG_LEN] != FILL_BYTE then return 20 end
+
+    -- 21: reads at unaligned offsets, across block boundaries and at the end.
+    if nr("big.bin", 50001, 10000) != 10000 or not dst_same(0, 50001, 10000) then return 21 end
+    if nr("big.bin", 12 * FS_BLOCK - 100, 200) != 200 or not dst_same(0, 12 * FS_BLOCK - 100, 200) then return 21 end
+    if nr("big.bin", BIG_LEN - 10, 100) != 10 or not dst_same(0, BIG_LEN - 10, 10) then return 21 end
+
+    -- 22: one call with whole blocks writes a second copy.
+    if not nw("big2.bin", 0, &src[0], BIG_LEN) or fs_free_blocks() != free0 - 52 then return 22 end
+    if nr("big2.bin", 0, BUF_SIZE) != BIG_LEN or not dst_same(0, 0, BIG_LEN) then return 22 end
+    if disk_inode(4).extents != 1 then return 22 end
+
+    -- 23: overwrite inside the file with other bytes, then restore.
+    if not nw("big.bin", 60000, &src[1000], 9000) or nsize("big.bin") != BIG_LEN then return 23 end
+    if nr("big.bin", 59990, 9020) != 9020 or not dst_same(0, 59990, 10) or not dst_same(10, 1000, 9000) or not dst_same(9010, 69000, 10) then return 23 end
+    if not nw("big.bin", 60000, &src[60000], 9000) or fs_free_blocks() != free0 - 52 then return 23 end
+
+    -- 24: a remount keeps the files and their sizes.
+    if not fs_mount() or disk_super().generation != 3 then return 24 end
+    if nsize("hello.txt") != 21 or nsize("big.bin") != BIG_LEN or nsize("big2.bin") != BIG_LEN then return 24 end
+    if fs_count() != 3 or fs_free_blocks() != free0 - 52 then return 24 end
+
+    -- 25: the contents survive the remount.
+    if nr("big.bin", 0, BUF_SIZE) != BIG_LEN or not dst_same(0, 0, BIG_LEN) then return 25 end
+    if nr("hello.txt", 0, 100) != 21 or not dst_is(0, "Hello, tamfs!") or dst[20] != 'X' then return 25 end
+
+    -- 26: fs_name enumerates the files in directory order and stops after the last.
+    out = &out_name[0]
+    if fs_name(0, out) != 9 or not bytes_are(out, "hello.txt") then return 26 end
+    if fs_name(1, out) != 7 or not bytes_are(out, "big.bin") then return 26 end
+    if fs_name(2, out) != 8 or not bytes_are(out, "big2.bin") then return 26 end
+    if fs_name(3, out) != 0 then return 26 end
+
+    -- 27: truncate shrinks the file to three blocks and frees the rest.
+    if not ntrunc("big.bin", 10000) or nsize("big.bin") != 10000 then return 27 end
+    if fs_free_blocks() != free0 - 29 or disk_inode(3).extents != 1 or disk_inode(3).ext[0].count != 3 then return 27 end
+
+    -- 28: the kept part is intact.
+    if nr("big.bin", 0, BUF_SIZE) != 10000 or not dst_same(0, 0, 10000) or dst[10000] != FILL_BYTE then return 28 end
+
+    -- 29: growing again shows zeros where the truncated data was and adds an extent after a hole.
+    if not nws("big.bin", 20000, "Z") or nsize("big.bin") != 20001 or fs_free_blocks() != free0 - 30 then return 29 end
+    if nr("big.bin", 0, BUF_SIZE) != 20001 or not dst_same(0, 0, 10000) or not dst_zero(10000, 10000) or dst[20000] != 'Z' then return 29 end
+    if disk_inode(3).extents != 2 or disk_inode(3).ext[1].logical != 4 then return 29 end
+
+    -- 30: truncate grows a file with zeros without using blocks.
+    if not ntrunc("big.bin", 60000) or nsize("big.bin") != 60000 or fs_free_blocks() != free0 - 30 then return 30 end
+    if nr("big.bin", 0, BUF_SIZE) != 60000 or dst[20000] != 'Z' or not dst_zero(20001, 39999) then return 30 end
+
+    -- 31: truncate to zero returns every block of the file.
+    if not ntrunc("big.bin", 0) or nsize("big.bin") != 0 or fs_free_blocks() != free0 - 26 then return 31 end
+    big0 = disk_inode(3)
+    if big0.size != 0 or big0.extents != 0 or big0.indirect != 0 or big0.ext[0].count != 0 then return 31 end
+
+    -- 32: truncate creates an absent file and rejects an invalid name.
+    if not ntrunc("empty", 0) or not nexists("empty") or nsize("empty") != 0 then return 32 end
+    if ntrunc(NAME59, 0) or fs_error() != FS_E_NAME or fs_count() != 4 then return 32 end
+
+    -- 33: delete frees every block and the inode, and the file is gone.
+    if not ndel("big2.bin") or fs_free_blocks() != free0 then return 33 end
+    if nexists("big2.bin") or nsize("big2.bin") != FS_NONE or nr("big2.bin", 0, 10) != 0 or ndel("big2.bin") then return 33 end
+    if fs_error() != FS_E_NOT_FOUND or not disk_zero(T_TABLE * FS_BLOCK + 4 * FS_INODE_SIZE, FS_INODE_SIZE) then return 33 end
+    if disk_entry(T_ROOT_DIR, 2).inode != 0 or disk_inode(1).size != 4 * FS_DIRENT_SIZE then return 33 end
+
+    -- 34: delete the remaining test files; the root directory shrinks to its one entry.
+    if not ndel("big.bin") or not ndel("empty") or fs_count() != 1 or fs_free_blocks() != free0 then return 34 end
+    if disk_inode(1).size != FS_DIRENT_SIZE then return 34 end
+
+    -- 35: components have 1 to 58 bytes without NUL, paths at most 255 bytes and never climb above the root.
+    if nws("", 0, "x") or fs_error() != FS_E_IS_DIR or nexists("") or nws("/", 0, "x") then return 35 end
+    if nws(NAME59, 0, "x") or fs_error() != FS_E_NAME then return 35 end
+    if nws("a\x00b", 0, "x") or fs_error() != FS_E_NAME or nws("../a", 0, "x") or fs_error() != FS_E_NAME then return 35 end
+    for i in 0 .. 300 do
+        long_path[i] <- 'p'
+    end
+    for i in 0 .. 5 do
+        long_path[i * 50 + 49] <- '/'
+    end
+    if fs_write(&long_path[0], 256, 0, &src[0], 1) or fs_error() != FS_E_NAME then return 35 end
+    if fs_count() != 1 or fs_free_blocks() != free0 then return 35 end
+
+    -- 36: a component of exactly 58 bytes, a space and bytes above 0x7E work.
+    if not nws(NAME58, 0, "x") or nsize(NAME58) != 1 or fs_name(1, out) != 58 then return 36 end
+    if not ndel(NAME58) or fs_count() != 1 then return 36 end
+    if not nws("a b\x7F\xC3\xA4", 0, "x") or nsize("a b\x7F\xC3\xA4") != 1 or not ndel("a b\x7F\xC3\xA4") then return 36 end
+
+    -- 37: the maximum file size holds sparsely and nothing beyond it or an overflowing offset is accepted.
+    if nw("huge", FS_MAX_SIZE, &src[0], 1) or fs_error() != FS_E_NO_SPACE then return 37 end
+    if nw("huge", 0xFFFFFFFFFFFFFFF0, &src[0], 100) or fs_error() != FS_E_NO_SPACE or nexists("huge") then return 37 end
+    if not nw("huge", FS_MAX_SIZE - 1, &src[7], 1) or nsize("huge") != FS_MAX_SIZE or fs_free_blocks() != free0 - 1 then return 37 end
+    if nr("huge", FS_MAX_SIZE - 2, 10) != 2 or dst[0] != 0 or dst[1] != src[7] then return 37 end
+    if nr("huge", 1 << 30, 10) != 10 or not dst_zero(0, 10) then return 37 end
+    if not ndel("huge") or fs_free_blocks() != free0 then return 37 end
+
+    -- 38: three hundred files grow the inode table and the root directory.
+    for i in 0 .. MANY do
+        n = gen_name(i)
+        if not fs_write(&name_buf[0], n, 0, &src[i], 1) then return 38 end
+    end
+    if fs_count() != MANY + 1 or disk_super().table.size < (MANY + 3) * FS_INODE_SIZE then return 38 end
+    if disk_inode(1).size != (MANY + 1) * FS_DIRENT_SIZE then return 38 end
+    if fs_free_blocks() != free0 - MANY - 4 - table_growth() then return 38 end
+
+    -- 39: fs_name lists all files in directory order and sees a delete before the last listed position.
+    if fs_name(0, out) != 9 or not bytes_are(out, "hello.txt") then return 39 end
+    for i in 0 .. MANY do
+        n = gen_name(i)
+        if fs_name(i + 1, out) != n or not fs_same(out, &name_buf[0], n) then return 39 end
+    end
+    if fs_name(MANY + 1, out) != 0 then return 39 end
+    if fs_name(150, out) != 4 or not bytes_are(out, "f149") then return 39 end
+    if not ndel("f010") then return 39 end
+    if fs_name(150, out) != 4 or not bytes_are(out, "f150") or fs_name(MANY, out) != 0 then return 39 end
+    if fs_name(0, out) != 9 or not bytes_are(out, "hello.txt") then return 39 end
+
+    -- 40: every other generated file holds its byte and deleting them frees all but the table.
+    for i in 0 .. MANY do
+        if i != 10 then
+            n = gen_name(i)
+            dst[0] <- 0
+            if fs_read(&name_buf[0], n, 0, &dst[0], 10) != 1 or dst[0] != src[i] then return 40 end
+            if not fs_delete(&name_buf[0], n) then return 40 end
+        end
+    end
+    free1 = free0 - table_growth()
+    if fs_count() != 1 or fs_free_blocks() != free1 or disk_inode(1).size != FS_DIRENT_SIZE then return 40 end
+
+    -- 41: whole-block writes fill the device until the next one fails.
+    var pieces: u64 = 0
+    loop
+        if not nw("fill", pieces * FS_BLOCK, &src[0], FS_BLOCK) then break end
+        pieces <- pieces + 1
+        if pieces > T_DATA_BLOCKS then return 41 end
+    end
+    if fs_error() != FS_E_NO_SPACE or nsize("fill") != pieces * FS_BLOCK then return 41 end
+    var ind: u64 = 0
+    if disk_inode(2).indirect != 0 then ind <- 1 end
+    if pieces + ind != free1 or fs_free_blocks() != 0 then return 41 end
+
+    -- 42: a full device rejects new blocks without side effects but takes empty files and in-place writes.
+    if nws("more", 0, "x") or nexists("more") or nw("fill", pieces * FS_BLOCK, &src[0], 1) then return 42 end
+    if nsize("fill") != pieces * FS_BLOCK or fs_count() != 2 then return 42 end
+    if not nws("empty2", 0, "") or nsize("empty2") != 0 or fs_count() != 3 then return 42 end
+    if not nws("hello.txt", 0, "J") or nr("hello.txt", 0, 100) != 21 or not dst_is(0, "Jello, tamfs!") then return 42 end
+    if nr("fill", (pieces - 1) * FS_BLOCK, BUF_SIZE) != FS_BLOCK or not dst_same(0, 0, FS_BLOCK) then return 42 end
+    if not fs_mount() or nr("fill", 0, BUF_SIZE) != BUF_SIZE or not dst_same(0, 0, FS_BLOCK) or not dst_same(FS_BLOCK, 0, FS_BLOCK) then return 42 end
+
+    -- 43: deleting the filler frees the device again.
+    if not ndel("fill") or not ndel("empty2") or fs_free_blocks() != free1 or fs_count() != 1 then return 43 end
+
+    -- 44: a failing device write makes fs_write return false and leaves no trace.
+    disk_broken <- true
+    if nws("broken", 0, "data") or fs_error() != FS_E_IO then return 44 end
+    disk_broken <- false
+    if nexists("broken") or fs_free_blocks() != free1 or fs_count() != 1 then return 44 end
+    if not fs_mount() or nexists("broken") or fs_count() != 1 or fs_free_blocks() != free1 then return 44 end
+
+    -- 45: the self-test passes and leaves nothing behind.
+    if not fs_selftest() then return 45 end
+    if fs_count() != 1 or fs_free_blocks() != free1 or nexists("fs-selftest.tmp") then return 45 end
+
+    -- 46: a zeroed disk no longer mounts and calls fail afterwards.
+    mem.set(&disk[0], 0, DISK_SIZE)
+    if fs_mount() or fs_mounted() or fs_count() != 0 or nws("a", 0, "x") or nexists("hello.txt") then return 46 end
+
+    -- 47: a superblock claiming more blocks than the device has, or a broken table inode, does not mount.
+    if not fs_format(DISK_SECTORS) then return 47 end
+    disk_super().block_count <- 1024
+    if fs_mount() or fs_mounted() then return 47 end
+    if not fs_format(DISK_SECTORS) then return 47 end
+    disk_super().table.size <- 100
+    if fs_mount() or fs_mounted() then return 47 end
+
+    -- 48: format may use only the start of the device.
+    if not fs_format(DISK_SECTORS / 2) or fs_total_blocks() != 254 or fs_free_blocks() != 253 - 32 or fs_journal_blocks() != 32 then return 48 end
+    if not fs_selftest() then return 48 end
+
+    -- 49: paths: a leading slash, empty and dot components and ".." are resolved, and missing directories are created.
+    if not nws("kernel/net/tcp.tmxl", 0, "x") or nsize("kernel/net/tcp.tmxl") != 1 or not nexists("/kernel//net/./tcp.tmxl") then return 49 end
+    if nsize("kernel/tamxl/../net/tcp.tmxl") != 1 or nexists("kernel/net") or nexists("kernel") then return 49 end
+    if not nws("/a/", 0, "y") or nsize("a") != 1 or nws("a/b", 0, "x") or fs_error() != FS_E_NOT_DIR then return 49 end
+    if fs_count() != 2 or fs_name(0, out) != 19 or not bytes_are(out, "kernel/net/tcp.tmxl") then return 49 end
+    if not ndel("kernel/net/tcp.tmxl") or nexists("kernel/net/tcp.tmxl") or not ndel("a") then return 49 end
+
+    -- 50: rename keeps content and size, refuses collisions and invalid names, moves into new directories and survives a remount.
+    if not fs_format(DISK_SECTORS) then return 50 end
+    if not nws("r1", 0, "rename me") or not nws("other", 0, "o") then return 50 end
+    free2 = fs_free_blocks()
+    if not nmv("r1", "r2") then return 50 end
+    if nexists("r1") or not nexists("r2") or nsize("r2") != 9 or nr("r2", 0, 100) != 9 or not dst_is(0, "rename me") then return 50 end
+    if fs_count() != 2 or fs_free_blocks() != free2 then return 50 end
+    if nmv("r2", "other") or fs_error() != FS_E_EXISTS or nmv("gone", "x") or fs_error() != FS_E_NOT_FOUND then return 50 end
+    if nmv("r2", "r2") or nmv("r2", "") or fs_error() != FS_E_EXISTS or nmv("r2", NAME59) or fs_error() != FS_E_NAME then return 50 end
+    if nmv("", "x") or fs_error() != FS_E_DENIED or nmv("r2", "other/x") or fs_error() != FS_E_NOT_DIR or not nexists("r2") then return 50 end
+    if not nmv("r2", "dir/r3") or nsize("dir/r3") != 9 then return 50 end
+    if not fs_mount() or nexists("r2") or nsize("dir/r3") != 9 or nsize("other") != 1 or fs_count() != 2 then return 50 end
+    if fs_name(0, &out_name[0]) != 6 or not bytes_are(&out_name[0], "dir/r3") then return 50 end
+
+    -- 51: a failing device write leaves a rename undone and reports false.
+    disk_broken <- true
+    if nmv("other", "moved") then return 51 end
+    disk_broken <- false
+    if not fs_mount() or not nexists("other") or nexists("moved") then return 51 end
+
+    -- 52: the cache counts reads, serves repeated reads without the device and starts cold after format and mount.
+    if not fs_format(DISK_SECTORS) or not nws("c", 0, "AAAA") then return 52 end
+    slot_block = disk_inode(2).ext[0].start as u64
+    if slot_block < T_FIRST_DATA then return 52 end
+    if nr("c", 0, 4) != 4 or not dst_is(0, "AAAA") then return 52 end
+    h0 = fs_cache_hits()
+    m0 = fs_cache_misses()
+    if nr("c", 0, 4) != 4 or fs_cache_hits() <= h0 or fs_cache_misses() != m0 then return 52 end
+    disk[slot_block * FS_BLOCK] <- 'B'
+    if nr("c", 0, 4) != 4 or not dst_is(0, "AAAA") then return 52 end
+    if not fs_mount() then return 52 end
+    m1 = fs_cache_misses()
+    if nr("c", 0, 4) != 4 or not dst_is(0, "BAAA") or fs_cache_misses() <= m1 then return 52 end
+
+    -- 53: writes update the cache, a failed write does not, and a block that shares the cache entry replaces the other.
+    if not nws("c", 1, "CC") or nr("c", 0, 4) != 4 or not dst_is(0, "BCCA") then return 53 end
+    disk_broken <- true
+    if nws("c", 0, "ZZZZ") then return 53 end
+    disk_broken <- false
+    if nr("c", 0, 4) != 4 or not dst_is(0, "BCCA") then return 53 end
+    if not fs_mount() or nr("c", 0, 4) != 4 or not dst_is(0, "BCCA") then return 53 end
+    if not nw("big", 0, &src[0], 40960) or nr("big", 0, 40960) != 40960 or not dst_same(0, 0, 40960) then return 53 end
+    fs_set_base(0)
+    if not fs_mount() or nr("big", 0, 40960) != 40960 or not dst_same(0, 0, 40960) or nr("c", 0, 4) != 4 or not dst_is(0, "BCCA") then return 53 end
+
+    -- 54: a block 256 blocks further on maps to the same entry and still reads its own contents.
+    if not fs_format(DISK_SECTORS) then return 54 end
+    if not nw("lo", 0, &src[0], FS_BLOCK) then return 54 end
+    lo_block = disk_inode(2).ext[0].start as u64
+    mem.copy(&disk[(lo_block + 256) * FS_BLOCK], &src[FS_BLOCK], FS_BLOCK)
+    if not fs_dev_read(lo_block, &dst[0]) or not dst_same(0, 0, FS_BLOCK) then return 54 end
+    if not fs_dev_read(lo_block + 256, &dst[0]) or not dst_same(0, FS_BLOCK, FS_BLOCK) then return 54 end
+    if not fs_dev_read(lo_block, &dst[0]) or not dst_same(0, 0, FS_BLOCK) then return 54 end
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

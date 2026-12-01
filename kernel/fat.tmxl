@@ -1,0 +1,1748 @@
+-- FAT32 on the raw block procedures: format, mount and the file operations of the ESP and the FAT mounts, with long names and static buffers.
+
+use "blk.tmxl"
+use "ssh/random.tmxl"
+
+const FAT_SECTOR: u64 = 512
+const FAT_RESERVED: u64 = 32
+const FAT_COPIES: u64 = 2
+const FAT_MIN_CLUSTERS: u64 = 65525
+const FAT_MAX_CLUSTERS: u64 = 0x0FFFFFF5
+const FAT_MASK: u64 = 0x0FFFFFFF
+const FAT_EOC: u64 = 0x0FFFFFFF
+const FAT_MEDIA_ENTRY: u64 = 0x0FFFFFF8
+const FAT_PER_SECTOR: u64 = 128
+const FAT_SLOTS: u64 = 16
+const FAT_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const FAT_LFN_MAX: u64 = 20
+const FAT_RUN_MAX: u64 = 128
+const FAT_SCAN_SECTORS: u64 = 8
+const FAT_BACKUP_BOOT: u64 = 6
+const FAT_INFO_SECTOR: u64 = 1
+
+const FAT_ATTR_READ_ONLY: u8 = 0x01
+const FAT_ATTR_VOLUME: u8 = 0x08
+const FAT_ATTR_DIR: u8 = 0x10
+const FAT_ATTR_ARCHIVE: u8 = 0x20
+const FAT_ATTR_LONG: u8 = 0x0F
+const FAT_DELETED: u8 = 0xE5
+-- NT case flags in byte 12 of an entry: the base or the extension is shown in lower case.
+const FAT_CASE_BASE: u8 = 0x08
+const FAT_CASE_EXT: u8 = 0x10
+
+-- 2026-01-01 in the FAT date format; TamXOs has no wall clock.
+const FAT_DATE: u64 = 0x5C21
+
+const FAT_LEAD_SIG: u64 = 0x41615252
+const FAT_STRUC_SIG: u64 = 0x61417272
+const FAT_TRAIL_SIG: u64 = 0xAA550000
+const FAT_INFO_UNKNOWN: u64 = 0xFFFFFFFF
+
+const FAT_OEM: str = "TAMXOS  "
+const FAT_LABEL: str = "TAMXOS ESP "
+const FAT_TYPE: str = "FAT32   "
+const FAT_DOT: str = ".          "
+const FAT_DOTDOT: str = "..         "
+
+const FAT_KIND_NONE: u64 = 0
+const FAT_KIND_FILE: u64 = 1
+const FAT_KIND_DIR: u64 = 2
+
+const FAT_E_NONE: u64 = 0
+const FAT_E_NOT_MOUNTED: u64 = 1
+const FAT_E_NOT_FOUND: u64 = 2
+const FAT_E_NOT_DIR: u64 = 3
+const FAT_E_IS_DIR: u64 = 4
+const FAT_E_EXISTS: u64 = 5
+const FAT_E_NAME: u64 = 6
+const FAT_E_NO_SPACE: u64 = 7
+const FAT_E_NOT_EMPTY: u64 = 8
+const FAT_E_DENIED: u64 = 9
+const FAT_E_IO: u64 = 10
+-- The errors of the ext4 reader at /mnt, which the path layer reports like those of the ESP.
+const FAT_E_READ_ONLY: u64 = 11
+const FAT_E_NO_MOUNT: u64 = 12
+const FAT_E_DAMAGED: u64 = 13
+const FAT_E_UNSUPPORTED: u64 = 14
+const FAT_E_NOT_FILE: u64 = 15
+const FAT_E_BUSY: u64 = 16
+const FAT_E_TOO_BIG: u64 = 17
+const FAT_E_CROSS: u64 = 18
+const FAT_RO_TEXT: str = "read-only file system"
+
+-- The text of FAT_E_READ_ONLY, which the ext4 writer sets to its reason.
+static fat_ro_text : str in fs = "read-only file system"
+-- What an invalid name is invalid for; the path layer sets it per volume.
+const FAT_NAME_TEXT: str = "invalid name for FAT"
+static fat_name_text : str in fs = "invalid name for FAT"
+
+-- The mounted volume: its sectors, the geometry from the BPB, the free count and the next-free hint.
+static fat_is_mounted : bool in fs
+static fat_start : u64 in fs
+static fat_total : u64 in fs
+static fat_spc : u64 in fs
+static fat_fat_lba : u64 in fs
+static fat_fat_size : u64 in fs
+static fat_fat_copies : u64 in fs
+static fat_data_lba : u64 in fs
+static fat_clusters : u64 in fs
+static fat_root : u64 in fs
+static fat_info_lba : u64 in fs = FAT_NONE
+static fat_free : u64 in fs
+static fat_next : u64 in fs
+static fat_info_dirty : bool in fs
+static fat_err : u64 in fs
+-- Counts changes, so the read cursor knows when its chain position may be stale.
+static fat_change : u64 in fs
+-- The device under the volume; install-part points them at another disk's ESP for a while.
+static fat_dev_read : proc(u64, u64, @u8) -> bool in fs in fs = blk_read_raw
+static fat_dev_write : proc(u64, u64, @u8) -> bool in fs in fs = blk_write_raw
+
+-- One cached sector of the first FAT; a flush writes it to every copy.
+static fat_map_buf : [u8; 512] in fs
+static fat_map_index : u64 in fs = FAT_NONE
+static fat_map_dirty : bool in fs
+
+static fat_sec : [u8; 512] in fs
+static fat_tail : [u8; 512] in fs
+static fat_zero : [u8; 4096] in fs
+static fat_scan : [u8; 4096] in fs
+
+-- The directory being read: its current cluster, sector within the cluster, slot and that sector's bytes.
+static fat_dir_buf : [u8; 512] in fs
+static fat_dir_lba : u64 in fs
+static fat_dir_cluster : u64 in fs
+static fat_dir_sector : u64 in fs
+static fat_dir_slot : u64 in fs
+static fat_dir_steps : u64 in fs
+
+static fat_name : [u8; 11] in fs
+static fat_leaf : [u8; 11] in fs
+
+-- The entry the last lookup found, the long-name entries before it, and the free slot and last cluster of its directory.
+static fat_hit_root : bool in fs
+static fat_hit_lba : u64 in fs
+static fat_hit_slot : u64 in fs
+static fat_hit_attr : u8 in fs
+static fat_hit_cluster : u64 in fs
+static fat_hit_size : u64 in fs
+static fat_hit_sum : u64 in fs
+static fat_lfn_lba : [u64; 20] in fs
+static fat_lfn_slot : [u64; 20] in fs
+static fat_lfn_count : u64 in fs
+static fat_hole_lba : u64 in fs = FAT_NONE
+static fat_hole_slot : u64 in fs
+static fat_last_cluster : u64 in fs
+static fat_parent_cluster : u64 in fs
+static fat_list_count : u64 in fs
+
+-- Where the last read ended in a chain: first cluster, cluster index and cluster.
+static fat_rd_first : u64 in fs
+static fat_rd_index : u64 in fs
+static fat_rd_cluster : u64 in fs
+static fat_rd_change : u64 in fs = FAT_NONE
+
+proc fat_get16(p: @u8, off: u64) -> u64 in fs
+    return p[off] as u64 | p[off + 1] as u64 << 8
+end
+
+proc fat_get32(p: @u8, off: u64) -> u64 in fs
+    return fat_get16(p, off) | fat_get16(p, off + 2) << 16
+end
+
+proc fat_put16(p: @u8, off: u64, v: u64) in fs
+    p[off] <- (v & 0xFF) as u8
+    p[off + 1] <- ((v >> 8) & 0xFF) as u8
+end
+
+proc fat_put32(p: @u8, off: u64, v: u64) in fs
+    fat_put16(p, off, v & 0xFFFF)
+    fat_put16(p, off + 2, (v >> 16) & 0xFFFF)
+end
+
+proc fat_fail(code: u64) -> bool in fs
+    fat_err <- code
+    return false
+end
+
+proc fat_error() -> u64 in fs
+    return fat_err
+end
+
+proc fat_error_text(code: u64) -> str in fs
+    if code == FAT_E_NOT_MOUNTED then return "no EFI system partition mounted" end
+    if code == FAT_E_NOT_FOUND then return "no such file or directory" end
+    if code == FAT_E_NOT_DIR then return "not a directory" end
+    if code == FAT_E_IS_DIR then return "is a directory" end
+    if code == FAT_E_EXISTS then return "already exists" end
+    if code == FAT_E_NAME then return fat_name_text end
+    if code == FAT_E_NO_SPACE then return "no space left" end
+    if code == FAT_E_NOT_EMPTY then return "directory not empty" end
+    if code == FAT_E_DENIED then return "permission denied" end
+    if code == FAT_E_IO then return "input/output error" end
+    if code == FAT_E_READ_ONLY then return fat_ro_text end
+    if code == FAT_E_NO_MOUNT then return "nothing mounted at /mnt" end
+    if code == FAT_E_DAMAGED then return "the file system is damaged here" end
+    if code == FAT_E_UNSUPPORTED then return "not supported on this file system" end
+    if code == FAT_E_NOT_FILE then return "not a regular file" end
+    if code == FAT_E_BUSY then return "busy: another change or a check is running" end
+    if code == FAT_E_TOO_BIG then return "the change is too large for TamXOs's ext4 writer" end
+    if code == FAT_E_CROSS then return "cannot move across file systems; use cp and rm" end
+    return "no error"
+end
+
+proc fat_mounted() -> bool in fs
+    return fat_is_mounted
+end
+
+proc fat_free_clusters() -> u64 in fs
+    return fat_free
+end
+
+proc fat_cluster_count() -> u64 in fs
+    return fat_clusters
+end
+
+proc fat_free_kib() -> u64 in fs
+    return fat_free * fat_spc / 2
+end
+
+proc fat_total_kib() -> u64 in fs
+    return fat_clusters * fat_spc / 2
+end
+
+-- Forgets the mounted volume without writing; the caller syncs first when it changed something.
+proc fat_unmount() in fs
+    fat_is_mounted <- false
+    fat_map_index <- FAT_NONE
+    fat_map_dirty <- false
+    fat_info_dirty <- false
+    fat_change <- fat_change + 1
+end
+
+-- Words that fat_save keeps of a mounted volume, so that several volumes can take turns.
+const FAT_CTX_WORDS: u64 = 16
+
+-- Keeps the state of the mounted volume in out, after the caller synced it.
+proc fat_save(out: @u64) in fs
+    out[0] <- 0
+    if fat_is_mounted then out[0] <- 1 end
+    out[1] <- fat_start
+    out[2] <- fat_total
+    out[3] <- fat_spc
+    out[4] <- fat_fat_lba
+    out[5] <- fat_fat_size
+    out[6] <- fat_fat_copies
+    out[7] <- fat_data_lba
+    out[8] <- fat_clusters
+    out[9] <- fat_root
+    out[10] <- fat_info_lba
+    out[11] <- fat_free
+    out[12] <- fat_next
+    out[13] <- 0
+    if fat_info_dirty then out[13] <- 1 end
+end
+
+-- Makes the volume that fat_save kept in ctx the mounted one again, with every cache dropped.
+proc fat_restore(ctx: @u64) in fs
+    fat_unmount()
+    fat_start <- ctx[1]
+    fat_total <- ctx[2]
+    fat_spc <- ctx[3]
+    fat_fat_lba <- ctx[4]
+    fat_fat_size <- ctx[5]
+    fat_fat_copies <- ctx[6]
+    fat_data_lba <- ctx[7]
+    fat_clusters <- ctx[8]
+    fat_root <- ctx[9]
+    fat_info_lba <- ctx[10]
+    fat_free <- ctx[11]
+    fat_next <- ctx[12]
+    fat_info_dirty <- ctx[13] == 1
+    fat_is_mounted <- ctx[0] == 1
+end
+
+proc fat_rd(lba: u64, count: u64, buf: @u8) -> bool in fs
+    if not fat_dev_read(lba, count, buf) then return fat_fail(FAT_E_IO) end
+    return true
+end
+
+proc fat_wr(lba: u64, count: u64, buf: @u8) -> bool in fs
+    if not fat_dev_write(lba, count, buf) then return fat_fail(FAT_E_IO) end
+    return true
+end
+
+-- Writes count zero sectors from lba on.
+proc fat_wr_zero(lba: u64, count: u64) -> bool in fs
+    var done: u64 = 0
+    while done < count do
+        var n = count - done
+        if n > FAT_SCAN_SECTORS then n <- FAT_SCAN_SECTORS end
+        if not fat_wr(lba + done, n, &fat_zero[0]) then return false end
+        done <- done + n
+    end
+    return true
+end
+
+proc fat_valid(c: u64) -> bool in fs
+    return c >= 2 and c < fat_clusters + 2
+end
+
+proc fat_lba(c: u64) -> u64 in fs
+    return fat_data_lba + (c - 2) * fat_spc
+end
+
+proc fat_map_flush() -> bool in fs
+    if not fat_map_dirty then return true end
+    for k in 0 .. fat_fat_copies do
+        if not fat_wr(fat_fat_lba + k * fat_fat_size + fat_map_index, 1, &fat_map_buf[0]) then return false end
+    end
+    fat_map_dirty <- false
+    return true
+end
+
+proc fat_map_load(index: u64) -> bool in fs
+    if index == fat_map_index then return true end
+    if not fat_map_flush() then return false end
+    fat_map_index <- FAT_NONE
+    if not fat_rd(fat_fat_lba + index, 1, &fat_map_buf[0]) then return false end
+    fat_map_index <- index
+    return true
+end
+
+-- The FAT entry of cluster c without its upper four bits; FAT_NONE on a read error.
+proc fat_get(c: u64) -> u64 in fs
+    if not fat_map_load(c / FAT_PER_SECTOR) then return FAT_NONE end
+    return fat_get32(&fat_map_buf[0], (c % FAT_PER_SECTOR) * 4) & FAT_MASK
+end
+
+-- Sets the FAT entry of cluster c and keeps its upper four bits, as the specification asks.
+proc fat_set(c: u64, v: u64) -> bool in fs
+    if not fat_map_load(c / FAT_PER_SECTOR) then return false end
+    off = (c % FAT_PER_SECTOR) * 4
+    old = fat_get32(&fat_map_buf[0], off)
+    fat_put32(&fat_map_buf[0], off, (old & 0xF0000000) | (v & FAT_MASK))
+    fat_map_dirty <- true
+    return true
+end
+
+-- Takes a free cluster and marks it as the end of a chain; 0 when the volume is full or on an error.
+proc fat_alloc() -> u64 in fs
+    if fat_free == 0 then
+        fat_fail(FAT_E_NO_SPACE)
+        return 0
+    end
+    var c = fat_next
+    if not fat_valid(c) then c <- 2 end
+    for k in 0 .. fat_clusters do
+        v = fat_get(c)
+        if v == FAT_NONE then return 0 end
+        if v == 0 then
+            if not fat_set(c, FAT_EOC) then return 0 end
+            fat_free <- fat_free - 1
+            fat_next <- c + 1
+            if not fat_valid(fat_next) then fat_next <- 2 end
+            fat_info_dirty <- true
+            return c
+        end
+        c <- c + 1
+        if c >= fat_clusters + 2 then c <- 2 end
+    end
+    fat_fail(FAT_E_NO_SPACE)
+    return 0
+end
+
+-- Frees the chain that starts at first; a chain longer than the volume stops the walk.
+proc fat_release(first: u64) -> bool in fs
+    var c = first
+    var k: u64 = 0
+    while fat_valid(c) and k < fat_clusters do
+        n = fat_get(c)
+        if n == FAT_NONE then return false end
+        if not fat_set(c, 0) then return false end
+        fat_free <- fat_free + 1
+        if c < fat_next then fat_next <- c end
+        fat_info_dirty <- true
+        c <- n
+        k <- k + 1
+    end
+    return true
+end
+
+-- Allocates and links count clusters; 0 for none, FAT_NONE when they do not fit, with nothing left allocated.
+proc fat_chain(count: u64) -> u64 in fs
+    if count == 0 then return 0 end
+    var first: u64 = 0
+    var prev: u64 = 0
+    for k in 0 .. count do
+        c = fat_alloc()
+        if c == 0 then
+            if first != 0 then fat_release(first) end
+            return FAT_NONE
+        end
+        if prev == 0 then
+            first <- c
+        elif not fat_set(prev, c) then
+            fat_release(first)
+            fat_release(c)
+            return FAT_NONE
+        end
+        prev <- c
+    end
+    return first
+end
+
+proc fat_zero_cluster(c: u64) -> bool in fs
+    return fat_wr_zero(fat_lba(c), fat_spc)
+end
+
+-- Writes the free count and the next-free hint to FSInfo when they changed.
+proc fat_info_flush() -> bool in fs
+    if not fat_info_dirty then return true end
+    if fat_info_lba == FAT_NONE then
+        fat_info_dirty <- false
+        return true
+    end
+    if not fat_rd(fat_info_lba, 1, &fat_sec[0]) then return false end
+    b = &fat_sec[0]
+    if fat_get32(b, 0) == FAT_LEAD_SIG and fat_get32(b, 484) == FAT_STRUC_SIG and fat_get32(b, 508) == FAT_TRAIL_SIG then
+        fat_put32(b, 488, fat_free)
+        fat_put32(b, 492, fat_next)
+        if not fat_wr(fat_info_lba, 1, b) then return false end
+    end
+    fat_info_dirty <- false
+    return true
+end
+
+-- Writes back the cached FAT sector to every FAT and FSInfo.
+proc fat_sync() -> bool in fs
+    if not fat_is_mounted then return true end
+    if not fat_map_flush() then return false end
+    return fat_info_flush()
+end
+
+-- True when the first and the last 4 KiB of the area are zero, as on a disk that never held a file system there.
+proc fat_area_blank(start: u64, sectors: u64) -> bool in fs
+    if sectors < FAT_SCAN_SECTORS then return false end
+    if not fat_dev_read(start, FAT_SCAN_SECTORS, &fat_scan[0]) then return false end
+    for i in 0 .. FAT_SCAN_SECTORS * FAT_SECTOR do
+        if fat_scan[i] != 0 then return false end
+    end
+    if not fat_dev_read(start + sectors - FAT_SCAN_SECTORS, FAT_SCAN_SECTORS, &fat_scan[0]) then return false end
+    for i in 0 .. FAT_SCAN_SECTORS * FAT_SECTOR do
+        if fat_scan[i] != 0 then return false end
+    end
+    return true
+end
+
+-- Sectors per FAT for a volume of 512-byte clusters, by the formula of the FAT32 specification.
+proc fat_size_for(sectors: u64) -> u64 in fs
+    tmp1 = sectors - FAT_RESERVED
+    tmp2 = (256 + FAT_COPIES) / 2
+    return (tmp1 + tmp2 - 1) / tmp2
+end
+
+-- Builds an empty FAT32 volume over the sectors from start, with one sector per cluster; false when it would have fewer than 65525 clusters.
+proc fat_format(start: u64, sectors: u64) -> bool in fs
+    fat_unmount()
+    fat_err <- FAT_E_NONE
+    if sectors > 0xFFFFFFFF or sectors < FAT_RESERVED + 2 * FAT_SCAN_SECTORS then return fat_fail(FAT_E_NO_SPACE) end
+    fatsz = fat_size_for(sectors)
+    meta = FAT_RESERVED + FAT_COPIES * fatsz
+    if meta >= sectors then return fat_fail(FAT_E_NO_SPACE) end
+    clusters = sectors - meta
+    if clusters < FAT_MIN_CLUSTERS or clusters > FAT_MAX_CLUSTERS or fatsz * FAT_PER_SECTOR < clusters + 2 then
+        return fat_fail(FAT_E_NO_SPACE)
+    end
+    if not fat_wr_zero(start, meta + 1) then return false end
+    b = &fat_sec[0]
+    mem.set(b, 0, FAT_SECTOR)
+    b[0] <- 0xEB
+    b[1] <- 0x58
+    b[2] <- 0x90
+    mem.copy(&b[3], &FAT_OEM.bytes[0], 8)
+    fat_put16(b, 11, FAT_SECTOR)
+    b[13] <- 1
+    fat_put16(b, 14, FAT_RESERVED)
+    b[16] <- FAT_COPIES as u8
+    b[21] <- 0xF8
+    fat_put16(b, 24, 63)
+    fat_put16(b, 26, 255)
+    fat_put32(b, 28, start & 0xFFFFFFFF)
+    fat_put32(b, 32, sectors)
+    fat_put32(b, 36, fatsz)
+    fat_put32(b, 44, 2)
+    fat_put16(b, 48, FAT_INFO_SECTOR)
+    fat_put16(b, 50, FAT_BACKUP_BOOT)
+    b[64] <- 0x80
+    b[66] <- 0x29
+    random_bytes(&b[67], 4)
+    mem.copy(&b[71], &FAT_LABEL.bytes[0], 11)
+    mem.copy(&b[82], &FAT_TYPE.bytes[0], 8)
+    -- The boot code only halts: the firmware reads the volume, it never runs it.
+    b[90] <- 0xFA
+    b[91] <- 0xF4
+    b[92] <- 0xEB
+    b[93] <- 0xFD
+    b[510] <- 0x55
+    b[511] <- 0xAA
+    if not fat_wr(start, 1, b) or not fat_wr(start + FAT_BACKUP_BOOT, 1, b) then return false end
+    mem.set(b, 0, FAT_SECTOR)
+    fat_put32(b, 0, FAT_LEAD_SIG)
+    fat_put32(b, 484, FAT_STRUC_SIG)
+    fat_put32(b, 488, clusters - 1)
+    fat_put32(b, 492, 3)
+    fat_put32(b, 508, FAT_TRAIL_SIG)
+    if not fat_wr(start + FAT_INFO_SECTOR, 1, b) or not fat_wr(start + FAT_BACKUP_BOOT + 1, 1, b) then return false end
+    mem.set(b, 0, FAT_SECTOR)
+    b[510] <- 0x55
+    b[511] <- 0xAA
+    if not fat_wr(start + 2, 1, b) or not fat_wr(start + FAT_BACKUP_BOOT + 2, 1, b) then return false end
+    mem.set(b, 0, FAT_SECTOR)
+    fat_put32(b, 0, FAT_MEDIA_ENTRY)
+    fat_put32(b, 4, FAT_EOC)
+    fat_put32(b, 8, FAT_EOC)
+    for k in 0 .. FAT_COPIES do
+        if not fat_wr(start + FAT_RESERVED + k * fatsz, 1, b) then return false end
+    end
+    mem.set(b, 0, FAT_SECTOR)
+    fat_fill_entry(b, &FAT_LABEL.bytes[0], FAT_ATTR_VOLUME, 0, 0)
+    if not fat_wr(start + meta, 1, b) then return false end
+    return fat_mount(start, sectors)
+end
+
+-- Mounts the FAT32 volume at start when its BPB is valid and it fits the sectors; the free count is counted from the FAT.
+proc fat_mount(start: u64, sectors: u64) -> bool in fs
+    fat_unmount()
+    fat_err <- FAT_E_NONE
+    if not fat_rd(start, 1, &fat_sec[0]) then return false end
+    b = &fat_sec[0]
+    if b[510] != 0x55 or b[511] != 0xAA then return fat_fail(FAT_E_NOT_MOUNTED) end
+    if b[0] != 0xEB and b[0] != 0xE9 then return fat_fail(FAT_E_NOT_MOUNTED) end
+    spc = b[13] as u64
+    rsvd = fat_get16(b, 14)
+    copies = b[16] as u64
+    tot = fat_get32(b, 32)
+    fatsz = fat_get32(b, 36)
+    root = fat_get32(b, 44)
+    info = fat_get16(b, 48)
+    if fat_get16(b, 11) != FAT_SECTOR or spc == 0 or spc > 128 or spc & (spc - 1) != 0 then return fat_fail(FAT_E_NOT_MOUNTED) end
+    if rsvd == 0 or copies == 0 or copies > 4 or fatsz == 0 or tot == 0 or tot > sectors then return fat_fail(FAT_E_NOT_MOUNTED) end
+    -- FAT32 has no fixed root directory and no 16-bit sizes; mirroring must be on.
+    if fat_get16(b, 17) != 0 or fat_get16(b, 19) != 0 or fat_get16(b, 22) != 0 then return fat_fail(FAT_E_NOT_MOUNTED) end
+    if fat_get16(b, 40) & 0x80 != 0 or fat_get16(b, 42) != 0 then return fat_fail(FAT_E_NOT_MOUNTED) end
+    meta = rsvd + copies * fatsz
+    if meta >= tot then return fat_fail(FAT_E_NOT_MOUNTED) end
+    clusters = (tot - meta) / spc
+    if clusters < FAT_MIN_CLUSTERS or clusters > FAT_MAX_CLUSTERS or fatsz * FAT_PER_SECTOR < clusters + 2 then
+        return fat_fail(FAT_E_NOT_MOUNTED)
+    end
+    if root < 2 or root >= clusters + 2 then return fat_fail(FAT_E_NOT_MOUNTED) end
+    fat_start <- start
+    fat_total <- tot
+    fat_spc <- spc
+    fat_fat_lba <- start + rsvd
+    fat_fat_size <- fatsz
+    fat_fat_copies <- copies
+    fat_data_lba <- start + meta
+    fat_clusters <- clusters
+    fat_root <- root
+    fat_info_lba <- FAT_NONE
+    var hint: u64 = 2
+    var stored = FAT_INFO_UNKNOWN
+    if info != 0 and info < rsvd then
+        if not fat_rd(start + info, 1, b) then return false end
+        if fat_get32(b, 0) == FAT_LEAD_SIG and fat_get32(b, 484) == FAT_STRUC_SIG and fat_get32(b, 508) == FAT_TRAIL_SIG then
+            fat_info_lba <- start + info
+            stored <- fat_get32(b, 488)
+            hint <- fat_get32(b, 492)
+        end
+    end
+    var free: u64 = 0
+    last = clusters + 2
+    var index: u64 = 0
+    while index * FAT_PER_SECTOR < last do
+        if not fat_map_load(index) then return false end
+        for j in 0 .. FAT_PER_SECTOR do
+            c = index * FAT_PER_SECTOR + j
+            if c >= 2 and c < last and fat_get32(&fat_map_buf[0], j * 4) & FAT_MASK == 0 then free <- free + 1 end
+        end
+        index <- index + 1
+    end
+    fat_free <- free
+    if not fat_valid(hint) then hint <- 2 end
+    fat_next <- hint
+    fat_info_dirty <- stored != free
+    fat_is_mounted <- true
+    return true
+end
+
+proc fat_upper(c: u8) -> u8 in fs
+    if c >= 'a' and c <= 'z' then return c - 'a' + 'A' end
+    return c
+end
+
+proc fat_lower(c: u8) -> u8 in fs
+    if c >= 'A' and c <= 'Z' then return c - 'A' + 'a' end
+    return c
+end
+
+-- True for the bytes an 8.3 name may hold besides upper-case letters and digits.
+proc fat_name_char(c: u8) -> bool in fs
+    if (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') then return true end
+    special = "!#$%&'()-@^_`{}~"
+    for i in 0 .. special.len do
+        if c == special.bytes[i] then return true end
+    end
+    return false
+end
+
+-- Turns the path component p[0..n) into the upper-case 11-byte 8.3 form in out; false when it does not fit.
+proc fat_make_name(p: @u8, n: u64, out: @u8) -> bool in fs
+    mem.set(out, ' ', 11)
+    if n == 0 then return false end
+    var dot = FAT_NONE
+    for i in 0 .. n do
+        if p[i] == '.' then
+            if dot != FAT_NONE then return false end
+            dot <- i
+        end
+    end
+    var base = n
+    if dot != FAT_NONE then
+        base <- dot
+        ext = n - dot - 1
+        if ext == 0 or ext > 3 then return false end
+        for i in 0 .. ext do
+            c = fat_upper(p[dot + 1 + i])
+            if not fat_name_char(c) then return false end
+            out[8 + i] <- c
+        end
+    end
+    if base == 0 or base > 8 then return false end
+    for i in 0 .. base do
+        c = fat_upper(p[i])
+        if not fat_name_char(c) then return false end
+        out[i] <- c
+    end
+    return true
+end
+
+-- The checksum of an 11-byte 8.3 name that its long-name entries carry at byte 13.
+proc fat_checksum(name: @u8) -> u64 in fs
+    var sum: u64 = 0
+    for i in 0 .. 11 do
+        sum <- (((sum & 1) << 7) + (sum >> 1) + name[i] as u64) & 0xFF
+    end
+    return sum
+end
+
+-- Fills the 32-byte entry e with a name, attributes, first cluster, size and the fixed date.
+proc fat_fill_entry(e: @u8, name: @u8, attr: u8, cluster: u64, size: u64) in fs
+    mem.set(e, 0, 32)
+    mem.copy(e, name, 11)
+    e[11] <- attr
+    e[12] <- fat_fill_case
+    fat_put16(e, 16, FAT_DATE)
+    fat_put16(e, 18, FAT_DATE)
+    fat_put16(e, 20, (cluster >> 16) & 0xFFFF)
+    fat_put16(e, 24, FAT_DATE)
+    fat_put16(e, 26, cluster & 0xFFFF)
+    fat_put32(e, 28, size)
+end
+
+proc fat_entry_cluster(e: @u8) -> u64 in fs
+    return (fat_get16(e, 20) << 16 | fat_get16(e, 26)) & FAT_MASK
+end
+
+-- Starts reading the directory whose first cluster is c; false on a read error.
+proc fat_dir_open(c: u64) -> bool in fs
+    var first = c
+    if first == 0 then first <- fat_root end
+    fat_dir_cluster <- first
+    fat_dir_sector <- 0
+    fat_dir_slot <- 0
+    fat_dir_steps <- 0
+    fat_dir_lba <- fat_lba(first)
+    return fat_rd(fat_dir_lba, 1, &fat_dir_buf[0])
+end
+
+-- Moves to the next entry of the directory; false at the end of its chain or on a read error, which fat_err tells apart.
+proc fat_dir_step() -> bool in fs
+    fat_dir_slot <- fat_dir_slot + 1
+    if fat_dir_slot < FAT_SLOTS then return true end
+    fat_dir_steps <- fat_dir_steps + 1
+    if fat_dir_steps > fat_clusters * fat_spc then return false end
+    fat_dir_slot <- 0
+    fat_dir_sector <- fat_dir_sector + 1
+    if fat_dir_sector >= fat_spc then
+        n = fat_get(fat_dir_cluster)
+        if n == FAT_NONE then return false end
+        if not fat_valid(n) then
+            fat_dir_sector <- fat_spc - 1
+            fat_dir_slot <- FAT_SLOTS - 1
+            return false
+        end
+        fat_dir_cluster <- n
+        fat_dir_sector <- 0
+    end
+    fat_dir_lba <- fat_lba(fat_dir_cluster) + fat_dir_sector
+    return fat_rd(fat_dir_lba, 1, &fat_dir_buf[0])
+end
+
+proc fat_dir_entry() -> @u8 in fs
+    return &fat_dir_buf[fat_dir_slot * 32]
+end
+
+-- True when the entry's name equals the upper-case 8.3 name, ignoring case.
+proc fat_same(e: @u8, name: @u8) -> bool in fs
+    for i in 0 .. 11 do
+        var c = e[i]
+        if i == 0 and c == 0x05 then c <- FAT_DELETED end
+        if fat_upper(c) != name[i] then return false end
+    end
+    return true
+end
+
+proc fat_note_hole() in fs
+    if fat_hole_lba == FAT_NONE then
+        fat_hole_lba <- fat_dir_lba
+        fat_hole_slot <- fat_dir_slot
+    end
+end
+
+-- Long names
+
+-- The long name a scan gathers from the entries before a short one: its UTF-16 units, the checksum they carry, the part expected next and whether they still agree.
+static fat_lu : [u8; 520] in fs
+static fat_lu_sum : u64 in fs
+static fat_lu_next : u64 in fs
+static fat_lu_parts : u64 in fs
+static fat_lu_ok : bool in fs
+-- The long name of the entry the last scan matched or listed, in UTF-8.
+static fat_long : [u8; 1024] in fs
+static fat_long_len : u64 in fs
+static fat_hit_long : bool in fs
+
+-- The last component of a path to create: as given, whether it is an 8.3 name kept without long entries, and its NT case flags.
+static fat_leaf_name : [u8; 256] in fs
+static fat_leaf_len : u64 in fs
+static fat_leaf_fits : bool in fs
+static fat_leaf_case : u8 in fs
+-- The case flags fat_fill_entry writes, set around an insert.
+static fat_fill_case : u8 in fs
+-- The UTF-16 units of a long name being written.
+static fat_wu : [u8; 520] in fs
+static fat_wu_len : u64 in fs
+-- The slots a long name and its short entry go to.
+static fat_run_lba : [u64; 21] in fs
+static fat_run_slot : [u64; 21] in fs
+
+proc fat_lu_reset() in fs
+    fat_lu_ok <- false
+    fat_lu_next <- 0
+end
+
+-- Takes a long-name entry of a scan; the parts must come from the last to the first with one checksum.
+proc fat_lu_take(e: @u8) in fs
+    ord = e[0] as u64
+    k = ord & 0x1F
+    if ord & 0x40 != 0 then
+        if k == 0 or k > FAT_LFN_MAX then
+            fat_lu_reset()
+            return
+        end
+        mem.set(&fat_lu[0], 0, 520)
+        fat_lu_sum <- e[13] as u64
+        fat_lu_next <- k
+        fat_lu_parts <- k
+        fat_lu_ok <- true
+    end
+    if not fat_lu_ok or k != fat_lu_next or e[13] as u64 != fat_lu_sum then
+        fat_lu_reset()
+        return
+    end
+    at = (k - 1) * 26
+    mem.copy(&fat_lu[at], &e[1], 10)
+    mem.copy(&fat_lu[at + 10], &e[14], 12)
+    mem.copy(&fat_lu[at + 22], &e[28], 4)
+    fat_lu_next <- k - 1
+end
+
+-- True when the gathered long name belongs to the short entry e; fat_long then holds it in UTF-8.
+proc fat_lu_for(e: @u8) -> bool in fs
+    if not fat_lu_ok or fat_lu_next != 0 or fat_checksum(e) != fat_lu_sum then return false end
+    var n: u64 = 0
+    while n < fat_lu_parts * 13 and fat_get16(&fat_lu[0], 2 * n) != 0 and fat_get16(&fat_lu[0], 2 * n) != 0xFFFF do n <- n + 1 end
+    if n == 0 then return false end
+    fat_long_len <- fat_utf8(&fat_lu[0], n, &fat_long[0], 1024)
+    return true
+end
+
+-- Converts chars UTF-16LE units from p into UTF-8 in out; the bytes written, at most cap.
+proc fat_utf8(p: @u8, chars: u64, out: @u8, cap: u64) -> u64 in fs
+    var n: u64 = 0
+    var i: u64 = 0
+    while i < chars do
+        var c = fat_get16(p, 2 * i)
+        i <- i + 1
+        if c >= 0xD800 and c < 0xDC00 and i < chars then
+            lo = fat_get16(p, 2 * i)
+            if lo >= 0xDC00 and lo < 0xE000 then
+                c <- 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00)
+                i <- i + 1
+            end
+        end
+        var need: u64 = 4
+        if c < 0x80 then
+            need <- 1
+        elif c < 0x800 then
+            need <- 2
+        elif c < 0x10000 then
+            need <- 3
+        end
+        if n + need > cap then return n end
+        if need == 1 then
+            out[n] <- c as u8
+        elif need == 2 then
+            out[n] <- (0xC0 | (c >> 6)) as u8
+            out[n + 1] <- (0x80 | (c & 0x3F)) as u8
+        elif need == 3 then
+            out[n] <- (0xE0 | (c >> 12)) as u8
+            out[n + 1] <- (0x80 | (c >> 6 & 0x3F)) as u8
+            out[n + 2] <- (0x80 | (c & 0x3F)) as u8
+        else
+            out[n] <- (0xF0 | (c >> 18)) as u8
+            out[n + 1] <- (0x80 | (c >> 12 & 0x3F)) as u8
+            out[n + 2] <- (0x80 | (c >> 6 & 0x3F)) as u8
+            out[n + 3] <- (0x80 | (c & 0x3F)) as u8
+        end
+        n <- n + need
+    end
+    return n
+end
+
+-- Converts the UTF-8 name at p into UTF-16LE units in fat_wu; false when it is not UTF-8 or longer than 255 units.
+proc fat_utf16(p: @u8, n: u64) -> bool in fs
+    var i: u64 = 0
+    var u: u64 = 0
+    while i < n do
+        c0 = p[i] as u64
+        var c: u64 = 0
+        var len: u64 = 1
+        if c0 < 0x80 then
+            c <- c0
+        elif c0 & 0xE0 == 0xC0 then
+            c <- c0 & 0x1F
+            len <- 2
+        elif c0 & 0xF0 == 0xE0 then
+            c <- c0 & 0x0F
+            len <- 3
+        elif c0 & 0xF8 == 0xF0 then
+            c <- c0 & 0x07
+            len <- 4
+        else
+            return false
+        end
+        if i + len > n then return false end
+        for k in 1 .. len do
+            b = p[i + k] as u64
+            if b & 0xC0 != 0x80 then return false end
+            c <- (c << 6) | (b & 0x3F)
+        end
+        i <- i + len
+        if c >= 0x10000 then
+            if u + 2 > 255 then return false end
+            v = c - 0x10000
+            fat_put16(&fat_wu[0], 2 * u, 0xD800 + (v >> 10))
+            fat_put16(&fat_wu[0], 2 * u + 2, 0xDC00 + (v & 0x3FF))
+            u <- u + 2
+        else
+            if u + 1 > 255 then return false end
+            fat_put16(&fat_wu[0], 2 * u, c)
+            u <- u + 1
+        end
+    end
+    fat_wu_len <- u
+    return u > 0
+end
+
+-- True when the n bytes at p equal the long name in fat_long, ASCII letters without case.
+proc fat_long_is(p: @u8, n: u64) -> bool in fs
+    if fat_long_len != n then return false end
+    for k in 0 .. n do
+        if fat_upper(fat_long[k]) != fat_upper(p[k]) then return false end
+    end
+    return true
+end
+
+-- True when the n bytes at p name the short entry e: by its long name, gathered before it, or by its 8.3 name.
+proc fat_names(e: @u8, p: @u8, n: u64) -> bool in fs
+    fat_hit_long <- false
+    if fat_lu_for(e) and fat_long_is(p, n) then
+        fat_hit_long <- true
+        return true
+    end
+    var short: [u8; 11]
+    return fat_make_name(p, n, &short[0]) and fat_same(e, &short[0])
+end
+
+-- True for a name a long entry may hold: 1 to 255 bytes without a control byte or one of / \ : * ? " < > |, and not ending in a dot or a space.
+proc fat_long_ok(p: @u8, n: u64) -> bool in fs
+    if n == 0 or n > 255 then return false end
+    if p[n - 1] == '.' or p[n - 1] == ' ' then return false end
+    bad = "/\\:*?\"<>|"
+    for i in 0 .. n do
+        if p[i] < 32 then return false end
+        for k in 0 .. bad.len do
+            if p[i] == bad.bytes[k] then return false end
+        end
+    end
+    return true
+end
+
+-- Takes the component p[0..n) as the leaf to create: an 8.3 name in one case per part stays a short entry with case flags, anything else gets long entries.
+proc fat_set_leaf(p: @u8, n: u64) -> bool in fs
+    if not fat_long_ok(p, n) then return fat_fail(FAT_E_NAME) end
+    mem.copy(&fat_leaf_name[0], p, n)
+    fat_leaf_len <- n
+    fat_leaf_case <- 0
+    fat_leaf_fits <- fat_make_name(p, n, &fat_leaf[0])
+    if not fat_leaf_fits then return true end
+    var dot = n
+    for i in 0 .. n do
+        if p[i] == '.' then dot <- i end
+    end
+    var lo = false
+    var up = false
+    for i in 0 .. dot do
+        if p[i] >= 'a' and p[i] <= 'z' then lo <- true end
+        if p[i] >= 'A' and p[i] <= 'Z' then up <- true end
+    end
+    var elo = false
+    var eup = false
+    for i in dot .. n do
+        if p[i] >= 'a' and p[i] <= 'z' then elo <- true end
+        if p[i] >= 'A' and p[i] <= 'Z' then eup <- true end
+    end
+    if (lo and up) or (elo and eup) then
+        fat_leaf_fits <- false
+        return true
+    end
+    if lo then fat_leaf_case <- fat_leaf_case | FAT_CASE_BASE end
+    if elo then fat_leaf_case <- fat_leaf_case | FAT_CASE_EXT end
+    return true
+end
+
+-- True when a short entry of the directory at cluster dir has the 11-byte name.
+proc fat_short_taken(dir: u64, name: @u8) -> bool in fs
+    fat_err <- FAT_E_NONE
+    if not fat_dir_open(dir) then return true end
+    loop
+        e = fat_dir_entry()
+        if e[0] == 0 then return false end
+        if e[0] != FAT_DELETED and e[11] & 0x3F != FAT_ATTR_LONG and fat_same(e, name) then return true end
+        if not fat_dir_step() then return fat_err != FAT_E_NONE end
+    end
+    return true
+end
+
+-- Makes the short name of a leaf that needs long entries into fat_leaf: its 8.3 form when it has one and that is free, else the first BASE~N.EXT that is free.
+proc fat_make_alias(dir: u64) -> bool in fs
+    p = &fat_leaf_name[0]
+    n = fat_leaf_len
+    if fat_make_name(p, n, &fat_leaf[0]) and not fat_short_taken(dir, &fat_leaf[0]) then return true end
+    var dot = n
+    for i in 0 .. n do
+        if p[i] == '.' then dot <- i end
+    end
+    var base: [u8; 8]
+    var bl: u64 = 0
+    for i in 0 .. dot do
+        c = fat_upper(p[i])
+        if c != ' ' and c != '.' and bl < 8 then
+            if fat_name_char(c) then base[bl] <- c else base[bl] <- '_' end
+            bl <- bl + 1
+        end
+    end
+    if bl == 0 then
+        base[0] <- 'F'
+        bl <- 1
+    end
+    var ext: [u8; 3]
+    var el: u64 = 0
+    if dot < n then
+        for i in dot + 1 .. n do
+            c = fat_upper(p[i])
+            if c != ' ' and c != '.' and el < 3 then
+                if fat_name_char(c) then ext[el] <- c else ext[el] <- '_' end
+                el <- el + 1
+            end
+        end
+    end
+    for num in 1 .. 1000 do
+        var digits: u64 = 1
+        if num >= 10 then digits <- 2 end
+        if num >= 100 then digits <- 3 end
+        var keep = bl
+        if keep > 7 - digits then keep <- 7 - digits end
+        mem.set(&fat_leaf[0], ' ', 11)
+        mem.copy(&fat_leaf[0], &base[0], keep)
+        fat_leaf[keep] <- '~'
+        var v = num
+        for d in 0 .. digits do
+            fat_leaf[keep + digits - d] <- (v % 10) as u8 + '0'
+            v <- v / 10
+        end
+        mem.copy(&fat_leaf[8], &ext[0], el)
+        if not fat_short_taken(dir, &fat_leaf[0]) then return true end
+    end
+    return fat_fail(FAT_E_EXISTS)
+end
+
+-- Finds need free slots in a row in the directory at cluster dir, appending zeroed clusters when it has none; their places in fat_run_lba and fat_run_slot.
+proc fat_find_run(dir: u64, need: u64) -> bool in fs
+    fat_err <- FAT_E_NONE
+    if not fat_dir_open(dir) then return false end
+    var count: u64 = 0
+    var last = fat_dir_cluster
+    loop
+        e = fat_dir_entry()
+        last <- fat_dir_cluster
+        if e[0] == 0 or e[0] == FAT_DELETED then
+            fat_run_lba[count] <- fat_dir_lba
+            fat_run_slot[count] <- fat_dir_slot
+            count <- count + 1
+            if count == need then return true end
+        else
+            count <- 0
+        end
+        if not fat_dir_step() then
+            if fat_err != FAT_E_NONE then return false end
+            break
+        end
+    end
+    -- The free slots at the end of the last cluster begin the run and new clusters take the rest, so no zero entry ends the directory early.
+    have = count
+    per = fat_spc * FAT_SLOTS
+    clusters = (need - have + per - 1) / per
+    if clusters > fat_free then return fat_fail(FAT_E_NO_SPACE) end
+    var prev = last
+    for k in 0 .. clusters do
+        c = fat_alloc()
+        if c == 0 then return false end
+        if not fat_zero_cluster(c) or not fat_set(prev, c) then return false end
+        for j in 0 .. per do
+            idx = have + k * per + j
+            if idx < need then
+                fat_run_lba[idx] <- fat_lba(c) + j / FAT_SLOTS
+                fat_run_slot[idx] <- j % FAT_SLOTS
+            end
+        end
+        prev <- c
+    end
+    return true
+end
+
+-- Writes the 32-byte entry at slot of sector lba.
+proc fat_put_entry(lba: u64, slot: u64, e: @u8) -> bool in fs
+    if not fat_rd(lba, 1, &fat_sec[0]) then return false end
+    mem.copy(&fat_sec[slot * 32], e, 32)
+    return fat_wr(lba, 1, &fat_sec[0])
+end
+
+-- Writes the entry of the leaf fat_parent set, with long entries before it when its name needs them, into the directory fat_parent_cluster.
+proc fat_insert_leaf(attr: u8, cluster: u64, size: u64) -> bool in fs
+    dir = fat_parent_cluster
+    if fat_leaf_fits then
+        fat_fill_case <- fat_leaf_case
+        ok = fat_entry_insert(&fat_leaf[0], attr, cluster, size)
+        fat_fill_case <- 0
+        return ok
+    end
+    if not fat_utf16(&fat_leaf_name[0], fat_leaf_len) then return fat_fail(FAT_E_NAME) end
+    parts = (fat_wu_len + 12) / 13
+    if parts > FAT_LFN_MAX then return fat_fail(FAT_E_NAME) end
+    if not fat_make_alias(dir) then return false end
+    if not fat_find_run(dir, parts + 1) then return false end
+    sum = fat_checksum(&fat_leaf[0])
+    var e: [u8; 32]
+    for i in 0 .. parts do
+        k = parts - i
+        mem.set(&e[0], 0, 32)
+        var ord = k
+        if i == 0 then ord <- ord | 0x40 end
+        e[0] <- ord as u8
+        e[11] <- FAT_ATTR_LONG
+        e[13] <- sum as u8
+        -- The 13 units of part k, ended by a zero and padded with 0xFFFF.
+        for j in 0 .. 13 do
+            u = (k - 1) * 13 + j
+            var v: u64 = 0xFFFF
+            if u < fat_wu_len then
+                v <- fat_get16(&fat_wu[0], 2 * u)
+            elif u == fat_wu_len then
+                v <- 0
+            end
+            var off: u64 = 1 + 2 * j
+            if j >= 5 then off <- 14 + 2 * (j - 5) end
+            if j >= 11 then off <- 28 + 2 * (j - 11) end
+            fat_put16(&e[0], off, v)
+        end
+        if not fat_put_entry(fat_run_lba[i], fat_run_slot[i], &e[0]) then return false end
+    end
+    fat_fill_entry(&e[0], &fat_leaf[0], attr, cluster, size)
+    return fat_put_entry(fat_run_lba[parts], fat_run_slot[parts], &e[0])
+end
+
+-- Searches the directory at cluster dir for the name p[0..n), by its long name or its 8.3 name; sets the fat_hit fields, or the first free slot and the last cluster when the name is absent.
+proc fat_find_comp(dir: u64, p: @u8, n: u64) -> bool in fs
+    fat_err <- FAT_E_NONE
+    fat_hole_lba <- FAT_NONE
+    fat_lfn_count <- 0
+    fat_lu_reset()
+    fat_parent_cluster <- dir
+    if fat_parent_cluster == 0 then fat_parent_cluster <- fat_root end
+    if not fat_dir_open(dir) then return false end
+    loop
+        e = fat_dir_entry()
+        first = e[0]
+        if first == 0 then
+            fat_note_hole()
+            fat_last_cluster <- fat_dir_cluster
+            return fat_fail(FAT_E_NOT_FOUND)
+        end
+        if first == FAT_DELETED then
+            fat_note_hole()
+            fat_lfn_count <- 0
+            fat_lu_reset()
+        elif e[11] & 0x3F == FAT_ATTR_LONG then
+            if fat_lfn_count < FAT_LFN_MAX then
+                fat_lfn_lba[fat_lfn_count] <- fat_dir_lba
+                fat_lfn_slot[fat_lfn_count] <- fat_dir_slot
+                fat_lfn_count <- fat_lfn_count + 1
+            end
+            fat_lu_take(e)
+        else
+            if e[11] & FAT_ATTR_VOLUME == 0 and fat_names(e, p, n) then
+                fat_hit_root <- false
+                fat_hit_lba <- fat_dir_lba
+                fat_hit_slot <- fat_dir_slot
+                fat_hit_attr <- e[11]
+                fat_hit_cluster <- fat_entry_cluster(e)
+                fat_hit_size <- fat_get32(e, 28)
+                fat_hit_sum <- fat_checksum(e)
+                return true
+            end
+            fat_lfn_count <- 0
+            fat_lu_reset()
+        end
+        if not fat_dir_step() then
+            if fat_err != FAT_E_NONE then return false end
+            fat_last_cluster <- fat_dir_cluster
+            return fat_fail(FAT_E_NOT_FOUND)
+        end
+    end
+    return false
+end
+
+proc fat_find_leaf(dir: u64) -> bool in fs
+    return fat_find_comp(dir, &fat_leaf_name[0], fat_leaf_len)
+end
+
+-- Appends the line "name size" or "name/" for the long name in fat_long and the entry e; the new end or FAT_NONE.
+proc fat_list_line_long(e: @u8, out: @u8, at: u64, cap: u64) -> u64 in fs
+    if at + fat_long_len + 2 > cap then return FAT_NONE end
+    mem.copy(&out[at], &fat_long[0], fat_long_len)
+    var p = at + fat_long_len
+    if e[11] & FAT_ATTR_DIR != 0 then
+        out[p] <- '/'
+        p <- p + 1
+    else
+        out[p] <- ' '
+        p <- fat_put_dec(out, p + 1, cap, fat_get32(e, 28))
+        if p == FAT_NONE then return FAT_NONE end
+    end
+    if p + 1 > cap then return FAT_NONE end
+    out[p] <- 10
+    return p + 1
+end
+
+-- Walks the path to its entry, the root for an empty path; false when a component is missing or not a directory.
+proc fat_lookup(path: @u8, len: u64) -> bool in fs
+    fat_err <- FAT_E_NONE
+    if not fat_is_mounted then return fat_fail(FAT_E_NOT_MOUNTED) end
+    fat_hit_root <- true
+    fat_hit_attr <- FAT_ATTR_DIR
+    fat_hit_cluster <- fat_root
+    fat_hit_size <- 0
+    var i: u64 = 0
+    loop
+        while i < len and path[i] == '/' do i <- i + 1 end
+        if i >= len then return true end
+        start = i
+        while i < len and path[i] != '/' do i <- i + 1 end
+        if fat_hit_attr & FAT_ATTR_DIR == 0 then return fat_fail(FAT_E_NOT_DIR) end
+        if not fat_find_comp(fat_hit_cluster, &path[start], i - start) then return false end
+    end
+    return false
+end
+
+-- Walks the path up to its last component, which goes to fat_leaf_name as a name to create, and its directory to fat_parent_cluster; false for the root, a missing directory or a name FAT cannot hold.
+proc fat_parent(path: @u8, len: u64) -> bool in fs
+    var n = len
+    while n > 0 and path[n - 1] == '/' do n <- n - 1 end
+    var k = n
+    while k > 0 and path[k - 1] != '/' do k <- k - 1 end
+    if k == n then
+        if not fat_is_mounted then return fat_fail(FAT_E_NOT_MOUNTED) end
+        return fat_fail(FAT_E_DENIED)
+    end
+    if not fat_lookup(path, k) then return false end
+    if fat_hit_attr & FAT_ATTR_DIR == 0 then return fat_fail(FAT_E_NOT_DIR) end
+    var dir = fat_hit_cluster
+    if dir == 0 then dir <- fat_root end
+    if not fat_set_leaf(&path[k], n - k) then return false end
+    fat_parent_cluster <- dir
+    return true
+end
+
+-- FAT_KIND_FILE, FAT_KIND_DIR or FAT_KIND_NONE for the path.
+proc fat_kind(path: @u8, len: u64) -> u64 in fs
+    if not fat_lookup(path, len) then return FAT_KIND_NONE end
+    if fat_hit_attr & FAT_ATTR_DIR != 0 then return FAT_KIND_DIR end
+    return FAT_KIND_FILE
+end
+
+-- The size of a file; FAT_NONE for a directory or a missing path.
+proc fat_size(path: @u8, len: u64) -> u64 in fs
+    if not fat_lookup(path, len) then return FAT_NONE end
+    if fat_hit_attr & FAT_ATTR_DIR != 0 then
+        fat_fail(FAT_E_IS_DIR)
+        return FAT_NONE
+    end
+    return fat_hit_size
+end
+
+-- Reads up to cap bytes of a file from offset into buf; returns the bytes read, 0 at the end, FAT_NONE on an error.
+proc fat_read(path: @u8, len: u64, offset: u64, buf: @u8, cap: u64) -> u64 in fs
+    size = fat_size(path, len)
+    if size == FAT_NONE then return FAT_NONE end
+    if offset >= size or cap == 0 then return 0 end
+    var want = size - offset
+    if want > cap then want <- cap end
+    csize = fat_spc * FAT_SECTOR
+    first = fat_hit_cluster
+    index = offset / csize
+    var c = first
+    var at: u64 = 0
+    if fat_rd_change == fat_change and fat_rd_first == first and fat_rd_index <= index then
+        c <- fat_rd_cluster
+        at <- fat_rd_index
+    end
+    while at < index do
+        c <- fat_get(c)
+        if not fat_valid(c) then
+            fat_fail(FAT_E_IO)
+            return FAT_NONE
+        end
+        at <- at + 1
+    end
+    var done: u64 = 0
+    var pos = offset
+    while done < want do
+        if not fat_valid(c) then
+            fat_fail(FAT_E_IO)
+            return FAT_NONE
+        end
+        fat_rd_change <- fat_change
+        fat_rd_first <- first
+        fat_rd_index <- at
+        fat_rd_cluster <- c
+        within = pos % csize
+        sector = within / FAT_SECTOR
+        skip = within % FAT_SECTOR
+        var piece: u64 = 0
+        if skip == 0 and want - done >= FAT_SECTOR then
+            var count = (want - done) / FAT_SECTOR
+            if count > fat_spc - sector then count <- fat_spc - sector end
+            if not fat_rd(fat_lba(c) + sector, count, &buf[done]) then return FAT_NONE end
+            piece <- count * FAT_SECTOR
+        else
+            if not fat_rd(fat_lba(c) + sector, 1, &fat_sec[0]) then return FAT_NONE end
+            piece <- FAT_SECTOR - skip
+            if piece > want - done then piece <- want - done end
+            mem.copy(&buf[done], &fat_sec[skip], piece)
+        end
+        done <- done + piece
+        pos <- pos + piece
+        if pos % csize == 0 and done < want then
+            c <- fat_get(c)
+            at <- at + 1
+        end
+    end
+    return done
+end
+
+-- Writes n bytes of data along the chain from first, in runs of contiguous sectors.
+proc fat_store(first: u64, data: @u8, n: u64) -> bool in fs
+    var c = first
+    var off: u64 = 0
+    var run_lba: u64 = 0
+    var run_len: u64 = 0
+    var run_off: u64 = 0
+    while off < n do
+        if not fat_valid(c) then return fat_fail(FAT_E_IO) end
+        base = fat_lba(c)
+        for k in 0 .. fat_spc do
+            if off >= n then break end
+            lba = base + k
+            if n - off >= FAT_SECTOR then
+                if run_len > 0 and run_lba + run_len == lba and run_len < FAT_RUN_MAX then
+                    run_len <- run_len + 1
+                else
+                    if run_len > 0 and not fat_wr(run_lba, run_len, &data[run_off]) then return false end
+                    run_lba <- lba
+                    run_len <- 1
+                    run_off <- off
+                end
+            else
+                mem.set(&fat_tail[0], 0, FAT_SECTOR)
+                mem.copy(&fat_tail[0], &data[off], n - off)
+                if not fat_wr(lba, 1, &fat_tail[0]) then return false end
+            end
+            off <- off + FAT_SECTOR
+        end
+        if off < n then c <- fat_get(c) end
+    end
+    if run_len > 0 and not fat_wr(run_lba, run_len, &data[run_off]) then return false end
+    return true
+end
+
+-- Writes a new entry into the free slot fat_find left, or into a new cluster appended to the directory.
+proc fat_entry_insert(name: @u8, attr: u8, cluster: u64, size: u64) -> bool in fs
+    if fat_hole_lba != FAT_NONE then
+        if not fat_rd(fat_hole_lba, 1, &fat_sec[0]) then return false end
+        fat_fill_entry(&fat_sec[fat_hole_slot * 32], name, attr, cluster, size)
+        return fat_wr(fat_hole_lba, 1, &fat_sec[0])
+    end
+    c = fat_alloc()
+    if c == 0 then return false end
+    if not fat_zero_cluster(c) or not fat_set(fat_last_cluster, c) then
+        fat_release(c)
+        return false
+    end
+    mem.set(&fat_sec[0], 0, FAT_SECTOR)
+    fat_fill_entry(&fat_sec[0], name, attr, cluster, size)
+    return fat_wr(fat_lba(c), 1, &fat_sec[0])
+end
+
+-- Points the entry at lba and slot to a new first cluster and size.
+proc fat_entry_update(lba: u64, slot: u64, cluster: u64, size: u64) -> bool in fs
+    if not fat_rd(lba, 1, &fat_sec[0]) then return false end
+    e = &fat_sec[slot * 32]
+    fat_put16(e, 20, (cluster >> 16) & 0xFFFF)
+    fat_put16(e, 24, FAT_DATE)
+    fat_put16(e, 26, cluster & 0xFFFF)
+    fat_put32(e, 28, size)
+    return fat_wr(lba, 1, &fat_sec[0])
+end
+
+-- Creates or replaces a file with n bytes of data; the new chain is written first and the old one freed after the entry points away from it.
+proc fat_write_file(path: @u8, len: u64, data: @u8, n: u64) -> bool in fs
+    fat_change <- fat_change + 1
+    if not fat_parent(path, len) then return false end
+    var exists = false
+    var old: u64 = 0
+    var lba: u64 = 0
+    var slot: u64 = 0
+    if fat_find_leaf(fat_parent_cluster) then
+        if fat_hit_attr & FAT_ATTR_DIR != 0 then return fat_fail(FAT_E_IS_DIR) end
+        exists <- true
+        old <- fat_hit_cluster
+        lba <- fat_hit_lba
+        slot <- fat_hit_slot
+    elif fat_err != FAT_E_NOT_FOUND then
+        return false
+    end
+    if n > 0xFFFFFFFF then return fat_fail(FAT_E_NO_SPACE) end
+    csize = fat_spc * FAT_SECTOR
+    need = (n + csize - 1) / csize
+    var extra: u64 = 0
+    if not exists and fat_hole_lba == FAT_NONE then extra <- 1 end
+    if need + extra > fat_free then return fat_fail(FAT_E_NO_SPACE) end
+    first = fat_chain(need)
+    if first == FAT_NONE then
+        fat_sync()
+        return false
+    end
+    var ok = fat_store(first, data, n)
+    if ok then
+        if exists then
+            ok <- fat_entry_update(lba, slot, first, n)
+        else
+            ok <- fat_insert_leaf(FAT_ATTR_ARCHIVE, first, n)
+        end
+    end
+    if not ok then
+        code = fat_err
+        fat_release(first)
+        fat_sync()
+        return fat_fail(code)
+    end
+    if exists and not fat_release(old) then return false end
+    return fat_sync()
+end
+
+-- A file written in pieces: its chain is allocated at the start, its entry written at the end.
+static fat_st_on : bool in fs
+static fat_st_path : [u8; 256] in fs
+static fat_st_len : u64 in fs
+static fat_st_size : u64 in fs
+static fat_st_first : u64 in fs
+static fat_st_cur : u64 in fs
+static fat_st_pos : u64 in fs
+
+-- Starts a file of size bytes at path, written by fat_stream_put and finished by fat_stream_end; the old file stays until the end.
+proc fat_stream_begin(path: @u8, len: u64, size: u64) -> bool in fs
+    fat_change <- fat_change + 1
+    fat_st_on <- false
+    if len > 256 then return fat_fail(FAT_E_NAME) end
+    if not fat_parent(path, len) then return false end
+    var exists = false
+    if fat_find_leaf(fat_parent_cluster) then
+        if fat_hit_attr & FAT_ATTR_DIR != 0 then return fat_fail(FAT_E_IS_DIR) end
+        exists <- true
+    elif fat_err != FAT_E_NOT_FOUND then
+        return false
+    end
+    if size > 0xFFFFFFFF then return fat_fail(FAT_E_NO_SPACE) end
+    csize = fat_spc * FAT_SECTOR
+    need = (size + csize - 1) / csize
+    var extra: u64 = 0
+    if not exists and fat_hole_lba == FAT_NONE then extra <- 1 end
+    if need + extra > fat_free then return fat_fail(FAT_E_NO_SPACE) end
+    first = fat_chain(need)
+    if first == FAT_NONE then
+        fat_sync()
+        return false
+    end
+    mem.copy(&fat_st_path[0], path, len)
+    fat_st_len <- len
+    fat_st_size <- size
+    fat_st_first <- first
+    fat_st_cur <- first
+    fat_st_pos <- 0
+    fat_st_on <- true
+    return true
+end
+
+-- Writes the next n bytes of the file fat_stream_begin started; every piece but the last is a whole number of clusters.
+proc fat_stream_put(data: @u8, n: u64) -> bool in fs
+    if not fat_st_on then return fat_fail(FAT_E_IO) end
+    csize = fat_spc * FAT_SECTOR
+    if fat_st_pos + n > fat_st_size or (n % csize != 0 and fat_st_pos + n != fat_st_size) then return fat_fail(FAT_E_IO) end
+    if n == 0 then return true end
+    if not fat_store(fat_st_cur, data, n) then return false end
+    fat_st_pos <- fat_st_pos + n
+    if fat_st_pos < fat_st_size then
+        for k in 0 .. n / csize do fat_st_cur <- fat_get(fat_st_cur) end
+        if not fat_valid(fat_st_cur) then return fat_fail(FAT_E_IO) end
+    end
+    return true
+end
+
+-- Ends the file of fat_stream_begin: with ok and every byte written its entry points to the new chain and the old one is freed, otherwise the new chain is freed.
+proc fat_stream_end(ok: bool) -> bool in fs
+    if not fat_st_on then return false end
+    fat_st_on <- false
+    fat_change <- fat_change + 1
+    first = fat_st_first
+    var good = ok and fat_st_pos == fat_st_size
+    var code = FAT_E_IO
+    -- The directory is looked up again, since other calls may have moved its free slot since the start.
+    if good and not fat_parent(&fat_st_path[0], fat_st_len) then
+        good <- false
+        code <- fat_err
+    end
+    if good then
+        if fat_find_leaf(fat_parent_cluster) then
+            old = fat_hit_cluster
+            if fat_hit_attr & FAT_ATTR_DIR != 0 then
+                good <- false
+                code <- FAT_E_IS_DIR
+            elif not fat_entry_update(fat_hit_lba, fat_hit_slot, first, fat_st_size) then
+                good <- false
+                code <- fat_err
+            elif old != 0 and not fat_release(old) then
+                return false
+            end
+        elif fat_err != FAT_E_NOT_FOUND or not fat_insert_leaf(FAT_ATTR_ARCHIVE, first, fat_st_size) then
+            good <- false
+            code <- fat_err
+        end
+    end
+    if not good then
+        if first != 0 then fat_release(first) end
+        fat_sync()
+        if not ok then return false end
+        return fat_fail(code)
+    end
+    return fat_sync()
+end
+
+proc fat_stream_active() -> bool in fs
+    return fat_st_on
+end
+
+-- Creates a directory with its "." and ".." entries.
+proc fat_mkdir(path: @u8, len: u64) -> bool in fs
+    fat_change <- fat_change + 1
+    if not fat_parent(path, len) then
+        if fat_err == FAT_E_DENIED then return fat_fail(FAT_E_EXISTS) end
+        return false
+    end
+    dir = fat_parent_cluster
+    if fat_find_leaf(dir) then return fat_fail(FAT_E_EXISTS) end
+    if fat_err != FAT_E_NOT_FOUND then return false end
+    var need: u64 = 1
+    if fat_hole_lba == FAT_NONE then need <- 2 end
+    if need > fat_free then return fat_fail(FAT_E_NO_SPACE) end
+    c = fat_alloc()
+    if c == 0 then return false end
+    var up = dir
+    if up == fat_root then up <- 0 end
+    var ok = fat_zero_cluster(c)
+    if ok then
+        mem.set(&fat_sec[0], 0, FAT_SECTOR)
+        fat_fill_entry(&fat_sec[0], &FAT_DOT.bytes[0], FAT_ATTR_DIR, c, 0)
+        fat_fill_entry(&fat_sec[32], &FAT_DOTDOT.bytes[0], FAT_ATTR_DIR, up, 0)
+        ok <- fat_wr(fat_lba(c), 1, &fat_sec[0])
+    end
+    if ok then ok <- fat_insert_leaf(FAT_ATTR_DIR, c, 0) end
+    if not ok then
+        code = fat_err
+        fat_release(c)
+        fat_sync()
+        return fat_fail(code)
+    end
+    return fat_sync()
+end
+
+-- True when the directory at cluster c holds nothing but ".", "..", free slots and stray long-name entries.
+proc fat_dir_empty(c: u64) -> bool in fs
+    fat_err <- FAT_E_NONE
+    if not fat_dir_open(c) then return false end
+    loop
+        e = fat_dir_entry()
+        if e[0] == 0 then return true end
+        if e[0] != FAT_DELETED and e[0] != '.' and e[11] & 0x3F != FAT_ATTR_LONG and e[11] & FAT_ATTR_VOLUME == 0 then
+            return fat_fail(FAT_E_NOT_EMPTY)
+        end
+        if not fat_dir_step() then return fat_err == FAT_E_NONE end
+    end
+    return false
+end
+
+-- Marks the entry at lba and slot as deleted.
+proc fat_mark_deleted(lba: u64, slot: u64) -> bool in fs
+    if not fat_rd(lba, 1, &fat_sec[0]) then return false end
+    fat_sec[slot * 32] <- FAT_DELETED
+    return fat_wr(lba, 1, &fat_sec[0])
+end
+
+-- Removes a file or an empty directory together with the long-name entries whose checksum matches its 8.3 name.
+proc fat_remove(path: @u8, len: u64) -> bool in fs
+    fat_change <- fat_change + 1
+    if not fat_lookup(path, len) then return false end
+    if fat_hit_root then return fat_fail(FAT_E_DENIED) end
+    lba = fat_hit_lba
+    slot = fat_hit_slot
+    cluster = fat_hit_cluster
+    sum = fat_hit_sum
+    if fat_hit_attr & FAT_ATTR_DIR != 0 and not fat_dir_empty(cluster) then return false end
+    if not fat_mark_deleted(lba, slot) then return false end
+    for i in 0 .. fat_lfn_count do
+        if not fat_rd(fat_lfn_lba[i], 1, &fat_sec[0]) then return false end
+        e = &fat_sec[fat_lfn_slot[i] * 32]
+        if e[0] != FAT_DELETED and e[11] & 0x3F == FAT_ATTR_LONG and e[13] as u64 == sum then
+            e[0] <- FAT_DELETED
+            if not fat_wr(fat_lfn_lba[i], 1, &fat_sec[0]) then return false end
+        end
+    end
+    fat_lfn_count <- 0
+    if not fat_release(cluster) then return false end
+    return fat_sync()
+end
+
+-- The entry fat_rename moves: where it is, its long names, its directory and what it points to.
+static fat_mv_lfn_lba : [u64; 20] in fs
+static fat_mv_lfn_slot : [u64; 20] in fs
+static fat_mv_lfn_count : u64 in fs
+
+-- The cluster of the directory above the directory at cluster c, from its ".." entry; FAT_NONE on an error.
+proc fat_up(c: u64) -> u64 in fs
+    if not fat_rd(fat_lba(c), 1, &fat_sec[0]) then return FAT_NONE end
+    e = &fat_sec[32]
+    if e[0] != '.' or e[1] != '.' then
+        fat_fail(FAT_E_DAMAGED)
+        return FAT_NONE
+    end
+    up = fat_entry_cluster(e)
+    if up == 0 then return fat_root end
+    return up
+end
+
+-- Moves or renames a file or directory within the volume: a new entry takes the old one's cluster, size and attributes, then the old one and its long names go; a directory that changes its parent gets its ".." pointed to the new one.
+proc fat_rename(old: @u8, oldn: u64, new: @u8, newn: u64) -> bool in fs
+    fat_change <- fat_change + 1
+    if not fat_lookup(old, oldn) then return false end
+    if fat_hit_root then return fat_fail(FAT_E_DENIED) end
+    olba = fat_hit_lba
+    oslot = fat_hit_slot
+    ocl = fat_hit_cluster
+    osize = fat_hit_size
+    oattr = fat_hit_attr
+    osum = fat_hit_sum
+    odir = fat_parent_cluster
+    fat_mv_lfn_count <- fat_lfn_count
+    for i in 0 .. fat_lfn_count do
+        fat_mv_lfn_lba[i] <- fat_lfn_lba[i]
+        fat_mv_lfn_slot[i] <- fat_lfn_slot[i]
+    end
+    is_dir = oattr & FAT_ATTR_DIR != 0
+    if not fat_parent(new, newn) then
+        if fat_err == FAT_E_DENIED then return fat_fail(FAT_E_EXISTS) end
+        return false
+    end
+    ndir = fat_parent_cluster
+    -- A directory cannot go into itself or below it.
+    if is_dir then
+        var c = ndir
+        for k in 0 .. 4096 do
+            if c == ocl then return fat_fail(FAT_E_DENIED) end
+            if c == fat_root then break end
+            c <- fat_up(c)
+            if c == FAT_NONE then return false end
+        end
+    end
+    if fat_find_leaf(ndir) then
+        if fat_hit_lba == olba and fat_hit_slot == oslot then return true end
+        return fat_fail(FAT_E_EXISTS)
+    end
+    if fat_err != FAT_E_NOT_FOUND then return false end
+    if not fat_insert_leaf(oattr, ocl, osize) then return false end
+    if not fat_mark_deleted(olba, oslot) then return false end
+    for i in 0 .. fat_mv_lfn_count do
+        if not fat_rd(fat_mv_lfn_lba[i], 1, &fat_sec[0]) then return false end
+        e = &fat_sec[fat_mv_lfn_slot[i] * 32]
+        if e[0] != FAT_DELETED and e[11] & 0x3F == FAT_ATTR_LONG and e[13] as u64 == osum then
+            e[0] <- FAT_DELETED
+            if not fat_wr(fat_mv_lfn_lba[i], 1, &fat_sec[0]) then return false end
+        end
+    end
+    if is_dir and ndir != odir then
+        if not fat_rd(fat_lba(ocl), 1, &fat_sec[0]) then return false end
+        var up = ndir
+        if up == fat_root then up <- 0 end
+        e = &fat_sec[32]
+        fat_put16(e, 20, (up >> 16) & 0xFFFF)
+        fat_put16(e, 26, up & 0xFFFF)
+        if not fat_wr(fat_lba(ocl), 1, &fat_sec[0]) then return false end
+    end
+    return fat_sync()
+end
+
+-- Appends the decimal v to out at at when it fits cap; returns the new end or FAT_NONE.
+proc fat_put_dec(out: @u8, at: u64, cap: u64, v: u64) -> u64 in fs
+    var digits: [u8; 20]
+    var n = v
+    var i: u64 = 20
+    loop
+        i <- i - 1
+        digits[i] <- (n % 10) as u8 + '0'
+        n <- n / 10
+        if n == 0 then break end
+    end
+    if at + 20 - i > cap then return FAT_NONE end
+    for k in i .. 20 do out[at + k - i] <- digits[k] end
+    return at + 20 - i
+end
+
+-- Appends the line "NAME.EXT size" or "NAME/" of the entry e; returns the new end or FAT_NONE when it does not fit.
+proc fat_list_line(e: @u8, out: @u8, at: u64, cap: u64) -> u64 in fs
+    var base: u64 = 8
+    while base > 0 and e[base - 1] == ' ' do base <- base - 1 end
+    var ext: u64 = 3
+    while ext > 0 and e[8 + ext - 1] == ' ' do ext <- ext - 1 end
+    dir = e[11] & FAT_ATTR_DIR != 0
+    var need = base + 1
+    if ext > 0 then need <- need + 1 + ext end
+    if at + need > cap then return FAT_NONE end
+    var p = at
+    for i in 0 .. base do
+        var c = e[i]
+        if i == 0 and c == 0x05 then c <- FAT_DELETED end
+        if e[12] & FAT_CASE_BASE != 0 then c <- fat_lower(c) end
+        out[p] <- c
+        p <- p + 1
+    end
+    if ext > 0 then
+        out[p] <- '.'
+        p <- p + 1
+        for i in 0 .. ext do
+            var c = e[8 + i]
+            if e[12] & FAT_CASE_EXT != 0 then c <- fat_lower(c) end
+            out[p] <- c
+            p <- p + 1
+        end
+    end
+    if dir then
+        out[p] <- '/'
+        p <- p + 1
+    else
+        out[p] <- ' '
+        p <- fat_put_dec(out, p + 1, cap, fat_get32(e, 28))
+        if p == FAT_NONE then return FAT_NONE end
+    end
+    if p + 1 > cap then return FAT_NONE end
+    out[p] <- 10
+    return p + 1
+end
+
+-- Lists a directory, or one file, as lines "NAME size" and "NAME/" into out; returns the bytes written, FAT_NONE on an error; fat_list_count holds the lines, and a full buffer ends the list early.
+proc fat_list(path: @u8, len: u64, out: @u8, cap: u64) -> u64 in fs
+    fat_list_count <- 0
+    if not fat_lookup(path, len) then return FAT_NONE end
+    if fat_hit_attr & FAT_ATTR_DIR == 0 then
+        var n = FAT_NONE
+        if fat_hit_long then n <- fat_list_line_long(fat_dir_entry(), out, 0, cap) else n <- fat_list_line(fat_dir_entry(), out, 0, cap) end
+        if n == FAT_NONE then return 0 end
+        fat_list_count <- 1
+        return n
+    end
+    if not fat_dir_open(fat_hit_cluster) then return FAT_NONE end
+    var at: u64 = 0
+    fat_lu_reset()
+    loop
+        e = fat_dir_entry()
+        if e[0] == 0 then break end
+        if e[0] == FAT_DELETED then
+            fat_lu_reset()
+        elif e[11] & 0x3F == FAT_ATTR_LONG then
+            fat_lu_take(e)
+        elif e[0] != '.' and e[11] & FAT_ATTR_VOLUME == 0 then
+            var n = FAT_NONE
+            if fat_lu_for(e) then n <- fat_list_line_long(e, out, at, cap) else n <- fat_list_line(e, out, at, cap) end
+            fat_lu_reset()
+            if n == FAT_NONE then break end
+            at <- n
+            fat_list_count <- fat_list_count + 1
+        end
+        if not fat_dir_step() then
+            if fat_err != FAT_E_NONE then return FAT_NONE end
+            break
+        end
+    end
+    return at
+end

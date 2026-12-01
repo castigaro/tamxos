@@ -1,0 +1,155 @@
+-- Host test of MSI-X and MSI: the table entry and capability writes behind a fake config space, the failure cases and the virtio-net config offset choice.
+use "../pci.tmxl"
+use "../net/virtio_net.tmxl"
+
+const FAKE_DEV: u8 = 3
+const CAP: u64 = 0x40
+
+static cfg : [u32; 1024]
+static fake : PciDevice
+static table : [u32; 32]
+static mapped_phys : u64
+static mapped_size : u64
+static map_ok : bool
+
+proc fake_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
+    if bus != 0 or dev != FAKE_DEV or func != 0 or offset >= 4096 then return 0xFFFFFFFF end
+    return cfg[offset / 4]
+end
+
+proc fake_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
+    if bus != 0 or dev != FAKE_DEV or func != 0 or offset >= 4096 then return end
+    -- Writes leave the status half of the command dword and the table size bits alone, as a device does.
+    if offset == 4 then
+        cfg[1] <- (value & 0xFFFF) | (cfg[1] & 0xFFFF0000)
+        return
+    end
+    if offset == CAP then
+        cfg[offset / 4] <- (value & 0xC000FFFF) | (cfg[offset / 4] & 0x07FF0000)
+        return
+    end
+    cfg[offset / 4] <- value
+end
+
+proc fake_map(phys: u64, size: u64) -> bool in any
+    mapped_phys <- phys
+    mapped_size <- size
+    return map_ok
+end
+
+proc fake_address() -> u64 in any
+    return 0x1FEE01000
+end
+
+proc fake_data(vector: u8) -> u32 in any
+    return 0x4000 | vector as u32
+end
+
+proc kmain(u: u64) -> u64 in boot
+    pci_cfg_read <- fake_read
+    pci_cfg_write <- fake_write
+    pci_map_mmio <- fake_map
+    pci_msi_address <- fake_address
+    pci_msi_data <- fake_data
+    map_ok <- true
+
+    -- A 16-byte aligned table inside the array, behind a 64-bit BAR 4 whose base is the page below it.
+    addr = trust u64 &table[0]
+    aligned = (addr + 15) & ~15
+    first = (aligned - addr) / 4
+    base = aligned & ~0xFFF
+    for e in 0 .. 3 do
+        table[first + e * 4 + 3] <- 1
+    end
+    fake.bus <- 0
+    fake.dev <- FAKE_DEV
+    fake.func <- 0
+    fake.header <- 0
+    fake.bar[4] <- (base & 0xFFFFFFF0) as u32 | 0x4
+    fake.bar[5] <- (base >> 32) as u32
+    fake.bar[1] <- 0xC001
+    d = &fake
+
+    -- Status with a capability list, which holds MSI-X with three entries and its table in BAR 4.
+    cfg[1] <- 0x00100000
+    cfg[0x34 / 4] <- CAP as u32
+    cfg[CAP / 4] <- 0x00020011
+    cfg[CAP / 4 + 1] <- (aligned - base) as u32 | 4
+
+    if pci_msix_count(d) != 3 then return 1 end
+    if pci_msix_enabled(d) then return 2 end
+
+    -- PIC mode leaves the device alone.
+    intr_mode <- INTR_PIC
+    if pci_msix_enable(d, 1, 48) then return 3 end
+    if table[first + 4] != 0 or cfg[CAP / 4] != 0x00020011 then return 4 end
+
+    intr_mode <- INTR_APIC
+    if pci_bar_address(d, 4) != base then return 5 end
+    if pci_bar_address(d, 1) != 0 then return 6 end
+    fake.bar[2] <- 0xFEB00000
+    if pci_bar_address(d, 2) != 0xFEB00000 then return 7 end
+
+    -- An entry beyond the table size fails before any write.
+    if pci_msix_enable(d, 3, 48) then return 8 end
+    if cfg[1] != 0x00100000 then return 9 end
+
+    -- A failed mapping fails before any write.
+    map_ok <- false
+    if pci_msix_enable(d, 1, 48) then return 10 end
+    if cfg[1] != 0x00100000 or table[first + 4] != 0 then return 11 end
+    map_ok <- true
+
+    if not pci_msix_enable(d, 1, 48) then return 12 end
+    if mapped_phys != aligned or mapped_size != 48 then return 13 end
+    if table[first + 4] != 0xFEE01000 then return 14 end
+    if table[first + 5] != 1 then return 15 end
+    if table[first + 6] != 0x4030 then return 16 end
+    if table[first + 7] != 0 then return 17 end
+    if table[first + 3] != 1 or table[first + 11] != 1 then return 18 end
+    if table[first] != 0 then return 19 end
+    -- Enabled with the function mask clear and the size kept.
+    if cfg[CAP / 4] != 0x80020011 then return 20 end
+    if not pci_msix_enabled(d) then return 21 end
+    -- Memory space, bus mastering and INTx disable.
+    if cfg[1] != 0x00100406 then return 22 end
+
+    -- An I/O BAR as table BIR fails.
+    cfg[CAP / 4 + 1] <- 1
+    if pci_msix_enable(d, 0, 48) then return 23 end
+    -- A 64-bit BAR in the last slot fails.
+    fake.bar[5] <- 0x4
+    cfg[CAP / 4 + 1] <- 5
+    if pci_msix_enable(d, 0, 48) then return 24 end
+
+    -- Without a capability list there is no MSI-X.
+    cfg[1] <- 0
+    if pci_msix_count(d) != 0 or pci_msix_enabled(d) then return 25 end
+    if pci_msix_enable(d, 0, 48) then return 26 end
+
+    -- The legacy virtio device configuration moves from 0x14 to 0x18 with MSI-X enabled.
+    if virtio_net_config_offset(false) != 0x14 then return 27 end
+    if virtio_net_config_offset(true) != 0x18 then return 28 end
+    if VIRTIO_MSIX_VECTOR != 48 then return 29 end
+
+    -- 30-36: MSI behind MSI-X in the list, first 64-bit with per-vector masking and two messages offered, then 32-bit.
+    cfg[1] <- 0x00100000
+    cfg[CAP / 4] <- 0x00025011
+    cfg[0x50 / 4] <- 0x01820005
+    cfg[0x60 / 4] <- 0xFFFFFFFF
+    intr_mode <- INTR_PIC
+    if pci_msi_enable(d, 49) or cfg[0x50 / 4] != 0x01820005 then return 30 end
+    intr_mode <- INTR_APIC
+    if not pci_msi_enable(d, 49) then return 31 end
+    if cfg[0x54 / 4] != 0xFEE01000 or cfg[0x58 / 4] != 1 or cfg[0x5C / 4] != 0x4031 or cfg[0x60 / 4] != 0 then return 32 end
+    -- Enabled with one message, and memory space, bus mastering and INTx disable in the command register.
+    if cfg[0x50 / 4] != 0x01830005 or cfg[1] != 0x00100406 then return 33 end
+    cfg[0x50 / 4] <- 0x00000005
+    cfg[0x58 / 4] <- 0
+    if not pci_msi_enable(d, 50) then return 34 end
+    if cfg[0x54 / 4] != 0xFEE01000 or cfg[0x58 / 4] != 0x4032 or cfg[0x50 / 4] != 0x00010005 then return 35 end
+    -- Without the capability there is no MSI.
+    cfg[CAP / 4] <- 0x00020011
+    if pci_msi_enable(d, 49) then return 36 end
+    return 0
+end

@@ -1,0 +1,181 @@
+-- Host test of clock.tmxl: the civil calendar against rtc_days, the formats of time, date, offset and uptime, the parser of offsets, the local time from a stand-in clock, and /etc/timezone on a RAM disk.
+
+use "../clock.tmxl"
+use "fs_outside.tmxl"
+
+const DISK_SIZE: u64 = 2097152
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+
+static text : [u8; 64]
+static civil : [u64; 6]
+static fake_now : u64
+
+
+
+proc fake_clock() -> u64 in any
+    return fake_now
+end
+
+proc text_is(n: u64, s: str) -> bool in any
+    if n != s.len then return false end
+    for i in 0 .. n do
+        if text[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- True when the date comes back from its seconds as it went in.
+proc round_trip(y: u64, mo: u64, d: u64, h: u64, mi: u64, s: u64) -> bool in any
+    t = rtc_days(y, mo, d) * 86400 + h * 3600 + mi * 60 + s
+    clock_civil(t, &civil[0])
+    return civil[0] == y and civil[1] == mo and civil[2] == d and civil[3] == h and civil[4] == mi and civil[5] == s
+end
+
+proc uptime_is(secs: u64, s: str) -> bool in any
+    return text_is(clock_format_uptime(secs, &text[0]), s)
+end
+
+proc parse(s: str) -> u64 in any
+    return clock_tz_parse(&s.bytes[0], s.len)
+end
+
+proc set(s: str) -> bool in any
+    return clock_tz_set(&s.bytes[0], s.len)
+end
+
+proc tz_is(s: str) -> bool in any
+    return text_is(clock_format_tz(&text[0]), s)
+end
+
+proc hm_is(s: str) -> bool in any
+    return text_is(clock_format_hm(clock_local(), &text[0]), s)
+end
+
+
+
+proc kmain(u: u64) -> u64 in boot
+    clock_source <- fake_clock
+    -- 1-2: the civil calendar from seconds, at the epoch and around leap days and centuries.
+    clock_civil(0, &civil[0])
+    if civil[0] != 1970 or civil[1] != 1 or civil[2] != 1 or civil[3] != 0 or civil[4] != 0 or civil[5] != 0 then return 1 end
+    if not round_trip(2000, 2, 29, 12, 34, 56) or not round_trip(2024, 12, 31, 23, 59, 59) then return 2 end
+    if not round_trip(2026, 10, 24, 8, 12, 50) or not round_trip(2100, 3, 1, 0, 0, 0) then return 2 end
+    if not round_trip(1999, 12, 31, 23, 59, 59) or not round_trip(2038, 1, 19, 3, 14, 8) or not round_trip(2000, 3, 1, 0, 0, 0) then return 2 end
+
+    -- 3: the formats of a date and a time.
+    t = rtc_days(2026, 10, 24) * 86400 + 8 * 3600 + 12 * 60 + 50
+    if not text_is(clock_format_date(t, &text[0]), "2026-10-24 08:12:50") then return 3 end
+    if not text_is(clock_format_hm(t, &text[0]), "08:12") then return 3 end
+    if not text_is(clock_format_date(0, &text[0]), "1970-01-01 00:00:00") then return 3 end
+
+    -- 4: the uptime in words.
+    if not uptime_is(0, "up 0 s") or not uptime_is(59, "up 59 s") or not uptime_is(60, "up 1 min") then return 4 end
+    if not uptime_is(3599, "up 59 min") or not uptime_is(3600, "up 1 h 0 min") or not uptime_is(11520, "up 3 h 12 min") then return 4 end
+    if not uptime_is(86399, "up 23 h 59 min") or not uptime_is(86400, "up 1 d 0 h") or not uptime_is(183600, "up 2 d 3 h") then return 4 end
+
+    -- 5: the offsets the parser takes and refuses.
+    if parse("+02:00") != 120 or parse("-05:30") != (330 | CLOCK_TZ_WEST) or parse("utc") != 0 or parse("+00:00") != 0 or parse("-00:00") != 0 then return 5 end
+    if parse("+14:00") != 840 or parse("-14:00") != (840 | CLOCK_TZ_WEST) then return 5 end
+    if parse("+14:01") != CLOCK_TZ_BAD or parse("+02:60") != CLOCK_TZ_BAD or parse("+2:00") != CLOCK_TZ_BAD or parse("02:00") != CLOCK_TZ_BAD then return 6 end
+    if parse("+ab:cd") != CLOCK_TZ_BAD or parse("") != CLOCK_TZ_BAD or parse("UTC") != CLOCK_TZ_BAD or parse("+02:00 ") != CLOCK_TZ_BAD then return 6 end
+
+    -- 7: the local time from the stand-in clock with offsets east and west, and no date without a clock.
+    fake_now <- t
+    clock_tz_apply(0)
+    if clock_unix() != t or clock_local() != t or not hm_is("08:12") or not tz_is("+00:00") then return 7 end
+    clock_tz_apply(120)
+    if clock_local() != t + 7200 or not hm_is("10:12") or not tz_is("+02:00") then return 7 end
+    clock_tz_apply(330 | CLOCK_TZ_WEST)
+    if clock_local() != t - 19800 or not hm_is("02:42") or not tz_is("-05:30") then return 7 end
+    fake_now <- 0
+    if clock_local() != 0 then return 8 end
+    fake_now <- 100
+    if clock_local() != 0 then return 8 end
+    clock_tz_apply(0)
+    if clock_local() != 100 then return 8 end
+
+    -- 9-10: without a file system nothing is written and the offset stays; bad texts are refused.
+    clock_tz_apply(120)
+    if set("+01:00") or clock_tz_abs != 120 then return 9 end
+    if clock_tz_read() or clock_tz_abs != 0 or clock_tz_west then return 9 end
+    if set("+1:00") or set("") or set("utc ") or clock_tz_abs != 0 then return 10 end
+
+    -- 11-14: /etc/timezone on a RAM disk, written as the system with the bits 64 and read back.
+    if not ram_format() then return 11 end
+    if clock_tz_read() or clock_tz_abs != 0 then return 11 end
+    if not set("+02:00") or clock_tz_abs != 120 or clock_tz_west then return 12 end
+    if not ram_file_is(CLOCK_TZ_PATH, "+02:00\n") then return 12 end
+    var st: FsStat
+    if not ram_stat(CLOCK_TZ_PATH, &st) or st.owner != FS_UID_SYSTEM or st.mode != CLOCK_TZ_MODE_64 then return 12 end
+    clock_tz_apply(0)
+    if not clock_tz_read() or clock_tz_abs != 120 or clock_tz_west then return 13 end
+    if not set("-05:30") or not ram_file_is(CLOCK_TZ_PATH, "-05:30\n") or clock_tz_abs != 330 or not clock_tz_west then return 13 end
+    if set("+15:00") or clock_tz_abs != 330 or not ram_file_is(CLOCK_TZ_PATH, "-05:30\n") then return 13 end
+    if not set("utc") or not ram_file_is(CLOCK_TZ_PATH, "+00:00\n") or clock_tz_abs != 0 or clock_tz_west then return 14 end
+    if not ram_write_file(CLOCK_TZ_PATH, "+03:00\r\n") or not clock_tz_read() or clock_tz_abs != 180 then return 14 end
+    if not ram_write_file(CLOCK_TZ_PATH, "-01:00") or not clock_tz_read() or clock_tz_abs != 60 or not clock_tz_west then return 14 end
+    if not ram_write_file(CLOCK_TZ_PATH, "+99:00\n") or clock_tz_read() or clock_tz_abs != 0 or clock_tz_west then return 14 end
+    if not ram_write_file(CLOCK_TZ_PATH, "") or clock_tz_read() or clock_tz_abs != 0 then return 14 end
+
+    -- 15: zones by name; each in the table finds itself, other texts are no zone.
+    for i in 0 .. CLOCK_ZONES do
+        z = clock_zone_name(i)
+        if clock_zone_find(&z.bytes[0], z.len) != i then return 15 end
+    end
+    if zone("europe/berlin") != CLOCK_ZONE_NONE or zone("Europe/Berli") != CLOCK_ZONE_NONE or zone("") != CLOCK_ZONE_NONE then return 15 end
+
+    -- 16: the European Union's switches of 2026 and 2027, one second before and at each, in Europe/Berlin.
+    clock_zone_apply(zone("Europe/Berlin"))
+    if not offset_is(1774745999, 60, "CET") or not offset_is(1774746000, 120, "CEST") then return 16 end
+    if not offset_is(1792889999, 120, "CEST") or not offset_is(1792890000, 60, "CET") then return 16 end
+    if not offset_is(1806195599, 60, "CET") or not offset_is(1806195600, 120, "CEST") then return 16 end
+    if not offset_is(1824944399, 120, "CEST") or not offset_is(1824944400, 60, "CET") then return 16 end
+    fake_now <- 1792889999
+    if clock_local() != 1792889999 + 7200 or not tz_is("+02:00") then return 16 end
+    fake_now <- 1792890000
+    if clock_local() != 1792890000 + 3600 or not tz_is("+01:00") then return 16 end
+    -- The same switches in London and Helsinki, at the same instant.
+    clock_zone_apply(zone("Europe/London"))
+    if not offset_is(1792889999, 60, "BST") or not offset_is(1792890000, 0, "GMT") then return 16 end
+    clock_zone_apply(zone("Europe/Helsinki"))
+    if not offset_is(1774745999, 120, "EET") or not offset_is(1774746000, 180, "EEST") then return 16 end
+
+    -- 17: the United States' switches of 2025 and 2026 in New York, and none in Phoenix and Tokyo.
+    clock_zone_apply(zone("America/New_York"))
+    if not offset_is(1741503599, -300, "EST") or not offset_is(1741503600, -240, "EDT") then return 17 end
+    if not offset_is(1762063199, -240, "EDT") or not offset_is(1762063200, -300, "EST") then return 17 end
+    if not offset_is(1772953199, -300, "EST") or not offset_is(1772953200, -240, "EDT") then return 17 end
+    if not offset_is(1793512799, -240, "EDT") or not offset_is(1793512800, -300, "EST") then return 17 end
+    fake_now <- 1793512800
+    if clock_local() != 1793512800 - 18000 or not tz_is("-05:00") then return 17 end
+    clock_zone_apply(zone("America/Los_Angeles"))
+    if not offset_is(1772953200 + 3 * 3600 - 1, -480, "PST") or not offset_is(1772953200 + 3 * 3600, -420, "PDT") then return 17 end
+    clock_zone_apply(zone("America/Phoenix"))
+    if not offset_is(1780000000, -420, "MST") then return 17 end
+    clock_zone_apply(zone("Asia/Tokyo"))
+    if not offset_is(1780000000, 540, "JST") then return 17 end
+    clock_zone_apply(zone("Asia/Kolkata"))
+    if not offset_is(1780000000, 330, "IST") then return 17 end
+
+    -- 18: /etc/timezone with a zone's name, set, read back and replaced by an offset again.
+    if not set("Europe/Berlin") or not ram_file_is(CLOCK_TZ_PATH, "Europe/Berlin\n") or clock_zone != zone("Europe/Berlin") + 1 or clock_tz_abs != 60 then return 18 end
+    clock_tz_apply(0)
+    if not clock_tz_read() or clock_zone != zone("Europe/Berlin") + 1 then return 18 end
+    if set("Mars/Olympus") or not ram_file_is(CLOCK_TZ_PATH, "Europe/Berlin\n") then return 18 end
+    if not set("+01:00") or clock_zone != 0 or not ram_file_is(CLOCK_TZ_PATH, "+01:00\n") then return 18 end
+    if not ram_write_file(CLOCK_TZ_PATH, "America/New_York\r\n") or not clock_tz_read() or clock_zone != zone("America/New_York") + 1 or not clock_tz_west then return 18 end
+    if not clock_tz_valid(&"Asia/Tokyo".bytes[0], 10) or clock_tz_valid(&"Asia".bytes[0], 4) then return 18 end
+    return 0
+end
+
+proc zone(s: str) -> u64 in any
+    if s.len == 0 then return clock_zone_find(&"x".bytes[0], 0) end
+    return clock_zone_find(&s.bytes[0], s.len)
+end
+
+-- The offset in minutes and the abbreviation of the current zone at t.
+proc offset_is(t: u64, m: i64, abbr: str) -> bool in any
+    if clock_offset_at(t) != m then return false end
+    fake_now <- t
+    return text_is(clock_format_abbr(&text[0]), abbr)
+end

@@ -1,0 +1,529 @@
+-- Runs a program on TamXOs: compiles it with the host entry into the run buffer, calls it on its own stack and survives its faults and endless loops.
+
+use "driver.tmxl"
+use "check.tmxl"
+use "gen.tmxl"
+use "../irq.tmxl"
+use "../pit.tmxl"
+
+-- 224 MiB of physical memory reserved at boot for the programs run on TamXOs.
+const RUN_GUARD: u64 = 4096
+-- The output a load first asks for; a window doubles it while the generator runs out.
+const RUN_OUT_FIRST: u64 = 4194304
+const RUN_STACK_SIZE: u64 = 1048576
+-- The largest and the smallest area an unrestricted test is tried in, halving between them; a program compiles once, so the area comes first.
+const RUN_TEST_MAX: u64 = 268435456
+const RUN_TEST_MIN: u64 = 67108864
+-- 1000 ticks of the 100 Hz timer are 10 s.
+const RUN_TIME_LIMIT: u64 = 1000
+const RUN_WRITE_MAX: u64 = 65536
+const RUN_PAGE_FAULT: u64 = 14
+const RUN_RFLAGS_IF: u64 = 0x200
+const RUN_SERVICES: str = "sys_services"
+const RUN_LOW: str = "sys_low"
+const RUN_HIGH: str = "sys_high"
+const RUN_TRAP: str = "sys_trap"
+const RUN_CALL: str = "sys_call"
+const RUN_INDEX_SLOT: str = "sys_index"
+
+-- How the last program ended: it returned, an exception stopped it, the time limit did, or a range check of the sandbox did.
+const RUN_OK: u64 = 0
+const RUN_FAULT: u64 = 1
+const RUN_TIMEOUT: u64 = 2
+const RUN_BOUNDS: u64 = 3
+const RUN_INDEX: u64 = 4
+
+-- What a failed index check pushed before it called through sys_index (ADR 0057), in the order it lies on the stack: the file's name as a str, the line, the array's length and the index.
+record IndexFault
+    file   : str
+    line   : u64
+    length : u64
+    index  : u64
+end
+
+-- The kernel stack run_call left, the address it resumes at after a fault or timeout, and the top of the program's stack.
+record RunContext
+    kernel_rsp  : u64
+    recover_rip : u64
+    stack_top   : u64
+end
+
+static run_ctx : RunContext
+static run_base : @u8
+static run_cap : u64
+static run_result_ : u64
+-- What the last load made, kept in the compiler's domain.
+static run_blob_len_ : u64 in compile
+static run_bss_len_ : u64 in compile
+static run_entry : u64
+static run_ready : bool
+static run_active : bool
+static run_deadline : u64
+-- Set while a process lives in the run buffer, which run and test then leave alone.
+-- Set when the last load failed only because the program did not fit.
+static run_too_large : bool in compile
+static run_outcome_ : u64
+static run_fault_vector_ : u64
+static run_fault_error_ : u64
+static run_fault_rip_ : u64
+static run_fault_addr_ : u64
+
+proc run_output_unset(p: @u8, n: u64) in any
+end
+
+-- Receives what the program writes with sys.write; the shell points it at the session.
+static run_output : proc(@u8, u64) = run_output_unset
+
+-- Holds run_write as a procedure value, whose word is the absolute address the program's sys_services slot receives.
+static run_service_write : proc(@u8, u64) -> u64 = run_write
+
+proc run_call_unset(n: u64, p: @u8, b: u64, c: u64) -> u64 in any
+    return 0
+end
+
+-- Receives sys.call(n, p, b, c) through the slot sys_call; the process layer points it at its service dispatcher.
+static run_service_call : proc(u64, @u8, u64, u64) -> u64 = run_call_unset
+
+-- Holds run_trap as a procedure value, whose word is the absolute address the program's sys_trap slot receives.
+static run_trap_entry : proc() = run_trap
+
+-- The last failed index check of a run program, and run_index_trap as a procedure value for the program's sys_index slot.
+static run_index_fault : IndexFault
+static run_index_entry : proc() = run_index_trap
+
+-- Makes out[0 .. want) writable memory and returns how many bytes from out are, at least want when it worked; the kernel maps a window's frames (M49), a plain buffer is all there already.
+static run_ensure : proc(@u8, u64) -> u64 in compile in compile = run_ensure_plain
+-- Set while run_load_into loads into a window: the text ends on a page.
+static run_page_text : bool in compile
+-- After a load: keeps used bytes from out, maps the stack below out + cap and protects the text of text bytes; false when there is no memory for the stack.
+static run_after_load : proc(@u8, u64, u64, u64, u64) -> bool in compile in compile = run_after_plain
+-- Gives back what a load into out took, once its program ended or the load failed.
+static run_release : proc(@u8) = run_release_plain
+-- True when [addr, addr + len) of the run buffer is memory, for the bytes sys.write passes on.
+static run_mapped : proc(u64, u64) -> bool = run_mapped_plain
+-- True when the last load failed for want of memory rather than in the compiler.
+static run_no_memory : bool in compile
+-- Unrestricted tests run in frames in a row on the identity map, since kernel tests take their statics for physical memory and run code they generate there; 0 when there are none.
+-- Loads a fresh floating-point state before a run or test program (ADR 0111); the kernel points it at fpu_reset.
+static run_fpu_reset : proc() = run_fpu_reset_none
+static run_test_take : proc(u64) -> u64 = run_test_take_none
+static run_test_give : proc(u64, u64) = run_test_give_none
+-- The test area in use, 0 when none, and the run window it stands in for meanwhile.
+static run_test_at : u64 = 0
+static run_test_size : u64 = 0
+static run_win_base : @u8
+static run_win_cap : u64
+
+proc run_fpu_reset_none() in any
+end
+
+proc run_test_take_none(size: u64) -> u64 in any
+    return 0
+end
+
+proc run_test_give_none(at: u64, size: u64) in any
+end
+
+-- Gives the test area back and puts the run window in its place again.
+proc run_test_end() in any
+    if run_test_at == 0 then return end
+    run_test_give(run_test_at, run_test_size)
+    run_test_at <- 0
+    run_base <- run_win_base
+    run_cap <- run_win_cap
+end
+
+proc run_ensure_plain(out: @u8, want: u64) -> u64 in compile
+    return want
+end
+
+proc run_after_plain(out: @u8, cap: u64, used: u64, stack: u64, text: u64) -> bool in compile
+    return true
+end
+
+proc run_release_plain(out: @u8) in any
+end
+
+proc run_mapped_plain(addr: u64, len: u64) -> bool in any
+    return true
+end
+
+-- Hands the executable buffer to the runner; the kernel takes it from the frame allocator, tests pass a static.
+proc run_set_buffer(p: @u8, cap: u64) in any
+    run_base <- p
+    run_cap <- cap
+end
+
+proc run_buffer_cap() -> u64 in any
+    return run_cap
+end
+
+proc run_buffer_base() -> @u8 in any
+    return run_base
+end
+
+-- True when addr lies in the run buffer.
+proc run_in_buffer(addr: u64) -> bool in any
+    base = trust u64 run_base
+    return run_cap != 0 and addr >= base and addr - base < run_cap
+end
+
+-- The kernel side of sys.write: passes on bytes from the run buffer only, at most 65536 per call, and returns their count.
+proc run_write(p: @u8, n: u64) -> u64 in any
+    start = trust u64 p
+    base = trust u64 run_base
+    if n == 0 or run_cap == 0 or start < base or n > run_cap or start - base > run_cap - n then
+        return 0
+    end
+    var count = n
+    if count > RUN_WRITE_MAX then
+        count <- RUN_WRITE_MAX
+    end
+    if run_test_at == 0 and not run_mapped(start, count) then return 0 end
+    run_output(p, count)
+    return count
+end
+
+-- Saves the callee-saved registers and the kernel stack, switches to the program's stack and calls entry; a fault or timeout resumes at .recover.
+asm proc run_call(entry: u64) -> u64
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    lea rcx, [rip + run_ctx]
+    mov [rcx], rsp
+    lea rax, [rip + .recover]
+    mov [rcx + 8], rax
+    mov rax, [rsp + 56]
+    mov rsp, [rcx + 16]
+    call rax
+    lea rcx, [rip + run_ctx]
+    mov rsp, [rcx]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.recover:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+end
+
+-- Target of sys_trap, called by a failed range check with the address in rax: records it with outcome 3 (RUN_BOUNDS) and resumes at run_call's recovery path.
+asm proc run_trap()
+    lea rcx, [rip + run_fault_addr_]
+    mov [rcx], rax
+    lea rcx, [rip + run_outcome_]
+    mov qword [rcx], 3
+    lea rcx, [rip + run_ctx]
+    mov rsp, [rcx]
+    jmp [rcx + 8]
+end
+
+-- Target of sys_index: keeps what the failed check pushed, records outcome 4 (RUN_INDEX) and resumes at run_call's recovery path.
+asm proc run_index_trap()
+    lea rcx, [rip + run_index_fault]
+    mov rax, [rsp + 8]
+    mov [rcx], rax
+    mov rax, [rsp + 16]
+    mov [rcx + 8], rax
+    mov rax, [rsp + 24]
+    mov [rcx + 16], rax
+    mov rax, [rsp + 32]
+    mov [rcx + 24], rax
+    lea rcx, [rip + run_outcome_]
+    mov qword [rcx], 4
+    lea rcx, [rip + run_ctx]
+    mov rsp, [rcx]
+    jmp [rcx + 8]
+end
+
+-- The last failed index check of a run program.
+proc run_index_info() -> @IndexFault in any
+    return &run_index_fault
+end
+
+-- The file name of the last failed index check, copied out of the program before its window goes back.
+static run_index_name_ : [u8; 64]
+static run_index_name_n : u64 = 0
+
+proc run_index_keep() in any
+    var n = run_index_fault.file.len
+    if n > 64 then n <- 64 end
+    mem.copy(&run_index_name_[0], &run_index_fault.file.bytes[0], n)
+    run_index_name_n <- n
+end
+
+proc run_index_name() -> @u8 in any
+    return &run_index_name_[0]
+end
+
+proc run_index_name_len() -> u64 in any
+    return run_index_name_n
+end
+
+-- Points the interrupted frame at the recovery path of run_call, back on the kernel stack with interrupts enabled.
+proc run_unwind(f: @IrqFrame) in irq
+    run_active <- false
+    f.rip <- run_ctx.recover_rip
+    f.rsp <- run_ctx.kernel_rsp
+    f.rflags <- f.rflags | RUN_RFLAGS_IF
+end
+
+-- Exception hook: a fault at an address in the run buffer ends the program instead of the kernel.
+proc run_recover(f: @IrqFrame) -> bool in irq
+    if not run_active or not run_in_buffer(f.rip) then
+        return false
+    end
+    run_fault_vector_ <- f.vector
+    run_fault_error_ <- f.error
+    run_fault_rip_ <- f.rip
+    run_fault_addr_ <- 0
+    if f.vector == RUN_PAGE_FAULT then
+        run_fault_addr_ <- cpu.cr2()
+    end
+    run_outcome_ <- RUN_FAULT
+    run_unwind(f)
+    return true
+end
+
+-- Timer hook: once the time limit has passed, the next tick that finds the program in its own code ends it.
+proc run_watchdog(f: @IrqFrame) in irq
+    if run_active and pit_ticks() >= run_deadline and run_in_buffer(f.rip) then
+        run_outcome_ <- RUN_TIMEOUT
+        run_unwind(f)
+    end
+end
+
+-- Loads, checks and generates the program into [out, out + cap) and fills its slots: sys_services with write, sys_call with call, sys_trap with trap, sys_index with index, sys_low and sys_high with the bounds; restricted selects the checker's run mode and the sandbox.
+proc run_load_into(root: @u8, len: u64, restricted: bool, out: @u8, cap: u64, stack: u64, write: u64, call: u64, trap: u64, index: u64) -> bool in compile
+    run_too_large <- false
+    run_no_memory <- false
+    if cap == 0 then
+        diag_reset()
+        return diag_error(0, 0, "no run buffer")
+    end
+    if not drv_load(root, len) then
+        return false
+    end
+    check_restricted <- restricted
+    accepted = check_program(false)
+    check_restricted <- false
+    if not accepted then
+        return false
+    end
+    gen_sandbox <- restricted
+    gen_page_text <- run_page_text
+    -- The generator writes into what is mapped; when it runs out, twice as much is mapped and the program generated again.
+    var out_cap = RUN_OUT_FIRST
+    if out_cap > cap then out_cap <- cap end
+    out_cap <- run_ensure(out, out_cap)
+    var generated = false
+    loop
+        generated <- gen_program(0, 0, ENTRY_HOST, out, out_cap)
+        if generated or not gen_out_full or out_cap >= cap then break end
+        var more = out_cap * 2
+        if more > cap then more <- cap end
+        got = run_ensure(out, more)
+        if got <= out_cap then break end
+        out_cap <- got
+        diag_reset()
+    end
+    gen_sandbox <- false
+    gen_page_text <- false
+    if not generated then
+        return false
+    end
+    blob = gen_blob_len()
+    bss = gen_bss_size()
+    need = blob + bss + RUN_GUARD + stack
+    if need > cap then
+        run_too_large <- true
+        diag_begin(0, 0)
+        diag_text("the program needs ")
+        diag_dec(need)
+        diag_text(" bytes, the run buffer holds ")
+        diag_dec(cap)
+        return diag_end()
+    end
+    if run_ensure(out, blob + bss + RUN_GUARD) < blob + bss + RUN_GUARD then
+        run_no_memory <- true
+        diag_begin(0, 0)
+        diag_text("not enough memory for the program's ")
+        diag_dec(blob + bss)
+        diag_text(" bytes")
+        return diag_end()
+    end
+    mem.set(&out[blob], 0, bss + RUN_GUARD)
+    base = trust u64 out
+    for i in 0 .. gen_reloc_count() do
+        pos = gen_reloc_pos(i)
+        v = base + gen_reloc_target(i)
+        for b in 0 .. 8 do
+            out[pos + b] <- (v >> (8 * b)) as u8
+        end
+    end
+    for i in 0 .. gen_symbol_count() do
+        off = gen_symbol_value(i)
+        name = gen_symbol_name(i)
+        if off + 8 <= blob + bss then
+            slot = trust @u64 &out[off]
+            if str_equal(name, RUN_SERVICES) then
+                slot^ <- write
+            elif str_equal(name, RUN_LOW) then
+                slot^ <- base
+            elif str_equal(name, RUN_HIGH) then
+                slot^ <- base + cap
+            elif str_equal(name, RUN_TRAP) then
+                slot^ <- trap
+            elif str_equal(name, RUN_CALL) then
+                slot^ <- call
+            elif str_equal(name, RUN_INDEX_SLOT) then
+                slot^ <- index
+            end
+        end
+    end
+    run_blob_len_ <- blob
+    run_bss_len_ <- bss
+    if not run_after_load(out, cap, blob + bss + RUN_GUARD, stack, gen_text_size()) then
+        run_no_memory <- true
+        diag_begin(0, 0)
+        diag_text("not enough memory for the program's stack")
+        return diag_end()
+    end
+    return true
+end
+
+-- Loads the program into the run buffer with the run module's own slot targets and prepares it for run_start; the caller has reset the compiler and set its hooks.
+proc run_load(root: @u8, len: u64, restricted: bool) -> bool in thread
+    run_ready <- false
+    run_release(run_base)
+    run_test_end()
+    run_result_ <- 0
+    run_outcome_ <- RUN_OK
+    service = trust @u64 &run_service_write
+    call = trust @u64 &run_service_call
+    trap = trust @u64 &run_trap_entry
+    index = trust @u64 &run_index_entry
+    var loaded = false
+    var tried = false
+    var size = RUN_TEST_MAX
+    while not restricted and size >= RUN_TEST_MIN do
+        at = run_test_take(size)
+        if at != 0 then
+            tried <- true
+            run_win_base <- run_base
+            run_win_cap <- run_cap
+            run_base <- trust @u8 at
+            run_cap <- size
+            run_test_at <- at
+            run_test_size <- size
+            b = run_base
+            c = run_cap
+            enter compile do
+                loaded <- run_load_into(root, len, false, b, c, RUN_STACK_SIZE, service^, call^, trap^, index^)
+            end
+            if not loaded then
+                run_test_end()
+                return false
+            end
+            break
+        end
+        size <- size / 2
+    end
+    if not loaded and not tried then
+        b = run_base
+        c = run_cap
+        enter compile do
+            run_page_text <- true
+            loaded <- run_load_into(root, len, restricted, b, c, RUN_STACK_SIZE, service^, call^, trap^, index^)
+            run_page_text <- false
+        end
+        if not loaded then
+            run_release(run_base)
+            return false
+        end
+    end
+    if not loaded then return false end
+    base = trust u64 run_base
+    run_entry <- base
+    run_ctx.stack_top <- (base + run_cap) & ~0xF
+    run_ready <- true
+    return true
+end
+
+-- Calls the loaded program once on its own stack with the time limit armed and records how it ended.
+proc run_start() in any
+    if not run_ready then
+        return
+    end
+    run_ready <- false
+    run_result_ <- 0
+    run_outcome_ <- RUN_OK
+    run_deadline <- pit_ticks() + RUN_TIME_LIMIT
+    run_active <- true
+    run_fpu_reset()
+    result = run_call(run_entry)
+    run_active <- false
+    if run_outcome_ == RUN_OK then
+        run_result_ <- result
+    elif run_outcome_ == RUN_INDEX then
+        run_index_keep()
+    end
+    run_release(run_base)
+    run_test_end()
+end
+
+-- Loads and runs a program; false with a diagnostic when it does not compile, true when it ran, however it ended.
+proc run_program(root: @u8, len: u64, restricted: bool) -> bool in thread
+    if not run_load(root, len, restricted) then
+        return false
+    end
+    run_start()
+    return true
+end
+
+proc run_result() -> u64 in any
+    return run_result_
+end
+
+proc run_outcome() -> u64 in any
+    return run_outcome_
+end
+
+proc run_fault_vector() -> u64 in any
+    return run_fault_vector_
+end
+
+proc run_fault_error() -> u64 in any
+    return run_fault_error_
+end
+
+proc run_fault_rip() -> u64 in any
+    return run_fault_rip_
+end
+
+proc run_fault_addr() -> u64 in any
+    return run_fault_addr_
+end
+
+proc run_time_limit_ticks() -> u64 in any
+    return RUN_TIME_LIMIT
+end
+
+proc run_blob_len() -> u64 in any
+    return run_blob_len_
+end
+
+proc run_bss_len() -> u64 in any
+    return run_bss_len_
+end

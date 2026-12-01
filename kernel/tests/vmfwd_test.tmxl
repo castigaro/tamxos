@@ -1,0 +1,286 @@
+-- Host test of vmfwd.tmxl (M74): the TCP side and the vsock side played by fakes: a port opened and refused while taken, a connection taken into a bridge, the request tcp <port> framed to the daemon, bytes relayed both ways also in pieces, no read from the client while the guest's side is full, the end of either side closing the other after its bytes, a guest without a free vsock connection or gone, and the guest's end closing everything.
+
+use "../vmfwd.tmxl"
+
+-- The TCP side: the ports listening, the handle the next accept gives, the client's bytes served by recv, the bytes the client got, how many a send takes at most, the socket's state, whether the client closed, and the closes.
+static t_listening : [bool; 65536]
+static t_accept_h : u64 = SOCK_NONE
+static t_tcp_in : [u8; 4096]
+static t_tcp_in_n : u64
+static t_tcp_in_at : u64
+static t_tcp_out : [u8; 8192]
+static t_tcp_out_n : u64
+static t_tcp_take : u64 = 8192
+static t_tcp_state : u64 = TCP_ESTABLISHED
+static t_tcp_peer_closed : bool
+static t_tcp_closes : u64
+-- The vsock side: the connects with the port asked for, whether to refuse, the connection's state, the bytes TamXOs sent, how many a send takes at most, the daemon's bytes served by recv, the closes, and whether the guest lives.
+static t_vs_connects : u64
+static t_vs_port : u64
+static t_vs_refuse : bool
+static t_vs_state : u64 = VM_VSOCK_CONNECTING
+static t_vs_out : [u8; 8192]
+static t_vs_out_n : u64
+static t_vs_take : u64 = 4096
+static t_vs_in : [u8; 4096]
+static t_vs_in_n : u64
+static t_vs_in_at : u64
+static t_vs_closes : u64
+static t_alive : bool = true
+
+proc t_listen(port: u16) -> bool in any
+    t_listening[port] <- true
+    return true
+end
+
+proc t_unlisten(port: u16) in any
+    t_listening[port] <- false
+end
+
+proc t_is_listening(port: u16) -> bool in any
+    return t_listening[port]
+end
+
+proc t_accept(port: u16) -> u64 in any
+    h = t_accept_h
+    t_accept_h <- SOCK_NONE
+    return h
+end
+
+proc t_recv(h: u64, buf: @u8, max: u64) -> u64 in any
+    var n = t_tcp_in_n - t_tcp_in_at
+    if n > max then n <- max end
+    if n > 0 then mem.copy(buf, &t_tcp_in[t_tcp_in_at % 4096], n) end
+    t_tcp_in_at <- t_tcp_in_at + n
+    return n
+end
+
+proc t_send(h: u64, data: @u8, len: u64) -> u64 in any
+    var n = len
+    if n > t_tcp_take then n <- t_tcp_take end
+    if n > 8192 - t_tcp_out_n then n <- 8192 - t_tcp_out_n end
+    if n > 0 then mem.copy(&t_tcp_out[t_tcp_out_n % 8192], data, n) end
+    t_tcp_out_n <- t_tcp_out_n + n
+    return n
+end
+
+proc t_close(h: u64) in any
+    t_tcp_closes <- t_tcp_closes + 1
+end
+
+proc t_state(h: u64) -> u64 in any
+    return t_tcp_state
+end
+
+proc t_peer_closed(h: u64) -> bool in any
+    return t_tcp_peer_closed
+end
+
+proc t_vs_connect(k: u64, port: u64) -> u64 in any
+    t_vs_connects <- t_vs_connects + 1
+    t_vs_port <- port
+    if t_vs_refuse then return VM_VSOCK_CONNS end
+    return 2
+end
+
+proc t_vs_state_of(k: u64, c: u64) -> u64 in any
+    return t_vs_state
+end
+
+proc t_vs_send(k: u64, c: u64, src: @u8, n: u64) -> u64 in any
+    if t_vs_state != VM_VSOCK_OPEN then return 0 end
+    var m = n
+    if m > t_vs_take then m <- t_vs_take end
+    if m > 8192 - t_vs_out_n then m <- 8192 - t_vs_out_n end
+    if m > 0 then mem.copy(&t_vs_out[t_vs_out_n % 8192], src, m) end
+    t_vs_out_n <- t_vs_out_n + m
+    return m
+end
+
+proc t_vs_recv(k: u64, c: u64, dst: @u8, max: u64) -> u64 in any
+    var n = t_vs_in_n - t_vs_in_at
+    if n > max then n <- max end
+    if n > 0 then mem.copy(dst, &t_vs_in[t_vs_in_at % 4096], n) end
+    t_vs_in_at <- t_vs_in_at + n
+    return n
+end
+
+proc t_vs_close(k: u64, c: u64) in any
+    t_vs_closes <- t_vs_closes + 1
+end
+
+proc t_alive_of(k: u64, pid: u64) -> bool in any
+    return t_alive
+end
+
+-- The client sends s.
+proc t_feed_tcp(s: str) in any
+    mem.copy(&t_tcp_in[t_tcp_in_n % 4096], &s.bytes[0], s.len)
+    t_tcp_in_n <- t_tcp_in_n + s.len
+end
+
+-- The daemon sends s.
+proc t_feed_vs(s: str) in any
+    mem.copy(&t_vs_in[t_vs_in_n % 4096], &s.bytes[0], s.len)
+    t_vs_in_n <- t_vs_in_n + s.len
+end
+
+-- Whether the client got s from byte from on.
+proc t_tcp_out_is(from: u64, s: str) -> bool in any
+    if t_tcp_out_n != from + s.len then return false end
+    for i in 0 .. s.len do
+        if t_tcp_out[(from + i) % 8192] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- Whether the daemon got s from byte from on.
+proc t_vs_out_is(from: u64, s: str) -> bool in any
+    if t_vs_out_n != from + s.len then return false end
+    for i in 0 .. s.len do
+        if t_vs_out[(from + i) % 8192] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- The buffers and counters of both sides emptied for the next section.
+proc t_reset() in any
+    t_tcp_in_n <- 0
+    t_tcp_in_at <- 0
+    t_tcp_out_n <- 0
+    t_tcp_take <- 8192
+    t_tcp_state <- TCP_ESTABLISHED
+    t_tcp_peer_closed <- false
+    t_vs_out_n <- 0
+    t_vs_take <- 4096
+    t_vs_in_n <- 0
+    t_vs_in_at <- 0
+    t_vs_refuse <- false
+    t_alive <- true
+end
+
+proc t_polls(n: u64) in any
+    for i in 0 .. n do vmfwd_poll() end
+end
+
+proc kmain(u: u64) -> u64 in boot
+    vmfwd_listen <- t_listen
+    vmfwd_unlisten <- t_unlisten
+    vmfwd_listening <- t_is_listening
+    vmfwd_accept <- t_accept
+    vmfwd_recv <- t_recv
+    vmfwd_send <- t_send
+    vmfwd_close <- t_close
+    vmfwd_state <- t_state
+    vmfwd_peer_closed <- t_peer_closed
+    vmfwd_vs_connect <- t_vs_connect
+    vmfwd_vs_state <- t_vs_state_of
+    vmfwd_vs_send <- t_vs_send
+    vmfwd_vs_recv <- t_vs_recv
+    vmfwd_vs_close <- t_vs_close
+    vmfwd_alive <- t_alive_of
+    -- 1: a port opens and listens; the same port again, a port TamXOs listens on, TamXOs' own ports and a number that is no port are refused; the guest's ports are listed; the process id is noted.
+    if vmfwd_open(1, 11434) != VMFWD_OK or not t_listening[11434] then return 1 end
+    if vmfwd_open(2, 11434) != VMFWD_TAKEN or vmfwd_open(1, 70000) != VMFWD_TAKEN or vmfwd_open(1, 0) != VMFWD_TAKEN then return 1 end
+    if vmfwd_open(1, 7) != VMFWD_TAKEN or vmfwd_open(1, 80) != VMFWD_TAKEN or vmfwd_open(1, 443) != VMFWD_TAKEN or vmfwd_open(1, 5900) != VMFWD_TAKEN or t_listening[7] or t_listening[80] then return 1 end
+    if not vmfwd_free(6000) or vmfwd_free(22) or vmfwd_free(11434) then return 1 end
+    t_listening[22] <- true
+    if vmfwd_open(1, 22) != VMFWD_TAKEN then return 1 end
+    if vmfwd_port_of(1, 0) != 11434 or vmfwd_port_of(1, 1) != 0 or vmfwd_port_of(2, 0) != 0 then return 1 end
+    vmfwd_note_pid(1, 77)
+    if vmfwd_ports[0].pid != 77 then return 1 end
+    -- 2: a connection accepted goes into a bridge with a vsock connection to the daemon's port on its way; nothing is sent while it connects.
+    t_accept_h <- 5
+    vmfwd_poll()
+    if t_vs_connects != 1 or t_vs_port != VM_ASK_PORT or vmfwd_conns_of(1, 11434) != 1 then return 2 end
+    c = &vmfwd_conns[0]
+    if not c.used or c.sock != 5 or c.conn != 2 or c.pid != 77 or c.phase != VMFWD_CONNECT or t_vs_out_n != 0 then return 2 end
+    -- 3: the connection opens: the framed request tcp 11434 goes to the daemon, then the bridge relays.
+    t_vs_state <- VM_VSOCK_OPEN
+    t_polls(2)
+    if not t_vs_out_is(0, "\x09\x00\x00\x00tcp 11434") or c.phase != VMFWD_RELAY or c.rx != 0 then return 3 end
+    -- 4: the client's bytes reach the daemon behind the request.
+    t_feed_tcp("GET /api/tags HTTP/1.1\r\n\r\n")
+    t_polls(2)
+    if not t_vs_out_is(13, "GET /api/tags HTTP/1.1\r\n\r\n") or c.rx != 26 then return 4 end
+    -- 5: the daemon's bytes reach the client, in pieces when the socket takes five at a time.
+    t_feed_vs("HTTP/1.1 200 OK\r\n\r\n{}")
+    t_tcp_take <- 5
+    t_polls(8)
+    if not t_tcp_out_is(0, "HTTP/1.1 200 OK\r\n\r\n{}") or c.tx != 21 then return 5 end
+    t_tcp_take <- 8192
+    -- 6: while the guest's side takes nothing, the client's bytes wait in the bridge and no more are read; once it takes again everything follows in order.
+    t_reset()
+    t_vs_take <- 0
+    t_feed_tcp("0123456789")
+    t_polls(3)
+    if t_vs_out_n != 0 or c.in_n != 10 or t_tcp_in_at != 10 then return 6 end
+    t_feed_tcp("abc")
+    t_polls(3)
+    if t_tcp_in_at != 10 or t_vs_out_n != 0 then return 6 end
+    t_vs_take <- 4096
+    t_polls(4)
+    if not t_vs_out_is(0, "0123456789abc") or c.rx != 39 then return 6 end
+    -- 7: the guest's side ends with bytes still waiting: they reach the client, then the TCP side closes and the bridge goes.
+    t_feed_vs("bye")
+    t_vs_state <- VM_VSOCK_CLOSED
+    t_polls(4)
+    if not t_tcp_out_is(0, "bye") or c.used or vmfwd_conns_of(1, 11434) != 0 or t_tcp_closes != 1 or t_vs_closes != 1 then return 7 end
+    -- 8: the client ends: its last bytes reach the daemon, the vsock side is told, and the bridge goes once the daemon closed.
+    t_reset()
+    t_vs_state <- VM_VSOCK_OPEN
+    t_accept_h <- 6
+    t_polls(3)
+    if c.phase != VMFWD_RELAY or not t_vs_out_is(0, "\x09\x00\x00\x00tcp 11434") then return 8 end
+    t_feed_tcp("ping")
+    t_tcp_peer_closed <- true
+    t_polls(3)
+    if not t_vs_out_is(13, "ping") or t_vs_closes != 2 or c.phase != VMFWD_DRAIN or not c.used then return 8 end
+    t_vs_state <- VM_VSOCK_CLOSED
+    t_polls(2)
+    if c.used or t_tcp_closes != 2 then return 8 end
+    -- 9: without a free vsock connection the socket is closed and counted as refused.
+    t_reset()
+    t_vs_refuse <- true
+    t_accept_h <- 7
+    vmfwd_poll()
+    if vmfwd_conns_of(1, 11434) != 0 or t_tcp_closes != 3 or vmfwd_refused_of(1, 11434) != 1 or vmfwd_ports[0].taken != 2 then return 9 end
+    -- 10: a guest gone ends its bridge.
+    t_reset()
+    t_vs_state <- VM_VSOCK_OPEN
+    t_accept_h <- 8
+    t_polls(2)
+    if not c.used then return 10 end
+    t_alive <- false
+    vmfwd_poll()
+    if c.used or t_tcp_closes != 4 then return 10 end
+    -- 11: the guest's end closes its bridges and its ports, which open again afterwards.
+    t_reset()
+    t_vs_state <- VM_VSOCK_OPEN
+    t_accept_h <- 9
+    t_polls(2)
+    if not c.used then return 11 end
+    vmfwd_close_guest(1)
+    if c.used or t_tcp_closes != 5 or t_listening[11434] or vmfwd_port_of(1, 0) != 0 then return 11 end
+    if vmfwd_open(1, 11434) != VMFWD_OK or not t_listening[11434] then return 11 end
+    vmfwd_close_guest(1)
+    if t_listening[11434] then return 11 end
+    -- 12: the request for a two-digit port, and a second guest's port beside the first's.
+    t_reset()
+    if vmfwd_open(2, 70) != VMFWD_OK or vmfwd_open(1, 8080) != VMFWD_OK then return 12 end
+    vmfwd_note_pid(2, 5)
+    t_vs_state <- VM_VSOCK_OPEN
+    t_accept_h <- 10
+    vmfwd_poll()
+    t_accept_h <- SOCK_NONE
+    t_polls(2)
+    var fwd7 = false
+    for i in 0 .. VMFWD_CONNS do
+        if vmfwd_conns[i].used and vmfwd_conns[i].k == 2 and vmfwd_conns[i].port == 70 then fwd7 <- true end
+    end
+    if not fwd7 or not t_vs_out_is(0, "\x06\x00\x00\x00tcp 70") or vmfwd_port_of(1, 0) != 8080 or vmfwd_port_of(2, 0) != 70 then return 12 end
+    vmfwd_close_guest(2)
+    vmfwd_close_guest(1)
+    if t_listening[70] or t_listening[8080] then return 12 end
+    return 0
+end

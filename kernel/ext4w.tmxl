@@ -1,0 +1,2129 @@
+-- Changes to an ext4 mount under /mnt: files written whole or in pieces, directories, and removals; each change is one transaction through the file system's own journal (jbd2 with checksums v3), which Linux, e2fsck or e4w_recover replays after a crash.
+
+use "ext4.tmxl"
+use "mnt.tmxl"
+use "rtc.tmxl"
+use "ssh/random.tmxl"
+
+const E4W_TX_MAX: u64 = 512
+const E4W_RUNS_MAX: u64 = 1360
+const E4W_EXT_LEN: u64 = 32768
+const E4W_LEAF_MAX: u64 = 340
+const E4W_LINK_MAX: u64 = 65000
+const E4W_J_EXTS: u64 = 32
+const E4W_DENTS_MAX: u64 = 512
+const E4W_MASK: u64 = 0xFFFFFFFF
+const E4W_MD4_K2: u64 = 0x5A827999
+const E4W_MD4_K3: u64 = 0x6ED9EBA1
+
+const E4W_J_MAGIC: u64 = 0xC03B3998
+const E4W_J_DESCRIPTOR: u64 = 1
+const E4W_J_COMMIT: u64 = 2
+const E4W_J_SUPER2: u64 = 4
+const E4W_J_REVOKE: u64 = 5
+const E4W_J_I_REVOKE: u64 = 0x1
+const E4W_J_I_64BIT: u64 = 0x2
+const E4W_J_I_CSUM3: u64 = 0x10
+const E4W_T_ESCAPE: u64 = 0x1
+const E4W_T_SAME_UUID: u64 = 0x2
+const E4W_T_LAST: u64 = 0x8
+
+-- Inode flags a change refuses: immutable, append-only, encrypted, inline data, casefolded.
+const E4W_F_LOCKED: u64 = 0x30
+const E4W_F_REFUSED: u64 = 0x50000800
+const E4W_F_HUGE: u64 = 0x40000
+const E4W_C_DIR_INDEX: u64 = 0x20
+const E4W_R_LARGE_FILE: u64 = 0x2
+const E4W_R_DIR_NLINK: u64 = 0x20
+
+-- What a block of the transaction holds besides plain metadata: the block or inode bitmap of a group.
+const E4W_K_PLAIN: u64 = 0
+const E4W_K_BBMP: u64 = 1
+const E4W_K_IBMP: u64 = 2
+
+-- Why a mount is not written; E4W_OK when it is.
+const E4W_OK: u64 = 0
+const E4W_RO_FORMAT: u64 = 1
+const E4W_RO_JOURNAL: u64 = 2
+const E4W_RO_INUSE: u64 = 3
+const E4W_RO_ERRORS: u64 = 4
+const E4W_RO_ORPHANS: u64 = 5
+const E4W_RO_DAMAGED: u64 = 6
+const E4W_RO_CRASHED: u64 = 7
+const E4W_RO_MEMORY: u64 = 8
+const E4W_RO_RECOVER: u64 = 9
+
+static e4w_clock : proc() -> u64 in fs in fs = fs_unix
+-- Set by the shell: true while ext4 info or shrink holds the checker's state.
+static e4w_others : proc() -> bool in fs in fs = e4w_nobody
+-- Set for the crash test: the next commit stops after its commit block, as if the power went.
+static e4w_crash_next : bool in fs
+static e4w_crashed : bool in fs
+static e4w_crash_dev : u64 in fs
+static e4w_crash_first : u64 in fs
+static e4w_ro : u64 in fs
+
+-- The open change: the checker's state holds the volume while e4w_on is set.
+static e4w_on : bool in fs
+static e4w_tx_n : u64 in fs
+static e4w_tx_block : [u64; 512] in fs
+static e4w_tx_kind : [u64; 512] in fs
+static e4w_tx_group : [u64; 512] in fs
+static e4w_tx : @u8 in fs
+static e4w_gtouched : @u8 in fs
+static e4w_sb_old : [u8; 1024] in fs
+
+-- The journal: its extents, geometry, next sequence and checksum seed.
+static e4w_j_lblk : [u64; 32] in fs
+static e4w_j_len : [u64; 32] in fs
+static e4w_j_phys : [u64; 32] in fs
+static e4w_j_n : u64 in fs
+static e4w_j_first : u64 in fs
+static e4w_j_max : u64 in fs
+static e4w_j_seq : u64 in fs
+static e4w_j_64 : bool in fs
+static e4w_j_seed : u32 in fs
+static e4w_j_sb : [u8; 4096] in fs
+static e4w_jbuf : [u8; 4096] in fs
+
+static e4w_blk : [u8; 4096] in fs
+static e4w_blk2 : [u8; 4096] in fs
+static e4w_bmp : [u8; 4096] in fs
+static e4w_iblk : [u8; 4096] in fs
+static e4w_ino : [u8; 1024] in fs
+static e4w_dir : [u8; 1024] in fs
+static e4w_kid : [u8; 1024] in fs
+static e4w_nodes : [u8; 24576] in fs
+static e4w_dx : [u8; 8192] in fs
+static e4w_split_src : [u8; 4096] in fs
+static e4w_zero : [u8; 4] in fs
+
+-- The runs a new file's data goes to, in logical order.
+static e4w_runs_start : [u64; 1360] in fs
+static e4w_runs_len : [u64; 1360] in fs
+static e4w_nruns : u64 in fs
+static e4w_run_start : u64 in fs
+static e4w_tree_blocks : u64 in fs
+static e4w_st_left : u64 in fs
+
+-- The file being written in pieces.
+static e4w_st_dino : u64 in fs
+static e4w_st_ino : u64 in fs
+static e4w_st_size : u64 in fs
+static e4w_st_pos : u64 in fs
+static e4w_st_name : [u8; 256] in fs
+static e4w_st_name_len : u64 in fs
+static e4w_stage : [u8; 4096] in fs
+
+-- The entry a directory search found: its inode and type, block and place, and the entry before it.
+static e4w_hit_ino : u64 in fs
+static e4w_hit_type : u64 in fs
+static e4w_hit_lblk : u64 in fs
+static e4w_hit_off : u64 in fs
+static e4w_hit_prev : u64 in fs
+
+-- The htree path to a leaf: the logical block of each node and the entry taken in it.
+static e4w_dx_levels : u64 in fs
+static e4w_dx_lblk : [u64; 2] in fs
+static e4w_dx_pos : [u64; 2] in fs
+static e4w_dx_coff : [u64; 2] in fs
+static e4w_hash : u64 in fs
+
+-- A leaf being split: offset and hash of each entry, sorted by hash.
+static e4w_dent_off : [u64; 512] in fs
+static e4w_dent_hash : [u64; 512] in fs
+
+proc e4w_nobody() -> bool in fs
+    return false
+end
+
+-- Bytes
+
+proc e4w_wbe32(p: @u8, at: u64, v: u64) in fs
+    p[at] <- (v >> 24 & 0xFF) as u8
+    p[at + 1] <- (v >> 16 & 0xFF) as u8
+    p[at + 2] <- (v >> 8 & 0xFF) as u8
+    p[at + 3] <- (v & 0xFF) as u8
+end
+
+proc e4w_rec(n: u64) -> u64 in fs
+    return (8 + n + 3) & ~3
+end
+
+proc e4w_same(a: @u8, b: @u8, n: u64) -> bool in fs
+    for k in 0 .. n do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+-- Reasons
+
+proc e4w_ro_text(code: u64) -> str in any
+    if code == E4W_RO_FORMAT then return "read-only, TamXOs writes only ext4 with 4096-byte blocks, extents, metadata_csum and a journal" end
+    if code == E4W_RO_JOURNAL then return "read-only, the journal has a format TamXOs does not write" end
+    if code == E4W_RO_INUSE then return "read-only, Linux has it mounted or hibernated, or did not shut down cleanly" end
+    if code == E4W_RO_ERRORS then return "read-only, the file system has recorded errors; run e2fsck in Linux" end
+    if code == E4W_RO_ORPHANS then return "read-only, the file system has orphan inodes; start Linux once" end
+    if code == E4W_RO_DAMAGED then return "read-only, the file system's descriptors are damaged" end
+    if code == E4W_RO_CRASHED then return "read-only, the crash test stopped the last change; umount and mount again" end
+    if code == E4W_RO_MEMORY then return "read-only, out of memory" end
+    if code == E4W_RO_RECOVER then return "read-only, the journal needs a recovery TamXOs does not do; start Linux once" end
+    return "read-write"
+end
+
+-- Fails with FAT_E_READ_ONLY and the reason as its text.
+proc e4w_refuse(code: u64) -> bool in fs
+    e4w_ro <- code
+    fat_ro_text <- e4w_ro_text(code)
+    e4w_end()
+    return fat_fail(FAT_E_READ_ONLY)
+end
+
+proc e4w_busy() -> bool in fs
+    return e4w_on
+end
+
+proc e4w_stream_active() -> bool in fs
+    return e4w_on and e4w_st_size != E4_NONE
+end
+
+-- Opening and closing a change
+
+-- Opens the ext mount the reader uses for one change; false with the reason when TamXOs does not write it.
+proc e4w_begin() -> bool in fs
+    if e4w_on or e4w_others() then return fat_fail(FAT_E_BUSY) end
+    if e4w_crashed and e4w_crash_dev == mnt_dev and e4w_crash_first == mnt_first then return e4w_refuse(E4W_RO_CRASHED) end
+    e4_release()
+    e4_iblk_no <- E4_NONE
+    e4w_on <- true
+    e4w_st_size <- E4_NONE
+    e4w_tx_n <- 0
+    if not e4_open_super(mnt_dev, mnt_first, mnt_sectors) or not e4_open_geometry() then return e4w_refuse(E4W_RO_FORMAT) end
+    if not e4_has_journal then return e4w_refuse(E4W_RO_FORMAT) end
+    s = &e4_sb[0]
+    state = e4_r16(s, 0x3A)
+    if e4_r32(s, 0x60) & E4_I_RECOVER != 0 then
+        if state & 1 == 0 then return e4w_refuse(E4W_RO_INUSE) end
+        return e4w_refuse(E4W_RO_RECOVER)
+    end
+    if state & 1 == 0 then return e4w_refuse(E4W_RO_INUSE) end
+    if state & 2 != 0 then return e4w_refuse(E4W_RO_ERRORS) end
+    if e4_r32(s, 0xE8) != 0 or e4_r32(s, 0x64) & E4_R_ORPHAN_PRESENT != 0 then return e4w_refuse(E4W_RO_ORPHANS) end
+    if not e4_open_gdt() then return e4w_refuse(E4W_RO_DAMAGED) end
+    t = e4_take(E4W_TX_MAX * E4_BLOCK)
+    g = e4_take(e4_groups)
+    if t == 0 or g == 0 then return e4w_refuse(E4W_RO_MEMORY) end
+    e4w_tx <- trust @u8 t
+    e4w_gtouched <- trust @u8 g
+    if not e4w_journal_open() then return false end
+    if e4w_j_start() != 0 then return e4w_refuse(E4W_RO_RECOVER) end
+    return true
+end
+
+-- Drops the change, committed or not, and gives the checker's state back.
+proc e4w_end() in fs
+    e4w_on <- false
+    e4w_tx_n <- 0
+    e4w_st_size <- E4_NONE
+    e4_release()
+    -- A use of the released descriptors then faults at once instead of reading freed memory.
+    e4_gdt <- trust @u8 0
+    e4_iblk_no <- E4_NONE
+end
+
+-- Checks whether the ext mount the reader uses can be written; its reason code.
+proc e4w_probe() -> u64 in fs
+    if e4w_on then return E4W_OK end
+    e4w_ro <- E4W_OK
+    if e4w_begin() then e4w_end() end
+    return e4w_ro
+end
+
+-- The journal
+
+-- Collects the extents of the journal's tree at p.
+proc e4w_jmap_node(p: @u8, level: u64) -> bool in fs
+    if e4_r16(p, 0) != E4_EXT_MAGIC or level > 2 then return false end
+    n = e4_r16(p, 2)
+    depth = e4_r16(p, 6)
+    for k in 0 .. n do
+        e = &p[12 + 12 * k]
+        if depth == 0 then
+            len = e4_r16(e, 4)
+            if e4w_j_n == E4W_J_EXTS or len > E4_UNINIT_LEN then return false end
+            e4w_j_lblk[e4w_j_n] <- e4_r32(e, 0)
+            e4w_j_len[e4w_j_n] <- len
+            e4w_j_phys[e4w_j_n] <- (e4_r16(e, 6) << 32) | e4_r32(e, 8)
+            e4w_j_n <- e4w_j_n + 1
+        else
+            child = (e4_r16(e, 8) << 32) | e4_r32(e, 4)
+            b = &e4w_nodes[level * E4_BLOCK]
+            if not e4_read(child, 1, b) then return false end
+            if not e4w_jmap_node(b, level + 1) then return false end
+        end
+    end
+    return true
+end
+
+-- The block of the file system that holds block l of the journal, E4_NONE when there is none.
+proc e4w_jblock(l: u64) -> u64 in fs
+    for k in 0 .. e4w_j_n do
+        if l >= e4w_j_lblk[k] and l < e4w_j_lblk[k] + e4w_j_len[k] then return e4w_j_phys[k] + l - e4w_j_lblk[k] end
+    end
+    return E4_NONE
+end
+
+proc e4w_jsb_csum(j: @u8) -> u64 in fs
+    var c = crc32c_add(0xFFFFFFFF, j, 0xFC)
+    c <- crc32c_add(c, &e4w_zero[0], 4)
+    return crc32c_add(c, &j[0x100], 1024 - 0x100) as u64
+end
+
+proc e4w_j_start() -> u64 in fs
+    return e4_be32(&e4w_j_sb[0], 0x1C)
+end
+
+-- Reads the journal superblock and checks that this module writes its format: jbd2 version 2 with checksums v3 in CRC-32C.
+proc e4w_journal_open() -> bool in fs
+    if not e4w_inode_get(E4_JOURNAL_INO, &e4w_ino[0]) then return e4w_refuse(E4W_RO_JOURNAL) end
+    p = &e4w_ino[0]
+    e4w_j_n <- 0
+    if e4_r32(p, 0x20) & E4_F_EXTENTS == 0 or not e4w_jmap_node(&p[0x28], 0) then return e4w_refuse(E4W_RO_JOURNAL) end
+    b = e4w_jblock(0)
+    if b == E4_NONE or not e4_read(b, 1, &e4w_j_sb[0]) then return e4w_refuse(E4W_RO_JOURNAL) end
+    j = &e4w_j_sb[0]
+    if e4_be32(j, 0) != E4W_J_MAGIC or e4_be32(j, 4) != E4W_J_SUPER2 or e4_be32(j, 0xC) != E4_BLOCK then return e4w_refuse(E4W_RO_JOURNAL) end
+    var incompat = e4_be32(j, 0x28)
+    if incompat & ~(E4W_J_I_REVOKE | E4W_J_I_64BIT | E4W_J_I_CSUM3) != 0 or e4_be32(j, 0x2C) != 0 then return e4w_refuse(E4W_RO_JOURNAL) end
+    if incompat & E4W_J_I_CSUM3 != 0 then
+        if j[0x50] != 4 or e4_be32(j, 0xFC) != e4w_jsb_csum(j) then return e4w_refuse(E4W_RO_JOURNAL) end
+    else
+        -- A journal Linux never mounted gets checksums v3 as the kernel gives them at its first mount; the first commit writes them.
+        if e4_be32(j, 0x1C) != 0 then return e4w_refuse(E4W_RO_RECOVER) end
+        incompat <- incompat | E4W_J_I_CSUM3
+        if e4_64 then incompat <- incompat | E4W_J_I_64BIT end
+        e4w_wbe32(j, 0x24, e4_be32(j, 0x24) & ~1)
+        e4w_wbe32(j, 0x28, incompat)
+        j[0x50] <- 4
+    end
+    e4w_j_max <- e4_be32(j, 0x10)
+    e4w_j_first <- e4_be32(j, 0x14)
+    e4w_j_seq <- e4_be32(j, 0x18)
+    if e4w_j_first == 0 or e4w_j_max < e4w_j_first + E4W_TX_MAX + 8 then return e4w_refuse(E4W_RO_JOURNAL) end
+    if e4w_jblock(e4w_j_max - 1) == E4_NONE then return e4w_refuse(E4W_RO_JOURNAL) end
+    e4w_j_64 <- incompat & E4W_J_I_64BIT != 0
+    e4w_j_seed <- crc32c_add(0xFFFFFFFF, &j[0x30], 16)
+    return true
+end
+
+proc e4w_jwrite(l: u64, buf: @u8) -> bool in fs
+    b = e4w_jblock(l)
+    if b == E4_NONE or not e4_write(b, 1, buf) then return fat_fail(FAT_E_IO) end
+    return true
+end
+
+-- Writes the journal superblock with its log start and next sequence.
+proc e4w_jsb_write(start: u64, seq: u64) -> bool in fs
+    j = &e4w_j_sb[0]
+    e4w_wbe32(j, 0x1C, start)
+    e4w_wbe32(j, 0x18, seq & E4W_MASK)
+    e4w_wbe32(j, 0xFC, e4w_jsb_csum(j))
+    return e4w_jwrite(0, j)
+end
+
+-- The next block of the log after l.
+proc e4w_jnext(l: u64) -> u64 in fs
+    if l + 1 >= e4w_j_max then return e4w_j_first end
+    return l + 1
+end
+
+proc e4w_sb_write(s: @u8) -> bool in fs
+    e4_w32(s, 0x3FC, e4_sb_csum(s))
+    if not blkdev_write(e4_dev, e4_base + 2, 2, s) then return fat_fail(FAT_E_IO) end
+    return true
+end
+
+proc e4w_flush() -> bool in fs
+    if not blkdev_flush(e4_dev) then return fat_fail(FAT_E_IO) end
+    return true
+end
+
+-- The transaction
+
+proc e4w_tx_find(b: u64) -> u64 in fs
+    for k in 0 .. e4w_tx_n do
+        if e4w_tx_block[k] == b then return k end
+    end
+    return E4_NONE
+end
+
+-- Reads block b as the change left it so far.
+proc e4w_get(b: u64, buf: @u8) -> bool in fs
+    k = e4w_tx_find(b)
+    if k != E4_NONE then
+        mem.copy(buf, &e4w_tx[k * E4_BLOCK], E4_BLOCK)
+        return true
+    end
+    if not e4_read(b, 1, buf) then return fat_fail(FAT_E_IO) end
+    return true
+end
+
+-- Queues the new contents of block b for the commit, kind naming a bitmap whose checksum goes into group g's descriptor.
+proc e4w_put_kind(b: u64, data: @u8, kind: u64, g: u64) -> bool in fs
+    if b >= e4_blocks then return fat_fail(FAT_E_DAMAGED) end
+    var k = e4w_tx_find(b)
+    if k == E4_NONE then
+        if e4w_tx_n == E4W_TX_MAX then return fat_fail(FAT_E_TOO_BIG) end
+        k <- e4w_tx_n
+        e4w_tx_block[k] <- b
+        e4w_tx_n <- e4w_tx_n + 1
+    end
+    e4w_tx_kind[k] <- kind
+    e4w_tx_group[k] <- g
+    mem.copy(&e4w_tx[k * E4_BLOCK], data, E4_BLOCK)
+    return true
+end
+
+proc e4w_put(b: u64, data: @u8) -> bool in fs
+    return e4w_put_kind(b, data, E4W_K_PLAIN, 0)
+end
+
+proc e4w_gtouch(g: u64) in fs
+    e4w_gtouched[g] <- 1
+end
+
+proc e4w_set_csum(d: @u8, lo: u64, hi: u64, c: u64) in fs
+    e4_w16(d, lo, c & 0xFFFF)
+    if e4_dsize >= 64 then e4_w16(d, hi, c >> 16) end
+end
+
+-- Puts the bitmap checksums into the descriptors, the changed descriptor blocks and the superblock with the new free counts into the transaction.
+proc e4w_seal() -> bool in fs
+    for k in 0 .. e4w_tx_n do
+        kind = e4w_tx_kind[k]
+        g = e4w_tx_group[k]
+        p = &e4w_tx[k * E4_BLOCK]
+        if kind == E4W_K_BBMP then
+            e4w_set_csum(e4_d(g), 0x18, 0x38, e4_map_csum(p, e4_bpg / 8))
+            e4w_gtouch(g)
+        elif kind == E4W_K_IBMP then
+            e4w_set_csum(e4_d(g), 0x1A, 0x3A, e4_map_csum(p, e4_ipg / 8))
+            e4w_gtouch(g)
+        end
+    end
+    var free_blocks: u64 = 0
+    var free_inodes: u64 = 0
+    for g in 0 .. e4_groups do
+        d = e4_d(g)
+        if e4w_gtouched[g] != 0 then e4_w16(d, 0x1E, e4_desc_csum(g, d)) end
+        free_blocks <- free_blocks + e4_gfree_blocks(g)
+        free_inodes <- free_inodes + e4_gfree_inodes(g)
+    end
+    per = E4_BLOCK / e4_dsize
+    var k: u64 = 0
+    while k < e4_desc_blocks do
+        var touched = false
+        for g in k * per .. (k + 1) * per do
+            if g < e4_groups and e4w_gtouched[g] != 0 then touched <- true end
+        end
+        if touched and not e4w_put(1 + k, &e4_gdt[k * E4_BLOCK]) then return false end
+        k <- k + 1
+    end
+    s = &e4_sb[0]
+    e4_w32(s, 0xC, free_blocks & E4W_MASK)
+    if e4_64 then e4_w32(s, 0x158, free_blocks >> 32) end
+    e4_w32(s, 0x10, free_inodes)
+    e4_w32(s, 0x3FC, e4_sb_csum(s))
+    if not e4w_get(0, &e4w_blk[0]) then return false end
+    mem.copy(&e4w_blk[1024], s, 1024)
+    return e4w_put(0, &e4w_blk[0])
+end
+
+-- Writes the transaction into the journal, commits it, writes its blocks into place and empties the journal again; the flag needs_recovery covers the time in between.
+proc e4w_commit() -> bool in fs
+    if e4w_tx_n == 0 then return true end
+    -- The superblock on the disk keeps its counts until the commit; only needs_recovery goes on before the journal.
+    mem.copy(&e4w_sb_old[0], &e4_sb[0], 1024)
+    e4_w32(&e4w_sb_old[0], 0x60, e4_r32(&e4w_sb_old[0], 0x60) | E4_I_RECOVER)
+    e4_w32(&e4_sb[0], 0x60, e4_r32(&e4_sb[0], 0x60) | E4_I_RECOVER)
+    if not e4w_seal() then return false end
+    n = e4w_tx_n
+    if n + n / 200 + 4 > e4w_j_max - e4w_j_first then return fat_fail(FAT_E_TOO_BIG) end
+    -- The data of new blocks goes first, as in jbd2's ordered mode.
+    if not e4w_flush() then return false end
+    if not e4w_sb_write(&e4w_sb_old[0]) or not e4w_flush() then return false end
+    seq = e4w_j_seq
+    if not e4w_jsb_write(e4w_j_first, seq) or not e4w_flush() then return false end
+    var sq: [u8; 4]
+    e4w_wbe32(&sq[0], 0, seq)
+    var pos = e4w_j_first
+    var k: u64 = 0
+    while k < n do
+        d = &e4w_jbuf[0]
+        mem.set(d, 0, E4_BLOCK)
+        e4w_wbe32(d, 0, E4W_J_MAGIC)
+        e4w_wbe32(d, 4, E4W_J_DESCRIPTOR)
+        e4w_wbe32(d, 8, seq)
+        dpos = pos
+        pos <- e4w_jnext(pos)
+        var off: u64 = 12
+        var first = true
+        var last: u64 = 0
+        loop
+            var room: u64 = 16
+            if first then room <- 32 end
+            if k == n or off + room > E4_BLOCK - 4 then break end
+            b = e4w_tx_block[k]
+            data = &e4w_tx[k * E4_BLOCK]
+            mem.copy(&e4w_blk[0], data, E4_BLOCK)
+            var flags: u64 = 0
+            if not first then flags <- E4W_T_SAME_UUID end
+            if e4_be32(&e4w_blk[0], 0) == E4W_J_MAGIC then
+                flags <- flags | E4W_T_ESCAPE
+                e4_w32(&e4w_blk[0], 0, 0)
+            end
+            var tc = crc32c_add(e4w_j_seed, &sq[0], 4)
+            tc <- crc32c_add(tc, &e4w_blk[0], E4_BLOCK)
+            e4w_wbe32(d, off, b & E4W_MASK)
+            e4w_wbe32(d, off + 4, flags)
+            e4w_wbe32(d, off + 8, b >> 32)
+            e4w_wbe32(d, off + 12, tc as u64)
+            last <- off
+            off <- off + 16
+            if first then
+                mem.copy(&d[off], &e4w_j_sb[0x30], 16)
+                off <- off + 16
+                first <- false
+            end
+            if not e4w_jwrite(pos, &e4w_blk[0]) then return false end
+            pos <- e4w_jnext(pos)
+            k <- k + 1
+        end
+        e4w_wbe32(d, last + 4, e4_be32(d, last + 4) | E4W_T_LAST)
+        e4w_wbe32(d, E4_BLOCK - 4, crc32c_add(e4w_j_seed, d, E4_BLOCK) as u64)
+        if not e4w_jwrite(dpos, d) then return false end
+    end
+    if not e4w_flush() then return false end
+    cb = &e4w_jbuf[0]
+    mem.set(cb, 0, E4_BLOCK)
+    e4w_wbe32(cb, 0, E4W_J_MAGIC)
+    e4w_wbe32(cb, 4, E4W_J_COMMIT)
+    e4w_wbe32(cb, 8, seq)
+    now = e4w_clock()
+    e4w_wbe32(cb, 48, now >> 32)
+    e4w_wbe32(cb, 52, now & E4W_MASK)
+    e4w_wbe32(cb, 16, crc32c_add(e4w_j_seed, cb, E4_BLOCK) as u64)
+    if not e4w_jwrite(pos, cb) or not e4w_flush() then return false end
+    if e4w_crash_next then
+        e4w_crash_next <- false
+        e4w_crashed <- true
+        e4w_crash_dev <- e4_dev
+        e4w_crash_first <- e4_base
+        e4w_tx_n <- 0
+        mnt_forget()
+        return true
+    end
+    for j in 0 .. n do
+        if not e4_write(e4w_tx_block[j], 1, &e4w_tx[j * E4_BLOCK]) then return fat_fail(FAT_E_IO) end
+    end
+    if not e4w_flush() then return false end
+    if not e4w_jsb_write(0, seq + 1) or not e4w_flush() then return false end
+    e4w_j_seq <- (seq + 1) & E4W_MASK
+    e4_w32(&e4_sb[0], 0x60, e4_r32(&e4_sb[0], 0x60) & ~E4_I_RECOVER)
+    if not e4w_sb_write(&e4_sb[0]) or not e4w_flush() then return false end
+    e4w_tx_n <- 0
+    for g in 0 .. e4_groups do e4w_gtouched[g] <- 0 end
+    mnt_forget()
+    return true
+end
+
+-- Recovery
+
+-- The transaction the replay looks at and what it found.
+static e4w_rc_end_seq : u64 in fs
+
+-- Checks the descriptor block d of sequence seq; the number of its tags, E4_NONE when it is not sound.
+proc e4w_rc_tags(d: @u8) -> u64 in fs
+    mem.copy(&e4w_blk2[0], d, E4_BLOCK)
+    e4_w32(&e4w_blk2[0], E4_BLOCK - 4, 0)
+    if crc32c_add(e4w_j_seed, &e4w_blk2[0], E4_BLOCK) as u64 != e4_be32(d, E4_BLOCK - 4) then return E4_NONE end
+    var off: u64 = 12
+    var n: u64 = 0
+    while off + 16 <= E4_BLOCK - 4 do
+        flags = e4_be32(d, off + 4)
+        off <- off + 16
+        if flags & E4W_T_SAME_UUID == 0 then off <- off + 16 end
+        n <- n + 1
+        if flags & E4W_T_LAST != 0 then return n end
+    end
+    return E4_NONE
+end
+
+proc e4w_rc_commit_ok(c: @u8) -> bool in fs
+    mem.copy(&e4w_blk2[0], c, E4_BLOCK)
+    e4_w32(&e4w_blk2[0], 16, 0)
+    return crc32c_add(e4w_j_seed, &e4w_blk2[0], E4_BLOCK) as u64 == e4_be32(c, 16)
+end
+
+-- Walks the log from its start: with replay false it finds the sequence after the last whole transaction, with replay true it writes the blocks of the transactions before it into place.
+proc e4w_rc_pass(replay: bool) -> bool in fs
+    var pos = e4w_j_start()
+    var seq = e4w_j_seq
+    var steps: u64 = 0
+    loop
+        if replay and seq == e4w_rc_end_seq then return true end
+        steps <- steps + 1
+        if steps > e4w_j_max then return fat_fail(FAT_E_DAMAGED) end
+        b = e4w_jblock(pos)
+        if b == E4_NONE or not e4_read(b, 1, &e4w_jbuf[0]) then return fat_fail(FAT_E_IO) end
+        h = &e4w_jbuf[0]
+        if e4_be32(h, 0) != E4W_J_MAGIC or e4_be32(h, 8) != seq then
+            if not replay then e4w_rc_end_seq <- seq end
+            return not replay
+        end
+        kind = e4_be32(h, 4)
+        if kind == E4W_J_DESCRIPTOR then
+            n = e4w_rc_tags(h)
+            if n == E4_NONE then
+                if not replay then e4w_rc_end_seq <- seq end
+                return not replay
+            end
+            mem.copy(&e4w_dx[0], h, E4_BLOCK)
+            d = &e4w_dx[0]
+            var off: u64 = 12
+            var p = e4w_jnext(pos)
+            for t in 0 .. n do
+                blk = e4_be32(d, off) | (e4_be32(d, off + 8) << 32)
+                flags = e4_be32(d, off + 4)
+                sum = e4_be32(d, off + 12)
+                off <- off + 16
+                if flags & E4W_T_SAME_UUID == 0 then off <- off + 16 end
+                if replay then
+                    jb = e4w_jblock(p)
+                    if jb == E4_NONE or not e4_read(jb, 1, &e4w_blk[0]) then return fat_fail(FAT_E_IO) end
+                    var sq: [u8; 4]
+                    e4w_wbe32(&sq[0], 0, seq)
+                    var c = crc32c_add(e4w_j_seed, &sq[0], 4)
+                    c <- crc32c_add(c, &e4w_blk[0], E4_BLOCK)
+                    if c as u64 != sum then return fat_fail(FAT_E_DAMAGED) end
+                    if flags & E4W_T_ESCAPE != 0 then e4w_wbe32(&e4w_blk[0], 0, E4W_J_MAGIC) end
+                    var target = blk
+                    if not e4w_j_64 then target <- blk & E4W_MASK end
+                    if not e4_write(target, 1, &e4w_blk[0]) then return fat_fail(FAT_E_IO) end
+                end
+                p <- e4w_jnext(p)
+            end
+            pos <- p
+        elif kind == E4W_J_COMMIT then
+            if not e4w_rc_commit_ok(h) then
+                if not replay then e4w_rc_end_seq <- seq end
+                return not replay
+            end
+            seq <- (seq + 1) & E4W_MASK
+            pos <- e4w_jnext(pos)
+        else
+            -- A revoke block comes only from Linux; its transactions are left to Linux.
+            if not replay then e4w_rc_end_seq <- E4_NONE end
+            return not replay
+        end
+    end
+    return false
+end
+
+-- Replays a journal that a change of TamXOs left behind, which the clean state flag beside needs_recovery tells; true when there was nothing to do or the replay worked.
+proc e4w_recover() -> bool in fs
+    if e4w_on or e4w_others() then return true end
+    e4_release()
+    e4_gdt <- trust @u8 0
+    e4_iblk_no <- E4_NONE
+    e4w_on <- true
+    e4w_st_size <- E4_NONE
+    e4w_tx_n <- 0
+    var ok = true
+    if e4_open_super(mnt_dev, mnt_first, mnt_sectors) and e4_open_geometry() and e4_has_journal then
+        s = &e4_sb[0]
+        if e4_r32(s, 0x60) & E4_I_RECOVER != 0 and e4_r16(s, 0x3A) & 3 == 1 then
+            -- The journal's inode is found through the descriptors.
+            ok <- e4_open_gdt() and e4w_journal_open()
+            if ok and e4w_j_start() != 0 then
+                ok <- e4w_rc_pass(false) and e4w_rc_end_seq != E4_NONE
+                if ok then ok <- e4w_rc_pass(true) and e4w_flush() end
+                if ok then ok <- e4w_jsb_write(0, e4w_rc_end_seq) and e4w_flush() end
+            end
+            -- The replay may have brought a newer superblock into place.
+            if ok then ok <- blkdev_read(e4_dev, e4_base + 2, 2, s) end
+            if ok then
+                e4_w32(s, 0x60, e4_r32(s, 0x60) & ~E4_I_RECOVER)
+                ok <- e4w_sb_write(s) and e4w_flush()
+            end
+            if ok and e4w_crash_dev == mnt_dev and e4w_crash_first == mnt_first then e4w_crashed <- false end
+            mnt_forget()
+        end
+    end
+    if e4w_on then e4w_end() end
+    return ok
+end
+
+-- Inodes
+
+proc e4w_inode_block(ino: u64) -> u64 in fs
+    return e4_itable((ino - 1) / e4_ipg) + (ino - 1) % e4_ipg * e4_isize / E4_BLOCK
+end
+
+proc e4w_inode_at(ino: u64) -> u64 in fs
+    return (ino - 1) % e4_ipg * e4_isize % E4_BLOCK
+end
+
+-- Copies inode ino as the change left it into out and checks its checksum.
+proc e4w_inode_get(ino: u64, out: @u8) -> bool in fs
+    if ino == 0 or ino > e4_inodes then return fat_fail(FAT_E_DAMAGED) end
+    if not e4w_get(e4w_inode_block(ino), &e4w_iblk[0]) then return false end
+    mem.copy(out, &e4w_iblk[e4w_inode_at(ino)], e4_isize)
+    if not e4_inode_csum_ok(ino, out) then return fat_fail(FAT_E_DAMAGED) end
+    return true
+end
+
+-- Puts the inode at p into slot ino with its checksum.
+proc e4w_inode_put(ino: u64, p: @u8) -> bool in fs
+    e4_inode_csum_set(ino, p)
+    b = e4w_inode_block(ino)
+    if not e4w_get(b, &e4w_iblk[0]) then return false end
+    mem.copy(&e4w_iblk[e4w_inode_at(ino)], p, e4_isize)
+    return e4w_put(b, &e4w_iblk[0])
+end
+
+proc e4w_set_blocks(p: @u8, n: u64) in fs
+    e4_w32(p, 0x1C, n & E4W_MASK)
+    e4_w16(p, 0x74, n >> 32 & 0xFFFF)
+end
+
+proc e4w_set_size(p: @u8, n: u64) in fs
+    e4_w32(p, 0x4, n & E4W_MASK)
+    e4_w32(p, 0x6C, n >> 32)
+end
+
+proc e4w_uid(p: @u8) -> u64 in fs
+    return e4_r16(p, 0x2) | (e4_r16(p, 0x78) << 16)
+end
+
+proc e4w_gid(p: @u8) -> u64 in fs
+    return e4_r16(p, 0x18) | (e4_r16(p, 0x7A) << 16)
+end
+
+proc e4w_touch(p: @u8, now: u64) in fs
+    e4_w32(p, 0xC, now & E4W_MASK)
+    e4_w32(p, 0x10, now & E4W_MASK)
+    if e4_isize > 128 and e4_r16(p, 0x80) >= 12 then
+        e4_w32(p, 0x84, 0)
+        e4_w32(p, 0x88, 0)
+    end
+end
+
+-- Builds a new inode in p: mode, owner and group of the directory dp, the times now, a generation and an empty extent tree.
+proc e4w_inode_new(p: @u8, mode: u64, dp: @u8, now: u64) in fs
+    mem.set(p, 0, e4_isize)
+    e4_w16(p, 0x0, mode)
+    e4_w16(p, 0x2, e4_r16(dp, 0x2))
+    e4_w16(p, 0x18, e4_r16(dp, 0x18))
+    e4_w16(p, 0x78, e4_r16(dp, 0x78))
+    e4_w16(p, 0x7A, e4_r16(dp, 0x7A))
+    e4_w32(p, 0x8, now & E4W_MASK)
+    e4_w32(p, 0xC, now & E4W_MASK)
+    e4_w32(p, 0x10, now & E4W_MASK)
+    e4_w32(p, 0x20, E4_F_EXTENTS)
+    var gen: [u8; 4]
+    random_bytes(&gen[0], 4)
+    e4_w32(p, 0x64, e4_r32(&gen[0], 0))
+    if e4_isize > 128 then
+        e4_w16(p, 0x80, 32)
+        e4_w32(p, 0x90, now & E4W_MASK)
+    end
+    r = &p[0x28]
+    e4_w16(r, 0, E4_EXT_MAGIC)
+    e4_w16(r, 4, 4)
+end
+
+proc e4w_gen(p: @u8) -> u64 in fs
+    return e4_r32(p, 0x64)
+end
+
+-- Bitmaps and allocation
+
+-- Sets up the block bitmap of a group that was never used, from the descriptors; false when its count does not agree.
+proc e4w_bbitmap_init(g: u64, buf: @u8) -> bool in fs
+    mem.set(buf, 0, E4_BLOCK)
+    start = g * e4_bpg
+    var n = e4_bpg
+    if start + n > e4_blocks then n <- e4_blocks - start end
+    for k in n .. E4_BLOCK * 8 do e4_set(buf, k) end
+    if e4_has_super(g) then
+        for k in 0 .. 1 + e4_desc_blocks + e4_rsv do e4_set(buf, k) end
+    end
+    for h in 0 .. e4_groups do
+        b1 = e4_bbitmap(h)
+        if b1 >= start and b1 < start + n then e4_set(buf, b1 - start) end
+        b2 = e4_ibitmap(h)
+        if b2 >= start and b2 < start + n then e4_set(buf, b2 - start) end
+        t = e4_itable(h)
+        for k in t .. t + e4_itb do
+            if k >= start and k < start + n then e4_set(buf, k - start) end
+        end
+    end
+    var used: u64 = 0
+    for k in 0 .. n do
+        if e4_bit(buf, k) then used <- used + 1 end
+    end
+    return n - used == e4_gfree_blocks(g)
+end
+
+-- Reads the block bitmap of group g as the change left it; false when it cannot be used.
+proc e4w_bbitmap_get(g: u64, buf: @u8) -> bool in fs
+    b = e4_bbitmap(g)
+    if e4w_tx_find(b) == E4_NONE and e4_gflags(g) & E4_G_BLOCK_UNINIT != 0 then return e4w_bbitmap_init(g, buf) end
+    return e4w_get(b, buf)
+end
+
+proc e4w_bbitmap_put(g: u64, buf: @u8) -> bool in fs
+    d = e4_d(g)
+    e4_w16(d, 0x12, e4_gflags(g) & ~E4_G_BLOCK_UNINIT)
+    e4w_gtouch(g)
+    return e4w_put_kind(e4_bbitmap(g), buf, E4W_K_BBMP, g)
+end
+
+proc e4w_ibitmap_get(g: u64, buf: @u8) -> bool in fs
+    b = e4_ibitmap(g)
+    if e4w_tx_find(b) == E4_NONE and e4_gflags(g) & E4_G_INODE_UNINIT != 0 then
+        mem.set(buf, 0, E4_BLOCK)
+        for k in e4_ipg .. E4_BLOCK * 8 do e4_set(buf, k) end
+        return true
+    end
+    return e4w_get(b, buf)
+end
+
+-- Takes up to want free blocks in one run, in the group of goal from goal on first, then in the groups after it; the run's length with its start in e4w_run_start, 0 when there is none.
+proc e4w_take_run(goal: u64, want: u64) -> u64 in fs
+    var w = want
+    if w > E4W_EXT_LEN then w <- E4W_EXT_LEN end
+    var g0 = goal / e4_bpg
+    if g0 >= e4_groups then g0 <- 0 end
+    for t in 0 .. e4_groups + 1 do
+        g = (g0 + t) % e4_groups
+        if e4_gfree_blocks(g) != 0 and e4w_bbitmap_get(g, &e4w_bmp[0]) then
+            m = &e4w_bmp[0]
+            start = g * e4_bpg
+            var n = e4_bpg
+            if start + n > e4_blocks then n <- e4_blocks - start end
+            var k: u64 = 0
+            if t == 0 and goal > start and goal < start + n then k <- goal - start end
+            while k < n and e4_bit(m, k) do
+                if k & 7 == 0 and m[k >> 3] == 0xFF then k <- k + 8 else k <- k + 1 end
+            end
+            if k < n then
+                var len: u64 = 0
+                while k + len < n and len < w and not e4_bit(m, k + len) do
+                    e4_set(m, k + len)
+                    len <- len + 1
+                end
+                d = e4_d(g)
+                e4_set_d16(d, 0xC, 0x2C, e4_gfree_blocks(g) - len)
+                if not e4w_bbitmap_put(g, m) then return 0 end
+                e4w_run_start <- start + k
+                return len
+            end
+        end
+    end
+    fat_fail(FAT_E_NO_SPACE)
+    return 0
+end
+
+-- Takes one block near goal; 0 when there is none.
+proc e4w_take_block(goal: u64) -> u64 in fs
+    if e4w_take_run(goal, 1) == 0 then return 0 end
+    return e4w_run_start
+end
+
+-- Frees n blocks from b.
+proc e4w_free_run(b: u64, n: u64) -> bool in fs
+    if n == 0 then return true end
+    if b == 0 or b >= e4_blocks or n > e4_blocks - b then return fat_fail(FAT_E_DAMAGED) end
+    var at = b
+    while at < b + n do
+        g = at / e4_bpg
+        start = g * e4_bpg
+        var stop = start + e4_bpg
+        if stop > b + n then stop <- b + n end
+        if not e4w_bbitmap_get(g, &e4w_bmp[0]) then return fat_fail(FAT_E_DAMAGED) end
+        for k in at .. stop do
+            if not e4_bit(&e4w_bmp[0], k - start) then return fat_fail(FAT_E_DAMAGED) end
+            e4_clr(&e4w_bmp[0], k - start)
+        end
+        d = e4_d(g)
+        e4_set_d16(d, 0xC, 0x2C, e4_gfree_blocks(g) + (stop - at))
+        if not e4w_bbitmap_put(g, &e4w_bmp[0]) then return false end
+        at <- stop
+    end
+    return true
+end
+
+-- Takes a free inode, in the group of goal first; its number, 0 when there is none.
+proc e4w_take_inode(goal: u64, dir: bool) -> u64 in fs
+    var g0 = goal
+    if g0 >= e4_groups then g0 <- 0 end
+    for t in 0 .. e4_groups do
+        g = (g0 + t) % e4_groups
+        if e4_gfree_inodes(g) != 0 and e4w_ibitmap_get(g, &e4w_bmp[0]) then
+            m = &e4w_bmp[0]
+            var k: u64 = 0
+            if g == 0 then k <- e4_first_ino - 1 end
+            while k < e4_ipg and e4_bit(m, k) do k <- k + 1 end
+            if k < e4_ipg then
+                -- A group with inodes in use has its block bitmap set up, as the kernel does it.
+                if e4_gflags(g) & E4_G_BLOCK_UNINIT != 0 then
+                    if not e4w_bbitmap_get(g, &e4w_blk2[0]) then return 0 end
+                    if not e4w_bbitmap_put(g, &e4w_blk2[0]) then return 0 end
+                end
+                e4_set(m, k)
+                d = e4_d(g)
+                e4_w16(d, 0x12, e4_gflags(g) & ~E4_G_INODE_UNINIT)
+                e4_set_d16(d, 0xE, 0x2E, e4_gfree_inodes(g) - 1)
+                if dir then e4_set_d16(d, 0x10, 0x30, e4_gdirs(g) + 1) end
+                unused = e4_gunused(g)
+                if k >= e4_ipg - unused then e4_set_d16(d, 0x1C, 0x32, e4_ipg - k - 1) end
+                e4w_gtouch(g)
+                if not e4w_put_kind(e4_ibitmap(g), m, E4W_K_IBMP, g) then return 0 end
+                return g * e4_ipg + k + 1
+            end
+        end
+    end
+    fat_fail(FAT_E_NO_SPACE)
+    return 0
+end
+
+proc e4w_free_inode(ino: u64, dir: bool) -> bool in fs
+    g = (ino - 1) / e4_ipg
+    k = (ino - 1) % e4_ipg
+    if not e4w_ibitmap_get(g, &e4w_bmp[0]) or not e4_bit(&e4w_bmp[0], k) then return fat_fail(FAT_E_DAMAGED) end
+    e4_clr(&e4w_bmp[0], k)
+    d = e4_d(g)
+    e4_set_d16(d, 0xE, 0x2E, e4_gfree_inodes(g) + 1)
+    if dir and e4_gdirs(g) > 0 then e4_set_d16(d, 0x10, 0x30, e4_gdirs(g) - 1) end
+    e4w_gtouch(g)
+    return e4w_put_kind(e4_ibitmap(g), &e4w_bmp[0], E4W_K_IBMP, g)
+end
+
+-- Extent trees
+
+proc e4w_ext(e: @u8, lblk: u64, len: u64, start: u64) in fs
+    e4_w32(e, 0, lblk)
+    e4_w16(e, 4, len)
+    e4_w16(e, 6, start >> 32)
+    e4_w32(e, 8, start & E4W_MASK)
+end
+
+proc e4w_idx(e: @u8, lblk: u64, child: u64) in fs
+    e4_w32(e, 0, lblk)
+    e4_w32(e, 4, child & E4W_MASK)
+    e4_w16(e, 8, child >> 32)
+    e4_w16(e, 10, 0)
+end
+
+proc e4w_node_head(b: @u8, entries: u64, max: u64, depth: u64) in fs
+    e4_w16(b, 0, E4_EXT_MAGIC)
+    e4_w16(b, 2, entries)
+    e4_w16(b, 4, max)
+    e4_w16(b, 6, depth)
+    e4_w32(b, 8, 0)
+end
+
+-- The physical block of logical block lblk of the inode at p through its extent tree, read as the change left it; 0 for a hole, E4_NONE on an error.
+proc e4w_map(p: @u8, lblk: u64) -> u64 in fs
+    var node = &p[0x28]
+    for level in 0 .. 6 do
+        if e4_r16(node, 0) != E4_EXT_MAGIC then
+            fat_fail(FAT_E_DAMAGED)
+            return E4_NONE
+        end
+        count = e4_r16(node, 2)
+        depth = e4_r16(node, 6)
+        if depth == 0 then
+            for k in 0 .. count do
+                e = &node[12 + 12 * k]
+                start = e4_r32(e, 0)
+                var len = e4_r16(e, 4)
+                var uninit = false
+                if len > E4_UNINIT_LEN then
+                    len <- len - E4_UNINIT_LEN
+                    uninit <- true
+                end
+                if lblk >= start and lblk < start + len then
+                    if uninit then return 0 end
+                    return ((e4_r16(e, 6) << 32) | e4_r32(e, 8)) + lblk - start
+                end
+            end
+            return 0
+        end
+        var pick = E4_NONE
+        for k in 0 .. count do
+            if e4_r32(&node[12 + 12 * k], 0) <= lblk then pick <- k end
+        end
+        if pick == E4_NONE then return 0 end
+        i = &node[12 + 12 * pick]
+        child = (e4_r16(i, 8) << 32) | e4_r32(i, 4)
+        b = &e4w_nodes[level * E4_BLOCK]
+        if not e4w_get(child, b) then return E4_NONE end
+        node <- b
+    end
+    fat_fail(FAT_E_DAMAGED)
+    return E4_NONE
+end
+
+-- Frees every block the extent node at p points to, data and tree blocks.
+proc e4w_free_tree(p: @u8, level: u64) -> bool in fs
+    if e4_r16(p, 0) != E4_EXT_MAGIC or level > 5 then return fat_fail(FAT_E_DAMAGED) end
+    count = e4_r16(p, 2)
+    depth = e4_r16(p, 6)
+    for k in 0 .. count do
+        e = &p[12 + 12 * k]
+        if depth == 0 then
+            var len = e4_r16(e, 4)
+            if len > E4_UNINIT_LEN then len <- len - E4_UNINIT_LEN end
+            if not e4w_free_run((e4_r16(e, 6) << 32) | e4_r32(e, 8), len) then return false end
+        else
+            child = (e4_r16(e, 8) << 32) | e4_r32(e, 4)
+            b = &e4w_nodes[level * E4_BLOCK]
+            if not e4w_get(child, b) then return false end
+            if not e4w_free_tree(b, level + 1) then return false end
+            if not e4w_free_run(child, 1) then return false end
+        end
+    end
+    return true
+end
+
+-- Builds the extent tree of e4w_runs in the inode at p (number ino): up to four extents in the inode, else up to four leaf blocks of 340; the leaf blocks taken in e4w_tree_blocks.
+proc e4w_build_tree(ino: u64, p: @u8, goal: u64) -> bool in fs
+    gen = e4w_gen(p)
+    root = &p[0x28]
+    mem.set(root, 0, 60)
+    n = e4w_nruns
+    e4w_tree_blocks <- 0
+    if n <= 4 then
+        e4w_node_head(root, n, 4, 0)
+        var l: u64 = 0
+        for k in 0 .. n do
+            e4w_ext(&root[12 + 12 * k], l, e4w_runs_len[k], e4w_runs_start[k])
+            l <- l + e4w_runs_len[k]
+        end
+        return true
+    end
+    leaves = (n + E4W_LEAF_MAX - 1) / E4W_LEAF_MAX
+    if leaves > 4 then return fat_fail(FAT_E_TOO_BIG) end
+    e4w_node_head(root, leaves, 4, 1)
+    var l: u64 = 0
+    var r: u64 = 0
+    for f in 0 .. leaves do
+        b = e4w_take_block(goal)
+        if b == 0 then return false end
+        e4w_tree_blocks <- e4w_tree_blocks + 1
+        e4w_idx(&root[12 + 12 * f], l, b)
+        var m = n - r
+        if m > E4W_LEAF_MAX then m <- E4W_LEAF_MAX end
+        leaf = &e4w_blk2[0]
+        mem.set(leaf, 0, E4_BLOCK)
+        e4w_node_head(leaf, m, E4W_LEAF_MAX, 0)
+        for k in 0 .. m do
+            e4w_ext(&leaf[12 + 12 * k], l, e4w_runs_len[r], e4w_runs_start[r])
+            l <- l + e4w_runs_len[r]
+            r <- r + 1
+        end
+        e4_w32(leaf, 12 + 12 * E4W_LEAF_MAX, e4_ext_csum(ino, gen, leaf))
+        if not e4w_put(b, leaf) then return false end
+    end
+    return true
+end
+
+-- Adds a run to e4w_runs, joined to the last when it follows it.
+proc e4w_runs_add(start: u64, len: u64) -> bool in fs
+    if e4w_nruns > 0 then
+        k = e4w_nruns - 1
+        if e4w_runs_start[k] + e4w_runs_len[k] == start and e4w_runs_len[k] + len <= E4W_EXT_LEN then
+            e4w_runs_len[k] <- e4w_runs_len[k] + len
+            return true
+        end
+    end
+    if e4w_nruns == E4W_RUNS_MAX then return fat_fail(FAT_E_TOO_BIG) end
+    e4w_runs_start[e4w_nruns] <- start
+    e4w_runs_len[e4w_nruns] <- len
+    e4w_nruns <- e4w_nruns + 1
+    return true
+end
+
+-- Appends block pb as logical block lblk, behind every other, to the extent tree of the inode at p (number ino); a full root grows into one leaf block, a full leaf gets a sibling while its parent has room.
+proc e4w_tree_append(ino: u64, p: @u8, lblk: u64, pb: u64) -> bool in fs
+    gen = e4w_gen(p)
+    root = &p[0x28]
+    if e4_r16(root, 0) != E4_EXT_MAGIC then return fat_fail(FAT_E_DAMAGED) end
+    if e4_r16(root, 6) == 0 and e4_r16(root, 2) == 4 then
+        -- The root's four extents move into a leaf block below it.
+        nb = e4w_take_block(pb)
+        if nb == 0 then return false end
+        leaf = &e4w_blk2[0]
+        mem.set(leaf, 0, E4_BLOCK)
+        e4w_node_head(leaf, 4, E4W_LEAF_MAX, 0)
+        mem.copy(&leaf[12], &root[12], 48)
+        e4_w32(leaf, 12 + 12 * E4W_LEAF_MAX, e4_ext_csum(ino, gen, leaf))
+        if not e4w_put(nb, leaf) then return false end
+        mem.set(&root[12], 0, 48)
+        e4w_node_head(root, 1, 4, 1)
+        e4w_idx(&root[12], 0, nb)
+        e4w_set_blocks(p, e4_inode_blocks(p) + E4_SPB)
+    end
+    -- Down the rightmost path to the leaf, keeping each node and the block it came from.
+    var node = root
+    var nblk: u64 = 0
+    var parent = root
+    var pblk: u64 = 0
+    var level: u64 = 0
+    while e4_r16(node, 6) != 0 do
+        if level == 5 then return fat_fail(FAT_E_DAMAGED) end
+        count = e4_r16(node, 2)
+        if count == 0 then return fat_fail(FAT_E_DAMAGED) end
+        i = &node[12 + 12 * (count - 1)]
+        child = (e4_r16(i, 8) << 32) | e4_r32(i, 4)
+        b = &e4w_nodes[level * E4_BLOCK]
+        if not e4w_get(child, b) then return false end
+        parent <- node
+        pblk <- nblk
+        node <- b
+        nblk <- child
+        level <- level + 1
+    end
+    count = e4_r16(node, 2)
+    max = e4_r16(node, 4)
+    if count > 0 then
+        e = &node[12 + 12 * (count - 1)]
+        len = e4_r16(e, 4)
+        start = (e4_r16(e, 6) << 32) | e4_r32(e, 8)
+        if len < E4W_EXT_LEN and e4_r32(e, 0) + len == lblk and start + len == pb then
+            e4_w16(e, 4, len + 1)
+            return e4w_tree_node_put(ino, gen, node, nblk)
+        end
+    end
+    if count < max then
+        e4w_ext(&node[12 + 12 * count], lblk, 1, pb)
+        e4_w16(node, 2, count + 1)
+        return e4w_tree_node_put(ino, gen, node, nblk)
+    end
+    -- The leaf is full: a sibling leaf takes the block when the parent has room.
+    if nblk == 0 then return fat_fail(FAT_E_TOO_BIG) end
+    pc = e4_r16(parent, 2)
+    if pc >= e4_r16(parent, 4) then return fat_fail(FAT_E_TOO_BIG) end
+    nb = e4w_take_block(pb)
+    if nb == 0 then return false end
+    leaf = &e4w_blk2[0]
+    mem.set(leaf, 0, E4_BLOCK)
+    e4w_node_head(leaf, 1, E4W_LEAF_MAX, 0)
+    e4w_ext(&leaf[12], lblk, 1, pb)
+    e4_w32(leaf, 12 + 12 * E4W_LEAF_MAX, e4_ext_csum(ino, gen, leaf))
+    if not e4w_put(nb, leaf) then return false end
+    e4w_idx(&parent[12 + 12 * pc], lblk, nb)
+    e4_w16(parent, 2, pc + 1)
+    e4w_set_blocks(p, e4_inode_blocks(p) + E4_SPB)
+    return e4w_tree_node_put(ino, gen, parent, pblk)
+end
+
+-- Writes a changed tree node back: the root lives in the inode, which its caller puts; a block gets its checksum.
+proc e4w_tree_node_put(ino: u64, gen: u64, node: @u8, b: u64) -> bool in fs
+    if b == 0 then return true end
+    m = e4_r16(node, 4)
+    e4_w32(node, 12 + 12 * m, e4_ext_csum(ino, gen, node))
+    return e4w_put(b, node)
+end
+
+-- Directory blocks
+
+proc e4w_leaf_seal(dino: u64, gen: u64, b: @u8) in fs
+    e4_w32(b, E4_BLOCK - 4, e4_leaf_csum(dino, gen, b))
+end
+
+proc e4w_leaf_empty(b: @u8) in fs
+    mem.set(b, 0, E4_BLOCK)
+    e4_w16(b, 4, E4_BLOCK - 12)
+    t = E4_BLOCK - 12
+    e4_w16(b, t + 4, 12)
+    b[t + 7] <- 0xDE
+end
+
+proc e4w_dent(b: @u8, at: u64, ino: u64, rec: u64, name: @u8, n: u64, ftype: u64) in fs
+    e4_w32(b, at, ino)
+    e4_w16(b, at + 4, rec)
+    b[at + 6] <- n as u8
+    b[at + 7] <- ftype as u8
+    mem.copy(&b[at + 8], name, n)
+end
+
+-- Puts the entry into the leaf block b where an entry has room behind it; false when none has.
+proc e4w_leaf_insert(b: @u8, name: @u8, n: u64, ino: u64, ftype: u64) -> bool in fs
+    need = e4w_rec(n)
+    lim = E4_BLOCK - 12
+    var o: u64 = 0
+    while o < lim do
+        rl = e4_r16(b, o + 4)
+        if rl < 8 or o + rl > lim then return false end
+        var used: u64 = 0
+        if e4_r32(b, o) != 0 then used <- e4w_rec(b[o + 6] as u64) end
+        if rl >= used + need then
+            if used == 0 then
+                e4w_dent(b, o, ino, rl, name, n, ftype)
+            else
+                e4_w16(b, o + 4, used)
+                e4w_dent(b, o + used, ino, rl - used, name, n, ftype)
+            end
+            return true
+        end
+        o <- o + rl
+    end
+    return false
+end
+
+-- Searches every leaf block of the directory at dp for name; true with e4w_hit_* when it is there, false with FAT_E_NONE when not.
+proc e4w_dir_find(dp: @u8, name: @u8, n: u64) -> bool in fs
+    fat_fail(FAT_E_NONE)
+    blocks = e4_inode_size(dp) / E4_BLOCK
+    for l in 0 .. blocks do
+        pb = e4w_map(dp, l)
+        if pb == E4_NONE then return false end
+        if pb != 0 then
+            if not e4w_get(pb, &e4w_blk[0]) then return false end
+            b = &e4w_blk[0]
+            if e4_dir_tail(b) then
+                var o: u64 = 0
+                var prev = E4_NONE
+                while o < E4_BLOCK - 12 do
+                    rl = e4_r16(b, o + 4)
+                    i = e4_r32(b, o)
+                    if i != 0 and b[o + 6] as u64 == n and e4w_same(&b[o + 8], name, n) then
+                        e4w_hit_ino <- i
+                        e4w_hit_type <- b[o + 7] as u64
+                        e4w_hit_lblk <- l
+                        e4w_hit_off <- o
+                        e4w_hit_prev <- prev
+                        return true
+                    end
+                    prev <- o
+                    o <- o + rl
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- True when the directory at dp holds nothing but . and ..; false with FAT_E_NOT_EMPTY or an error otherwise.
+proc e4w_dir_empty(dp: @u8) -> bool in fs
+    blocks = e4_inode_size(dp) / E4_BLOCK
+    for l in 0 .. blocks do
+        pb = e4w_map(dp, l)
+        if pb == E4_NONE then return false end
+        if pb != 0 then
+            if not e4w_get(pb, &e4w_blk[0]) then return false end
+            b = &e4w_blk[0]
+            if e4_dir_tail(b) then
+                var o: u64 = 0
+                while o < E4_BLOCK - 12 do
+                    rl = e4_r16(b, o + 4)
+                    if e4_r32(b, o) != 0 then
+                        len = b[o + 6] as u64
+                        dot = len == 1 and b[o + 8] == '.'
+                        dotdot = len == 2 and b[o + 8] == '.' and b[o + 9] == '.'
+                        if not dot and not dotdot then return fat_fail(FAT_E_NOT_EMPTY) end
+                    end
+                    o <- o + rl
+                end
+            end
+        end
+    end
+    return true
+end
+
+-- Removes the entry e4w_dir_find found from the directory at dp (number dino): the entry before it takes its space, or its inode becomes 0 when it starts the block.
+proc e4w_dir_unlink(dino: u64, dp: @u8) -> bool in fs
+    pb = e4w_map(dp, e4w_hit_lblk)
+    if pb == E4_NONE or pb == 0 then return fat_fail(FAT_E_DAMAGED) end
+    if not e4w_get(pb, &e4w_blk[0]) then return false end
+    b = &e4w_blk[0]
+    o = e4w_hit_off
+    if e4w_hit_prev == E4_NONE then
+        e4_w32(b, o, 0)
+    else
+        p = e4w_hit_prev
+        e4_w16(b, p + 4, e4_r16(b, p + 4) + e4_r16(b, o + 4))
+    end
+    e4w_leaf_seal(dino, e4w_gen(dp), b)
+    return e4w_put(pb, b)
+end
+
+-- Adds logical block size / 4096 to the directory at dp (number dino) with an empty leaf in it; its physical block, 0 on an error.
+proc e4w_dir_grow(dino: u64, dp: @u8) -> u64 in fs
+    size = e4_inode_size(dp)
+    l = size / E4_BLOCK
+    var goal: u64 = 0
+    if l > 0 then
+        last = e4w_map(dp, l - 1)
+        if last == E4_NONE then return 0 end
+        if last != 0 then goal <- last + 1 end
+    end
+    if goal == 0 then goal <- (dino - 1) / e4_ipg * e4_bpg end
+    pb = e4w_take_block(goal)
+    if pb == 0 then return 0 end
+    if not e4w_tree_append(dino, dp, l, pb) then return 0 end
+    e4w_set_size(dp, size + E4_BLOCK)
+    e4w_set_blocks(dp, e4_inode_blocks(dp) + E4_SPB)
+    return pb
+end
+
+-- Adds the entry to a directory without an index: into the first leaf with room, else into a new block at its end.
+proc e4w_dir_add_linear(dino: u64, dp: @u8, name: @u8, n: u64, ino: u64, ftype: u64) -> bool in fs
+    gen = e4w_gen(dp)
+    blocks = e4_inode_size(dp) / E4_BLOCK
+    for l in 0 .. blocks do
+        pb = e4w_map(dp, l)
+        if pb == E4_NONE then return false end
+        if pb != 0 then
+            if not e4w_get(pb, &e4w_blk[0]) then return false end
+            b = &e4w_blk[0]
+            if not e4_dir_tail(b) then return fat_fail(FAT_E_UNSUPPORTED) end
+            if e4w_leaf_insert(b, name, n, ino, ftype) then
+                e4w_leaf_seal(dino, gen, b)
+                return e4w_put(pb, b)
+            end
+        end
+    end
+    pb = e4w_dir_grow(dino, dp)
+    if pb == 0 then return false end
+    b = &e4w_blk[0]
+    e4w_leaf_empty(b)
+    e4w_dent(b, 0, ino, E4_BLOCK - 12, name, n, ftype)
+    e4w_leaf_seal(dino, gen, b)
+    return e4w_put(pb, b)
+end
+
+-- Directory hashes, as ext4fs_dirhash computes them
+
+proc e4w_rol(x: u64, s: u64) -> u64 in fs
+    return ((x << s) | (x >> (32 - s))) & E4W_MASK
+end
+
+proc e4w_md4_f(x: u64, y: u64, z: u64) -> u64 in fs
+    return z xor (x & (y xor z))
+end
+
+proc e4w_md4_g(x: u64, y: u64, z: u64) -> u64 in fs
+    return ((x & y) + ((x xor y) & z)) & E4W_MASK
+end
+
+proc e4w_md4_h(x: u64, y: u64, z: u64) -> u64 in fs
+    return x xor y xor z
+end
+
+proc e4w_md4_step(f: u64, a: u64, x: u64, s: u64) -> u64 in fs
+    return e4w_rol((a + f + x) & E4W_MASK, s)
+end
+
+proc e4w_half_md4(buf: @u64, x: @u64) in fs
+    var a = buf[0]
+    var b = buf[1]
+    var c = buf[2]
+    var d = buf[3]
+    a <- e4w_md4_step(e4w_md4_f(b, c, d), a, x[0], 3)
+    d <- e4w_md4_step(e4w_md4_f(a, b, c), d, x[1], 7)
+    c <- e4w_md4_step(e4w_md4_f(d, a, b), c, x[2], 11)
+    b <- e4w_md4_step(e4w_md4_f(c, d, a), b, x[3], 19)
+    a <- e4w_md4_step(e4w_md4_f(b, c, d), a, x[4], 3)
+    d <- e4w_md4_step(e4w_md4_f(a, b, c), d, x[5], 7)
+    c <- e4w_md4_step(e4w_md4_f(d, a, b), c, x[6], 11)
+    b <- e4w_md4_step(e4w_md4_f(c, d, a), b, x[7], 19)
+    a <- e4w_md4_step(e4w_md4_g(b, c, d), a, x[1] + E4W_MD4_K2, 3)
+    d <- e4w_md4_step(e4w_md4_g(a, b, c), d, x[3] + E4W_MD4_K2, 5)
+    c <- e4w_md4_step(e4w_md4_g(d, a, b), c, x[5] + E4W_MD4_K2, 9)
+    b <- e4w_md4_step(e4w_md4_g(c, d, a), b, x[7] + E4W_MD4_K2, 13)
+    a <- e4w_md4_step(e4w_md4_g(b, c, d), a, x[0] + E4W_MD4_K2, 3)
+    d <- e4w_md4_step(e4w_md4_g(a, b, c), d, x[2] + E4W_MD4_K2, 5)
+    c <- e4w_md4_step(e4w_md4_g(d, a, b), c, x[4] + E4W_MD4_K2, 9)
+    b <- e4w_md4_step(e4w_md4_g(c, d, a), b, x[6] + E4W_MD4_K2, 13)
+    a <- e4w_md4_step(e4w_md4_h(b, c, d), a, x[3] + E4W_MD4_K3, 3)
+    d <- e4w_md4_step(e4w_md4_h(a, b, c), d, x[7] + E4W_MD4_K3, 9)
+    c <- e4w_md4_step(e4w_md4_h(d, a, b), c, x[2] + E4W_MD4_K3, 11)
+    b <- e4w_md4_step(e4w_md4_h(c, d, a), b, x[6] + E4W_MD4_K3, 15)
+    a <- e4w_md4_step(e4w_md4_h(b, c, d), a, x[1] + E4W_MD4_K3, 3)
+    d <- e4w_md4_step(e4w_md4_h(a, b, c), d, x[5] + E4W_MD4_K3, 9)
+    c <- e4w_md4_step(e4w_md4_h(d, a, b), c, x[0] + E4W_MD4_K3, 11)
+    b <- e4w_md4_step(e4w_md4_h(c, d, a), b, x[4] + E4W_MD4_K3, 15)
+    buf[0] <- (buf[0] + a) & E4W_MASK
+    buf[1] <- (buf[1] + b) & E4W_MASK
+    buf[2] <- (buf[2] + c) & E4W_MASK
+    buf[3] <- (buf[3] + d) & E4W_MASK
+end
+
+proc e4w_tea(buf: @u64, x: @u64) in fs
+    var sum: u64 = 0
+    var b0 = buf[0]
+    var b1 = buf[1]
+    for r in 0 .. 16 do
+        sum <- (sum + 0x9E3779B9) & E4W_MASK
+        b0 <- (b0 + ((((b1 << 4) + x[0]) xor (b1 + sum) xor ((b1 >> 5) + x[1])) & E4W_MASK)) & E4W_MASK
+        b1 <- (b1 + ((((b0 << 4) + x[2]) xor (b0 + sum) xor ((b0 >> 5) + x[3])) & E4W_MASK)) & E4W_MASK
+    end
+    buf[0] <- (buf[0] + b0) & E4W_MASK
+    buf[1] <- (buf[1] + b1) & E4W_MASK
+end
+
+-- A name's byte as the hash reads it, sign-extended for the signed variants.
+proc e4w_hash_char(c: u8, signed: bool) -> u64 in fs
+    v = c as u64
+    if signed and v >= 128 then return v | 0xFFFFFF00 end
+    return v
+end
+
+-- Packs up to num words of the name's bytes from msg on into out, len being the bytes left of the name.
+proc e4w_str2hashbuf(msg: @u8, len: u64, out: @u64, num: u64, signed: bool) in fs
+    var pad = len | (len << 8)
+    pad <- (pad | (pad << 16)) & E4W_MASK
+    var val = pad
+    var n = len
+    if n > num * 4 then n <- num * 4 end
+    var w: u64 = 0
+    for i in 0 .. n do
+        val <- (e4w_hash_char(msg[i], signed) + (val << 8)) & E4W_MASK
+        if i % 4 == 3 then
+            out[w] <- val
+            w <- w + 1
+            val <- pad
+        end
+    end
+    if w < num then
+        out[w] <- val
+        w <- w + 1
+    end
+    while w < num do
+        out[w] <- pad
+        w <- w + 1
+    end
+end
+
+proc e4w_legacy(name: @u8, n: u64, signed: bool) -> u64 in fs
+    var h0: u64 = 0x12A3FE2D
+    var h1: u64 = 0x37ABE8F9
+    for i in 0 .. n do
+        var h = (h1 + (h0 xor ((e4w_hash_char(name[i], signed) * 7152373) & E4W_MASK))) & E4W_MASK
+        if h & 0x80000000 != 0 then h <- (h - 0x7FFFFFFF) & E4W_MASK end
+        h1 <- h0
+        h0 <- h
+    end
+    return (h0 << 1) & E4W_MASK
+end
+
+-- The major hash of the name for hash version v (0 legacy, 1 half MD4, 2 TEA, 3 to 5 their unsigned forms) with the superblock's seed; E4_NONE for a version this module does not know.
+proc e4w_dirhash(name: @u8, n: u64, v: u64) -> u64 in fs
+    var buf: [u64; 4]
+    var x: [u64; 8]
+    buf[0] <- 0x67452301
+    buf[1] <- 0xEFCDAB89
+    buf[2] <- 0x98BADCFE
+    buf[3] <- 0x10325476
+    s = &e4_sb[0]
+    var seeded = false
+    for k in 0 .. 4 do
+        if e4_r32(s, 0xEC + 4 * k) != 0 then seeded <- true end
+    end
+    if seeded then
+        for k in 0 .. 4 do buf[k] <- e4_r32(s, 0xEC + 4 * k) end
+    end
+    signed = v < 3
+    var h: u64 = 0
+    if v == 0 or v == 3 then
+        h <- e4w_legacy(name, n, signed)
+    elif v == 1 or v == 4 then
+        var at: u64 = 0
+        while at < n do
+            e4w_str2hashbuf(&name[at], n - at, &x[0], 8, signed)
+            e4w_half_md4(&buf[0], &x[0])
+            at <- at + 32
+        end
+        h <- buf[1]
+    elif v == 2 or v == 5 then
+        var at: u64 = 0
+        while at < n do
+            e4w_str2hashbuf(&name[at], n - at, &x[0], 4, signed)
+            e4w_tea(&buf[0], &x[0])
+            at <- at + 16
+        end
+        h <- buf[0]
+    else
+        return E4_NONE
+    end
+    h <- h & 0xFFFFFFFE
+    if h == 0xFFFFFFFE then h <- 0xFFFFFFFC end
+    return h
+end
+
+-- Indexed directories
+
+-- Follows the index of the directory at dp to the leaf for e4w_hash, keeping the path; the leaf's logical block, E4_NONE on an error.
+proc e4w_dx_find(dp: @u8, name: @u8, n: u64) -> u64 in fs
+    pb = e4w_map(dp, 0)
+    if pb == E4_NONE or pb == 0 then
+        fat_fail(FAT_E_DAMAGED)
+        return E4_NONE
+    end
+    r = &e4w_dx[0]
+    if not e4w_get(pb, r) then return E4_NONE end
+    coff = e4_dx_off(r)
+    if coff != 32 or r[30] > 1 then
+        fat_fail(FAT_E_UNSUPPORTED)
+        return E4_NONE
+    end
+    var v = r[28] as u64
+    if v <= 2 and e4_r32(&e4_sb[0], 0x160) & 2 != 0 then v <- v + 3 end
+    e4w_hash <- e4w_dirhash(name, n, v)
+    if e4w_hash == E4_NONE then
+        fat_fail(FAT_E_UNSUPPORTED)
+        return E4_NONE
+    end
+    e4w_dx_levels <- r[30] as u64
+    var node = r
+    var c = coff
+    var lb: u64 = 0
+    for level in 0 .. e4w_dx_levels + 1 do
+        count = e4_r16(node, c + 2)
+        if count == 0 then
+            fat_fail(FAT_E_DAMAGED)
+            return E4_NONE
+        end
+        var pick: u64 = 0
+        for k in 1 .. count do
+            if e4_r32(node, c + 8 * k) <= e4w_hash then pick <- k end
+        end
+        e4w_dx_lblk[level] <- lb
+        e4w_dx_pos[level] <- pick
+        e4w_dx_coff[level] <- c
+        next = e4_r32(node, c + 8 * pick + 4)
+        if level == e4w_dx_levels then return next end
+        pn = e4w_map(dp, next)
+        if pn == E4_NONE or pn == 0 then
+            fat_fail(FAT_E_DAMAGED)
+            return E4_NONE
+        end
+        node <- &e4w_dx[E4_BLOCK]
+        if not e4w_get(pn, node) then return E4_NONE end
+        c <- e4_dx_off(node)
+        if c != 8 then
+            fat_fail(FAT_E_DAMAGED)
+            return E4_NONE
+        end
+        lb <- next
+    end
+    fat_fail(FAT_E_DAMAGED)
+    return E4_NONE
+end
+
+-- Sorts the first n entries of e4w_dent_* by hash.
+proc e4w_dents_sort(n: u64) in fs
+    for i in 1 .. n do
+        h = e4w_dent_hash[i]
+        o = e4w_dent_off[i]
+        var j = i
+        while j > 0 and e4w_dent_hash[j - 1] > h do
+            e4w_dent_hash[j] <- e4w_dent_hash[j - 1]
+            e4w_dent_off[j] <- e4w_dent_off[j - 1]
+            j <- j - 1
+        end
+        e4w_dent_hash[j] <- h
+        e4w_dent_off[j] <- o
+    end
+end
+
+-- Packs the entries [from, to) of the sorted list, read from src, into the empty leaf dst.
+proc e4w_leaf_pack(src: @u8, dst: @u8, from: u64, to: u64) in fs
+    e4w_leaf_empty(dst)
+    var at: u64 = 0
+    var last: u64 = 0
+    for k in from .. to do
+        o = e4w_dent_off[k]
+        len = src[o + 6] as u64
+        rec = e4w_rec(len)
+        mem.copy(&dst[at], &src[o], 8 + len)
+        e4_w16(dst, at + 4, rec)
+        last <- at
+        at <- at + rec
+    end
+    if to > from then e4_w16(dst, last + 4, E4_BLOCK - 12 - last) end
+end
+
+-- Adds the entry to an indexed directory: into the leaf its hash leads to, which splits in two by hash when it is full and its index node has room.
+proc e4w_dir_add_dx(dino: u64, dp: @u8, name: @u8, n: u64, ino: u64, ftype: u64) -> bool in fs
+    gen = e4w_gen(dp)
+    lb = e4w_dx_find(dp, name, n)
+    if lb == E4_NONE then return false end
+    pb = e4w_map(dp, lb)
+    if pb == E4_NONE or pb == 0 then return fat_fail(FAT_E_DAMAGED) end
+    leaf = &e4w_blk[0]
+    if not e4w_get(pb, leaf) then return false end
+    if not e4_dir_tail(leaf) then return fat_fail(FAT_E_DAMAGED) end
+    if e4w_leaf_insert(leaf, name, n, ino, ftype) then
+        e4w_leaf_seal(dino, gen, leaf)
+        return e4w_put(pb, leaf)
+    end
+    -- Split: the entries sorted by hash, the upper part by size into a new leaf.
+    lvl = e4w_dx_levels
+    var node = &e4w_dx[0]
+    var nb = e4w_map(dp, 0)
+    if lvl == 1 then
+        node <- &e4w_dx[E4_BLOCK]
+        nb <- e4w_map(dp, e4w_dx_lblk[1])
+    end
+    c = e4w_dx_coff[lvl]
+    limit = e4_r16(node, c)
+    count = e4_r16(node, c + 2)
+    if count >= limit then return fat_fail(FAT_E_TOO_BIG) end
+    var m: u64 = 0
+    var total: u64 = 0
+    var o: u64 = 0
+    while o < E4_BLOCK - 12 do
+        rl = e4_r16(leaf, o + 4)
+        if e4_r32(leaf, o) != 0 then
+            len = leaf[o + 6] as u64
+            if m == E4W_DENTS_MAX then return fat_fail(FAT_E_TOO_BIG) end
+            e4w_dent_off[m] <- o
+            e4w_dent_hash[m] <- e4w_dirhash(&leaf[o + 8], len, e4w_dirhash_version())
+            total <- total + e4w_rec(len)
+            m <- m + 1
+        end
+        o <- o + rl
+    end
+    e4w_dents_sort(m)
+    var cut: u64 = 0
+    var acc: u64 = 0
+    while cut < m and acc < total / 2 do
+        acc <- acc + e4w_rec(leaf[e4w_dent_off[cut] + 6] as u64)
+        cut <- cut + 1
+    end
+    while cut < m and cut > 0 and e4w_dent_hash[cut] == e4w_dent_hash[cut - 1] do cut <- cut + 1 end
+    if cut == m then
+        cut <- m / 2
+        while cut > 0 and e4w_dent_hash[cut] == e4w_dent_hash[cut - 1] do cut <- cut - 1 end
+    end
+    if cut == 0 or cut == m then return fat_fail(FAT_E_TOO_BIG) end
+    split = e4w_dent_hash[cut]
+    -- The node's checksum needs the block it came from, read again after the directory grows.
+    nl = e4_inode_size(dp) / E4_BLOCK
+    np = e4w_dir_grow(dino, dp)
+    if np == 0 then return false end
+    mem.copy(&e4w_split_src[0], leaf, E4_BLOCK)
+    src = &e4w_split_src[0]
+    low = &e4w_blk[0]
+    high = &e4w_blk2[0]
+    e4w_leaf_pack(src, high, cut, m)
+    e4w_leaf_pack(src, low, 0, cut)
+    var placed = false
+    if e4w_hash >= split then
+        placed <- e4w_leaf_insert(high, name, n, ino, ftype)
+    else
+        placed <- e4w_leaf_insert(low, name, n, ino, ftype)
+    end
+    if not placed then return fat_fail(FAT_E_TOO_BIG) end
+    e4w_leaf_seal(dino, gen, low)
+    e4w_leaf_seal(dino, gen, high)
+    if not e4w_put(pb, low) or not e4w_put(np, high) then return false end
+    -- The index node takes the new leaf right after the entry that led to the old one.
+    if nb == E4_NONE or nb == 0 then return fat_fail(FAT_E_DAMAGED) end
+    if not e4w_get(nb, node) then return false end
+    at = e4w_dx_pos[lvl] + 1
+    var k = count
+    while k > at do
+        mem.copy(&node[c + 8 * k], &node[c + 8 * (k - 1)], 8)
+        k <- k - 1
+    end
+    e4_w32(node, c + 8 * at, split)
+    e4_w32(node, c + 8 * at + 4, nl)
+    e4_w16(node, c + 2, count + 1)
+    e4_w32(node, c + limit * 8 + 4, e4_dx_csum(dino, gen, node, c))
+    return e4w_put(nb, node)
+end
+
+-- The hash version e4w_dx_find used for the directory.
+proc e4w_dirhash_version() -> u64 in fs
+    var v = e4w_dx[28] as u64
+    if v <= 2 and e4_r32(&e4_sb[0], 0x160) & 2 != 0 then v <- v + 3 end
+    return v
+end
+
+-- Adds the entry to the directory at dp (number dino).
+proc e4w_dir_add(dino: u64, dp: @u8, name: @u8, n: u64, ino: u64, ftype: u64) -> bool in fs
+    indexed = e4_r32(dp, 0x20) & E4_F_INDEX != 0 and e4_r32(&e4_sb[0], 0x5C) & E4W_C_DIR_INDEX != 0
+    if indexed then return e4w_dir_add_dx(dino, dp, name, n, ino, ftype) end
+    return e4w_dir_add_linear(dino, dp, name, n, ino, ftype)
+end
+
+-- Paths
+
+-- Splits a path below the mount into its directory and its last name, which e4w_name_at and e4w_name_len give; false for the mount itself.
+static e4w_name_at : u64 in fs
+static e4w_name_len : u64 in fs
+static e4w_parent_len : u64 in fs
+
+proc e4w_split(path: @u8, n: u64) -> bool in fs
+    var e = n
+    while e > 0 and path[e - 1] == '/' do e <- e - 1 end
+    var s = e
+    while s > 0 and path[s - 1] != '/' do s <- s - 1 end
+    e4w_name_at <- s
+    e4w_name_len <- e - s
+    e4w_parent_len <- s
+    return e > s
+end
+
+-- True for a name ext4 takes: 1 to 255 bytes without a slash or a zero byte, and neither . nor ..
+proc e4w_name_ok(name: @u8, n: u64) -> bool in fs
+    if n == 0 or n > 255 then return fat_fail(FAT_E_NAME) end
+    if n == 1 and name[0] == '.' then return fat_fail(FAT_E_NAME) end
+    if n == 2 and name[0] == '.' and name[1] == '.' then return fat_fail(FAT_E_NAME) end
+    for k in 0 .. n do
+        if name[k] == 0 or name[k] == '/' then return fat_fail(FAT_E_NAME) end
+    end
+    return true
+end
+
+-- Looks up the directory of the path's last name and checks the name; the directory's inode number, 0 on an error.
+proc e4w_parent(path: @u8, n: u64) -> u64 in fs
+    if not e4w_split(path, n) then
+        fat_fail(FAT_E_EXISTS)
+        return 0
+    end
+    if not e4w_name_ok(&path[e4w_name_at], e4w_name_len) then return 0 end
+    if not mnt_lookup(path, e4w_parent_len) then return 0 end
+    if mnt_kind_of(&mnt_ino[0]) != FAT_KIND_DIR then
+        fat_fail(FAT_E_NOT_DIR)
+        return 0
+    end
+    return mnt_ino_num
+end
+
+-- Reads the directory dino into e4w_dir and checks that a change may go into it.
+proc e4w_dir_open(dino: u64) -> bool in fs
+    if not e4w_inode_get(dino, &e4w_dir[0]) then return false end
+    dp = &e4w_dir[0]
+    if e4_r16(dp, 0) & E4_S_TYPE != E4_S_DIR then return fat_fail(FAT_E_NOT_DIR) end
+    flags = e4_r32(dp, 0x20)
+    if flags & E4W_F_LOCKED != 0 then return fat_fail(FAT_E_DENIED) end
+    if flags & E4W_F_REFUSED != 0 or flags & E4_F_EXTENTS == 0 then return fat_fail(FAT_E_UNSUPPORTED) end
+    return true
+end
+
+-- Changes
+
+-- Creates the directory at path below the mount the reader uses.
+proc e4w_mkdir(path: @u8, n: u64) -> bool in fs
+    dino = e4w_parent(path, n)
+    if dino == 0 then return false end
+    name = &path[e4w_name_at]
+    len = e4w_name_len
+    if not e4w_begin() then return false end
+    ok = e4w_mkdir_in(dino, name, len) and e4w_commit()
+    e4w_end()
+    return ok
+end
+
+proc e4w_mkdir_in(dino: u64, name: @u8, n: u64) -> bool in fs
+    if not e4w_dir_open(dino) then return false end
+    dp = &e4w_dir[0]
+    if e4w_dir_find(dp, name, n) then return fat_fail(FAT_E_EXISTS) end
+    if fat_error() != FAT_E_NONE then return false end
+    links = e4_r16(dp, 0x1A)
+    if links + 1 >= E4W_LINK_MAX and e4_r32(&e4_sb[0], 0x64) & E4W_R_DIR_NLINK == 0 then return fat_fail(FAT_E_TOO_BIG) end
+    now = e4w_clock()
+    ino = e4w_take_inode((dino - 1) / e4_ipg, true)
+    if ino == 0 then return false end
+    b = e4w_take_block((ino - 1) / e4_ipg * e4_bpg)
+    if b == 0 then return false end
+    p = &e4w_ino[0]
+    e4w_inode_new(p, E4_S_DIR | 0x1ED | (e4_r16(dp, 0) & 0x400), dp, now)
+    e4w_set_size(p, E4_BLOCK)
+    e4_w16(p, 0x1A, 2)
+    e4w_set_blocks(p, E4_SPB)
+    r = &p[0x28]
+    e4_w16(r, 2, 1)
+    e4w_ext(&r[12], 0, 1, b)
+    blk = &e4w_blk2[0]
+    e4w_leaf_empty(blk)
+    dots = ".."
+    e4w_dent(blk, 0, ino, 12, &dots.bytes[0], 1, 2)
+    e4w_dent(blk, 12, dino, E4_BLOCK - 24, &dots.bytes[0], 2, 2)
+    e4w_leaf_seal(ino, e4w_gen(p), blk)
+    if not e4w_put(b, blk) then return false end
+    if not e4w_inode_put(ino, p) then return false end
+    if not e4w_dir_add(dino, dp, name, n, ino, 2) then return false end
+    if links != 1 then
+        if links + 1 >= E4W_LINK_MAX then e4_w16(dp, 0x1A, 1) else e4_w16(dp, 0x1A, links + 1) end
+    end
+    e4w_touch(dp, now)
+    return e4w_inode_put(dino, dp)
+end
+
+-- Removes the file, link or empty directory at path below the mount the reader uses.
+proc e4w_remove(path: @u8, n: u64) -> bool in fs
+    dino = e4w_parent(path, n)
+    if dino == 0 then
+        if fat_error() == FAT_E_EXISTS then return fat_fail(FAT_E_DENIED) end
+        return false
+    end
+    name = &path[e4w_name_at]
+    len = e4w_name_len
+    if not e4w_begin() then return false end
+    ok = e4w_remove_in(dino, name, len) and e4w_commit()
+    e4w_end()
+    return ok
+end
+
+-- Gives back what inode ino at p holds, its blocks and its attribute block, and frees it.
+proc e4w_drop_inode(ino: u64, p: @u8, dir: bool, now: u64) -> bool in fs
+    tree = not e4_fast_link(p) and e4_r32(p, 0x20) & E4_F_EXTENTS != 0
+    if tree and not e4w_free_tree(&p[0x28], 0) then return false end
+    acl = e4_inode_acl(p)
+    if acl != 0 then
+        if not e4w_get(acl, &e4w_blk2[0]) then return false end
+        x = &e4w_blk2[0]
+        if e4_r32(x, 0) != E4_XATTR_MAGIC then return fat_fail(FAT_E_DAMAGED) end
+        refs = e4_r32(x, 4)
+        if refs <= 1 then
+            if not e4w_free_run(acl, 1) then return false end
+        else
+            e4_w32(x, 4, refs - 1)
+            e4_w32(x, 0x10, e4_xattr_csum(acl, x))
+            if not e4w_put(acl, x) then return false end
+        end
+        e4_w32(p, 0x68, 0)
+        e4_w16(p, 0x76, 0)
+    end
+    e4_w16(p, 0x1A, 0)
+    e4_w32(p, 0x14, now & E4W_MASK)
+    e4w_set_size(p, 0)
+    e4w_set_blocks(p, 0)
+    if tree then
+        mem.set(&p[0x28], 0, 60)
+        e4w_node_head(&p[0x28], 0, 4, 0)
+    end
+    if not e4w_inode_put(ino, p) then return false end
+    return e4w_free_inode(ino, dir)
+end
+
+proc e4w_remove_in(dino: u64, name: @u8, n: u64) -> bool in fs
+    if not e4w_dir_open(dino) then return false end
+    dp = &e4w_dir[0]
+    if not e4w_dir_find(dp, name, n) then
+        if fat_error() == FAT_E_NONE then return fat_fail(FAT_E_NOT_FOUND) end
+        return false
+    end
+    ino = e4w_hit_ino
+    k = &e4w_kid[0]
+    if not e4w_inode_get(ino, k) then return false end
+    t = e4_r16(k, 0) & E4_S_TYPE
+    flags = e4_r32(k, 0x20)
+    if flags & E4W_F_LOCKED != 0 then return fat_fail(FAT_E_DENIED) end
+    if flags & E4W_F_REFUSED != 0 then return fat_fail(FAT_E_UNSUPPORTED) end
+    if not e4_fast_link(k) and flags & E4_F_EXTENTS == 0 and e4_inode_blocks(k) != 0 then return fat_fail(FAT_E_UNSUPPORTED) end
+    dir = t == E4_S_DIR
+    if dir and not e4w_dir_empty(k) then return false end
+    now = e4w_clock()
+    if not e4w_dir_unlink(dino, dp) then return false end
+    if dir then
+        links = e4_r16(dp, 0x1A)
+        if links > 2 then e4_w16(dp, 0x1A, links - 1) end
+        if not e4w_drop_inode(ino, k, true, now) then return false end
+    else
+        links = e4_r16(k, 0x1A)
+        if links > 1 then
+            e4_w16(k, 0x1A, links - 1)
+            e4_w32(k, 0xC, now & E4W_MASK)
+            if not e4w_inode_put(ino, k) then return false end
+        elif not e4w_drop_inode(ino, k, false, now) then
+            return false
+        end
+    end
+    e4w_touch(dp, now)
+    return e4w_inode_put(dino, dp)
+end
+
+-- Starts a file of size bytes at path below the mount the reader uses, replacing a file of that name; its blocks are taken now and written by e4w_stream_put, and e4w_stream_end puts it into the directory.
+proc e4w_stream_begin(path: @u8, n: u64, size: u64) -> bool in fs
+    dino = e4w_parent(path, n)
+    if dino == 0 then
+        if fat_error() == FAT_E_EXISTS then return fat_fail(FAT_E_IS_DIR) end
+        return false
+    end
+    name = &path[e4w_name_at]
+    len = e4w_name_len
+    if not e4w_begin() then return false end
+    if not e4w_stream_open(dino, name, len, size) then
+        e4w_end()
+        return false
+    end
+    return true
+end
+
+proc e4w_stream_open(dino: u64, name: @u8, n: u64, size: u64) -> bool in fs
+    if not e4w_dir_open(dino) then return false end
+    dp = &e4w_dir[0]
+    e4w_st_ino <- 0
+    if e4w_dir_find(dp, name, n) then
+        k = &e4w_kid[0]
+        if not e4w_inode_get(e4w_hit_ino, k) then return false end
+        t = e4_r16(k, 0) & E4_S_TYPE
+        if t == E4_S_DIR then return fat_fail(FAT_E_IS_DIR) end
+        if t != E4_S_REG then return fat_fail(FAT_E_NOT_FILE) end
+        flags = e4_r32(k, 0x20)
+        if flags & E4W_F_LOCKED != 0 then return fat_fail(FAT_E_DENIED) end
+        if flags & E4W_F_REFUSED != 0 or flags & E4_F_EXTENTS == 0 then return fat_fail(FAT_E_UNSUPPORTED) end
+        e4w_st_ino <- e4w_hit_ino
+    elif fat_error() != FAT_E_NONE then
+        return false
+    end
+    if size > 0xFFFFFFFF and e4_r32(&e4_sb[0], 0x64) & E4W_R_LARGE_FILE == 0 then return fat_fail(FAT_E_TOO_BIG) end
+    need = (size + E4_BLOCK - 1) / E4_BLOCK
+    var free = e4_r32(&e4_sb[0], 0xC)
+    if e4_64 then free <- free | (e4_r32(&e4_sb[0], 0x158) << 32) end
+    if need + 8 > free then return fat_fail(FAT_E_NO_SPACE) end
+    e4w_nruns <- 0
+    var goal = (dino - 1) / e4_ipg * e4_bpg
+    var got: u64 = 0
+    while got < need do
+        len = e4w_take_run(goal, need - got)
+        if len == 0 then return false end
+        if not e4w_runs_add(e4w_run_start, len) then return false end
+        got <- got + len
+        goal <- e4w_run_start + len
+    end
+    e4w_st_dino <- dino
+    e4w_st_size <- size
+    e4w_st_pos <- 0
+    mem.copy(&e4w_st_name[0], name, n)
+    e4w_st_name_len <- n
+    return true
+end
+
+-- The physical block of logical block l of the file being written, with the blocks left in its run in e4w_st_left.
+proc e4w_st_block(l: u64) -> u64 in fs
+    var at: u64 = 0
+    for k in 0 .. e4w_nruns do
+        len = e4w_runs_len[k]
+        if l < at + len then
+            e4w_st_left <- at + len - l
+            return e4w_runs_start[k] + l - at
+        end
+        at <- at + len
+    end
+    e4w_st_left <- 0
+    return 0
+end
+
+-- Writes the next n bytes of the file.
+proc e4w_stream_put(data: @u8, n: u64) -> bool in fs
+    if not e4w_stream_active() then return fat_fail(FAT_E_NOT_MOUNTED) end
+    if n > e4w_st_size - e4w_st_pos then return fat_fail(FAT_E_IO) end
+    var done: u64 = 0
+    while done < n do
+        pos = e4w_st_pos
+        off = pos % E4_BLOCK
+        l = pos / E4_BLOCK
+        b = e4w_st_block(l)
+        if b == 0 then return fat_fail(FAT_E_DAMAGED) end
+        if off == 0 and n - done >= E4_BLOCK then
+            var whole = (n - done) / E4_BLOCK
+            if whole > e4w_st_left then whole <- e4w_st_left end
+            if not e4_write(b, whole, &data[done]) then return fat_fail(FAT_E_IO) end
+            done <- done + whole * E4_BLOCK
+            e4w_st_pos <- pos + whole * E4_BLOCK
+        else
+            var part = E4_BLOCK - off
+            if part > n - done then part <- n - done end
+            mem.copy(&e4w_stage[off], &data[done], part)
+            done <- done + part
+            e4w_st_pos <- pos + part
+            if off + part == E4_BLOCK or e4w_st_pos == e4w_st_size then
+                if off + part < E4_BLOCK then mem.set(&e4w_stage[off + part], 0, E4_BLOCK - off - part) end
+                if not e4_write(b, 1, &e4w_stage[0]) then return fat_fail(FAT_E_IO) end
+            end
+        end
+    end
+    return true
+end
+
+-- Ends the file: with ok and every byte written it goes into its directory, replacing the old file's blocks, in one transaction; otherwise nothing of it stays.
+proc e4w_stream_end(ok: bool) -> bool in fs
+    if not e4w_stream_active() then return fat_fail(FAT_E_NOT_MOUNTED) end
+    if not ok or e4w_st_pos != e4w_st_size then
+        e4w_end()
+        if ok then return fat_fail(FAT_E_IO) end
+        return false
+    end
+    r = e4w_stream_finish() and e4w_commit()
+    e4w_end()
+    return r
+end
+
+proc e4w_stream_finish() -> bool in fs
+    dino = e4w_st_dino
+    if not e4w_inode_get(dino, &e4w_dir[0]) then return false end
+    dp = &e4w_dir[0]
+    now = e4w_clock()
+    data = (e4w_st_size + E4_BLOCK - 1) / E4_BLOCK
+    var goal = (dino - 1) / e4_ipg * e4_bpg
+    if e4w_nruns > 0 then goal <- e4w_runs_start[0] end
+    ino = e4w_st_ino
+    if ino == 0 then
+        nino = e4w_take_inode((dino - 1) / e4_ipg, false)
+        if nino == 0 then return false end
+        p = &e4w_ino[0]
+        e4w_inode_new(p, E4_S_REG | 0x1A4, dp, now)
+        e4_w16(p, 0x1A, 1)
+        e4w_set_size(p, e4w_st_size)
+        if not e4w_build_tree(nino, p, goal) then return false end
+        e4w_set_blocks(p, (data + e4w_tree_blocks) * E4_SPB)
+        if not e4w_inode_put(nino, p) then return false end
+        if not e4w_dir_add(dino, dp, &e4w_st_name[0], e4w_st_name_len, nino, 1) then return false end
+        e4w_touch(dp, now)
+        return e4w_inode_put(dino, dp)
+    end
+    k = &e4w_kid[0]
+    if not e4w_inode_get(ino, k) then return false end
+    if not e4w_free_tree(&k[0x28], 0) then return false end
+    e4_w32(k, 0x20, e4_r32(k, 0x20) & ~E4W_F_HUGE)
+    e4w_set_size(k, e4w_st_size)
+    if not e4w_build_tree(ino, k, goal) then return false end
+    e4w_set_blocks(k, (data + e4w_tree_blocks) * E4_SPB)
+    if e4_inode_acl(k) != 0 then e4w_set_blocks(k, e4_inode_blocks(k) + E4_SPB) end
+    e4w_touch(k, now)
+    return e4w_inode_put(ino, k)
+end
+
+-- Writes a whole file at path below the mount the reader uses.
+proc e4w_write_file(path: @u8, n: u64, data: @u8, len: u64) -> bool in fs
+    if not e4w_stream_begin(path, n, len) then return false end
+    if not e4w_stream_put(data, len) then
+        e4w_stream_end(false)
+        return false
+    end
+    return e4w_stream_end(true)
+end
+
+-- Moves or renames the file, link or directory at old to new below the mount the reader uses, in one transaction; a file of the new name is replaced.
+proc e4w_rename(old: @u8, on: u64, new: @u8, nn: u64) -> bool in fs
+    sdino = e4w_parent(old, on)
+    if sdino == 0 then
+        if fat_error() == FAT_E_EXISTS then return fat_fail(FAT_E_DENIED) end
+        return false
+    end
+    sat = e4w_name_at
+    sn = e4w_name_len
+    ddino = e4w_parent(new, nn)
+    if ddino == 0 then
+        if fat_error() == FAT_E_EXISTS then return fat_fail(FAT_E_EXISTS) end
+        return false
+    end
+    dat = e4w_name_at
+    dn = e4w_name_len
+    if not e4w_begin() then return false end
+    ok = e4w_rename_in(sdino, &old[sat], sn, ddino, &new[dat], dn) and e4w_commit()
+    e4w_end()
+    return ok
+end
+
+-- The block of the directory at dp that holds "..", the second entry of its first block, read into e4w_blk; 0 on an error.
+proc e4w_dotdot(dp: @u8) -> u64 in fs
+    pb = e4w_map(dp, 0)
+    if pb == 0 or pb == E4_NONE or not e4w_get(pb, &e4w_blk[0]) then return 0 end
+    b = &e4w_blk[0]
+    if e4_r16(b, 4) != 12 or b[18] != 2 or b[20] != '.' or b[21] != '.' then return 0 end
+    return pb
+end
+
+-- The directory above directory ino; 0 on an error.
+proc e4w_up(ino: u64) -> u64 in fs
+    if not e4w_inode_get(ino, &e4w_kid[0]) then return 0 end
+    if e4w_dotdot(&e4w_kid[0]) == 0 then return 0 end
+    return e4_r32(&e4w_blk[0], 12)
+end
+
+proc e4w_rename_in(sdino: u64, sname: @u8, sn: u64, ddino: u64, dname: @u8, dn: u64) -> bool in fs
+    if not e4w_dir_open(sdino) then return false end
+    if not e4w_dir_find(&e4w_dir[0], sname, sn) then
+        if fat_error() == FAT_E_NONE then return fat_fail(FAT_E_NOT_FOUND) end
+        return false
+    end
+    ino = e4w_hit_ino
+    ftype = e4w_hit_type
+    if not e4w_inode_get(ino, &e4w_kid[0]) then return false end
+    is_dir = e4_r16(&e4w_kid[0], 0) & E4_S_TYPE == E4_S_DIR
+    if e4_r32(&e4w_kid[0], 0x20) & E4W_F_LOCKED != 0 then return fat_fail(FAT_E_DENIED) end
+    -- A directory cannot go into itself or below it.
+    if is_dir then
+        var c = ddino
+        for k in 0 .. 4096 do
+            if c == ino then return fat_fail(FAT_E_DENIED) end
+            if c == E4_ROOT_INO then break end
+            c <- e4w_up(c)
+            if c == 0 then return fat_fail(FAT_E_DAMAGED) end
+        end
+    end
+    if not e4w_dir_open(ddino) then return false end
+    if e4w_dir_find(&e4w_dir[0], dname, dn) then
+        if e4w_hit_ino == ino then return true end
+        if is_dir or e4w_hit_type == 2 then return fat_fail(FAT_E_EXISTS) end
+        if not e4w_remove_in(ddino, dname, dn) then return false end
+        if not e4w_dir_open(ddino) then return false end
+    elif fat_error() != FAT_E_NONE then
+        return false
+    end
+    now = e4w_clock()
+    dp = &e4w_dir[0]
+    if not e4w_dir_add(ddino, dp, dname, dn, ino, ftype) then return false end
+    moved = is_dir and sdino != ddino
+    if moved then
+        links = e4_r16(dp, 0x1A)
+        if links != 1 then
+            if links + 1 >= E4W_LINK_MAX then e4_w16(dp, 0x1A, 1) else e4_w16(dp, 0x1A, links + 1) end
+        end
+    end
+    e4w_touch(dp, now)
+    if not e4w_inode_put(ddino, dp) then return false end
+    -- The source directory is read again, since it may be the same one.
+    if not e4w_dir_open(sdino) then return false end
+    sp = &e4w_dir[0]
+    if not e4w_dir_find(sp, sname, sn) or e4w_hit_ino != ino then return fat_fail(FAT_E_DAMAGED) end
+    if not e4w_dir_unlink(sdino, sp) then return false end
+    if moved then
+        links = e4_r16(sp, 0x1A)
+        if links > 2 then e4_w16(sp, 0x1A, links - 1) end
+    end
+    e4w_touch(sp, now)
+    if not e4w_inode_put(sdino, sp) then return false end
+    k = &e4w_kid[0]
+    if not e4w_inode_get(ino, k) then return false end
+    if moved then
+        -- The moved directory's ".." names its new parent; its first block is a leaf or the root of its index.
+        pb = e4w_dotdot(k)
+        if pb == 0 then return fat_fail(FAT_E_DAMAGED) end
+        b = &e4w_blk[0]
+        e4_w32(b, 12, ddino)
+        if e4_dir_tail(b) then
+            e4w_leaf_seal(ino, e4w_gen(k), b)
+        else
+            c = e4_dx_off(b)
+            if c == 0 then return fat_fail(FAT_E_DAMAGED) end
+            e4_w32(b, c + e4_r16(b, c) * 8 + 4, e4_dx_csum(ino, e4w_gen(k), b, c))
+        end
+        if not e4w_put(pb, &e4w_blk[0]) then return false end
+    end
+    e4_w32(k, 0xC, now & E4W_MASK)
+    return e4w_inode_put(ino, k)
+end

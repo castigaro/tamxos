@@ -1,0 +1,186 @@
+-- Minimal HTTP/1.1 server side: request parsing over a caller buffer and fixed-format responses.
+
+use "../ssh/wire.tmxl"
+
+const HTTP_METHOD_MAX: u64 = 16
+const HTTP_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- Offsets and lengths point into the buffer given to http_parse_request.
+record HttpRequest
+    method_start : u64   method_len : u64
+    path_start   : u64   path_len   : u64
+    header_start : u64   header_len : u64
+    total_len    : u64
+end
+
+proc http_lower(c: u8) -> u8 in any
+    if c >= 'A' and c <= 'Z' then return c + 32 end
+    return c
+end
+
+proc http_is_space(c: u8) -> bool in any
+    return c == ' ' or c == '\t'
+end
+
+-- True when data[0..len] equals s, ignoring ASCII case.
+proc http_equal_nocase(s: str, data: @u8, len: u64) -> bool in any
+    if s.len != len then return false end
+    for i in 0 .. len do
+        if http_lower(s.bytes[i]) != http_lower(data[i]) then return false end
+    end
+    return true
+end
+
+-- Index of the first byte equal to c in buf[from..to], or to when there is none.
+proc http_find(buf: @u8, from: u64, to: u64, c: u8) -> u64 in any
+    var i = from
+    while i < to and buf[i] != c do
+        i <- i + 1
+    end
+    return i
+end
+
+proc http_parse_request(buf: @u8, len: u64, req: @HttpRequest) -> bool in any
+    var block_end: u64 = 0
+    var total: u64 = 0
+    var i: u64 = 0
+    while i < len and total == 0 do
+        if buf[i] == '\n' then
+            if i + 1 < len and buf[i + 1] == '\n' then
+                block_end <- i + 1
+                total <- i + 2
+            elif i + 2 < len and buf[i + 1] == '\r' and buf[i + 2] == '\n' then
+                block_end <- i + 1
+                total <- i + 3
+            end
+        end
+        i <- i + 1
+    end
+    if total == 0 then return false end
+    line_nl = http_find(buf, 0, len, '\n')
+    var line_end = line_nl
+    if line_end > 0 and buf[line_end - 1] == '\r' then line_end <- line_end - 1 end
+    sp1 = http_find(buf, 0, line_end, ' ')
+    if sp1 == line_end or sp1 == 0 or sp1 > HTTP_METHOD_MAX then return false end
+    sp2 = http_find(buf, sp1 + 1, line_end, ' ')
+    if sp2 == line_end or sp2 == sp1 + 1 then return false end
+    req.method_start <- 0
+    req.method_len <- sp1
+    req.path_start <- sp1 + 1
+    req.path_len <- sp2 - sp1 - 1
+    req.header_start <- line_nl + 1
+    req.header_len <- block_end - line_nl - 1
+    req.total_len <- total
+    return true
+end
+
+-- Finds the next header line called name in buf[from..to]; sets the trimmed value and returns the offset after the line, or HTTP_NONE.
+proc http_next_header(buf: @u8, from: u64, to: u64, name: str, vstart: @u64, vlen: @u64) -> u64 in any
+    var pos = from
+    while pos < to do
+        nl = http_find(buf, pos, to, '\n')
+        var line_end = nl
+        if line_end > pos and buf[line_end - 1] == '\r' then line_end <- line_end - 1 end
+        colon = http_find(buf, pos, line_end, ':')
+        if colon < line_end and http_equal_nocase(name, &buf[pos], colon - pos) then
+            var s = colon + 1
+            var e = line_end
+            while s < e and http_is_space(buf[s]) do
+                s <- s + 1
+            end
+            while e > s and http_is_space(buf[e - 1]) do
+                e <- e - 1
+            end
+            vstart^ <- s
+            vlen^ <- e - s
+            return nl + 1
+        end
+        pos <- nl + 1
+    end
+    return HTTP_NONE
+end
+
+proc http_header(buf: @u8, req: @HttpRequest, name: str, start: @u64) -> u64 in any
+    var vs: u64 = 0
+    var vl: u64 = 0
+    stop = req.header_start + req.header_len
+    if http_next_header(buf, req.header_start, stop, name, &vs, &vl) == HTTP_NONE then return 0 end
+    start^ <- vs
+    return vl
+end
+
+-- True when the comma-separated list buf[from..to] holds token, ignoring case and surrounding spaces.
+proc http_list_contains(buf: @u8, from: u64, to: u64, token: str) -> bool in any
+    var pos = from
+    while pos <= to do
+        comma = http_find(buf, pos, to, ',')
+        var s = pos
+        var e = comma
+        while s < e and http_is_space(buf[s]) do
+            s <- s + 1
+        end
+        while e > s and http_is_space(buf[e - 1]) do
+            e <- e - 1
+        end
+        if http_equal_nocase(token, &buf[s], e - s) then return true end
+        pos <- comma + 1
+    end
+    return false
+end
+
+-- Checks every header line called name, so repeated headers count as one joined list.
+proc http_header_contains(buf: @u8, req: @HttpRequest, name: str, token: str) -> bool in any
+    if token.len == 0 then return false end
+    stop = req.header_start + req.header_len
+    var vs: u64 = 0
+    var vl: u64 = 0
+    var pos = req.header_start
+    while pos < stop do
+        pos <- http_next_header(buf, pos, stop, name, &vs, &vl)
+        if pos == HTTP_NONE then return false end
+        if http_list_contains(buf, vs, vs + vl, token) then return true end
+    end
+    return false
+end
+
+proc http_put(w: @WireWriter, s: str) in any
+    wire_write_bytes(w, &s.bytes[0], s.len)
+end
+
+proc http_put_decimal(w: @WireWriter, v: u64) in any
+    var digits: [u8; 20]
+    var n = v
+    var i: u64 = 20
+    loop
+        i <- i - 1
+        digits[i] <- (n % 10) as u8 + '0'
+        n <- n / 10
+        if n == 0 then break end
+    end
+    wire_write_bytes(w, &digits[i], 20 - i)
+end
+
+proc http_response(out: @u8, cap: u64, status: str, content_type: str, body: @u8, len: u64) -> u64 in any
+    var w: WireWriter
+    wire_writer_init(&w, out, cap)
+    http_put(&w, "HTTP/1.1 ")
+    http_put(&w, status)
+    http_put(&w, "\r\nContent-Type: ")
+    http_put(&w, content_type)
+    http_put(&w, "\r\nContent-Length: ")
+    http_put_decimal(&w, len)
+    http_put(&w, "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    if len > 0 then wire_write_bytes(&w, body, len) end
+    if not w.ok then return 0 end
+    return w.pos
+end
+
+proc http_response_switching(out: @u8, cap: u64, accept: @u8, accept_len: u64) -> u64 in any
+    var w: WireWriter
+    wire_writer_init(&w, out, cap)
+    http_put(&w, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    wire_write_bytes(&w, accept, accept_len)
+    http_put(&w, "\r\n\r\n")
+    if not w.ok then return 0 end
+    return w.pos
+end

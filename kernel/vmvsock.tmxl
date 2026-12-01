@@ -1,0 +1,555 @@
+-- The guest's virtio-vsock (M61, ADR 0088): a transitional device over the legacy transport of M60a, its receive, transmit and event queues, and the host side of stream connections from TamXOs (CID 2) to ports in the guest.
+
+use "vmvirtq.tmxl"
+use "vmvirtio.tmxl"
+use "guestmem.tmxl"
+
+-- The queues: packets to the guest, packets from the guest, and events, which the device never sends.
+const VMVSOCK_RX: u64 = 0
+const VMVSOCK_TX: u64 = 1
+const VMVSOCK_EVENT: u64 = 2
+-- The bytes of a packet header, the stream type and the status bit that says the driver is ready.
+const VMVSOCK_HDR: u64 = 44
+const VMVSOCK_STREAM: u64 = 1
+const VMVSOCK_DRIVER_OK: u64 = 4
+-- The operations of a packet.
+const VMVSOCK_OP_REQUEST: u64 = 1
+const VMVSOCK_OP_RESPONSE: u64 = 2
+const VMVSOCK_OP_RST: u64 = 3
+const VMVSOCK_OP_SHUTDOWN: u64 = 4
+const VMVSOCK_OP_RW: u64 = 5
+const VMVSOCK_OP_CREDIT_UPDATE: u64 = 6
+const VMVSOCK_OP_CREDIT_REQUEST: u64 = 7
+-- The flags of a SHUTDOWN: the sender receives no more, sends no more, or both.
+const VMVSOCK_SHUT_RCV: u64 = 1
+const VMVSOCK_SHUT_SEND: u64 = 2
+const VMVSOCK_SHUT_BOTH: u64 = 3
+-- The packets a connection owes the guest, as bits of VmVsockConn.pending.
+const VMVSOCK_PEND_REQUEST: u64 = 1
+const VMVSOCK_PEND_CREDIT: u64 = 2
+const VMVSOCK_PEND_SHUTDOWN: u64 = 4
+-- The descriptors a transmit chain may have, the RSTs that wait at most, and the local ports from 1024 on.
+const VMVSOCK_CHAIN: u64 = 20
+const VMVSOCK_RSTS: u64 = 8
+const VMVSOCK_PORT_FIRST: u64 = 1024
+const VMVSOCK_PORTS: u64 = 60000
+-- The answer of vmvsock_pick when nothing waits, and the marker of a waiting RST in its answer.
+const VMVSOCK_PICK_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const VMVSOCK_PICK_RST: u64 = 0x100
+-- The bytes of the buffer a packet to the guest is built in: a header and the largest payload.
+const VMVSOCK_BUF: u64 = 4140
+
+-- A packet header as the host keeps it, every field widened.
+record VmVsockHdr
+    src_cid   : u64
+    dst_cid   : u64
+    src_port  : u64
+    dst_port  : u64
+    len       : u64
+    kind      : u64
+    op        : u64
+    flags     : u64
+    buf_alloc : u64
+    fwd_cnt   : u64
+end
+
+-- Byte off of the configuration: the guest's CID as a u64 at offset 0, zeros after it.
+proc vmvsock_config(g: @Guest, d: @VmPciDev, off: u64) -> u8 in any
+    if off >= 8 then return 0 end
+    return ((g.vsock.cid >> (off * 8)) & 0xFF) as u8
+end
+
+-- True when the lock of the guest's vsock was free and is now taken.
+proc vmvsock_try_lock(v: @VmVsock) -> bool in any
+    return atomic.cas(&v.lock, 0, 1)
+end
+
+-- Takes the lock of the guest's vsock, spinning while another core holds it.
+proc vmvsock_lock(v: @VmVsock) in any
+    loop
+        if vmvsock_try_lock(v) then return end
+        cpu.pause()
+    end
+end
+
+-- Gives the lock of the guest's vsock back.
+proc vmvsock_unlock(v: @VmVsock) in any
+    atomic.store(&v.lock, 0)
+end
+
+-- The guest's vsock device, or 0 when its bus has none.
+proc vmvsock_dev(g: @Guest) -> u64 in any
+    for n in 1 .. VM_PCI_DEVS do
+        d = vmpci_dev(g, n)
+        if d.present and d.kind == VM_VIRTIO_VSOCK then return n end
+    end
+    return 0
+end
+
+-- True when a connection's entry may be taken for a new one.
+proc vmvsock_free(c: @VmVsockConn) -> bool in any
+    return c.state == VM_VSOCK_FREE or c.state == VM_VSOCK_CLOSED or c.state == VM_VSOCK_REFUSED
+end
+
+-- True while a connection is connecting or open, so that packets reach it.
+proc vmvsock_live(c: @VmVsockConn) -> bool in any
+    return c.state == VM_VSOCK_CONNECTING or c.state == VM_VSOCK_OPEN
+end
+
+-- The number of connections connecting or open.
+proc vmvsock_open_count(g: @Guest) -> u64 in any
+    var n: u64 = 0
+    for c in 0 .. VM_VSOCK_CONNS do
+        if vmvsock_live(&g.vsock.conns[c]) then n <- n + 1 end
+    end
+    return n
+end
+
+-- Queues an RST to the guest from host port local to guest port peer; one too many is dropped and counted (under the lock).
+proc vmvsock_queue_rst(v: @VmVsock, local: u64, peer: u64) in any
+    if v.rst_n >= VMVSOCK_RSTS then
+        v.dropped <- v.dropped + 1
+        return
+    end
+    v.rst[v.rst_n % VMVSOCK_RSTS] <- (local & 0xFFFFFFFF) | ((peer & 0xFFFFFFFF) << 32)
+    v.rst_n <- v.rst_n + 1
+end
+
+-- Ends a connection: its state, nothing more owed to the guest; what it received stays readable.
+proc vmvsock_end(c: @VmVsockConn, state: u64) in any
+    c.state <- state
+    c.pending <- 0
+    c.out_n <- 0
+end
+
+-- The connection a packet from guest port peer to host port local belongs to, VM_VSOCK_CONNS for none (under the lock).
+proc vmvsock_find(v: @VmVsock, local: u64, peer: u64) -> u64 in any
+    for c in 0 .. VM_VSOCK_CONNS do
+        x = &v.conns[c]
+        if vmvsock_live(x) and x.local_port == local and x.peer_port == peer then return c end
+    end
+    return VM_VSOCK_CONNS
+end
+
+-- Reads the header at the start of descriptor first into out, every field once through one guest object; false when a page is not mapped.
+proc vmvsock_hdr_in(g: @Guest, first: @VmvqDesc, out: @VmVsockHdr) -> bool in any
+    h = trust guest@VsockHdrG first.addr
+    return gm_rd64(g, &h.src_cid, &out.src_cid) and gm_rd64(g, &h.dst_cid, &out.dst_cid) and gm_rd32(g, &h.src_port, &out.src_port) and gm_rd32(g, &h.dst_port, &out.dst_port) and gm_rd32(g, &h.len, &out.len) and gm_rd16(g, &h.kind, &out.kind) and gm_rd16(g, &h.op, &out.op) and gm_rd32(g, &h.flags, &out.flags) and gm_rd32(g, &h.buf_alloc, &out.buf_alloc) and gm_rd32(g, &h.fwd_cnt, &out.fwd_cnt)
+end
+
+-- Copies the payload of n bytes behind the header of the copied chain into the connection's in_buf at in_tail, wrapping at its end; false when a page is not mapped (under the lock, the room checked before).
+proc vmvsock_payload_in(g: @Guest, chain: @VmvqDesc, count: u64, c: @VmVsockConn, n: u64) -> bool in any
+    var skip = VMVSOCK_HDR
+    var done: u64 = 0
+    for i in 0 .. count do
+        dsc = &chain[i]
+        var off: u64 = 0
+        if skip >= dsc.len then
+            skip <- skip - dsc.len
+            off <- dsc.len
+        else
+            off <- skip
+            skip <- 0
+        end
+        while off < dsc.len and done < n do
+            pos = (c.in_tail + done) % VM_VSOCK_IN
+            var piece = dsc.len - off
+            if piece > n - done then piece <- n - done end
+            if piece > VM_VSOCK_IN - pos then piece <- VM_VSOCK_IN - pos end
+            if not gm_copy_in(g, trust guest@u8 (dsc.addr + off), &c.in_buf[pos], piece) then return false end
+            off <- off + piece
+            done <- done + piece
+        end
+    end
+    return done == n
+end
+
+-- Handles a packet from the guest whose header is h and whose payload lies behind it in the copied chain (under the lock).
+proc vmvsock_handle(g: @Guest, h: @VmVsockHdr, chain: @VmvqDesc, count: u64) in any
+    v = &g.vsock
+    if h.src_cid != v.cid or h.dst_cid != VM_VSOCK_HOST_CID or h.kind != VMVSOCK_STREAM then
+        v.dropped <- v.dropped + 1
+        return
+    end
+    if h.op == VMVSOCK_OP_REQUEST then
+        vmvsock_queue_rst(v, h.dst_port, h.src_port)
+        return
+    end
+    k = vmvsock_find(v, h.dst_port, h.src_port)
+    if k >= VM_VSOCK_CONNS then
+        if h.op != VMVSOCK_OP_RST then vmvsock_queue_rst(v, h.dst_port, h.src_port) end
+        return
+    end
+    c = &v.conns[k % VM_VSOCK_CONNS]
+    c.peer_buf_alloc <- h.buf_alloc
+    c.peer_fwd_cnt <- h.fwd_cnt
+    if h.op == VMVSOCK_OP_RESPONSE then
+        if c.state == VM_VSOCK_CONNECTING then c.state <- VM_VSOCK_OPEN end
+    elif h.op == VMVSOCK_OP_RW then
+        if c.state != VM_VSOCK_OPEN or h.len > VM_VSOCK_IN - (c.in_tail - c.in_head) then
+            v.dropped <- v.dropped + 1
+        elif vmvsock_payload_in(g, chain, count, c, h.len) then
+            c.in_tail <- c.in_tail + h.len
+        else
+            v.dropped <- v.dropped + 1
+        end
+    elif h.op == VMVSOCK_OP_CREDIT_REQUEST then
+        c.pending <- c.pending | VMVSOCK_PEND_CREDIT
+    elif h.op == VMVSOCK_OP_SHUTDOWN then
+        c.peer_shut <- c.peer_shut | (h.flags & VMVSOCK_SHUT_BOTH)
+        if c.peer_shut == VMVSOCK_SHUT_BOTH then
+            vmvsock_end(c, VM_VSOCK_CLOSED)
+            vmvsock_queue_rst(v, c.local_port, c.peer_port)
+        end
+    elif h.op == VMVSOCK_OP_RST then
+        if c.state == VM_VSOCK_CONNECTING then
+            vmvsock_end(c, VM_VSOCK_REFUSED)
+        else
+            vmvsock_end(c, VM_VSOCK_CLOSED)
+        end
+    end
+end
+
+-- Takes the transmit chain from head: copied once, its header read once, checked whole (readable, the header in the first descriptor, the payload present), then handled under the lock; a malformed chain is counted as dropped.
+proc vmvsock_tx(g: @Guest, q: @VmVirtq, head: u64) in any
+    v = &g.vsock
+    var chain: [VmvqDesc; 20]
+    count = vmvq_chain(g, q, head, &chain[0], VMVSOCK_CHAIN)
+    var ok = count != VMVQ_NONE and count != 0
+    var total: u64 = 0
+    if ok then
+        for i in 0 .. VMVSOCK_CHAIN do
+            if i < count then
+                if chain[i].flags & VMVQ_F_WRITE != 0 then ok <- false end
+                total <- total + chain[i].len
+            end
+        end
+        if chain[0].len < VMVSOCK_HDR then ok <- false end
+    end
+    var h: VmVsockHdr
+    if ok then ok <- vmvsock_hdr_in(g, &chain[0], &h) end
+    if ok and h.len > total - VMVSOCK_HDR then ok <- false end
+    vmvsock_lock(v)
+    if ok then
+        v.tx_packets <- v.tx_packets + 1
+        vmvsock_handle(g, &h, &chain[0], count)
+    else
+        v.dropped <- v.dropped + 1
+    end
+    vmvsock_unlock(v)
+end
+
+-- Writes the low n bytes of x little-endian at buf[off].
+proc vmvsock_put_le(buf: @u8, off: u64, n: u64, x: u64) in any
+    for i in 0 .. n do buf[off + i] <- ((x >> (i * 8)) & 0xFF) as u8 end
+end
+
+-- Builds the header of a packet to the guest in buf: from host port local to guest port peer, the payload length, the operation and flags, and the credit the host gives.
+proc vmvsock_hdr_out(g: @Guest, buf: @u8, local: u64, peer: u64, len: u64, op: u64, flags: u64, alloc: u64, fwd: u64) in any
+    vmvsock_put_le(buf, 0, 8, VM_VSOCK_HOST_CID)
+    vmvsock_put_le(buf, 8, 8, g.vsock.cid)
+    vmvsock_put_le(buf, 16, 4, local)
+    vmvsock_put_le(buf, 20, 4, peer)
+    vmvsock_put_le(buf, 24, 4, len)
+    vmvsock_put_le(buf, 28, 2, VMVSOCK_STREAM)
+    vmvsock_put_le(buf, 30, 2, op)
+    vmvsock_put_le(buf, 32, 4, flags)
+    vmvsock_put_le(buf, 36, 4, alloc)
+    vmvsock_put_le(buf, 40, 4, fwd)
+end
+
+-- True when the guest has room for n more bytes of the connection: its buffer less what is in flight.
+proc vmvsock_credit(c: @VmVsockConn, n: u64) -> bool in any
+    flight = (c.tx_cnt - c.peer_fwd_cnt) & 0xFFFFFFFF
+    return flight <= c.peer_buf_alloc and c.peer_buf_alloc - flight >= n
+end
+
+-- Builds a connection's packet with operation op and n bytes of out_buf in buf; its length.
+proc vmvsock_build(g: @Guest, c: @VmVsockConn, buf: @u8, op: u64, flags: u64, n: u64) -> u64 in any
+    vmvsock_hdr_out(g, buf, c.local_port, c.peer_port, n, op, flags, VM_VSOCK_IN, c.fwd_cnt & 0xFFFFFFFF)
+    if n != 0 then mem.copy(&buf[VMVSOCK_HDR], &c.out_buf[0], n) end
+    return VMVSOCK_HDR + n
+end
+
+-- True when the guest is owed a packet: a RST, a REQUEST, data with credit for all of it, a CREDIT_UPDATE or a SHUTDOWN after the data (under the lock).
+proc vmvsock_owed(v: @VmVsock) -> bool in any
+    if v.rst_n != 0 then return true end
+    for k in 0 .. VM_VSOCK_CONNS do
+        c = &v.conns[k]
+        if c.pending & VMVSOCK_PEND_REQUEST != 0 or c.pending & VMVSOCK_PEND_CREDIT != 0 then return true end
+        if c.state == VM_VSOCK_OPEN and c.out_n != 0 and vmvsock_credit(c, c.out_n) then return true end
+        if c.pending & VMVSOCK_PEND_SHUTDOWN != 0 and c.out_n == 0 then return true end
+    end
+    return false
+end
+
+-- The bytes the writable descriptors of a copied chain hold together.
+proc vmvsock_room(chain: @VmvqDesc, count: u64) -> u64 in any
+    var room: u64 = 0
+    for i in 0 .. count do
+        if chain[i].flags & VMVQ_F_WRITE != 0 then room <- room + chain[i].len end
+    end
+    return room
+end
+
+-- The next packet the guest is owed, built into buf with its length in len^ for a receive chain of room bytes: a waiting RST first, then per connection its REQUEST, its data cut to the room past the header while the credit covers the piece (the rest waits for the next chain, M72), a CREDIT_UPDATE, its SHUTDOWN after the data; the connection's index times 16 plus the operation, VMVSOCK_PICK_RST, or VMVSOCK_PICK_NONE (under the lock, nothing changed).
+proc vmvsock_pick(g: @Guest, buf: @u8, len: @u64, room: u64) -> u64 in any
+    v = &g.vsock
+    if v.rst_n != 0 then
+        r = v.rst[0]
+        vmvsock_hdr_out(g, buf, r & 0xFFFFFFFF, r >> 32, 0, VMVSOCK_OP_RST, 0, 0, 0)
+        len^ <- VMVSOCK_HDR
+        return VMVSOCK_PICK_RST
+    end
+    for k in 0 .. VM_VSOCK_CONNS do
+        c = &v.conns[k]
+        if c.pending & VMVSOCK_PEND_REQUEST != 0 then
+            len^ <- vmvsock_build(g, c, buf, VMVSOCK_OP_REQUEST, 0, 0)
+            return k * 16 + VMVSOCK_OP_REQUEST
+        end
+        if c.state == VM_VSOCK_OPEN and c.out_n != 0 and room > VMVSOCK_HDR then
+            var m = c.out_n
+            if m > room - VMVSOCK_HDR then m <- room - VMVSOCK_HDR end
+            if vmvsock_credit(c, m) then
+                len^ <- vmvsock_build(g, c, buf, VMVSOCK_OP_RW, 0, m)
+                return k * 16 + VMVSOCK_OP_RW
+            end
+        end
+        if c.pending & VMVSOCK_PEND_CREDIT != 0 then
+            len^ <- vmvsock_build(g, c, buf, VMVSOCK_OP_CREDIT_UPDATE, 0, 0)
+            return k * 16 + VMVSOCK_OP_CREDIT_UPDATE
+        end
+        if c.pending & VMVSOCK_PEND_SHUTDOWN != 0 and c.out_n == 0 then
+            len^ <- vmvsock_build(g, c, buf, VMVSOCK_OP_SHUTDOWN, VMVSOCK_SHUT_BOTH, 0)
+            return k * 16 + VMVSOCK_OP_SHUTDOWN
+        end
+    end
+    return VMVSOCK_PICK_NONE
+end
+
+-- Marks the packet vmvsock_pick named as sent with n bytes of data (under the lock): the RST leaves its queue, the request or the shutdown is no longer owed, the data counts as sent and what is left of it moves to the buffer's start, and every packet of a connection told the guest its fwd_cnt.
+proc vmvsock_commit(g: @Guest, which: u64, n: u64) in any
+    v = &g.vsock
+    if which == VMVSOCK_PICK_RST then
+        for i in 1 .. VMVSOCK_RSTS do
+            if i < v.rst_n then v.rst[i - 1] <- v.rst[i] end
+        end
+        v.rst_n <- v.rst_n - 1
+        return
+    end
+    c = &v.conns[(which / 16) % VM_VSOCK_CONNS]
+    op = which % 16
+    c.fwd_told <- c.fwd_cnt
+    c.pending <- c.pending & ~VMVSOCK_PEND_CREDIT
+    if op == VMVSOCK_OP_REQUEST then
+        c.pending <- c.pending & ~VMVSOCK_PEND_REQUEST
+    elif op == VMVSOCK_OP_RW then
+        var sent = n
+        if sent > c.out_n then sent <- c.out_n end
+        c.tx_cnt <- c.tx_cnt + sent
+        if sent < c.out_n then mem.copy(&c.out_buf[0], &c.out_buf[sent], c.out_n - sent) end
+        c.out_n <- c.out_n - sent
+    elif op == VMVSOCK_OP_SHUTDOWN then
+        vmvsock_end(c, VM_VSOCK_CLOSED)
+    end
+end
+
+-- Writes the n bytes of buf into the device-writable descriptors of the copied chain in order, a fresh guest object per descriptor; false when they hold fewer or a page is not mapped.
+proc vmvsock_scatter(g: @Guest, chain: @VmvqDesc, count: u64, buf: @u8, n: u64) -> bool in any
+    var done: u64 = 0
+    for i in 0 .. count do
+        dsc = &chain[i]
+        if dsc.flags & VMVQ_F_WRITE != 0 and done < n then
+            var piece = dsc.len
+            if piece > n - done then piece <- n - done end
+            if piece != 0 then
+                if not gm_copy_out(g, trust guest@u8 dsc.addr, &buf[done], piece) then return false end
+                done <- done + piece
+            end
+        end
+    end
+    return done == n
+end
+
+-- Moves the packets the guest is owed into its receive queue and raises the interrupt: each packet is built for the chain it goes into, so data longer than the chain's room goes in pieces (M72: Linux offers receive buffers below 4 KiB); a chain too short for a header is handed back empty and counted; nothing without a vsock device or a ready driver.
+proc vmvsock_poll(g: @Guest) in any
+    n = vmvsock_dev(g)
+    if n == 0 then return end
+    d = vmpci_dev(g, n)
+    q = &d.vq[VMVSOCK_RX]
+    if d.status & VMVSOCK_DRIVER_OK == 0 or not vmvq_ready(q) then return end
+    v = &g.vsock
+    var buf: [u8; 4140]
+    var chain: [VmvqDesc; 20]
+    var moved = false
+    for k in 0 .. q.size do
+        var len: u64 = 0
+        vmvsock_lock(v)
+        if not vmvsock_owed(v) then
+            vmvsock_unlock(v)
+            break
+        end
+        head = vmvq_next(g, q)
+        if head == VMVQ_NONE then
+            vmvsock_unlock(v)
+            break
+        end
+        count = vmvq_chain(g, q, head, &chain[0], VMVSOCK_CHAIN)
+        var room: u64 = 0
+        if count != VMVQ_NONE then room <- vmvsock_room(&chain[0], count) end
+        var which = VMVSOCK_PICK_NONE
+        if room >= VMVSOCK_HDR then which <- vmvsock_pick(g, &buf[0], &len, room) end
+        var used: u64 = 0
+        if which != VMVSOCK_PICK_NONE and vmvsock_scatter(g, &chain[0], count, &buf[0], len) then
+            vmvsock_commit(g, which, len - VMVSOCK_HDR)
+            v.rx_packets <- v.rx_packets + 1
+            used <- len
+        else
+            v.dropped <- v.dropped + 1
+        end
+        vmvsock_unlock(v)
+        vmvq_push(g, q, head, used)
+        moved <- true
+    end
+    if moved then vmvirtio_interrupt(g, d, q) end
+end
+
+-- A notification on queue q of the vsock device d: transmit chains are handled, each handed back with length 0 and an interrupt, and what they made the guest owed is sent; a receive kick polls; event buffers wait.
+proc vmvsock_kick(g: @Guest, d: @VmPciDev, q: @VmVirtq) in any
+    if trust u64 q == trust u64 &d.vq[VMVSOCK_RX] then
+        vmvsock_poll(g)
+        return
+    end
+    if trust u64 q != trust u64 &d.vq[VMVSOCK_TX] then return end
+    for k in 0 .. q.size do
+        head = vmvq_next(g, q)
+        if head == VMVQ_NONE then break end
+        vmvsock_tx(g, q, head)
+        vmvq_push(g, q, head, 0)
+        vmvirtio_interrupt(g, d, q)
+    end
+    vmvsock_poll(g)
+end
+
+-- The guest record of slot k.
+proc vmvsock_guest(k: u64) -> @Guest in any
+    return &vm_guests[k % VM_SLOTS]
+end
+
+-- Opens a connection from TamXOs to port in the guest of slot k: a free entry, the next local port, CONNECTING with a REQUEST owed; the connection's index, or VM_VSOCK_CONNS when the guest has no vsock or no entry is free.
+proc vmvsock_connect(k: u64, port: u64) -> u64 in any
+    if k >= VM_SLOTS then return VM_VSOCK_CONNS end
+    g = vmvsock_guest(k)
+    if not g.used or g.vsock.cid == 0 then return VM_VSOCK_CONNS end
+    v = &g.vsock
+    vmvsock_lock(v)
+    for i in 0 .. VM_VSOCK_CONNS do
+        c = &v.conns[i]
+        if vmvsock_free(c) then
+            c.local_port <- VMVSOCK_PORT_FIRST + v.next_port % VMVSOCK_PORTS
+            v.next_port <- v.next_port + 1
+            c.peer_port <- port & 0xFFFFFFFF
+            c.in_head <- 0
+            c.in_tail <- 0
+            c.out_n <- 0
+            c.out_op <- 0
+            c.tx_cnt <- 0
+            c.fwd_cnt <- 0
+            c.fwd_told <- 0
+            c.peer_buf_alloc <- 0
+            c.peer_fwd_cnt <- 0
+            c.peer_shut <- 0
+            c.pending <- VMVSOCK_PEND_REQUEST
+            c.state <- VM_VSOCK_CONNECTING
+            vmvsock_unlock(v)
+            return i
+        end
+    end
+    vmvsock_unlock(v)
+    return VM_VSOCK_CONNS
+end
+
+-- The state of connection c of the guest in slot k; VM_VSOCK_CLOSED once the guest is gone.
+proc vmvsock_state(k: u64, c: u64) -> u64 in any
+    if k >= VM_SLOTS or c >= VM_VSOCK_CONNS then return VM_VSOCK_CLOSED end
+    g = vmvsock_guest(k)
+    if not g.used then return VM_VSOCK_CLOSED end
+    return atomic.load(&g.vsock.conns[c].state)
+end
+
+-- Queues up to VM_VSOCK_OUT bytes of src as one message to the guest while the connection is open, nothing else waits and no shutdown was asked for; the bytes taken, 0 when busy or not open.
+proc vmvsock_send(k: u64, c: u64, src: @u8, n: u64) -> u64 in any
+    if k >= VM_SLOTS or c >= VM_VSOCK_CONNS or n == 0 then return 0 end
+    g = vmvsock_guest(k)
+    if not g.used then return 0 end
+    v = &g.vsock
+    vmvsock_lock(v)
+    x = &v.conns[c]
+    var m: u64 = 0
+    if x.state == VM_VSOCK_OPEN and x.out_n == 0 and x.pending & VMVSOCK_PEND_SHUTDOWN == 0 and x.peer_shut & VMVSOCK_SHUT_RCV == 0 then
+        m <- n
+        if m > VM_VSOCK_OUT then m <- VM_VSOCK_OUT end
+        mem.copy(&x.out_buf[0], src, m)
+        x.out_op <- VMVSOCK_OP_RW
+        x.out_n <- m
+    end
+    vmvsock_unlock(v)
+    return m
+end
+
+-- Takes up to max bytes the guest sent on connection c into dst, also after the connection closed; the bytes taken. The bytes count in fwd_cnt, and a CREDIT_UPDATE is owed once the guest's room grew by half the buffer since it was last told.
+proc vmvsock_recv(k: u64, c: u64, dst: @u8, max: u64) -> u64 in any
+    if k >= VM_SLOTS or c >= VM_VSOCK_CONNS then return 0 end
+    g = vmvsock_guest(k)
+    if not g.used then return 0 end
+    v = &g.vsock
+    vmvsock_lock(v)
+    x = &v.conns[c]
+    var m = x.in_tail - x.in_head
+    if m > max then m <- max end
+    var done: u64 = 0
+    while done < m do
+        pos = (x.in_head + done) % VM_VSOCK_IN
+        var piece = m - done
+        if piece > VM_VSOCK_IN - pos then piece <- VM_VSOCK_IN - pos end
+        mem.copy(&dst[done], &x.in_buf[pos], piece)
+        done <- done + piece
+    end
+    x.in_head <- x.in_head + m
+    x.fwd_cnt <- x.fwd_cnt + m
+    if x.state == VM_VSOCK_OPEN and x.fwd_cnt - x.fwd_told >= VM_VSOCK_IN / 2 then
+        x.pending <- x.pending | VMVSOCK_PEND_CREDIT
+    end
+    vmvsock_unlock(v)
+    return m
+end
+
+-- The bytes waiting in connection c of the guest in slot k.
+proc vmvsock_waiting(k: u64, c: u64) -> u64 in any
+    if k >= VM_SLOTS or c >= VM_VSOCK_CONNS then return 0 end
+    g = vmvsock_guest(k)
+    if not g.used then return 0 end
+    v = &g.vsock
+    vmvsock_lock(v)
+    x = &v.conns[c]
+    n = x.in_tail - x.in_head
+    vmvsock_unlock(v)
+    return n
+end
+
+-- Closes connection c: an open one owes the guest a SHUTDOWN (both directions) after its data and is CLOSED once that is sent; one still connecting is CLOSED at once, with an RST when its REQUEST already went out; at once too when the guest is gone.
+proc vmvsock_close(k: u64, c: u64) in any
+    if k >= VM_SLOTS or c >= VM_VSOCK_CONNS then return end
+    g = vmvsock_guest(k)
+    if not g.used then return end
+    v = &g.vsock
+    vmvsock_lock(v)
+    x = &v.conns[c]
+    if x.state == VM_VSOCK_CONNECTING then
+        if x.pending & VMVSOCK_PEND_REQUEST == 0 then vmvsock_queue_rst(v, x.local_port, x.peer_port) end
+        vmvsock_end(x, VM_VSOCK_CLOSED)
+    elif x.state == VM_VSOCK_OPEN then
+        x.pending <- x.pending | VMVSOCK_PEND_SHUTDOWN
+    end
+    vmvsock_unlock(v)
+end

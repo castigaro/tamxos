@@ -1,0 +1,566 @@
+-- Host test of blkdev.tmxl over RAM-backed fake devices of each kind: naming, dispatch, the disk states and the choice of the root disk.
+
+use "../blkdev.tmxl"
+
+-- Fake devices: 0 is the virtio disk, 1 and 2 NVMe namespaces, 3 to 5 AHCI disks, 6 the USB stick of msc index 1, each a slice of one pool.
+const DEVS: u64 = 7
+const VD_SECTORS: u64 = 6144
+const NV_SECTORS: u64 = 8192
+const SD_SECTORS: u64 = 8192
+const SD1_SECTORS: u64 = 4096
+const UB_SECTORS: u64 = 4096
+const POOL_SECTORS: u64 = 43008
+const LOG_CAP: u64 = 1024
+const STAGE1_MSG: str = "TamXOs: stage 2 read failed"
+
+static pool : [u8; 22020096] in fs
+static dev_first : [u64; 7] in fs
+static dev_size : [u64; 7] in fs
+static dev_reads : [u64; 7] in fs
+static dev_writes : [u64; 7] in fs
+static dev_flushes : [u64; 7] in fs
+static virtio_on : bool in fs
+static nvme_n : u64 in fs
+static ahci_n : u64 in fs
+static usb_n : u64 in fs
+static buf : [u8; 4096] in fs
+static buf2 : [u8; 4096] in fs
+static hdr : [u8; 512] in fs
+static arr : [u8; 16384] in fs
+static line : [u8; 160] in fs
+static log_text : [u8; 1024] in fs
+static log_len : u64 in fs
+static bootg : [u8; 16] in fs
+
+proc dev_read(d: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > dev_size[d] then return false end
+    dev_reads[d] <- dev_reads[d] + 1
+    mem.copy(b, &pool[(dev_first[d] + sector) * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc dev_write(d: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > dev_size[d] then return false end
+    dev_writes[d] <- dev_writes[d] + 1
+    mem.copy(&pool[(dev_first[d] + sector) * BLK_SECTOR], b, count * BLK_SECTOR)
+    return true
+end
+
+proc fv_ready() -> bool in fs
+    return virtio_on
+end
+
+proc fv_sectors() -> u64 in fs
+    return dev_size[0]
+end
+
+proc fv_read(sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_read(0, sector, count, b)
+end
+
+proc fv_write(sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_write(0, sector, count, b)
+end
+
+proc fv_flush() -> bool in fs
+    dev_flushes[0] <- dev_flushes[0] + 1
+    return true
+end
+
+proc fn_count() -> u64 in fs
+    return nvme_n
+end
+
+proc fn_sectors(i: u64) -> u64 in fs
+    return dev_size[1 + i]
+end
+
+proc fn_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_read(1 + i, sector, count, b)
+end
+
+proc fn_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_write(1 + i, sector, count, b)
+end
+
+proc fn_flush(i: u64) -> bool in fs
+    dev_flushes[1 + i] <- dev_flushes[1 + i] + 1
+    return true
+end
+
+proc put_model(m: str, out: @u8, cap: u64) -> u64 in fs
+    var n = m.len
+    if n > cap then n <- cap end
+    mem.copy(out, &m.bytes[0], n)
+    return n
+end
+
+proc fn_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return put_model("QEMU NVMe Ctrl", out, cap)
+end
+
+proc fa_count() -> u64 in fs
+    return ahci_n
+end
+
+proc fa_sectors(i: u64) -> u64 in fs
+    return dev_size[3 + i]
+end
+
+proc fa_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_read(3 + i, sector, count, b)
+end
+
+proc fa_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_write(3 + i, sector, count, b)
+end
+
+proc fa_flush(i: u64) -> bool in fs
+    dev_flushes[3 + i] <- dev_flushes[3 + i] + 1
+    return true
+end
+
+proc fa_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return put_model("QEMU HARDDISK", out, cap)
+end
+
+-- msc index 0 is a pulled stick without sectors, index 1 the stick in the pool.
+proc fu_count() -> u64 in fs
+    return usb_n
+end
+
+proc fu_sectors(i: u64) -> u64 in fs
+    if i != 1 then return 0 end
+    return dev_size[6]
+end
+
+proc fu_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if i != 1 then return false end
+    return dev_read(6, sector, count, b)
+end
+
+proc fu_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if i != 1 then return false end
+    return dev_write(6, sector, count, b)
+end
+
+proc fu_flush(i: u64) -> bool in fs
+    dev_flushes[6] <- dev_flushes[6] + 1
+    return i == 1
+end
+
+proc fu_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return put_model("SanDisk Ultra", out, cap)
+end
+
+proc other_read(sector: u64, count: u64, b: @u8) -> bool in fs
+    mem.set(b, 0xEE, count * BLK_SECTOR)
+    return true
+end
+
+proc capture_log(p: @u8, n: u64) in fs
+    log_len <- 0
+    for i in 0 .. n do
+        if log_len < LOG_CAP then
+            log_text[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+end
+
+proc bytes_is(p: @u8, n: u64, s: str) -> bool in fs
+    if n != s.len then return false end
+    for i in 0 .. n do
+        if p[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc log_is(s: str) -> bool in fs
+    return bytes_is(&log_text[0], log_len, s)
+end
+
+proc line_is(i: u64, s: str) -> bool in fs
+    n = blkdev_describe(i, &line[0], 160)
+    return bytes_is(&line[0], n, s)
+end
+
+proc name_is(i: u64, s: str) -> bool in fs
+    n = blkdev_name(i, &line[0], 160)
+    return bytes_is(&line[0], n, s)
+end
+
+proc find(s: str) -> u64 in fs
+    return blkdev_find(&s.bytes[0], s.len)
+end
+
+proc wipe(d: u64) in fs
+    mem.set(&pool[dev_first[d] * BLK_SECTOR], 0, dev_size[d] * BLK_SECTOR)
+end
+
+proc poke(d: u64, sector: u64, offset: u64, v: u8) in fs
+    pool[(dev_first[d] + sector) * BLK_SECTOR + offset] <- v
+end
+
+proc put_stage1(d: u64) in fs
+    m = STAGE1_MSG
+    for k in 0 .. m.len do
+        poke(d, 0, 16 + k, m.bytes[k])
+    end
+    poke(d, 0, 510, 0x55)
+    poke(d, 0, 511, 0xAA)
+end
+
+-- Writes a GPT header at lba whose entry array at entries holds one partition of the type.
+proc put_gpt(d: u64, lba: u64, entries: u64, kind: @u8) in fs
+    mem.set(&arr[0], 0, GPT_ARRAY_BYTES)
+    e = trust @GptEntry &arr[0]
+    mem.copy(&e.type_guid[0], kind, 16)
+    e.part_guid[0] <- 7
+    e.part_guid[1] <- 0x50 + d as u8
+    e.first <- 2048
+    e.last <- 4095
+    mem.set(&hdr[0], 0, BLK_SECTOR)
+    h = trust @GptHeader &hdr[0]
+    mem.copy(&h.signature[0], &GPT_SIGNATURE.bytes[0], 8)
+    h.disk_guid[0] <- 0x40 + d as u8
+    h.revision <- GPT_REVISION
+    h.header_size <- GPT_HEADER_SIZE
+    h.my_lba <- lba
+    h.alternate <- 1
+    h.first_usable <- 34
+    h.last_usable <- dev_size[d] - 34
+    h.entries_lba <- entries
+    h.entry_count <- GPT_ENTRIES as u32
+    h.entry_size <- GPT_ENTRY_SIZE as u32
+    h.entries_crc <- crc32(&arr[0], GPT_ARRAY_BYTES)
+    gpt_seal(&hdr[0])
+    mem.copy(&pool[(dev_first[d] + entries) * BLK_SECTOR], &arr[0], GPT_ARRAY_BYTES)
+    mem.copy(&pool[(dev_first[d] + lba) * BLK_SECTOR], &hdr[0], BLK_SECTOR)
+end
+
+proc state(name: str) -> u64 in fs
+    return blkdev_state(find(name))
+end
+
+proc run() -> u64 in fs
+    dev_size[0] <- VD_SECTORS
+    dev_size[1] <- NV_SECTORS
+    dev_size[2] <- NV_SECTORS
+    dev_size[3] <- SD_SECTORS
+    dev_size[4] <- SD1_SECTORS
+    dev_size[5] <- SD1_SECTORS
+    dev_size[6] <- UB_SECTORS
+    var first: u64 = 0
+    for d in 0 .. DEVS do
+        dev_first[d] <- first
+        first <- first + dev_size[d]
+    end
+    if first != POOL_SECTORS then return 1 end
+    blkdev_virtio_ready <- fv_ready
+    blkdev_virtio_sectors <- fv_sectors
+    blkdev_virtio_read <- fv_read
+    blkdev_virtio_write <- fv_write
+    blkdev_virtio_flush <- fv_flush
+    blkdev_nvme_count <- fn_count
+    blkdev_nvme_sectors <- fn_sectors
+    blkdev_nvme_read <- fn_read
+    blkdev_nvme_write <- fn_write
+    blkdev_nvme_flush <- fn_flush
+    blkdev_nvme_model <- fn_model
+    blkdev_ahci_count <- fa_count
+    blkdev_ahci_sectors <- fa_sectors
+    blkdev_ahci_read <- fa_read
+    blkdev_ahci_write <- fa_write
+    blkdev_ahci_flush <- fa_flush
+    blkdev_ahci_model <- fa_model
+    blkdev_usb_count <- fu_count
+    blkdev_usb_sectors <- fu_sectors
+    blkdev_usb_read <- fu_read
+    blkdev_usb_write <- fu_write
+    blkdev_usb_flush <- fu_flush
+    blkdev_usb_model <- fu_model
+
+    -- 2: before the scan there is no device and no root.
+    if blkdev_count() != 0 or blkdev_root() != BLKDEV_NONE then return 2 end
+    if blkdev_read(0, 0, 1, &buf[0]) or blkdev_sectors(0) != 0 or blkdev_flush(0) then return 2 end
+
+    -- 3: the order virtio, NVMe, AHCI and the names per kind.
+    virtio_on <- true
+    nvme_n <- 1
+    ahci_n <- 2
+    blkdev_scan()
+    if blkdev_count() != 4 then return 3 end
+    if not name_is(0, "vd0") or not name_is(1, "nvme0") or not name_is(2, "sd0") or not name_is(3, "sd1") then return 3 end
+    if blkdev_kind(0) != BLKDEV_VIRTIO or blkdev_kind(1) != BLKDEV_NVME or blkdev_kind(3) != BLKDEV_AHCI then return 3 end
+    if blkdev_sectors(0) != VD_SECTORS or blkdev_sectors(2) != SD_SECTORS or blkdev_sectors(3) != SD1_SECTORS then return 3 end
+
+    -- 4: find takes the whole name.
+    if find("sd1") != 3 or find("vd0") != 0 or find("nvme0") != 1 then return 4 end
+    if find("sd2") != BLKDEV_NONE or find("sd") != BLKDEV_NONE or find("nvme01") != BLKDEV_NONE then return 4 end
+
+    -- 5: a second NVMe namespace is nvme1 before the AHCI disks, and a disk of 0 sectors is left out.
+    nvme_n <- 2
+    ahci_n <- 3
+    dev_size[5] <- 0
+    blkdev_scan()
+    if blkdev_count() != 5 or not name_is(2, "nvme1") or not name_is(3, "sd0") or not name_is(4, "sd1") then return 5 end
+    dev_size[5] <- SD1_SECTORS
+    virtio_on <- false
+    nvme_n <- 0
+    ahci_n <- 1
+    blkdev_scan()
+    if blkdev_count() != 1 or not name_is(0, "sd0") or blkdev_kind(0) != BLKDEV_AHCI then return 5 end
+    virtio_on <- true
+    nvme_n <- 1
+    ahci_n <- 2
+    blkdev_scan()
+
+    -- 6: reads and writes reach the driver of their kind and its disk.
+    for i in 0 .. 4096 do buf[i] <- (i * 7 + 3) as u8 end
+    if not blkdev_write(2, 100, 8, &buf[0]) or dev_writes[3] != 1 then return 6 end
+    if pool[(dev_first[3] + 100) * BLK_SECTOR + 5] != buf[5] then return 6 end
+    if not blkdev_read(2, 100, 8, &buf2[0]) or dev_reads[3] != 1 then return 6 end
+    for i in 0 .. 4096 do
+        if buf2[i] != buf[i] then return 6 end
+    end
+    if not blkdev_write(0, 7, 1, &buf[0]) or dev_writes[0] != 1 or pool[dev_first[0] * BLK_SECTOR + 7 * BLK_SECTOR] != buf[0] then return 6 end
+    if not blkdev_write(1, 9, 1, &buf[0]) or dev_writes[1] != 1 then return 6 end
+    if not blkdev_write(3, 1, 1, &buf[0]) or dev_writes[4] != 1 then return 6 end
+    if not blkdev_flush(0) or not blkdev_flush(1) or not blkdev_flush(3) then return 6 end
+    if dev_flushes[0] != 1 or dev_flushes[1] != 1 or dev_flushes[4] != 1 or dev_flushes[3] != 0 then return 6 end
+
+    -- 7: requests past the end or to an unknown index never reach a driver.
+    if blkdev_read(2, SD_SECTORS - 1, 2, &buf2[0]) or blkdev_write(3, SD1_SECTORS, 1, &buf[0]) then return 7 end
+    if blkdev_read(2, 0xFFFFFFFFFFFFFFFF, 2, &buf2[0]) or blkdev_read(4, 0, 1, &buf2[0]) or blkdev_write(BLKDEV_NONE, 0, 1, &buf[0]) then return 7 end
+    if dev_reads[3] != 1 or dev_writes[4] != 1 then return 7 end
+
+    -- 8: the model comes from the driver, the virtio disk has none.
+    for d in 0 .. DEVS do wipe(d) end
+    if not line_is(0, "vd0 virtio 6144 sectors 3 MiB - blank") then return 8 end
+    if not line_is(1, "nvme0 nvme 8192 sectors 4 MiB QEMU NVMe Ctrl blank") then return 8 end
+    if not line_is(3, "sd1 ahci 4096 sectors 2 MiB QEMU HARDDISK blank") then return 8 end
+
+    -- 9: the states of a disk: blank needs zeros in its first and last MiB only.
+    poke(3, 3000, 1, 0x42)
+    if state("sd0") != BLKDEV_STATE_BLANK then return 9 end
+    poke(3, SD_SECTORS - 1, 511, 1)
+    if state("sd0") != BLKDEV_STATE_UNKNOWN then return 9 end
+    wipe(3)
+    poke(3, 2047, 0, 1)
+    if state("sd0") != BLKDEV_STATE_UNKNOWN then return 9 end
+    wipe(3)
+    poke(4, 0, 510, 0x55)
+    poke(4, 0, 511, 0xAA)
+    if state("sd1") != BLKDEV_STATE_MBR then return 9 end
+    poke(4, 0, 0x1BE + 4, 0xEE)
+    if state("sd1") != BLKDEV_STATE_GPT then return 9 end
+    wipe(4)
+    put_gpt(1, 1, 2, &gpt_type_esp[0])
+    if state("nvme0") != BLKDEV_STATE_GPT or blkdev_tamxos(1) then return 9 end
+    put_gpt(1, 1, 2, &TAMXOS_GUID_TAMFS[0])
+    if state("nvme0") != BLKDEV_STATE_TAMXOS or not blkdev_tamxos(1) then return 9 end
+    -- A damaged entry array makes the GPT invalid.
+    poke(1, 2, 0, 0x99)
+    if state("nvme0") != BLKDEV_STATE_UNKNOWN or blkdev_tamxos(1) then return 9 end
+    -- The backup in the last sector counts when the primary is damaged.
+    wipe(1)
+    put_gpt(1, NV_SECTORS - 1, NV_SECTORS - 33, &TAMXOS_GUID_TAMFS[0])
+    if state("nvme0") != BLKDEV_STATE_TAMXOS then return 9 end
+    wipe(1)
+    put_stage1(4)
+    if state("sd1") != BLKDEV_STATE_TAMXOS or not blkdev_tamxos(3) then return 9 end
+    wipe(4)
+
+    -- 10: with every disk blank only vd0 is chosen, and the blk hooks then reach it.
+    blkdev_log <- capture_log
+    blkdev_choose_root()
+    if blkdev_root() != 0 or not log_is("kernel: root disk vd0 (virtio, 6144 sectors)") then return 10 end
+    if blk_sectors != VD_SECTORS or blk_device_sectors != VD_SECTORS then return 10 end
+    poke(0, 5, 3, 0x5A)
+    if not blk_read_raw(5, 1, &buf2[0]) or buf2[3] != 0x5A then return 10 end
+    if not blk_write_raw(6, 1, &buf[0]) or pool[(dev_first[0] + 6) * BLK_SECTOR + 1] != buf[1] then return 10 end
+    if state("vd0") != BLKDEV_STATE_ROOT or not line_is(0, "vd0 virtio 6144 sectors 3 MiB - root") then return 10 end
+
+    -- 11: blkdev_read reaches the raw device although a layer above replaced blk_read.
+    blk_read <- other_read
+    if not blk_read_raw(5, 1, &buf2[0]) or buf2[3] != 0xEE then return 11 end
+    if not blkdev_read(0, 5, 1, &buf2[0]) or buf2[3] != 0x5A then return 11 end
+
+    -- 12: a TamXOs disk on sd0 wins over a blank vd0.
+    wipe(0)
+    put_gpt(3, 1, 2, &TAMXOS_GUID_TAMFS[0])
+    blkdev_scan()
+    if blkdev_root() != BLKDEV_NONE then return 12 end
+    blkdev_choose_root()
+    if blkdev_root() != 2 or not log_is("kernel: root disk sd0 (ahci, 8192 sectors)") then return 12 end
+    if blk_device_sectors != SD_SECTORS or blk_sectors != SD_SECTORS then return 12 end
+    w = dev_writes[3]
+    if not blk_write_raw(40, 1, &buf[0]) or dev_writes[3] != w + 1 then return 12 end
+    if state("sd0") != BLKDEV_STATE_ROOT or state("vd0") != BLKDEV_STATE_BLANK then return 12 end
+    if not line_is(2, "sd0 ahci 8192 sectors 4 MiB QEMU HARDDISK root") then return 12 end
+
+    -- 13: the first TamXOs disk in table order wins: vd0 over sd0, then nvme0 over sd0.
+    put_stage1(0)
+    blkdev_choose_root()
+    if blkdev_root() != 0 or state("sd0") != BLKDEV_STATE_TAMXOS then return 13 end
+    wipe(0)
+    put_stage1(1)
+    blkdev_choose_root()
+    if blkdev_root() != 1 or not log_is("kernel: root disk nvme0 (nvme, 8192 sectors)") then return 13 end
+    wipe(1)
+
+    -- 14: without vd0 a blank sd0 is never chosen, and a TamXOs sd1 behind it is.
+    wipe(3)
+    virtio_on <- false
+    blkdev_scan()
+    blkdev_choose_root()
+    if blkdev_root() != BLKDEV_NONE or not log_is("kernel: no root disk") then return 14 end
+    if blkdev_state(1) != BLKDEV_STATE_BLANK then return 14 end
+    put_stage1(4)
+    blkdev_choose_root()
+    if blkdev_root() != 2 or not name_is(2, "sd1") or not log_is("kernel: root disk sd1 (ahci, 4096 sectors)") then return 14 end
+    if blkdev_state(1) != BLKDEV_STATE_BLANK then return 14 end
+    -- 15: a foreign GPT, an MBR and an unknown disk are never chosen either.
+    wipe(4)
+    put_gpt(3, 1, 2, &gpt_type_esp[0])
+    poke(4, 0, 510, 0x55)
+    poke(4, 0, 511, 0xAA)
+    poke(1, 9, 0, 1)
+    blkdev_choose_root()
+    if blkdev_root() != BLKDEV_NONE then return 15 end
+    if blkdev_state(0) != BLKDEV_STATE_UNKNOWN or blkdev_state(1) != BLKDEV_STATE_GPT or blkdev_state(2) != BLKDEV_STATE_MBR then return 15 end
+
+    -- 16: the disk the firmware booted from wins over table order, by its disk GUID (stage 2) or a partition GUID (UEFI).
+    for d in 0 .. DEVS do wipe(d) end
+    virtio_on <- true
+    blkdev_scan()
+    put_gpt(0, 1, 2, &TAMXOS_GUID_TAMFS[0])
+    put_gpt(3, 1, 2, &TAMXOS_GUID_TAMFS[0])
+    mem.set(&bootg[0], 0, 16)
+    bootg[0] <- 0x43
+    blkdev_set_boot(BLKDEV_BOOT_DISK, &bootg[0])
+    if not blkdev_boot_hinted() or not blkdev_boot_found() then return 16 end
+    blkdev_choose_root()
+    if blkdev_root() != 2 or not log_is("kernel: root disk sd0 (ahci, 8192 sectors, boot disk)") then return 16 end
+    mem.set(&bootg[0], 0, 16)
+    bootg[0] <- 7
+    bootg[1] <- 0x53
+    blkdev_set_boot(BLKDEV_BOOT_PART, &bootg[0])
+    blkdev_choose_root()
+    if blkdev_root() != 2 then return 16 end
+    bootg[1] <- 0x50
+    blkdev_set_boot(BLKDEV_BOOT_PART, &bootg[0])
+    blkdev_choose_root()
+    if blkdev_root() != 0 or not log_is("kernel: root disk vd0 (virtio, 6144 sectors, boot disk)") then return 16 end
+    -- The backup GPT names the boot disk when the primary is gone.
+    poke(3, 1, 0, 0)
+    bootg[1] <- 0x53
+    blkdev_set_boot(BLKDEV_BOOT_PART, &bootg[0])
+    if blkdev_booted(2) then return 16 end
+    put_gpt(3, SD_SECTORS - 1, SD_SECTORS - 33, &TAMXOS_GUID_TAMFS[0])
+    blkdev_choose_root()
+    if blkdev_root() != 2 then return 16 end
+
+    -- 17: a boot GUID on no TamXOs disk falls back to table order and says so; a foreign disk with that GUID is not taken.
+    bootg[1] <- 0x51
+    put_gpt(1, 1, 2, &gpt_type_esp[0])
+    blkdev_set_boot(BLKDEV_BOOT_PART, &bootg[0])
+    if not blkdev_booted(1) or blkdev_boot_found() then return 17 end
+    blkdev_choose_root()
+    if blkdev_root() != 0 or not log_is("kernel: the boot disk is not among the TamXOs disks") then return 17 end
+
+    -- 18: an unknown kind or an all-zero GUID names no boot disk.
+    blkdev_set_boot(5, &bootg[0])
+    if blkdev_boot_match != BLKDEV_BOOT_NONE or blkdev_booted(1) then return 18 end
+    mem.set(&bootg[0], 0, 16)
+    blkdev_set_boot(BLKDEV_BOOT_DISK, &bootg[0])
+    if blkdev_boot_match != BLKDEV_BOOT_NONE or blkdev_boot_hinted() or blkdev_boot_found() then return 18 end
+    blkdev_choose_root()
+    if blkdev_root() != 0 or not log_is("kernel: root disk vd0 (virtio, 6144 sectors)") then return 18 end
+
+    -- 19: USB disks come last, keep their msc index as their number, and a pulled one is left out.
+    for d in 0 .. DEVS do wipe(d) end
+    usb_n <- 2
+    blkdev_scan()
+    u = find("ub1")
+    if blkdev_count() != 5 or u != 4 or find("ub0") != BLKDEV_NONE or blkdev_kind(u) != BLKDEV_USB then return 19 end
+    if not line_is(u, "ub1 usb 4096 sectors 2 MiB SanDisk Ultra blank") then return 19 end
+    if not blkdev_write(u, 10, 2, &buf[0]) or dev_writes[6] != 1 or pool[(dev_first[6] + 10) * BLK_SECTOR + 3] != buf[3] then return 19 end
+    var ureads = dev_reads[6]
+    if not blkdev_read(u, 10, 2, &buf2[0]) or dev_reads[6] != ureads + 1 or buf2[700] != buf[700] then return 19 end
+    if not blkdev_flush(u) or dev_flushes[6] != 1 or blkdev_read(u, UB_SECTORS - 1, 2, &buf2[0]) or dev_reads[6] != ureads + 1 then return 19 end
+
+    -- 20: the stick the firmware booted from is the root over a TamXOs vd0, by its disk GUID and by a partition GUID.
+    wipe(6)
+    put_gpt(0, 1, 2, &TAMXOS_GUID_TAMFS[0])
+    put_gpt(6, 1, 2, &TAMXOS_GUID_TAMFS[0])
+    blkdev_choose_root()
+    if blkdev_root() != 0 or state("ub1") != BLKDEV_STATE_TAMXOS then return 20 end
+    mem.set(&bootg[0], 0, 16)
+    bootg[0] <- 0x46
+    blkdev_set_boot(BLKDEV_BOOT_DISK, &bootg[0])
+    blkdev_choose_root()
+    if blkdev_root() != u or not log_is("kernel: root disk ub1 (usb, 4096 sectors, boot disk)") then return 20 end
+    ureads <- dev_reads[6]
+    if blk_device_sectors != UB_SECTORS or not blk_read_raw(1, 1, &buf2[0]) or dev_reads[6] != ureads + 1 then return 20 end
+    if state("ub1") != BLKDEV_STATE_ROOT or not line_is(u, "ub1 usb 4096 sectors 2 MiB SanDisk Ultra root") then return 20 end
+    mem.set(&bootg[0], 0, 16)
+    bootg[0] <- 7
+    bootg[1] <- 0x56
+    blkdev_set_boot(BLKDEV_BOOT_PART, &bootg[0])
+    blkdev_choose_root()
+    if blkdev_root() != u then return 20 end
+    mem.set(&bootg[0], 0, 16)
+    blkdev_set_boot(BLKDEV_BOOT_DISK, &bootg[0])
+    usb_n <- 0
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in fs
+    saved_read = blk_read
+    saved_write = blk_write
+    saved_sectors = blk_sectors
+    saved_device = blk_device_sectors
+    r = run()
+    blk_read <- saved_read
+    blk_write <- saved_write
+    blk_sectors <- saved_sectors
+    blk_device_sectors <- saved_device
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_virtio_sectors <- virtio_blk_sectors
+    blkdev_virtio_read <- virtio_blk_read
+    blkdev_virtio_write <- virtio_blk_write
+    blkdev_virtio_flush <- virtio_blk_flush
+    blkdev_nvme_count <- nvme_count
+    blkdev_nvme_sectors <- nvme_sectors
+    blkdev_nvme_read <- nvme_read
+    blkdev_nvme_write <- nvme_write
+    blkdev_nvme_flush <- nvme_flush
+    blkdev_nvme_model <- nvme_model
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_usb_count <- msc_count
+    blkdev_usb_sectors <- msc_sectors
+    blkdev_usb_read <- msc_read
+    blkdev_usb_write <- msc_write
+    blkdev_usb_flush <- msc_flush
+    blkdev_usb_model <- msc_model
+    blkdev_log <- fs_klog
+    blkdev_entries <- 0
+    blkdev_root_index <- BLKDEV_NONE
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

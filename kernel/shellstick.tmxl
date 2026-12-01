@@ -1,0 +1,356 @@
+-- The commands of the live stick (M52b, ADR 0068): install-user names the owner of the next install, stick shows and changes the stick's mode, and the dialog that asks for a name, a password, encryption and the remote access.
+
+-- The dialog's steps and the secret entry of its password.
+const SHELL_ASK_OWNER: u64 = 10
+const SHELL_ASK_ENCRYPT: u64 = 11
+const SHELL_ASK_ACCESS: u64 = 12
+const SHELL_SECRET_OWNER: u64 = 4
+-- What the dialog is for: the next install, stick persist, stick user.
+const SHELL_OWNER_INSTALL: u64 = 1
+const SHELL_OWNER_PERSIST: u64 = 2
+const SHELL_OWNER_USER: u64 = 3
+
+-- Starts the dialog at the name; an install keeps the command line, which runs again at the end.
+proc shell_owner_start(s: @Shell, what: u64) in any
+    s.owner_for <- what
+    s.owner_cmd_len <- 0
+    if what == SHELL_OWNER_INSTALL then
+        mem.copy(&s.owner_cmd[0], &s.line[0], s.len)
+        s.owner_cmd_len <- s.len
+    end
+    s.ask <- SHELL_ASK_OWNER
+    s.input <- SHELL_INPUT_ASK
+    shell_owner_prompt(s)
+end
+
+proc shell_owner_prompt(s: @Shell) in any
+    if s.ask == SHELL_ASK_OWNER then
+        if s.owner_for == SHELL_OWNER_INSTALL then
+            shell_puts(s, "user name on the installed system (Enter to stop): ")
+        else
+            shell_puts(s, "user name of the stick's admin (Enter to stop): ")
+        end
+    elif s.ask == SHELL_ASK_ENCRYPT then
+        shell_puts(s, "encrypt the disk? its first start asks for the passphrase [y/N]: ")
+    else
+        shell_puts(s, "remote access of the installed system, s w v or none [s]: ")
+    end
+end
+
+-- Asks for the password of the name in owner_name.
+proc shell_owner_ask_password(s: @Shell) in any
+    s.ask <- 0
+    s.purpose <- SHELL_SECRET_OWNER
+    s.input <- SHELL_INPUT_SECRET
+    shell_puts(s, "password for ")
+    shell_emit(s, &s.owner_name[0], s.owner_len)
+    shell_puts(s, ": ")
+end
+
+-- Ends the dialog without a result.
+proc shell_owner_cancel(s: @Shell) in fs
+    shell_clear_secret(s)
+    mem.set(&s.owner_hash[0], 0, 128)
+    s.owner_hash_len <- 0
+    shell_line(s, "cancelled, nothing written")
+end
+
+-- Takes an answer of the dialog: the name, then after the password the encryption and the remote access of an install.
+proc shell_owner_ask_line(s: @Shell) in fs
+    if s.ask == SHELL_ASK_OWNER then
+        if s.len == 0 then
+            shell_owner_cancel(s)
+            return
+        end
+        if not users_name_ok(&s.line[0], s.len) then
+            shell_line(s, "a name has 1 to 16 bytes of a-z, 0-9, _ and -, starting with a letter")
+            shell_owner_prompt(s)
+            return
+        end
+        mem.copy(&s.owner_name[0], &s.line[0], s.len)
+        s.owner_len <- s.len
+        mem.set(&s.line[0], 0, SHELL_LINE_MAX)
+        shell_owner_ask_password(s)
+        return
+    end
+    if s.ask == SHELL_ASK_ENCRYPT then
+        s.owner_encrypt <- s.len > 0 and (s.line[0] == 'y' or s.line[0] == 'Y' or s.line[0] == 'j' or s.line[0] == 'J')
+        s.ask <- SHELL_ASK_ACCESS
+        shell_owner_prompt(s)
+        return
+    end
+    var mask = ACCESS_SSH
+    if s.len > 0 then mask <- shell_owner_mask(&s.line[0], s.len) end
+    ok = setupblock_set(&s.owner_name[0], s.owner_len, &s.owner_hash[0], s.owner_hash_len, s.owner_encrypt, mask)
+    mem.set(&s.owner_hash[0], 0, 128)
+    s.owner_hash_len <- 0
+    shell_clear_secret(s)
+    if not ok then
+        shell_line(s, "install-user: invalid name or hash")
+        return
+    end
+    shell_owner_report(s)
+    if s.owner_cmd_len == 0 then return end
+    -- The install that asked for the owner runs now.
+    mem.copy(&s.line[0], &s.owner_cmd[0], s.owner_cmd_len)
+    s.len <- s.owner_cmd_len
+    s.owner_cmd_len <- 0
+    mnt_allowed <- s.admin
+    if shell_parse(s) then shell_execute_fs(s) end
+end
+
+-- The ways of the letters s, w and v of the access answer; none or anything else gives none.
+proc shell_owner_mask(p: @u8, n: u64) -> u64 in any
+    var mask: u64 = 0
+    for i in 0 .. n do
+        c = p[i] | 0x20
+        if c == 's' then mask <- mask | ACCESS_SSH end
+        if c == 'w' then mask <- mask | ACCESS_WEB end
+        if c == 'v' then mask <- mask | ACCESS_VIEWER end
+    end
+    if n >= 4 and p[0] | 0x20 == 'n' then mask <- 0 end
+    return mask
+end
+
+-- Takes the repeated password of the dialog in s.pending: the hash for an install, the admin's new name and password on a stick.
+proc shell_owner_password(s: @Shell) in fs
+    s.owner_hash_len <- users_make_hash(&s.pending[0], s.pending_len, &s.owner_hash[0])
+    shell_clear_secret(s)
+    if s.owner_for == SHELL_OWNER_INSTALL then
+        s.ask <- SHELL_ASK_ENCRYPT
+        s.input <- SHELL_INPUT_ASK
+        shell_owner_prompt(s)
+        return
+    end
+    if s.owner_for == SHELL_OWNER_PERSIST then
+        shell_stick_persist_run(s, &s.owner_name[0], s.owner_len, &s.owner_hash[0], s.owner_hash_len)
+    else
+        shell_stick_user_run(s, &s.owner_name[0], s.owner_len, &s.owner_hash[0], s.owner_hash_len)
+    end
+    mem.set(&s.owner_hash[0], 0, 128)
+    s.owner_hash_len <- 0
+end
+
+-- Names the owner of the next install and what it takes along.
+proc shell_owner_report(s: @Shell) in any
+    shell_puts(s, "install-user: ")
+    shell_emit(s, &setupblock_name[0], setupblock_name_len)
+    shell_puts(s, " owns the next install, ")
+    if setupblock_encrypt then shell_puts(s, "encrypted, ") else shell_puts(s, "plain, ") end
+    var text: [u8; 64]
+    n = access_format(setupblock_access, &text[0])
+    shell_puts(s, "access ")
+    shell_emit(s, &text[0], n)
+    shell_newline(s)
+end
+
+-- True when an install from a stick must wait for its owner: it then started the dialog, or in a one-shot shell refused.
+proc shell_owner_needed(s: @Shell) -> bool in any
+    if live_mode == LIVE_NONE or setupblock_ready then return false end
+    if s.once then
+        shell_fail(s, "name the owner first: install-user <name> <hash> [encrypt] [ssh] [web] [viewer]")
+        return true
+    end
+    shell_owner_start(s, SHELL_OWNER_INSTALL)
+    return true
+end
+
+-- True when the word [i, e) is a hash string rather than a keyword.
+proc shell_owner_hash_word(s: @Shell, i: u64, e: u64) -> bool in any
+    for k in i .. e do
+        if s.line[k] == '$' then return true end
+    end
+    return false
+end
+
+-- install-user [<name> [<hash>] [encrypt] [ssh] [web] [viewer] [none]] (admins): names the owner of the next install from a stick; without a hash the password is asked twice.
+proc shell_cmd_install_user(s: @Shell) in fs
+    if shell_need_admin(s) then return end
+    if s.arg_end == s.arg_start then
+        if setupblock_ready then
+            shell_owner_report(s)
+        else
+            shell_line(s, "install-user: no owner yet; an install from a stick asks for one")
+        end
+        return
+    end
+    ne = shell_first_end(s)
+    if not users_name_ok(&s.line[s.arg_start], ne - s.arg_start) then
+        shell_fail(s, "invalid user name")
+        return
+    end
+    var hash_at: u64 = 0
+    var hash_end: u64 = 0
+    var encrypt = false
+    var mask = ACCESS_SSH
+    var named = false
+    var w = shell_next_word(s, ne)
+    while w < s.arg_end do
+        we = shell_word_end(s, w)
+        if shell_owner_hash_word(s, w, we) then
+            hash_at <- w
+            hash_end <- we
+        elif shell_word_at(s, w, we, "encrypt") then
+            encrypt <- true
+        elif shell_word_at(s, w, we, "none") then
+            named <- true
+            mask <- 0
+        elif shell_word_at(s, w, we, "ssh") or shell_word_at(s, w, we, "web") or shell_word_at(s, w, we, "viewer") then
+            if not named then mask <- 0 end
+            named <- true
+            mask <- mask | access_way(&s.line[w], we - w)
+        else
+            shell_fail_arg(s, w, we, "not a hash string, encrypt, ssh, web, viewer or none")
+            return
+        end
+        w <- shell_next_word(s, we)
+    end
+    if hash_end > hash_at then
+        if not setupblock_set(&s.line[s.arg_start], ne - s.arg_start, &s.line[hash_at], hash_end - hash_at, encrypt, mask) then
+            shell_fail(s, "invalid hash")
+            return
+        end
+        shell_owner_report(s)
+        return
+    end
+    if s.once then
+        shell_fail(s, "a password needs an interactive session; give a hash string instead")
+        return
+    end
+    -- Asked in a session: the password, then the encryption and the remote access.
+    s.owner_for <- SHELL_OWNER_INSTALL
+    s.owner_cmd_len <- 0
+    mem.copy(&s.owner_name[0], &s.line[s.arg_start], ne - s.arg_start)
+    s.owner_len <- ne - s.arg_start
+    shell_owner_ask_password(s)
+end
+
+-- The size of a number of bytes in MiB, rounded up.
+proc shell_stick_mib(bytes: u64) -> u64 in any
+    return (bytes + 1048575) / 1048576
+end
+
+-- stick [persist|user|live] [...] (admins for changes): the stick's mode and the session's RAM disk, and the ways between live and persistent.
+proc shell_cmd_stick(s: @Shell) in fs
+    if live_mode == LIVE_NONE then
+        shell_fail(s, "not running from a stick of M52b or later")
+        return
+    end
+    if s.arg_end == s.arg_start then
+        if live_mode == LIVE_PERSISTENT then
+            shell_line(s, "stick: persistent, the session lives on the stick")
+            return
+        end
+        shell_puts(s, "stick: live, the session lives in RAM: ")
+        shell_put_dec(s, shell_stick_mib(live_bytes()))
+        shell_puts(s, " MiB of up to ")
+        shell_put_dec(s, (live_hi - live_lo) / 2048)
+        shell_puts(s, " MiB")
+        if live_wiping then
+            shell_puts(s, ", wiping the stick's partition, ")
+            shell_put_dec(s, (live_wipe_at - live_lo) * 100 / (live_hi - live_lo))
+            shell_puts(s, "%")
+        end
+        shell_newline(s)
+        return
+    end
+    if shell_need_admin(s) then return end
+    we = shell_first_end(s)
+    a = shell_next_word(s, we)
+    var ae = shell_word_end(s, a)
+    if shell_word_at(s, s.arg_start, we, "persist") then
+        if live_mode != LIVE_LIVE then
+            shell_fail(s, "the stick is persistent already")
+            return
+        end
+        if live_wiping or shrinklog_raw_busy() then
+            shell_fail(s, "busy: the stick's partition is being wiped or holds an unfinished shrink")
+            return
+        end
+        if shell_stick_named(s, a, ae, SHELL_OWNER_PERSIST) then return end
+        return
+    end
+    if shell_word_at(s, s.arg_start, we, "user") then
+        if live_mode != LIVE_PERSISTENT then
+            shell_fail(s, "only a persistent stick keeps a user; use stick persist")
+            return
+        end
+        if shell_stick_named(s, a, ae, SHELL_OWNER_USER) then return end
+        return
+    end
+    if shell_word_at(s, s.arg_start, we, "live") then
+        if live_mode != LIVE_PERSISTENT then
+            shell_fail(s, "the stick is live already")
+            return
+        end
+        if a >= s.arg_end or not shell_word_at(s, a, ae, "erase") then
+            shell_line(s, "stick live erase makes the stick live again: the next start wipes its TamFS partition with every file and user on it")
+            return
+        end
+        if not live_write_mode(LIVE_WIPE) or not blkdev_flush(blkdev_root()) then
+            shell_fail(s, "cannot write the stick's mode")
+            return
+        end
+        shell_line(s, "stick: live from the next start, which wipes the TamFS partition")
+        return
+    end
+    shell_line(s, "usage: stick [persist|user [<name> <hash>]|live erase]")
+end
+
+-- stick persist and stick user take a name and a hash string, or ask for them in a session; true when the command is done or waits for the dialog.
+proc shell_stick_named(s: @Shell, a: u64, ae: u64, what: u64) -> bool in fs
+    if a < s.arg_end then
+        h = shell_next_word(s, ae)
+        he = shell_word_end(s, h)
+        if not users_name_ok(&s.line[a], ae - a) or h >= s.arg_end or not users_hash_ok(&s.line[h], he - h) then
+            shell_fail(s, "give a user name and a hash string, or neither to be asked")
+            return true
+        end
+        if what == SHELL_OWNER_PERSIST then
+            shell_stick_persist_run(s, &s.line[a], ae - a, &s.line[h], he - h)
+        else
+            shell_stick_user_run(s, &s.line[a], ae - a, &s.line[h], he - h)
+        end
+        return true
+    end
+    if s.once then
+        shell_fail(s, "a password needs an interactive session; give a user name and a hash string")
+        return true
+    end
+    shell_owner_start(s, what)
+    return true
+end
+
+-- Gives the stick's admin the name and hash string, writes the session's file system onto the stick and goes on there.
+proc shell_stick_persist_run(s: @Shell, name: @u8, len: u64, hash: @u8, hash_len: u64) in fs
+    if not users_rename_admin(name, len, hash, hash_len) then
+        shell_puts(s, "stick: ")
+        shell_line(s, users_error_text(users_error()))
+        return
+    end
+    if not fs_sync() or not live_persist() then
+        shell_line(s, "stick: cannot write the session onto the stick, it stays live")
+        return
+    end
+    if not live_write_mode(LIVE_PERSISTENT) or not blkdev_flush(blkdev_root()) then
+        shell_line(s, "stick: the session is on the stick, but its mode could not be written; run stick persist again")
+        return
+    end
+    live_mode <- LIVE_PERSISTENT
+    shrinklog_raw <- false
+    shell_puts(s, "stick: persistent; the session goes on on the stick, and ")
+    shell_emit(s, name, len)
+    shell_line(s, " logs in with the password from now on")
+end
+
+-- Gives the admin of a persistent stick the name and hash string.
+proc shell_stick_user_run(s: @Shell, name: @u8, len: u64, hash: @u8, hash_len: u64) in fs
+    if not users_rename_admin(name, len, hash, hash_len) then
+        shell_puts(s, "stick: ")
+        shell_line(s, users_error_text(users_error()))
+        return
+    end
+    shell_puts(s, "stick: ")
+    shell_emit(s, name, len)
+    shell_line(s, " is the stick's admin and logs in with the password")
+end

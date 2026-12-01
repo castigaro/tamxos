@@ -1,0 +1,1220 @@
+-- Host test: deterministic fuzzing of the packet layer, the wire reader, KEX, the scp command parser and sink, and SFTP with mutated inputs, checking invariants, every reply and guard bytes past every input.
+
+use "../kex.tmxl"
+use "../scp.tmxl"
+use "../sftp.tmxl"
+
+const FZ_DISK_SIZE: u64 = 2097152
+const FZ_DISK_SECTORS: u64 = FZ_DISK_SIZE / BLK_SECTOR
+const FZ_GUARD: u64 = 64
+const FZ_GUARD_BYTE: u8 = 0xA5
+const FZ_FIELDS_MAX: u64 = 32
+const FZ_SEED: u64 = 0x9E3779B97F4A7C15
+
+const FZ_PKT_ITERS: u64 = 800
+const FZ_PKT_CRYPT_ITERS: u64 = 600
+const FZ_WIRE_ITERS: u64 = 6000
+const FZ_KEXINIT_ITERS: u64 = 3000
+const FZ_ECDH_ITERS: u64 = 48
+const FZ_CMD_ITERS: u64 = 4000
+const FZ_SINK_ITERS: u64 = 800
+const FZ_SFTP_ITERS: u64 = 6000
+
+const FZ_WIRE_CAP: u64 = 160
+const FZ_KEX_CAP: u64 = 4200
+const FZ_ECDH_OUT: u64 = 512
+const FZ_ECDH_REPLY_LEN: u64 = 179
+const FZ_CMD_CAP: u64 = 512
+const FZ_SCRIPT_CAP: u64 = 32768
+const FZ_REQ_CAP: u64 = 4096
+const FZ_NAME_CAP: u64 = 256
+
+-- Each session or state record is followed by guard bytes that no call may touch.
+record FzPktBox
+    st    : SshPacketState
+    guard : [u8; 64]
+end
+
+record FzKexBox
+    k     : KexState
+    guard : [u8; 64]
+end
+
+record FzScpBox
+    s     : ScpSession
+    guard : [u8; 64]
+end
+
+record FzSftpBox
+    s     : SftpSession
+    guard : [u8; 64]
+end
+
+static fz_disk : [u8; FZ_DISK_SIZE] in fs
+static fz_rng : u64
+-- Offsets of the u32 length fields and of the one-byte padding fields of the input being mutated.
+static fz_fields : [u64; 32]
+static fz_field_count : u64
+static fz_fields8 : [u64; 32]
+static fz_field8_count : u64
+
+static fz_pbox : FzPktBox
+static fz_pkt_orig : [u8; SSH_IN_CAP]
+static fz_pkt_pay : [u8; SSH_PAYLOAD_CAP]
+static fz_pkt_key : [u8; 64]
+static fz_pkt_at : [u64; 4]
+static fz_pkt_len : [u64; 4]
+
+static fz_wbuf : [u8; FZ_WIRE_CAP + FZ_GUARD]
+
+static fz_kbox : FzKexBox
+static fz_kbuf : [u8; FZ_KEX_CAP + FZ_GUARD]
+static fz_eout : [u8; FZ_ECDH_OUT + FZ_GUARD]
+static fz_host_seed : [u8; 32]
+
+static fz_cbuf : [u8; FZ_CMD_CAP + FZ_GUARD]
+static fz_nbuf : [u8; FZ_NAME_CAP + FZ_GUARD]
+static fz_sbox : FzScpBox
+static fz_sbuf : [u8; FZ_SCRIPT_CAP + FZ_GUARD]
+static fz_slen : u64
+
+static fz_fbox : FzSftpBox
+static fz_freq : [u8; FZ_REQ_CAP + FZ_GUARD]
+static fz_fw : WireWriter
+-- Handles from HANDLE replies, eight of four bytes, reused by later requests.
+static fz_pool : [u8; 32]
+static fz_pool_next : u64
+-- Pool slot of the file handle the current session opened at its start.
+static fz_file_slot : u64
+-- True when the request announces more extended attributes than it carries, which the server must answer with BAD_MESSAGE and end the session.
+static fz_rq_lies : bool
+
+-- First failure code a write hook saw and the number of replies, of VERSION replies and of DATA replies.
+static fz_hook_bad : u64
+static fz_hook_calls : u64
+static fz_versions : u64
+static fz_datas : u64
+
+proc fz_ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(buf, &fz_disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc fz_ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(&fz_disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+-- Steps the xorshift64 generator.
+proc fz_rnd() -> u64 in any
+    var x = fz_rng
+    x <- x xor (x << 13)
+    x <- x xor (x >> 7)
+    x <- x xor (x << 17)
+    fz_rng <- x
+    return x
+end
+
+proc fz_below(n: u64) -> u64 in any
+    if n == 0 then return 0 end
+    return fz_rnd() % n
+end
+
+proc fz_bad(code: u64) in any
+    if fz_hook_bad == 0 then fz_hook_bad <- code end
+end
+
+proc fz_guard_set(b: @u8, from: u64, to: u64) in any
+    for i in from .. to do b[i] <- FZ_GUARD_BYTE end
+end
+
+proc fz_guard_ok(b: @u8, from: u64, to: u64) -> bool in any
+    for i in from .. to do
+        if b[i] != FZ_GUARD_BYTE then return false end
+    end
+    return true
+end
+
+proc fz_be32(p: @u8) -> u64 in any
+    return p[0] as u64 << 24 | p[1] as u64 << 16 | p[2] as u64 << 8 | p[3] as u64
+end
+
+proc fz_fields_clear() in any
+    fz_field_count <- 0
+    fz_field8_count <- 0
+end
+
+proc fz_add_field(at: u64) in any
+    if fz_field_count < FZ_FIELDS_MAX then
+        fz_fields[fz_field_count] <- at
+        fz_field_count <- fz_field_count + 1
+    end
+end
+
+proc fz_add_field8(at: u64) in any
+    if fz_field8_count < FZ_FIELDS_MAX then
+        fz_fields8[fz_field8_count] <- at
+        fz_field8_count <- fz_field8_count + 1
+    end
+end
+
+-- A boundary value for a u32 field: the fixed ones, or one off the field's value or the bytes after it.
+proc fz_boundary32(cur: u64, rest: u64) -> u64 in any
+    k = fz_below(9)
+    var base = cur
+    if fz_below(2) == 0 then base <- rest end
+    if k == 0 then return 0 end
+    if k == 1 then return 1 end
+    if k == 2 then return 4 end
+    if k == 3 then return 0x7FFFFFFF end
+    if k == 4 then return 0xFFFFFFFF end
+    if k == 5 then return (base - 1) & 0xFFFFFFFF end
+    if k == 6 then return base & 0xFFFFFFFF end
+    if k == 7 then return (base + 1) & 0xFFFFFFFF end
+    return fz_rnd() & 0xFFFFFFFF
+end
+
+-- Applies one to four random mutations to the len bytes at b (room for cap) and returns the new length.
+proc fz_mutate(b: @u8, len: u64, cap: u64) -> u64 in any
+    var n = len
+    rounds = 1 + fz_below(4)
+    for k in 0 .. rounds do
+        op = fz_below(7)
+        if op == 0 and n > 0 then
+            i = fz_below(n)
+            b[i] <- b[i] xor (1 << fz_below(8)) as u8
+        elif op == 1 and n > 0 then
+            b[fz_below(n)] <- fz_rnd() as u8
+        elif op == 2 and n > 0 then
+            n <- fz_below(n + 1)
+        elif op == 3 and n < cap then
+            var room = cap - n
+            if room > 64 and fz_below(16) != 0 then room <- 64 end
+            add = fz_below(room + 1)
+            for i in n .. n + add do b[i] <- fz_rnd() as u8 end
+            n <- n + add
+        elif (op == 4 or op == 5) and fz_field_count > 0 then
+            at = fz_fields[fz_below(fz_field_count)]
+            if at + 4 <= n then
+                v = fz_boundary32(fz_be32(&b[at]), n - at - 4)
+                sftp_put_u32(&b[at], v)
+            end
+        elif op == 6 and fz_field8_count > 0 then
+            at = fz_fields8[fz_below(fz_field8_count)]
+            if at < n then
+                k8 = fz_below(6)
+                if k8 == 0 then
+                    b[at] <- 0
+                elif k8 == 1 then
+                    b[at] <- 1
+                elif k8 == 2 then
+                    b[at] <- 4
+                elif k8 == 3 then
+                    b[at] <- 0xFF
+                elif k8 == 4 then
+                    b[at] <- b[at] - 1
+                else
+                    b[at] <- b[at] + 1
+                end
+            end
+        elif n > 0 then
+            b[fz_below(n)] <- b[fz_below(n)] xor 0x80
+        end
+    end
+    return n
+end
+
+-- Payload length of a test packet: mostly small, sometimes the cap or near it.
+proc fz_pkt_pick_len(big_ok: bool) -> u64 in any
+    if big_ok and fz_below(32) == 0 then return SSH_PAYLOAD_CAP - fz_below(3) end
+    if fz_below(8) == 0 then return fz_below(3) end
+    return fz_below(300)
+end
+
+-- One packet-layer case: valid packets, mutated, received until the layer stops.
+proc fz_pkt_case(crypt: bool) -> u64 in any
+    st = &fz_pbox.st
+    ssh_packet_reset(st, 0)
+    if crypt then
+        mem.copy(&st.send_key[0], &fz_pkt_key[0], 64)
+        mem.copy(&st.recv_key[0], &fz_pkt_key[0], 64)
+        st.send_crypt <- true
+        st.recv_crypt <- true
+        seq = fz_rnd() as u32
+        st.send_seq <- seq
+        st.recv_seq <- seq
+    end
+    fz_fields_clear()
+    var count = 1 + fz_below(3)
+    if crypt then count <- 1 end
+    for k in 0 .. count do
+        n = fz_pkt_pick_len(k == 0)
+        for i in 0 .. n do fz_pkt_pay[i] <- fz_rnd() as u8 end
+        at = st.out_len
+        if not ssh_packet_send(st, &fz_pkt_pay[0], n) then return 101 end
+        fz_pkt_at[k] <- at
+        fz_pkt_len[k] <- n
+        fz_add_field(at)
+        fz_add_field8(at + 4)
+        if n > SSH_PAYLOAD_CAP - 4 then count <- k + 1 end
+        if n > SSH_PAYLOAD_CAP - 4 then break end
+    end
+    total = st.out_len
+    mem.copy(&st.in_buf[0], &st.out_buf[0], total)
+    mem.copy(&fz_pkt_orig[0], &st.out_buf[0], total)
+    st.out_len <- 0
+    var n = total
+    if fz_below(8) != 0 then n <- fz_mutate(&st.in_buf[0], total, SSH_IN_CAP) end
+    var changed = n != total
+    var len_same = n >= 4
+    var body_changed = false
+    var check_to = n
+    if check_to > total then check_to <- total end
+    for i in 0 .. check_to do
+        if st.in_buf[i] != fz_pkt_orig[i] then
+            changed <- true
+            if i < 4 then len_same <- false else body_changed <- true end
+        end
+    end
+    st.in_len <- n
+    var g_end = n + FZ_GUARD
+    if g_end > SSH_IN_CAP then g_end <- SSH_IN_CAP end
+    fz_guard_set(&st.in_buf[0], n, g_end)
+    fz_guard_set(&fz_pbox.guard[0], 0, FZ_GUARD)
+    var got: u64 = 0
+    for k in 0 .. 8 do
+        r = ssh_packet_recv(st)
+        if st.payload_len > SSH_PAYLOAD_CAP then return 102 end
+        if st.in_len > SSH_IN_CAP then return 103 end
+        if not r then break end
+        if crypt then
+            -- Without the key no other bytes can pass the MAC, so a received packet is the original one.
+            if k > 0 or changed and (n < total or body_changed or not len_same) then return 104 end
+            if st.payload_len != fz_pkt_len[0] or not bytes_equal(&st.payload[0], &fz_pkt_pay[0], st.payload_len) then return 105 end
+        elif not changed then
+            if k >= count then return 106 end
+            if st.payload_len != fz_pkt_len[k] or not bytes_equal(&st.payload[0], &fz_pkt_orig[fz_pkt_at[k] + 5], st.payload_len) then return 107 end
+        end
+        got <- got + 1
+    end
+    if crypt and len_same and n >= total and body_changed and not st.failed then return 108 end
+    if not changed and (got != count or st.failed or st.in_len != 0) then return 109 end
+    if not fz_guard_ok(&st.in_buf[0], n, g_end) then return 110 end
+    if not fz_guard_ok(&fz_pbox.guard[0], 0, FZ_GUARD) then return 111 end
+    return 0
+end
+
+-- A plain packet of length SSH_PAYLOAD_CAP + 255 with padding 0 is refused and leaves payload_len within the cap, which the fuzzing first found broken.
+proc fz_pkt_repro() -> u64 in any
+    st = &fz_pbox.st
+    ssh_packet_reset(st, 0)
+    sftp_put_u32(&st.in_buf[0], SSH_PAYLOAD_CAP + 255)
+    mem.set(&st.in_buf[4], 0, SSH_PAYLOAD_CAP + 255)
+    st.in_len <- 4 + SSH_PAYLOAD_CAP + 255
+    fz_guard_set(&fz_pbox.guard[0], 0, FZ_GUARD)
+    if ssh_packet_recv(st) or not st.failed then return 120 end
+    if st.in_len != 4 + SSH_PAYLOAD_CAP + 255 or not fz_guard_ok(&fz_pbox.guard[0], 0, FZ_GUARD) then return 121 end
+    if st.payload_len > SSH_PAYLOAD_CAP then return 122 end
+    return 0
+end
+
+proc fz_packets() -> u64 in any
+    rp = fz_pkt_repro()
+    if rp != 0 then return rp end
+    for i in 0 .. 64 do fz_pkt_key[i] <- (i * 7 + 3) as u8 end
+    for it in 0 .. FZ_PKT_ITERS do
+        r = fz_pkt_case(false)
+        if r != 0 then return r end
+    end
+    for it in 0 .. FZ_PKT_CRYPT_ITERS do
+        r = fz_pkt_case(true)
+        if r != 0 then return r end
+    end
+    return 0
+end
+
+proc fz_pick_name(k: u64) -> str in any
+    if k == 0 then return "none" end
+    if k == 1 then return "ssh-ed25519" end
+    if k == 2 then return "" end
+    if k == 3 then return "a" end
+    return "curve25519-sha256"
+end
+
+-- Fills the wire buffer with random bytes or a run of strings with boundary lengths and returns its length.
+proc fz_wire_fill() -> u64 in any
+    n = fz_below(FZ_WIRE_CAP + 1)
+    for i in 0 .. n do fz_wbuf[i] <- fz_rnd() as u8 end
+    if fz_below(2) == 0 then
+        var at: u64 = 0
+        while at + 4 <= n do
+            var m = fz_below(12)
+            if fz_below(4) == 0 then m <- fz_boundary32(m, n - at - 4) end
+            sftp_put_u32(&fz_wbuf[at], m)
+            if fz_below(3) == 0 then break end
+            if m > n then break end
+            at <- at + 4 + m
+        end
+    end
+    return n
+end
+
+-- One wire-reader case: random reads over random or string-shaped data.
+proc fz_wire_case() -> u64 in any
+    n = fz_wire_fill()
+    fz_guard_set(&fz_wbuf[0], n, n + FZ_GUARD)
+    var r: WireReader
+    wire_reader_init(&r, &fz_wbuf[0], n)
+    ops = 1 + fz_below(12)
+    for k in 0 .. ops do
+        before = r.pos
+        was_ok = r.ok
+        op = fz_below(7)
+        if op == 0 then
+            wire_read_u8(&r)
+        elif op == 1 then
+            wire_read_u32(&r)
+        elif op == 2 then
+            var start: u64 = 0
+            m = wire_read_string(&r, &start)
+            if r.ok then
+                if start < before + 4 or start + m > n or r.pos != start + m then return 201 end
+                namelist_contains(&fz_wbuf[start], m, fz_pick_name(fz_below(5)))
+            elif m != 0 then
+                return 202
+            end
+        elif op == 3 then
+            var skip = fz_boundary32(fz_below(8), n - r.pos)
+            if fz_below(8) == 0 then skip <- 0xFFFFFFFFFFFFFFFF - fz_below(4) end
+            wire_skip(&r, skip)
+        elif op == 4 then
+            wire_read_bool(&r)
+        elif op == 5 then
+            rem = wire_remaining(&r)
+            if r.pos + rem != n then return 203 end
+        else
+            a = fz_below(n + 1)
+            b = a + fz_below(n - a + 1)
+            namelist_contains(&fz_wbuf[a], b - a, fz_pick_name(fz_below(5)))
+        end
+        if r.pos > r.len or r.len != n then return 204 end
+        if r.ok and not was_ok then return 205 end
+    end
+    if not fz_guard_ok(&fz_wbuf[0], n, n + FZ_GUARD) then return 206 end
+    return 0
+end
+
+proc fz_wire() -> u64 in any
+    for it in 0 .. FZ_WIRE_ITERS do
+        r = fz_wire_case()
+        if r != 0 then return r end
+    end
+    return 0
+end
+
+proc fz_kex_list(w: @WireWriter, s: str) in any
+    fz_add_field(w.pos)
+    wire_write_str(w, s)
+end
+
+-- Builds a client KEXINIT that offers our algorithms among others and returns its length.
+proc fz_kexinit_build() -> u64 in any
+    fz_fields_clear()
+    var w: WireWriter
+    wire_writer_init(&w, &fz_kbuf[0], FZ_KEX_CAP)
+    wire_write_u8(&w, SSH_MSG_KEXINIT)
+    for i in 0 .. 16 do wire_write_u8(&w, fz_rnd() as u8) end
+    k = fz_below(3)
+    if k == 0 then
+        fz_kex_list(&w, "curve25519-sha256")
+    elif k == 1 then
+        fz_kex_list(&w, "curve25519-sha256@libssh.org")
+    else
+        fz_kex_list(&w, "sntrup761x25519-sha512@openssh.com,curve25519-sha256,ext-info-c")
+    end
+    if fz_below(2) == 0 then fz_kex_list(&w, "ssh-ed25519") else fz_kex_list(&w, "rsa-sha2-512,ssh-ed25519") end
+    fz_kex_list(&w, "chacha20-poly1305@openssh.com")
+    if fz_below(2) == 0 then fz_kex_list(&w, "chacha20-poly1305@openssh.com") else fz_kex_list(&w, "aes128-ctr,chacha20-poly1305@openssh.com") end
+    fz_kex_list(&w, "hmac-sha2-256")
+    fz_kex_list(&w, "hmac-sha2-256")
+    fz_kex_list(&w, "none")
+    fz_kex_list(&w, "none,zlib@openssh.com")
+    fz_kex_list(&w, "")
+    fz_kex_list(&w, "")
+    wire_write_bool(&w, false)
+    wire_write_u32(&w, 0)
+    return w.pos
+end
+
+-- One KEXINIT case: a mutated client KEXINIT, sometimes stretched around the 4096-byte limit.
+proc fz_kexinit_case() -> u64 in any
+    n0 = fz_kexinit_build()
+    var n = n0
+    var mutated = false
+    if fz_below(8) != 0 then
+        n <- fz_mutate(&fz_kbuf[0], n0, FZ_KEX_CAP)
+        mutated <- true
+    end
+    if fz_below(16) == 0 then
+        target = 4094 + fz_below(5)
+        for i in n .. target do fz_kbuf[i] <- fz_rnd() as u8 end
+        n <- target
+    end
+    fz_guard_set(&fz_kbuf[0], n, n + FZ_GUARD)
+    fz_guard_set(&fz_kbox.guard[0], 0, FZ_GUARD)
+    k = &fz_kbox.k
+    k.client_init_len <- 0xFFFF
+    ok = kex_accept_client_kexinit(k, &fz_kbuf[0], n)
+    if n > 4096 and ok then return 301 end
+    if n <= 4096 and (k.client_init_len != n or not bytes_equal(&k.client_init[0], &fz_kbuf[0], n)) then return 302 end
+    if not mutated and n <= 4096 and not ok then return 303 end
+    if not fz_guard_ok(&fz_kbuf[0], n, n + FZ_GUARD) then return 304 end
+    if not fz_guard_ok(&fz_kbox.guard[0], 0, FZ_GUARD) then return 305 end
+    return 0
+end
+
+-- One ECDH case: a mutated KEX_ECDH_INIT answered into an output buffer of a boundary size.
+proc fz_ecdh_case(zero_point: bool) -> u64 in any
+    fz_fields_clear()
+    fz_kbuf[0] <- SSH_MSG_KEX_ECDH_INIT
+    sftp_put_u32(&fz_kbuf[1], 32)
+    fz_add_field(1)
+    for i in 0 .. 32 do
+        if zero_point then fz_kbuf[5 + i] <- 0 else fz_kbuf[5 + i] <- fz_rnd() as u8 end
+    end
+    var n: u64 = 37
+    var mutated = false
+    if not zero_point and fz_below(4) != 0 then
+        n <- fz_mutate(&fz_kbuf[0], 37, 128)
+        mutated <- true
+    end
+    kc = fz_below(4)
+    var cap = FZ_ECDH_OUT
+    if kc == 0 then cap <- 0 end
+    if kc == 1 then cap <- FZ_ECDH_REPLY_LEN - 1 end
+    if kc == 2 then cap <- FZ_ECDH_REPLY_LEN end
+    if zero_point then cap <- FZ_ECDH_OUT end
+    fz_guard_set(&fz_kbuf[0], n, n + FZ_GUARD)
+    fz_guard_set(&fz_eout[0], cap, cap + FZ_GUARD)
+    fz_guard_set(&fz_kbox.guard[0], 0, FZ_GUARD)
+    r = kex_ecdh_reply(&fz_kbox.k, &fz_kbuf[0], n, &fz_eout[0], cap)
+    if r != 0 and (r > cap or r != FZ_ECDH_REPLY_LEN or fz_eout[0] != SSH_MSG_KEX_ECDH_REPLY) then return 311 end
+    if zero_point and r != 0 then return 312 end
+    if not zero_point and not mutated and cap >= FZ_ECDH_REPLY_LEN and r == 0 then return 313 end
+    if not fz_guard_ok(&fz_kbuf[0], n, n + FZ_GUARD) then return 314 end
+    if not fz_guard_ok(&fz_eout[0], cap, cap + FZ_GUARD) then return 315 end
+    if not fz_guard_ok(&fz_kbox.guard[0], 0, FZ_GUARD) then return 316 end
+    return 0
+end
+
+proc fz_kex() -> u64 in boot
+    for i in 0 .. 32 do fz_host_seed[i] <- (i * 29 + 11) as u8 end
+    if not keys_set_host_seed(&fz_host_seed[0], 32) then return 300 end
+    kex_init_host_key()
+    if not kex_host_key_ready() then return 300 end
+    for it in 0 .. FZ_KEXINIT_ITERS do
+        r = fz_kexinit_case()
+        if r != 0 then return r end
+    end
+    -- The all-zero point gives an all-zero shared secret, which must abort the exchange.
+    r0 = fz_ecdh_case(true)
+    if r0 != 0 then return r0 end
+    for it in 0 .. FZ_ECDH_ITERS do
+        r = fz_ecdh_case(false)
+        if r != 0 then return r end
+    end
+    return 0
+end
+
+proc fz_cmd_template(k: u64) -> str in any
+    if k == 0 then return "scp -t name.txt" end
+    if k == 1 then return "scp -f name.txt" end
+    if k == 2 then return "scp -r -t dir" end
+    if k == 3 then return "scp -d -t 'a b/'" end
+    if k == 4 then return "scp -pt ./x/" end
+    if k == 5 then return "scp -v -r -d -t  /abs//" end
+    if k == 6 then return "scp -t -- -f" end
+    if k == 7 then return "scp -f ~/f" end
+    if k == 8 then return "scp -t \"q\"" end
+    if k == 9 then return "scp -tf x" end
+    if k == 10 then return "scp -t ../.." end
+    if k == 11 then return "scp -t" end
+    if k == 12 then return "scp\t-f\t'unterminated" end
+    if k == 13 then return "scp -t './/'" end
+    return "scp -t ~/./~/"
+end
+
+-- One command-line case: a mutated template, sometimes with a path of about 254 bytes.
+proc fz_cmd_case() -> u64 in any
+    fz_fields_clear()
+    t = fz_cmd_template(fz_below(15))
+    mem.copy(&fz_cbuf[0], &t.bytes[0], t.len)
+    var n = t.len
+    if fz_below(6) == 0 then
+        fz_cbuf[n] <- ' '
+        long = 250 + fz_below(10)
+        for i in 0 .. long do fz_cbuf[n + 1 + i] <- 'a' + fz_below(3) as u8 end
+        n <- n + 1 + long
+    end
+    if fz_below(8) != 0 then n <- fz_mutate(&fz_cbuf[0], n, FZ_CMD_CAP) end
+    fz_guard_set(&fz_cbuf[0], n, n + FZ_GUARD)
+    fz_guard_set(&fz_nbuf[0], FZ_NAME_CAP, FZ_NAME_CAP + FZ_GUARD)
+    var nlen: u64 = 999
+    r = scp_parse_command(&fz_cbuf[0], n, &fz_nbuf[0], &nlen)
+    if r > SCP_CMD_SOURCE then return 401 end
+    if nlen > SCP_NAME_MAX then return 402 end
+    if r == SCP_CMD_NONE and nlen != 0 then return 403 end
+    if nlen > 0 and (fz_nbuf[0] == '/' or fz_nbuf[nlen - 1] == '/') then return 404 end
+    if scp_parse_flags() > SCP_FLAG_RECURSIVE then return 405 end
+    if not fz_guard_ok(&fz_cbuf[0], n, n + FZ_GUARD) then return 406 end
+    if not fz_guard_ok(&fz_nbuf[0], FZ_NAME_CAP, FZ_NAME_CAP + FZ_GUARD) then return 407 end
+    return 0
+end
+
+-- Write hook of the scp sink: a sink only acknowledges with one zero byte or reports an error line ending in a newline.
+proc fz_scp_hook(p: @u8, n: u64) in any
+    fz_hook_calls <- fz_hook_calls + 1
+    if n == 0 then
+        fz_bad(420)
+        return
+    end
+    if n > SCP_OUT_MAX then fz_bad(421) end
+    if p[0] == 1 or p[0] == 2 then
+        if p[n - 1] != '\n' then fz_bad(422) end
+    elif n != 1 or p[0] != 0 then
+        fz_bad(423)
+    end
+end
+
+proc fz_sput(s: str) in any
+    for i in 0 .. s.len do
+        if fz_slen < FZ_SCRIPT_CAP then
+            fz_sbuf[fz_slen] <- s.bytes[i]
+            fz_slen <- fz_slen + 1
+        end
+    end
+end
+
+proc fz_sbyte(c: u8) in any
+    if fz_slen < FZ_SCRIPT_CAP then
+        fz_sbuf[fz_slen] <- c
+        fz_slen <- fz_slen + 1
+    end
+end
+
+proc fz_sdec(v: u64) in any
+    var digits: [u8; 20]
+    var x = v
+    var i: u64 = 20
+    loop
+        i <- i - 1
+        digits[i] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    for k in i .. 20 do fz_sbyte(digits[k]) end
+end
+
+-- Appends a record name: short, dot names, a slash, or longer than a control line may be.
+proc fz_sname() in any
+    var k = fz_below(8)
+    if fz_below(4) != 0 then k <- fz_below(2) + 6 * fz_below(2) end
+    if k == 0 then
+        fz_sput("a")
+    elif k == 1 then
+        fz_sput("b.txt")
+    elif k == 2 then
+        fz_sput("..")
+    elif k == 3 then
+        fz_sput(".")
+    elif k == 4 then
+        fz_sput("x/y")
+    elif k == 5 then
+        long = 120 + fz_below(80)
+        for i in 0 .. long do fz_sbyte('n') end
+    elif k == 6 then
+        fz_sput("sub")
+    else
+        fz_sput("c")
+    end
+end
+
+-- Appends a file size: the real one, mostly, or a boundary text.
+proc fz_ssize(size: u64) in any
+    if fz_below(4) != 0 then
+        fz_sdec(size)
+        return
+    end
+    k = fz_below(9)
+    if k == 0 then
+        fz_sput("0")
+    elif k == 1 then
+        fz_sput("1")
+    elif k == 2 then
+        fz_sput("2147483647")
+    elif k == 3 then
+        fz_sput("4294967295")
+    elif k == 4 then
+        fz_sput("18446744073709551615")
+    elif k == 5 then
+        fz_sput("99999999999999999999")
+    elif k == 6 then
+        fz_sdec(size + 1)
+    elif k == 7 and size > 0 then
+        fz_sdec(size - 1)
+    end
+end
+
+-- Builds a sink script of up to eight records: T, C with its data, D, E, an error line and an unknown record.
+proc fz_script_build() in any
+    fz_slen <- 0
+    var depth: u64 = 0
+    records = 1 + fz_below(8)
+    for r in 0 .. records do
+        var k = fz_below(12)
+        if (k == 9 or k == 10) and depth == 0 and fz_below(8) != 0 then k <- 1 end
+        if k == 0 then
+            fz_sput("T1234567890 0 1234567890 0\n")
+        elif k <= 5 then
+            ks = fz_below(16)
+            var size = fz_below(300)
+            if ks == 0 then size <- 0 end
+            if ks == 1 then size <- 1 end
+            if ks == 2 then size <- SCP_PIECE - 1 + fz_below(3) end
+            fz_sput("C0644 ")
+            fz_ssize(size)
+            fz_sbyte(' ')
+            fz_sname()
+            fz_sbyte('\n')
+            for i in 0 .. size do fz_sbyte(fz_rnd() as u8) end
+            if fz_below(16) == 0 then fz_sbyte(1) else fz_sbyte(0) end
+        elif k <= 8 then
+            fz_sput("D0755 0 ")
+            fz_sname()
+            fz_sbyte('\n')
+            depth <- depth + 1
+        elif k <= 10 then
+            fz_sput("E\n")
+            if depth > 0 then depth <- depth - 1 end
+        elif fz_below(2) == 0 then
+            fz_sbyte(1)
+            fz_sput("scp: oops\n")
+        else
+            fz_sput("X\n")
+        end
+    end
+end
+
+proc fz_sink_target(k: u64) -> str in any
+    if k == 0 then return "" end
+    if k == 1 then return "up" end
+    if k == 2 then return "up/dir" end
+    if k == 3 then return "" end
+    return "f.txt"
+end
+
+-- True when the sink's counters stay within their buffers.
+proc fz_sink_sane(s: @ScpSession) -> bool in any
+    return s.line_len <= SCP_LINE_MAX and s.name_len <= SCP_NAME_MAX and s.prefix_len <= SCP_PREFIX_MAX and s.depth <= SCP_DEPTH_MAX and s.out_len == 0 and s.base_len <= s.prefix_len and s.fill <= SCP_PIECE
+end
+
+-- One sink case: a mutated script fed byte by byte, pumped, and usually closed.
+proc fz_sink_case() -> u64 in any
+    fz_fields_clear()
+    fz_script_build()
+    var n = fz_slen
+    if fz_below(2) != 0 then n <- fz_mutate(&fz_sbuf[0], n, FZ_SCRIPT_CAP) end
+    fz_guard_set(&fz_sbuf[0], n, n + FZ_GUARD)
+    fz_guard_set(&fz_sbox.guard[0], 0, FZ_GUARD)
+    s = &fz_sbox.s
+    t = fz_sink_target(fz_below(5))
+    fz_hook_bad <- 0
+    fz_hook_calls <- 0
+    scp_begin_sink(s, &t.bytes[0], t.len, fz_below(2) == 0, fz_scp_hook)
+    scp_flush(s)
+    if fz_hook_calls != 1 then return 410 end
+    for i in 0 .. n do
+        t_scp_feed(s, fz_sbuf[i])
+        if i % 1024 == 1023 then t_scp_pump(s) end
+        if not fz_sink_sane(s) then return 411 end
+        if fz_hook_bad != 0 then return fz_hook_bad end
+        if scp_failed(s) or scp_done(s) then break end
+    end
+    t_scp_pump(s)
+    if fz_below(8) != 0 then
+        scp_end_input(s)
+        if not (scp_done(s) or scp_failed(s)) then return 412 end
+    elif s.state is SourceGo or s.state is SourceAck or s.state is SourceData or s.state is SourceTail or s.state is Idle then
+        return 413
+    end
+    if not fz_sink_sane(s) then return 414 end
+    if fz_hook_bad != 0 then return fz_hook_bad end
+    if not fz_guard_ok(&fz_sbuf[0], n, n + FZ_GUARD) then return 415 end
+    if not fz_guard_ok(&fz_sbox.guard[0], 0, FZ_GUARD) then return 416 end
+    return 0
+end
+
+proc fz_scp() -> u64 in any
+    for it in 0 .. FZ_CMD_ITERS do
+        r = fz_cmd_case()
+        if r != 0 then return r end
+    end
+    for it in 0 .. FZ_SINK_ITERS do
+        if it % 64 == 0 and not t_fs_format(FZ_DISK_SECTORS) then return 400 end
+        r = fz_sink_case()
+        if r != 0 then return r end
+    end
+    return 0
+end
+
+-- Skips the attributes of a reply, which must carry the full set TamXOs writes or none.
+proc fz_check_attrs(r: @WireReader) in any
+    flags = wire_read_u32(r)
+    if flags != 0 and flags != (SFTP_ATTR_SIZE | SFTP_ATTR_PERMISSIONS | SFTP_ATTR_ACMODTIME) then fz_bad(508) end
+    if flags & SFTP_ATTR_SIZE != 0 then wire_skip(r, 8) end
+    if flags & SFTP_ATTR_UIDGID != 0 then wire_skip(r, 8) end
+    if flags & SFTP_ATTR_PERMISSIONS != 0 then wire_skip(r, 4) end
+    if flags & SFTP_ATTR_ACMODTIME != 0 then wire_skip(r, 8) end
+end
+
+-- Write hook of SFTP: every reply is one whole packet of a reply type whose fields end exactly at its length; HANDLE replies feed the handle pool.
+proc fz_sftp_hook(p: @u8, n: u64) in any
+    fz_hook_calls <- fz_hook_calls + 1
+    if n < 9 then
+        fz_bad(501)
+        return
+    end
+    if fz_be32(p) != n - 4 then
+        fz_bad(502)
+        return
+    end
+    var r: WireReader
+    wire_reader_init(&r, &p[4], n - 4)
+    t = wire_read_u8(&r)
+    wire_read_u32(&r)
+    var start: u64 = 0
+    if t == SFTP_FXP_VERSION then
+        fz_versions <- fz_versions + 1
+    elif t == SFTP_FXP_STATUS then
+        if wire_read_u32(&r) > SFTP_FX_OP_UNSUPPORTED then fz_bad(503) end
+        wire_read_string(&r, &start)
+        wire_read_string(&r, &start)
+    elif t == SFTP_FXP_HANDLE then
+        m = wire_read_string(&r, &start)
+        if m != 4 then
+            fz_bad(504)
+        elif r.ok then
+            mem.copy(&fz_pool[(fz_pool_next % 8) * 4], &r.data[start], 4)
+            fz_pool_next <- fz_pool_next + 1
+        end
+    elif t == SFTP_FXP_DATA then
+        fz_datas <- fz_datas + 1
+        m = wire_read_string(&r, &start)
+        if m == 0 or m > SFTP_DATA_MAX then fz_bad(505) end
+    elif t == SFTP_FXP_NAME then
+        count = wire_read_u32(&r)
+        var c: u32 = 0
+        while r.ok and c < count do
+            wire_read_string(&r, &start)
+            wire_read_string(&r, &start)
+            fz_check_attrs(&r)
+            c <- c + 1
+        end
+    elif t == SFTP_FXP_ATTRS then
+        fz_check_attrs(&r)
+    else
+        fz_bad(506)
+    end
+    if not r.ok or wire_remaining(&r) != 0 then fz_bad(507) end
+end
+
+proc fz_rq_begin(kind: u8) in any
+    fz_fields_clear()
+    fz_rq_lies <- false
+    wire_writer_init(&fz_fw, &fz_freq[0], FZ_REQ_CAP)
+    fz_add_field(0)
+    wire_write_u32(&fz_fw, 0)
+    wire_write_u8(&fz_fw, kind)
+    wire_write_u32(&fz_fw, fz_rnd() as u32)
+end
+
+proc fz_rq_string(p: @u8, n: u64) in any
+    fz_add_field(fz_fw.pos)
+    wire_write_string(&fz_fw, p, n)
+end
+
+proc fz_rq_str(s: str) in any
+    fz_rq_string(&s.bytes[0], s.len)
+end
+
+proc fz_rq_u32(v: u64) in any
+    fz_add_field(fz_fw.pos)
+    wire_write_u32(&fz_fw, v as u32)
+end
+
+proc fz_rq_u64(v: u64) in any
+    fz_add_field(fz_fw.pos)
+    fz_add_field(fz_fw.pos + 4)
+    wire_write_u64(&fz_fw, v)
+end
+
+-- Appends a string of n random bytes.
+proc fz_rq_random(n: u64) in any
+    fz_add_field(fz_fw.pos)
+    wire_write_u32(&fz_fw, n as u32)
+    for i in 0 .. n do wire_write_u8(&fz_fw, fz_rnd() as u8) end
+end
+
+-- Appends a path: names that exist after the setup, dot names, absolute ones, one longer than a path and random bytes.
+proc fz_rq_path() in any
+    var k = fz_below(14)
+    if fz_below(4) == 0 then k <- 1 + fz_below(4) end
+    if k == 0 then
+        fz_rq_str("")
+    elif k == 1 then
+        fz_rq_str("a")
+    elif k == 2 then
+        fz_rq_str("d")
+    elif k == 3 then
+        fz_rq_str("d/f")
+    elif k == 4 then
+        fz_rq_str("d/e")
+    elif k == 5 then
+        fz_rq_str("/d/../a")
+    elif k == 6 then
+        fz_rq_str("..")
+    elif k == 7 then
+        fz_rq_str("a/x/y")
+    elif k == 8 then
+        fz_rq_str(".")
+    elif k == 9 then
+        fz_rq_str("/")
+    elif k == 10 then
+        fz_rq_str("d/e/g")
+    elif k == 11 then
+        n = 250 + fz_below(60)
+        fz_add_field(fz_fw.pos)
+        wire_write_u32(&fz_fw, n as u32)
+        for i in 0 .. n do wire_write_u8(&fz_fw, 'p') end
+    else
+        fz_rq_random(fz_below(20))
+    end
+end
+
+-- Appends a handle: one the server handed out, four random bytes, a chosen index with any serial, or a wrong length.
+proc fz_rq_handle() in any
+    k = fz_below(8)
+    if k < 4 and fz_pool_next > 0 then
+        var slot = fz_below(8)
+        if k < 3 then slot <- fz_file_slot end
+        if k == 3 then slot <- (fz_pool_next - 1) % 8 end
+        if slot >= fz_pool_next then
+            fz_rq_string(&fz_pool[0], 4)
+        else
+            fz_rq_string(&fz_pool[slot * 4], 4)
+        end
+    elif k == 4 or k < 4 then
+        fz_rq_random(4)
+    elif k == 5 or k == 6 then
+        fz_add_field(fz_fw.pos)
+        wire_write_u32(&fz_fw, 4)
+        wire_write_u8(&fz_fw, fz_below(10) as u8)
+        if k == 5 then
+            wire_write_u8(&fz_fw, 0)
+            wire_write_u8(&fz_fw, 0)
+            wire_write_u8(&fz_fw, fz_below(4) as u8)
+        else
+            for i in 0 .. 3 do wire_write_u8(&fz_fw, fz_rnd() as u8) end
+        end
+    else
+        kl = fz_below(3)
+        if kl == 0 then fz_rq_random(0) elif kl == 1 then fz_rq_random(3) else fz_rq_random(5) end
+    end
+end
+
+-- A file offset or size: small, around block and 32-bit limits, around the file-system maximum or all ones.
+proc fz_offset() -> u64 in any
+    k = fz_below(14)
+    if k == 0 then return 0 end
+    if k == 1 then return 1 end
+    if k == 2 then return 4 end
+    if k == 3 then return 4095 + fz_below(3) end
+    if k == 4 then return 0x7FFFFFFF end
+    if k == 5 then return 0xFFFFFFFF end
+    if k == 6 then return 0x100000000 end
+    if k == 7 then return FS_MAX_SIZE - fz_below(2) end
+    if k == 8 then return 0x7FFFFFFFFFFFFFFF end
+    if k == 9 then return 0xFFFFFFFFFFFFFFFF end
+    return fz_below(10000)
+end
+
+proc fz_rq_attrs() in any
+    k = fz_below(8)
+    var flags: u64 = fz_rnd() & 0xFFFFFFFF
+    if k == 0 then flags <- 0 end
+    if k == 1 then flags <- SFTP_ATTR_SIZE as u64 end
+    if k == 2 then flags <- SFTP_ATTR_PERMISSIONS as u64 end
+    if k == 3 then flags <- 13 end
+    if k == 4 then flags <- 15 end
+    if k == 5 then flags <- 0x80000001 end
+    if k == 6 then flags <- 0x80000000 end
+    fz_rq_u32(flags)
+    if flags & SFTP_ATTR_SIZE as u64 != 0 then
+        var size = fz_below(9000)
+        if fz_below(4) == 0 then size <- fz_offset() end
+        fz_rq_u64(size)
+    end
+    if flags & SFTP_ATTR_UIDGID as u64 != 0 then fz_rq_u64(fz_rnd()) end
+    if flags & SFTP_ATTR_PERMISSIONS as u64 != 0 then fz_rq_u32(0x1A4) end
+    if flags & SFTP_ATTR_ACMODTIME as u64 != 0 then fz_rq_u64(fz_rnd()) end
+    if flags & SFTP_ATTR_EXTENDED as u64 != 0 then
+        var count = fz_below(3)
+        if fz_below(4) == 0 then count <- fz_boundary32(count, 0) end
+        fz_rq_u32(count)
+        var c: u64 = 0
+        while c < count and c < 3 do
+            fz_rq_random(fz_below(6))
+            fz_rq_random(fz_below(6))
+            c <- c + 1
+        end
+        if c != count then fz_rq_lies <- true end
+    end
+end
+
+-- Builds one request of a random type with fitting, randomly chosen fields and returns its length.
+proc fz_rq_build() -> u64 in any
+    k = fz_below(28)
+    var kind: u8 = SFTP_FXP_OPEN
+    if k <= 15 then kind <- (k + 3) as u8 end
+    if k == 16 then kind <- SFTP_FXP_READLINK end
+    if k == 17 then kind <- SFTP_FXP_SYMLINK end
+    if k == 18 then kind <- SFTP_FXP_EXTENDED end
+    if k == 19 and fz_below(4) == 0 then kind <- SFTP_FXP_INIT end
+    if k == 20 then kind <- fz_rnd() as u8 end
+    if k == 22 or k == 23 then kind <- SFTP_FXP_READ end
+    if k == 24 then kind <- SFTP_FXP_WRITE end
+    if k == 25 then kind <- SFTP_FXP_OPENDIR end
+    if k == 26 then kind <- SFTP_FXP_READDIR end
+    fz_rq_begin(kind)
+    if kind == SFTP_FXP_OPEN then
+        fz_rq_path()
+        var flags = fz_below(64)
+        if fz_below(8) == 0 then flags <- fz_rnd() & 0xFFFFFFFF end
+        fz_rq_u32(flags)
+        fz_rq_attrs()
+    elif kind == SFTP_FXP_CLOSE or kind == SFTP_FXP_FSTAT or kind == SFTP_FXP_READDIR then
+        fz_rq_handle()
+    elif kind == SFTP_FXP_READ then
+        fz_rq_handle()
+        if fz_below(2) == 0 then fz_rq_u64(fz_below(80)) else fz_rq_u64(fz_offset()) end
+        var want = fz_below(5000)
+        if fz_below(3) == 0 then want <- fz_boundary32(want, 0) end
+        fz_rq_u32(want)
+    elif kind == SFTP_FXP_WRITE then
+        fz_rq_handle()
+        fz_rq_u64(fz_offset())
+        fz_rq_random(fz_below(600))
+    elif kind == SFTP_FXP_SETSTAT or kind == SFTP_FXP_MKDIR then
+        fz_rq_path()
+        fz_rq_attrs()
+    elif kind == SFTP_FXP_FSETSTAT then
+        fz_rq_handle()
+        fz_rq_attrs()
+    elif kind == SFTP_FXP_RENAME then
+        fz_rq_path()
+        fz_rq_path()
+    elif kind == SFTP_FXP_INIT then
+        fz_rq_u32(3)
+    else
+        fz_rq_path()
+    end
+    sftp_put_u32(&fz_freq[0], fz_fw.pos - 4)
+    return fz_fw.pos
+end
+
+-- Puts a file "a", a directory "d" with a file "d/f" and a directory "d/e" on a fresh disk.
+proc fz_sftp_disk() -> bool in any
+    if not t_fs_format(FZ_DISK_SECTORS) then return false end
+    for i in 0 .. 64 do fz_freq[i] <- (i * 3) as u8 end
+    if not t_fs_write(&"a".bytes[0], 1, 0, &fz_freq[0], 64) then return false end
+    if not t_fs_write(&"d/f".bytes[0], 3, 0, &fz_freq[0], 10) then return false end
+    return t_fs_mkdir(&"d/e".bytes[0], 3)
+end
+
+-- Starts a fresh session at the root or at "d" and feeds an unmutated INIT, which must answer VERSION.
+proc fz_sftp_start() -> u64 in any
+    s = &fz_fbox.s
+    if fz_below(2) == 0 then
+        sftp_begin(s, fz_sftp_hook, &"".bytes[0], 0)
+    else
+        sftp_begin(s, fz_sftp_hook, &"d".bytes[0], 1)
+    end
+    fz_rq_begin(SFTP_FXP_INIT)
+    fz_fw.pos <- 5
+    wire_write_u32(&fz_fw, 3)
+    sftp_put_u32(&fz_freq[0], fz_fw.pos - 4)
+    before = fz_versions
+    for i in 0 .. fz_fw.pos do t_sftp_feed(s, fz_freq[i]) end
+    if fz_versions != before + 1 or sftp_failed(s) then return 509 end
+    -- A file handle on "zz", which no generated path names, and a directory handle on "/" give the requests that follow open handles of this session.
+    handles = fz_pool_next
+    fz_file_slot <- handles % 8
+    for i in 0 .. 64 do fz_freq[i] <- (i * 5) as u8 end
+    if not t_fs_write(&"zz".bytes[0], 2, 0, &fz_freq[0], 64) then return 518 end
+    fz_rq_begin(SFTP_FXP_OPEN)
+    fz_rq_str("/zz")
+    fz_rq_u32((SFTP_FXF_READ | SFTP_FXF_WRITE | SFTP_FXF_CREAT) as u64)
+    fz_rq_u32(0)
+    sftp_put_u32(&fz_freq[0], fz_fw.pos - 4)
+    for i in 0 .. fz_fw.pos do t_sftp_feed(s, fz_freq[i]) end
+    fz_rq_begin(SFTP_FXP_OPENDIR)
+    fz_rq_str("/")
+    sftp_put_u32(&fz_freq[0], fz_fw.pos - 4)
+    for i in 0 .. fz_fw.pos do t_sftp_feed(s, fz_freq[i]) end
+    if fz_hook_bad != 0 then return fz_hook_bad end
+    if fz_pool_next != handles + 2 then return 516 end
+    -- Reading the 64 bytes of "zz" through it must answer DATA.
+    datas = fz_datas
+    fz_rq_begin(SFTP_FXP_READ)
+    fz_rq_string(&fz_pool[fz_file_slot * 4], 4)
+    fz_rq_u64(0)
+    fz_rq_u32(64)
+    sftp_put_u32(&fz_freq[0], fz_fw.pos - 4)
+    for i in 0 .. fz_fw.pos do t_sftp_feed(s, fz_freq[i]) end
+    if fz_hook_bad != 0 then return fz_hook_bad end
+    if fz_datas != datas + 1 then return 517 end
+    return 0
+end
+
+-- True when the session's counters and handle table are consistent: each used snapshot belongs to exactly one directory handle.
+proc fz_sftp_sane(s: @SftpSession) -> bool in any
+    if s.len > SFTP_BUF_CAP or s.need > SFTP_BUF_CAP or s.home_len > SFTP_PATH_CAP then return false end
+    var dirs: u64 = 0
+    for i in 0 .. SFTP_HANDLES do
+        h = &s.handles[i]
+        if h.path_len > SFTP_PATH_CAP then return false end
+        if h.kind is Dir(k) then
+            if k >= SFTP_SNAPS or not s.snap_used[k] then return false end
+            dirs <- dirs + 1
+        end
+    end
+    var used: u64 = 0
+    for k in 0 .. SFTP_SNAPS do
+        if s.snap_used[k] then used <- used + 1 end
+    end
+    return used == dirs
+end
+
+-- One SFTP request: built, usually mutated, fed byte by byte, with every reply checked by the hook.
+proc fz_sftp_case() -> u64 in any
+    s = &fz_fbox.s
+    n0 = fz_rq_build()
+    kind = fz_freq[4]
+    var n = n0
+    var mutated = false
+    if fz_below(2) != 0 then
+        n <- fz_mutate(&fz_freq[0], n0, FZ_REQ_CAP)
+        mutated <- true
+    end
+    idle = s.len == 0
+    fz_guard_set(&fz_freq[0], n, n + FZ_GUARD)
+    fz_guard_set(&fz_fbox.guard[0], 0, FZ_GUARD)
+    calls = fz_hook_calls
+    for i in 0 .. n do t_sftp_feed(s, fz_freq[i]) end
+    if fz_hook_bad != 0 then return fz_hook_bad end
+    if not fz_sftp_sane(s) then return 510 end
+    -- Every request except INIT gets exactly one reply when it arrives whole and untouched.
+    if not mutated and idle and kind != SFTP_FXP_INIT and fz_hook_calls != calls + 1 then return 511 end
+    if not mutated and idle and kind != SFTP_FXP_INIT and ((sftp_failed(s) and not fz_rq_lies) or s.len != 0) then return 512 end
+    if not fz_guard_ok(&fz_freq[0], n, n + FZ_GUARD) then return 513 end
+    if not fz_guard_ok(&fz_fbox.guard[0], 0, FZ_GUARD) then return 514 end
+    return 0
+end
+
+proc fz_sftp() -> u64 in any
+    fz_hook_bad <- 0
+    fz_hook_calls <- 0
+    var since: u64 = 0
+    var restarts: u64 = 0
+    for it in 0 .. FZ_SFTP_ITERS do
+        if it % 500 == 0 and not fz_sftp_disk() then return 500 end
+        if it == 0 or since >= 64 or sftp_failed(&fz_fbox.s) or fz_fbox.s.need > 8192 then
+            r0 = fz_sftp_start()
+            if r0 != 0 then return r0 end
+            since <- 0
+            restarts <- restarts + 1
+        end
+        r = fz_sftp_case()
+        if r != 0 then return r end
+        since <- since + 1
+    end
+    if fz_pool_next == 0 or restarts < 2 then return 515 end
+    return 0
+end
+
+-- The kernel procedures the test calls, each through the domain fs.
+proc t_fs_format(sectors: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_format(sectors)
+    end
+    return r
+end
+
+proc t_fs_mkdir(path: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_mkdir(path, len)
+    end
+    return r
+end
+
+proc t_fs_write(name: @u8, len: u64, offset: u64, data: @u8, n: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_write(name, len, offset, data, n)
+    end
+    return r
+end
+
+proc t_scp_feed(s: @ScpSession, c: u8) in any
+    enter fs do
+        scp_feed(s, c)
+    end
+    scp_flush(s)
+end
+
+proc t_scp_pump(s: @ScpSession) in any
+    enter fs do
+        scp_pump(s)
+    end
+    scp_flush(s)
+end
+
+proc t_sftp_feed(s: @SftpSession, c: u8) in any
+    enter fs do
+        sftp_feed(s, c)
+    end
+    sftp_flush(s)
+end
+
+proc kmain(u: u64) -> u64 in boot
+    enter fs do
+        blk_sectors <- FZ_DISK_SECTORS
+        blk_read <- fz_ram_read
+        blk_write <- fz_ram_write
+    end
+    if not t_fs_format(FZ_DISK_SECTORS) then return 1 end
+    fz_rng <- FZ_SEED
+    r1 = fz_packets()
+    if r1 != 0 then return r1 end
+    r2 = fz_wire()
+    if r2 != 0 then return r2 end
+    r3 = fz_kex()
+    if r3 != 0 then return r3 end
+    r4 = fz_scp()
+    if r4 != 0 then return r4 end
+    r5 = fz_sftp()
+    if r5 != 0 then return r5 end
+    return 0
+end

@@ -1,0 +1,403 @@
+-- Host test of fat.tmxl on a RAM disk: the format against the FAT32 specification's fields, files across many clusters, replacing, directories, removal, long-name entries, a full volume and the free count after each step.
+
+use "../fat.tmxl"
+
+const START: u64 = 64
+const VOL: u64 = 73728
+const DISK_SECTORS: u64 = START + VOL + 64
+const DISK_SIZE: u64 = DISK_SECTORS * 512
+const FAT_SECTORS: u64 = 572
+const CLUSTERS: u64 = 72552
+const DATA_LBA: u64 = START + 32 + 2 * FAT_SECTORS
+const BIG: u64 = 300000
+const MIB: u64 = 1048576
+
+static disk : [u8; DISK_SIZE] in fs
+static pattern : [u8; MIB] in fs
+static back : [u8; MIB] in fs
+static list_out : [u8; 4096] in fs
+static name_buf : [u8; 16] in fs
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > DISK_SECTORS then return false end
+    mem.copy(buf, &disk[sector * 512], count * 512)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector + count > DISK_SECTORS then return false end
+    mem.copy(&disk[sector * 512], buf, count * 512)
+    return true
+end
+
+proc d16(off: u64) -> u64 in fs
+    return disk[off] as u64 | disk[off + 1] as u64 << 8
+end
+
+proc d32(off: u64) -> u64 in fs
+    return d16(off) | d16(off + 2) << 16
+end
+
+proc same(p: @u8, s: str) -> bool in fs
+    for i in 0 .. s.len do
+        if p[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc write_s(name: str, data: @u8, n: u64) -> bool in fs
+    return fat_write_file(&name.bytes[0], name.len, data, n)
+end
+
+proc size_s(name: str) -> u64 in fs
+    return fat_size(&name.bytes[0], name.len)
+end
+
+proc mkdir_s(name: str) -> bool in fs
+    return fat_mkdir(&name.bytes[0], name.len)
+end
+
+proc remove_s(name: str) -> bool in fs
+    return fat_remove(&name.bytes[0], name.len)
+end
+
+-- True when listing the path gives exactly the text.
+proc list_is(path: str, text: str) -> bool in fs
+    n = fat_list(&path.bytes[0], path.len, &list_out[0], 4096)
+    if n != text.len then return false end
+    return same(&list_out[0], text)
+end
+
+proc outside_intact() -> bool in fs
+    for i in 0 .. START * 512 do
+        if disk[i] != 0xEE then return false end
+    end
+    for i in (START + VOL) * 512 .. DISK_SIZE do
+        if disk[i] != 0xEE then return false end
+    end
+    return true
+end
+
+-- True when both FATs hold the same bytes.
+proc fats_equal() -> bool in fs
+    a = (START + 32) * 512
+    b = a + FAT_SECTORS * 512
+    for i in 0 .. FAT_SECTORS * 512 do
+        if disk[a + i] != disk[b + i] then return false end
+    end
+    return true
+end
+
+-- True when FSInfo and a fresh mount agree with the tracked free count.
+proc free_consistent() -> bool in fs
+    tracked = fat_free_clusters()
+    if d32((START + 1) * 512 + 488) != tracked then return false end
+    if not fat_mount(START, VOL) then return false end
+    return fat_free_clusters() == tracked and fats_equal()
+end
+
+-- The number of clusters in the chain from c, read from the first FAT on the disk.
+proc chain_len(c: u64) -> u64 in fs
+    var n: u64 = 0
+    var at = c
+    while at >= 2 and at < CLUSTERS + 2 and n <= CLUSTERS do
+        n <- n + 1
+        at <- d32((START + 32) * 512 + at * 4) & 0x0FFFFFFF
+    end
+    return n
+end
+
+-- Writes "F<k>.BIN" into name_buf and returns its length.
+proc file_name(k: u64) -> u64 in fs
+    name_buf[0] <- 'F'
+    var n: u64 = 1
+    if k >= 10 then
+        name_buf[n] <- (k / 10) as u8 + '0'
+        n <- n + 1
+    end
+    name_buf[n] <- (k % 10) as u8 + '0'
+    mem.copy(&name_buf[n + 1], &".BIN".bytes[0], 4)
+    return n + 5
+end
+
+proc t_main(u: u64) -> u64 in fs
+    saved_read = blk_read
+    saved_write = blk_write
+    saved_device = blk_device_sectors
+    r = run(u)
+    fat_unmount()
+    blk_read <- saved_read
+    blk_write <- saved_write
+    blk_device_sectors <- saved_device
+    return r
+end
+
+proc run(u: u64) -> u64 in fs
+    blk_read <- ram_read
+    blk_write <- ram_write
+    blk_device_sectors <- DISK_SECTORS
+    for i in 0 .. MIB do pattern[i] <- ((i * 7 + i / 512) & 0xFF) as u8 end
+
+    -- 1: a zero area is blank, a byte in its last 4 KiB makes it not blank.
+    if not fat_area_blank(START, VOL) then return 1 end
+    disk[(START + VOL) * 512 - 1] <- 1
+    if fat_area_blank(START, VOL) then return 1 end
+    disk[(START + VOL) * 512 - 1] <- 0
+    disk[START * 512 + 4095] <- 1
+    if fat_area_blank(START, VOL) then return 1 end
+    disk[START * 512 + 4095] <- 0
+    mem.set(&disk[0], 0xEE, START * 512)
+    mem.set(&disk[(START + VOL) * 512], 0xEE, DISK_SIZE - (START + VOL) * 512)
+
+    -- 2: a volume with fewer than 65525 clusters is refused before anything is written.
+    if fat_format(START, 60000) or fat_mounted() then return 2 end
+    if not fat_area_blank(START, VOL) then return 2 end
+
+    -- 3: the format mounts the volume.
+    if not fat_format(START, VOL) or not fat_mounted() then return 3 end
+    if fat_area_blank(START, VOL) or not outside_intact() then return 3 end
+
+    -- 4: the BPB and the extended boot record follow the specification.
+    b = START * 512
+    if disk[b] != 0xEB or disk[b + 1] != 0x58 or disk[b + 2] != 0x90 then return 4 end
+    if d16(b + 11) != 512 or disk[b + 13] != 1 or d16(b + 14) != 32 or disk[b + 16] != 2 then return 4 end
+    if d16(b + 17) != 0 or d16(b + 19) != 0 or disk[b + 21] != 0xF8 or d16(b + 22) != 0 then return 4 end
+    if d32(b + 28) != START or d32(b + 32) != VOL or d32(b + 36) != FAT_SECTORS then return 4 end
+    if d16(b + 40) != 0 or d16(b + 42) != 0 or d32(b + 44) != 2 or d16(b + 48) != 1 or d16(b + 50) != 6 then return 4 end
+    for i in 52 .. 64 do
+        if disk[b + i] != 0 then return 4 end
+    end
+    if disk[b + 64] != 0x80 or disk[b + 66] != 0x29 then return 4 end
+    if not same(&disk[b + 71], "TAMXOS ESP ") or not same(&disk[b + 82], "FAT32   ") then return 4 end
+    if disk[b + 510] != 0x55 or disk[b + 511] != 0xAA then return 4 end
+
+    -- 5: FSInfo carries its three signatures, the free count and the next-free hint.
+    fi = (START + 1) * 512
+    if d32(fi) != 0x41615252 or d32(fi + 484) != 0x61417272 or d32(fi + 508) != 0xAA550000 then return 5 end
+    if d32(fi + 488) != CLUSTERS - 1 or d32(fi + 492) != 3 then return 5 end
+    for i in 4 .. 484 do
+        if disk[fi + i] != 0 then return 5 end
+    end
+
+    -- 6: the backup boot sector at 6 and the backup FSInfo at 7 equal the originals.
+    for i in 0 .. 512 do
+        if disk[(START + 6) * 512 + i] != disk[b + i] or disk[(START + 7) * 512 + i] != disk[fi + i] then return 6 end
+    end
+
+    -- 7: both FATs start with the media entry, the reserved entry and the root's end of chain.
+    for k in 0 .. 2 do
+        f = (START + 32 + k * FAT_SECTORS) * 512
+        if d32(f) != 0x0FFFFFF8 or d32(f + 4) != 0x0FFFFFFF or d32(f + 8) != 0x0FFFFFFF or d32(f + 12) != 0 then return 7 end
+    end
+
+    -- 8: the root holds the volume label, and the counts match the geometry.
+    root = DATA_LBA * 512
+    if not same(&disk[root], "TAMXOS ESP ") or disk[root + 11] != 0x08 or disk[root + 32] != 0 then return 8 end
+    if fat_cluster_count() != CLUSTERS or fat_free_clusters() != CLUSTERS - 1 then return 8 end
+    if not list_is("", "") or fat_list_count != 0 then return 8 end
+
+    -- 9: a name that does not fit 8.3 gets long entries before an alias, found by either and without case; names FAT cannot hold are refused.
+    if not write_s("toolongname.txt", &pattern[0], 1) then return 9 end
+    if size_s("TooLongName.TXT") != 1 or size_s("TOOLON~1.TXT") != 1 then return 9 end
+    if not list_is("", "toolongname.txt 1\n") then return 9 end
+    if disk[root + 32] != 0x42 or disk[root + 64] != 0x01 or disk[root + 32 + 11] != 0x0F or not same(&disk[root + 96], "TOOLON~1TXT") then return 9 end
+    if not write_s("toolongname.doc", &pattern[0], 2) or size_s("TOOLON~1.DOC") != 2 then return 9 end
+    if write_s("ab.", &pattern[0], 1) or fat_error() != FAT_E_NAME then return 9 end
+    if write_s("a:b", &pattern[0], 1) or fat_error() != FAT_E_NAME then return 9 end
+    u = "Grüße an alle, ein Name mit dreißig Zeichen und mehr.txt"
+    if not fat_write_file(&u.bytes[0], u.len, &pattern[0], 3) or fat_size(&u.bytes[0], u.len) != 3 then return 9 end
+    if not list_is("", "toolongname.txt 1\ntoolongname.doc 2\nGrüße an alle, ein Name mit dreißig Zeichen und mehr.txt 3\n") then return 9 end
+    -- A lower-case 8.3 name stays one entry, shown in lower case.
+    if not write_s("lower.txt", &pattern[0], 4) or not list_is("lower.txt", "lower.txt 4\n") then return 9 end
+    if not fat_remove(&u.bytes[0], u.len) or not fat_remove(&"toolon~1.txt".bytes[0], 12) or not fat_remove(&"toolongname.doc".bytes[0], 15) or not fat_remove(&"LOWER.TXT".bytes[0], 9) then return 9 end
+    if not list_is("", "") or fat_free_clusters() != CLUSTERS - 1 then return 9 end
+
+    -- 10: a file across many clusters, stored under its upper-case name and read back in pieces.
+    if not write_s("big.bin", &pattern[0], BIG) then return 10 end
+    if fat_free_clusters() != CLUSTERS - 1 - 586 then return 10 end
+    if not same(&disk[root + 32], "BIG     BIN") or disk[root + 32 + 11] != 0x20 or d32(root + 32 + 28) != BIG then return 10 end
+    if size_s("BIG.BIN") != BIG or size_s("Big.Bin") != BIG then return 10 end
+    big = "big.bin"
+    if fat_read(&big.bytes[0], 7, 0, &back[0], MIB) != BIG then return 10 end
+    for i in 0 .. BIG do
+        if back[i] != pattern[i] then return 10 end
+    end
+    if fat_read(&big.bytes[0], 7, 1000, &back[0], 5000) != 5000 then return 10 end
+    for i in 0 .. 5000 do
+        if back[i] != pattern[1000 + i] then return 10 end
+    end
+    var off: u64 = 0
+    while off < BIG do
+        got = fat_read(&big.bytes[0], 7, off, &back[0], 4093)
+        if got == 0 or got == FAT_NONE then return 10 end
+        for i in 0 .. got do
+            if back[i] != pattern[off + i] then return 10 end
+        end
+        off <- off + got
+    end
+    if fat_read(&big.bytes[0], 7, BIG - 10, &back[0], 100) != 10 or fat_read(&big.bytes[0], 7, BIG, &back[0], 100) != 0 then return 10 end
+    if not free_consistent() then return 10 end
+
+    -- 11: a replace with a smaller file frees the old clusters.
+    first_old = d16(root + 32 + 20) << 16 | d16(root + 32 + 26)
+    if not write_s("BIG.BIN", &pattern[100], 1000) then return 11 end
+    if fat_free_clusters() != CLUSTERS - 1 - 2 or size_s("big.bin") != 1000 then return 11 end
+    if d32((START + 32) * 512 + first_old * 4) != 0 then return 11 end
+    if fat_read(&big.bytes[0], 7, 0, &back[0], MIB) != 1000 then return 11 end
+    for i in 0 .. 1000 do
+        if back[i] != pattern[100 + i] then return 11 end
+    end
+    if not free_consistent() then return 11 end
+
+    -- 12: directories with "." and "..", case-insensitive paths and the listing.
+    if not mkdir_s("EFI") or fat_free_clusters() != CLUSTERS - 4 then return 12 end
+    if mkdir_s("efi") or fat_error() != FAT_E_EXISTS then return 12 end
+    if not mkdir_s("efi/boot") then return 12 end
+    efi = d16(root + 64 + 20) << 16 | d16(root + 64 + 26)
+    e = (DATA_LBA + efi - 2) * 512
+    if not same(&disk[e], ".          ") or disk[e + 11] != 0x10 or (d16(e + 20) << 16 | d16(e + 26)) != efi then return 12 end
+    if not same(&disk[e + 32], "..         ") or disk[e + 43] != 0x10 or d16(e + 52) != 0 or d16(e + 58) != 0 then return 12 end
+    bootdir = d16(e + 64 + 20) << 16 | d16(e + 64 + 26)
+    bd = (DATA_LBA + bootdir - 2) * 512
+    if (d16(bd + 32 + 20) << 16 | d16(bd + 32 + 26)) != efi or not same(&disk[e + 64], "BOOT       ") then return 12 end
+    if not write_s("EFI/BOOT/BOOTX64.EFI", &pattern[0], BIG) then return 12 end
+    if not list_is("", "big.bin 1000\nEFI/\n") or fat_list_count != 2 then return 12 end
+    if not list_is("/efi/boot/", "BOOTX64.EFI 300000\n") or not list_is("big.bin", "big.bin 1000\n") then return 12 end
+    nothing = "nothing"
+    if fat_list(&nothing.bytes[0], 7, &list_out[0], 4096) != FAT_NONE or fat_error() != FAT_E_NOT_FOUND then return 12 end
+    if write_s("nodir/x.txt", &pattern[0], 1) or fat_error() != FAT_E_NOT_FOUND then return 12 end
+    if write_s("big.bin/x", &pattern[0], 1) or fat_error() != FAT_E_NOT_DIR then return 12 end
+    if write_s("efi", &pattern[0], 1) or fat_error() != FAT_E_IS_DIR then return 12 end
+    if size_s("efi") != FAT_NONE or fat_kind(&"efi/boot".bytes[0], 8) != FAT_KIND_DIR then return 12 end
+    if fat_kind(&"EFI/BOOT/BOOTX64.EFI".bytes[0], 20) != FAT_KIND_FILE or fat_kind(&nothing.bytes[0], 7) != FAT_KIND_NONE then return 12 end
+    if fat_free_clusters() != CLUSTERS - 5 - 586 or not free_consistent() then return 12 end
+
+    -- 13: removal of files and empty directories; the root and a full directory stay.
+    if remove_s("EFI") or fat_error() != FAT_E_NOT_EMPTY then return 13 end
+    if remove_s("") or fat_error() != FAT_E_DENIED or remove_s("nothing") then return 13 end
+    if not remove_s("efi/boot/bootx64.efi") or fat_free_clusters() != CLUSTERS - 5 then return 13 end
+    if not remove_s("EFI/BOOT") or not remove_s("EFI") or fat_free_clusters() != CLUSTERS - 3 then return 13 end
+    if disk[root + 64] != 0xE5 or not list_is("", "big.bin 1000\n") then return 13 end
+    if not free_consistent() then return 13 end
+
+    -- 14: a long-name entry written by hand is skipped, its alias is found and a removal deletes it, but not a stray one with another checksum.
+    -- Three free slots in a row in the root's first sector take the entries.
+    var slot: u64 = 1
+    loop
+        var free = true
+        for k in 0 .. 3 do
+            b = disk[root + (slot + k) * 32]
+            if b != 0 and b != 0xE5 then free <- false end
+        end
+        if free then break end
+        slot <- slot + 1
+    end
+    if slot + 3 > 16 then return 14 end
+    lfn_bad = root + slot * 32
+    lfn = lfn_bad + 32
+    alias = lfn + 32
+    mem.set(&disk[alias], 0, 32)
+    mem.copy(&disk[alias], &"LONGNA~1TXT".bytes[0], 11)
+    disk[alias + 11] <- 0x20
+    sum = fat_checksum(&disk[alias]) as u8
+    for k in 0 .. 2 do
+        p = lfn_bad + k * 32
+        mem.set(&disk[p], 0xFF, 32)
+        disk[p] <- 0x41
+        for i in 0 .. 5 do
+            disk[p + 1 + i * 2] <- 'x'
+            disk[p + 2 + i * 2] <- 0
+        end
+        disk[p + 11] <- 0x0F
+        disk[p + 12] <- 0
+        disk[p + 13] <- sum
+        disk[p + 26] <- 0
+        disk[p + 27] <- 0
+    end
+    disk[lfn_bad + 13] <- sum + 1
+    if size_s("longna~1.txt") != 0 or size_s("long file name.txt") != FAT_NONE then return 14 end
+    if not list_is("", "big.bin 1000\nxxxxx 0\n") or size_s("XXXXX") != 0 then return 14 end
+    if not write_s("LONGNA~1.TXT", &pattern[0], 600) or size_s("longna~1.txt") != 600 then return 14 end
+    if disk[lfn] != 0x41 or d32(alias + 28) != 600 then return 14 end
+    if fat_free_clusters() != CLUSTERS - 5 then return 14 end
+    if not remove_s("longna~1.txt") or fat_free_clusters() != CLUSTERS - 3 then return 14 end
+    if disk[alias] != 0xE5 or disk[lfn] != 0xE5 or disk[lfn_bad] != 0x41 then return 14 end
+    if not list_is("", "big.bin 1000\n") or not free_consistent() then return 14 end
+
+    -- 15: the volume fills up: a write that does not fit changes nothing, the last cluster can be used, and the root grows past its first cluster.
+    var k: u64 = 0
+    loop
+        n = file_name(k)
+        before = fat_free_clusters()
+        if not fat_write_file(&name_buf[0], n, &pattern[0], MIB) then
+            if fat_error() != FAT_E_NO_SPACE or fat_free_clusters() != before then return 15 end
+            break
+        end
+        if fat_free_clusters() > before - 2048 then return 15 end
+        k <- k + 1
+        if k > 40 then return 15 end
+    end
+    if k < 30 or fat_free_clusters() >= 2048 or chain_len(2) < 2 then return 15 end
+    last = "LAST.BIN"
+    var fit = fat_free_clusters() * 512
+    if not fat_write_file(&last.bytes[0], 8, &pattern[0], fit) then
+        if fat_error() != FAT_E_NO_SPACE then return 15 end
+        fit <- fit - 512
+        if not fat_write_file(&last.bytes[0], 8, &pattern[0], fit) then return 15 end
+    end
+    if fat_free_clusters() != 0 then return 15 end
+    if write_s("x.txt", &pattern[0], 1) or fat_error() != FAT_E_NO_SPACE then return 15 end
+    if mkdir_s("more") or fat_error() != FAT_E_NO_SPACE or fat_free_clusters() != 0 then return 15 end
+    if not free_consistent() or fat_free_clusters() != 0 then return 15 end
+    n3 = file_name(3)
+    if fat_read(&name_buf[0], n3, 512 * 1000 + 7, &back[0], 70000) != 70000 then return 15 end
+    for i in 0 .. 70000 do
+        if back[i] != pattern[512 * 1000 + 7 + i] then return 15 end
+    end
+    if fat_list(&"".bytes[0], 0, &list_out[0], 4096) == FAT_NONE or fat_list_count != k + 2 then return 15 end
+
+    -- 16: removing everything gives the clusters back; only the root's extra clusters stay used.
+    for j in 0 .. k do
+        n = file_name(j)
+        if not fat_remove(&name_buf[0], n) then return 16 end
+    end
+    if not remove_s("last.bin") then return 16 end
+    growth = chain_len(2) - 1
+    if fat_free_clusters() != CLUSTERS - 3 - growth or not free_consistent() then return 16 end
+    if not list_is("", "big.bin 1000\n") then return 16 end
+
+    -- 17: a mount checks the BPB and the size of the area.
+    if fat_mount(START + 1, VOL) or fat_mounted() then return 17 end
+    if fat_mount(START, VOL - 1) then return 17 end
+    if write_s("a.txt", &pattern[0], 1) or fat_error() != FAT_E_NOT_MOUNTED then return 17 end
+    if not fat_mount(START, VOL) or size_s("big.bin") != 1000 then return 17 end
+    if not outside_intact() or not fats_equal() then return 17 end
+
+    -- 18: renaming gives long names and takes them away again; a directory of long names grows past one cluster.
+    ra = "big.bin"
+    rb = "A file with a long name and spaces.bin"
+    if not fat_rename(&ra.bytes[0], ra.len, &rb.bytes[0], rb.len) or size_s("big.bin") != FAT_NONE or fat_size(&rb.bytes[0], rb.len) != 1000 then return 18 end
+    if not list_is("", "A file with a long name and spaces.bin 1000\n") then return 18 end
+    if not mkdir_s("Many Long Names") then return 18 end
+    for j in 0 .. 40 do
+        var nm: [u8; 64]
+        s0 = "Many Long Names/a long file name number "
+        mem.copy(&nm[0], &s0.bytes[0], s0.len)
+        l = fat_put_dec(&nm[0], s0.len, 64, j)
+        if not fat_write_file(&nm[0], l, &pattern[0], j) then return 18 end
+    end
+    q = "many long names/A LONG FILE NAME NUMBER 39"
+    if fat_size(&q.bytes[0], q.len) != 39 then return 18 end
+    if not fat_rename(&rb.bytes[0], rb.len, &ra.bytes[0], ra.len) or size_s("BIG.BIN") != 1000 then return 18 end
+    if not free_consistent() or not fats_equal() then return 18 end
+    return 0
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

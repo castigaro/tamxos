@@ -1,0 +1,132 @@
+-- Shared memory (M56b): "make <KiB> <mode>" makes a share (0 private, 1 others read, 2 others write), fills it and waits for an answer in its second word; "map <id> 1" maps it writable, checks it and answers; "map <id> 0" maps it read-only, checks it and then writes, which ends it with a page fault; "make" drops its share at the end.
+
+use "/lib/sys.tmxl"
+
+const KIB: u64 = 1024
+const MAGIC: u64 = 0x54414D5348415245
+const STEP: u64 = 0x9E3779B97F4A7C15
+const ANSWER: u64 = 0x5EED
+
+-- A grant of words, filled by the share services' calls.
+union Words
+    granted : @u64
+    refused : u64
+end
+
+static args : [u8; 64]
+static nums : [u64; 3]
+static nnums : u64
+static make : bool
+static g : Words
+
+proc parse_args() in any
+    n = sys_args(&args[0], 64)
+    var at: u64 = 0
+    while at < n and args[at] == ' ' do at <- at + 1 end
+    make <- at + 2 < n and args[at] == 'm' and args[at + 1] == 'a' and args[at + 2] == 'k'
+    while at < n and args[at] != ' ' do at <- at + 1 end
+    while at < n and nnums < 3 do
+        while at < n and args[at] == ' ' do at <- at + 1 end
+        if at >= n then break end
+        var v: u64 = 0
+        while at < n and args[at] != ' ' do
+            if args[at] >= '0' and args[at] <= '9' then v <- v * 10 + (args[at] - '0') as u64 end
+            at <- at + 1
+        end
+        nums[nnums] <- v
+        nnums <- nnums + 1
+    end
+end
+
+-- The words from the third on that make wrote, true when every one holds its value.
+proc words_ok(p: @u64, words: u64) -> bool in any
+    if p[0] != MAGIC then return false end
+    for k in 2 .. words do
+        if p[k] != k * STEP then return false end
+    end
+    return true
+end
+
+proc do_make(bytes: u64, mode: u64) -> u64 in any
+    id = sys.call(SYS_SHARE_MAKE, &g, bytes, mode)
+    match g
+    case granted(p) then
+        words = bytes / 8
+        for k in 2 .. words do p[k] <- k * STEP end
+        p[1] <- 0
+        p[0] <- MAGIC
+        sys_print("share: made ")
+        sys_print_dec(id)
+        sys_print(" of ")
+        sys_print_dec(bytes / KIB)
+        sys_print(" KiB\n")
+        var waited: u64 = 0
+        while atomic.load(&p[1]) == 0 and waited < 600 do
+            sys_sleep(100)
+            waited <- waited + 1
+        end
+        if p[1] != ANSWER or not words_ok(p, words) then
+            sys_print("share: no answer\n")
+            return 2
+        end
+        sys_print("share: answer ok\n")
+        -- The others' turn to read: a second wait while the reader checks, then the share is dropped.
+        sys_sleep(10000)
+        if sys.call(SYS_SHARE_DROP, p, 0, 0) != 1 then
+            sys_print("share: drop refused\n")
+            return 3
+        end
+        sys_print("share: dropped\n")
+        return 0
+    case refused(free) then
+        sys_print("share: refused, free ")
+        sys_print_dec(free / KIB)
+        sys_print(" KiB\n")
+        return 1
+    end
+end
+
+proc do_map(id: u64, write: bool) -> u64 in any
+    var w: u64 = 0
+    if write then w <- 1 end
+    bytes = sys.call(SYS_SHARE_MAP, &g, id, w)
+    match g
+    case granted(p) then
+        if not words_ok(p, bytes / 8) then
+            sys_print("share: mapped, but the words are wrong\n")
+            return 2
+        end
+        sys_print("share: mapped ")
+        sys_print_dec(bytes / KIB)
+        sys_print(" KiB, words ok\n")
+        if write then
+            atomic.store(&p[1], ANSWER)
+            sys_print("share: answered\n")
+        else
+            sys_print("share: writing to a read-only share\n")
+            p[1] <- 1
+            sys_print("share: the write went through\n")
+            return 4
+        end
+        return 0
+    case refused then
+        sys_print("share: map refused\n")
+        return 1
+    end
+end
+
+proc kmain(u: u64) -> u64 in boot
+    parse_args()
+    if make then
+        var kib: u64 = 1024
+        if nnums > 0 and nums[0] > 0 then kib <- nums[0] end
+        var mode: u64 = SHARE_WRITE
+        if nnums > 1 then mode <- nums[1] end
+        return do_make(kib * KIB, mode)
+    end
+    if nnums == 0 then
+        sys_print("share: usage: make <KiB> <mode> | map <id> <writable>\n")
+        return 5
+    end
+    return do_map(nums[0], nnums > 1 and nums[1] != 0)
+end

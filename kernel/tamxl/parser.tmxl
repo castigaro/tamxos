@@ -1,0 +1,1388 @@
+-- Recursive-descent parser of TamXL over the token arena, a port of seed/src/lang/parser.rs that builds nodes in the AST arena.
+
+use "lexer.tmxl"
+use "ast.tmxl"
+
+-- Space number for a name that is not a space.
+const PS_NO_SPACE: u64 = 99
+
+static ps_pos : u64 in compile
+static ps_file : u64 in compile
+static ps_failed : bool in compile
+-- The text of a domain's static while it is interned.
+static ps_lock_buf : [u8; 256] in compile
+
+-- Token access; the position never passes the last token, which is TOK_EOF.
+
+proc ps_kind() -> u64 in any
+    return tok_arena[ps_pos].kind as u64
+end
+
+proc ps_val() -> u64 in any
+    return tok_arena[ps_pos].val
+end
+
+proc ps_index_at(n: u64) -> u64 in any
+    i = ps_pos + n
+    if i >= tok_count then
+        return tok_count - 1
+    end
+    return i
+end
+
+proc ps_kind_at(n: u64) -> u64 in any
+    return tok_arena[ps_index_at(n)].kind as u64
+end
+
+proc ps_val_at(n: u64) -> u64 in any
+    return tok_arena[ps_index_at(n)].val
+end
+
+proc ps_line() -> u64 in any
+    return tok_arena[ps_index_at(0)].line as u64
+end
+
+proc ps_next() in any
+    if ps_pos < tok_count - 1 then
+        ps_pos <- ps_pos + 1
+    end
+end
+
+proc ps_is_punct(p: u64) -> bool in any
+    return ps_kind() == TOK_PUNCT and ps_val() == p
+end
+
+proc ps_is_kw(k: u64) -> bool in any
+    return ps_kind() == TOK_KW and ps_val() == k
+end
+
+proc ps_eat_punct(p: u64) -> bool in any
+    if ps_is_punct(p) then
+        ps_next()
+        return true
+    end
+    return false
+end
+
+proc ps_eat_kw(k: u64) -> bool in any
+    if ps_is_kw(k) then
+        ps_next()
+        return true
+    end
+    return false
+end
+
+-- Writes the seed's describe text of token i to the diagnostic.
+proc ps_describe(i: u64) in compile
+    t = tok_at(i)
+    k = t.kind as u64
+    if k == TOK_IDENT then
+        diag_byte('\'')
+        diag_name(t.val)
+        diag_byte('\'')
+    elif k == TOK_INT then
+        diag_text("number ")
+        diag_dec(t.val)
+    elif k == TOK_FLOAT then
+        diag_text("a floating-point number")
+    elif k == TOK_STR then
+        diag_text("a string")
+    elif k == TOK_CHAR then
+        diag_text("character ")
+        lex_diag_char(t.val as u8)
+    elif k == TOK_KW then
+        diag_byte('\'')
+        diag_text(kw_text(t.val))
+        diag_byte('\'')
+    elif k == TOK_PUNCT then
+        diag_byte('\'')
+        diag_text(punct_text(t.val))
+        diag_byte('\'')
+    elif k == TOK_ASM then
+        diag_text("an asm body")
+    elif k == TOK_NEWLINE then
+        diag_text("end of line")
+    else
+        diag_text("end of file")
+    end
+end
+
+-- Starts an error at the line of the current token, as the seed reports p.line() at the failure.
+proc ps_error_begin() in any
+    ps_failed <- true
+    diag_begin(ps_file, ps_line())
+end
+
+proc ps_error(s: str) -> bool in any
+    ps_error_begin()
+    diag_text(s)
+    return diag_end()
+end
+
+-- Records "<s>, found <describe(i)>".
+proc ps_error_found(s: str, i: u64) -> bool in compile
+    ps_error_begin()
+    diag_text(s)
+    diag_text(", found ")
+    ps_describe(i)
+    return diag_end()
+end
+
+proc ps_expect_punct(p: u64) -> bool in compile
+    if ps_eat_punct(p) then
+        return true
+    end
+    ps_error_begin()
+    diag_text("expected '")
+    diag_text(punct_text(p))
+    diag_text("', found ")
+    ps_describe(ps_pos)
+    return diag_end()
+end
+
+proc ps_expect_kw(k: u64) -> bool in compile
+    if ps_eat_kw(k) then
+        return true
+    end
+    ps_error_begin()
+    diag_text("expected '")
+    diag_text(kw_text(k))
+    diag_text("', found ")
+    ps_describe(ps_pos)
+    return diag_end()
+end
+
+-- Returns the name id of an identifier and consumes it, 0 after recording an error.
+proc ps_ident() -> u64 in compile
+    if ps_kind() == TOK_IDENT then
+        id = ps_val()
+        ps_next()
+        return id
+    end
+    ps_error_found("expected a name", ps_pos)
+    return 0
+end
+
+proc ps_skip_newlines() in any
+    while ps_kind() == TOK_NEWLINE do
+        ps_next()
+    end
+end
+
+proc ps_end_of_statement() -> bool in compile
+    k = ps_kind()
+    if k == TOK_NEWLINE then
+        ps_next()
+        return true
+    end
+    if k == TOK_EOF then
+        return true
+    end
+    if k == TOK_KW then
+        v = ps_val()
+        if v == KW_END or v == KW_ELSE or v == KW_ELIF or v == KW_CASE then
+            return true
+        end
+    end
+    ps_error_begin()
+    diag_text("unexpected ")
+    ps_describe(ps_pos)
+    diag_text(" after statement")
+    return diag_end()
+end
+
+-- Allocates a node with operands a, b, c and val; 0 when the arena is full.
+proc ps_node(kind: u64, line: u64, a: u64, b: u64, c: u64, val: u64) -> u64 in compile
+    id = ast_new(kind, line, ps_file)
+    if id == 0 then
+        ps_failed <- true
+        return 0
+    end
+    n = ast_node(id)
+    n.a <- a as u32
+    n.b <- b as u32
+    n.c <- c as u32
+    n.val <- val
+    return id
+end
+
+-- A floating-point literal node from the 16 bytes the lexer stored: the f64 bits, then the f32 bits with the overflow flags above them.
+proc ps_float(line: u64, r: u64) -> u64 in compile
+    p = str_ptr(r)
+    var b64: u64 = 0
+    var w2: u64 = 0
+    for k in 0 .. 8 do
+        b64 <- b64 | ((p[k] as u64) << (8 * k))
+        w2 <- w2 | ((p[8 + k] as u64) << (8 * k))
+    end
+    id = ps_node(N_FLOAT, line, 0, 0, 0, b64)
+    if id == 0 then
+        return 0
+    end
+    n = ast_node(id)
+    n.d <- (w2 & 0xFFFFFFFF) as u32
+    n.e <- (w2 >> 32) as u32
+    return id
+end
+
+proc ps_set_flags(id: u64, flags: u64) in compile
+    ast_node(id).flags <- flags as u32
+end
+
+-- Context number of a name, CTX_LIFE plus the name id for a name the checker must find as a lifetime, CTX_ANY after recording an error.
+proc parse_ctx() -> u64 in compile
+    name = ps_ident()
+    if name == 0 then
+        return CTX_ANY
+    end
+    if name_is(name, "boot") then return CTX_BOOT end
+    if name_is(name, "irq") then return CTX_IRQ end
+    if name_is(name, "thread") then return CTX_THREAD end
+    if name_is(name, "any") then return CTX_ANY end
+    if name_is(name, "core") then return CTX_CORE end
+    if name_is(name, "worker") then return CTX_WORKER end
+    return CTX_LIFE + name
+end
+
+proc ps_space(name: u64) -> u64 in compile
+    if name_is(name, "mem") then return SP_MEM end
+    if name_is(name, "port") then return SP_PORT end
+    if name_is(name, "mmio") then return SP_MMIO end
+    if name_is(name, "phys") then return SP_PHYS end
+    if name_is(name, "frame") then return SP_FRAME end
+    if name_is(name, "guest") then return SP_GUEST end
+    return PS_NO_SPACE
+end
+
+proc parse_type() -> u64 in compile
+    line = ps_line()
+    if ps_eat_punct(P_AT) then
+        inner = parse_type()
+        if inner == 0 then return 0 end
+        return ps_node(T_PTR, line, SP_MEM, inner, 0, 0)
+    end
+    if ps_eat_punct(P_LBRACKET) then
+        elem = parse_type()
+        if elem == 0 then return 0 end
+        if not ps_eat_punct(P_SEMI) then
+            ps_error("array types are written [T; N]")
+            return 0
+        end
+        count = parse_expr()
+        if count == 0 then return 0 end
+        if not ps_expect_punct(P_RBRACKET) then return 0 end
+        return ps_node(T_ARRAY, line, elem, count, 0, 0)
+    end
+    if ps_eat_kw(KW_PROC) then
+        if not ps_expect_punct(P_LPAREN) then return 0 end
+        var params: AstList
+        ast_list_clear(&params)
+        if not ps_is_punct(P_RPAREN) then
+            loop
+                pt = parse_type()
+                if pt == 0 then return 0 end
+                ast_list_append(&params, pt)
+                if not ps_eat_punct(P_COMMA) then break end
+            end
+        end
+        if not ps_expect_punct(P_RPAREN) then return 0 end
+        var ret: u64 = 0
+        if ps_eat_punct(P_ARROW) then
+            ret <- parse_type()
+            if ret == 0 then return 0 end
+        end
+        var ctx = CTX_ANY
+        if ps_eat_kw(KW_IN) then
+            ctx <- parse_ctx()
+            if ps_failed then return 0 end
+        end
+        return ps_node(T_PROC, line, params.head, ret, ctx, 0)
+    end
+    if ps_eat_kw(KW_SECRET) then
+        if ps_eat_punct(P_AT) then
+            elem = parse_type()
+            if elem == 0 then return 0 end
+            sec = ps_node(T_SECRET, line, elem, 0, 0, 0)
+            if sec == 0 then return 0 end
+            return ps_node(T_PTR, line, SP_MEM, sec, 0, 0)
+        end
+        inner = parse_type()
+        if inner == 0 then return 0 end
+        return ps_node(T_SECRET, line, inner, 0, 0, 0)
+    end
+    name = ps_ident()
+    if name == 0 then return 0 end
+    if ps_is_punct(P_AT) then
+        space = ps_space(name)
+        if space != PS_NO_SPACE then
+            ps_next()
+            target = parse_type()
+            if target == 0 then return 0 end
+            return ps_node(T_PTR, line, space, target, 0, 0)
+        end
+        ps_next()
+        target = parse_type()
+        if target == 0 then return 0 end
+        return ps_node(T_PTR, line, SP_NAMED, target, 0, name)
+    end
+    return ps_node(T_NAME, line, 0, 0, 0, name)
+end
+
+proc ps_binary(op: u64, l: u64, r: u64, line: u64) -> u64 in compile
+    return ps_node(N_BINARY, line, l, r, op, 0)
+end
+
+proc parse_expr() -> u64 in compile
+    return parse_or()
+end
+
+proc parse_or() -> u64 in compile
+    var e = parse_and()
+    if e == 0 then return 0 end
+    while ps_is_kw(KW_OR) do
+        line = ps_line()
+        ps_next()
+        r = parse_and()
+        if r == 0 then return 0 end
+        e <- ps_binary(BIN_OR, e, r, line)
+        if e == 0 then return 0 end
+    end
+    return e
+end
+
+proc parse_and() -> u64 in compile
+    var e = parse_cmp()
+    if e == 0 then return 0 end
+    while ps_is_kw(KW_AND) do
+        line = ps_line()
+        ps_next()
+        r = parse_cmp()
+        if r == 0 then return 0 end
+        e <- ps_binary(BIN_AND, e, r, line)
+        if e == 0 then return 0 end
+    end
+    return e
+end
+
+-- Comparison operator of the current token, 0 when it is none.
+proc ps_cmp_op() -> u64 in any
+    if ps_kind() != TOK_PUNCT then return 0 end
+    p = ps_val()
+    if p == P_EQ then return BIN_EQ end
+    if p == P_NE then return BIN_NE end
+    if p == P_LT then return BIN_LT end
+    if p == P_LE then return BIN_LE end
+    if p == P_GT then return BIN_GT end
+    if p == P_GE then return BIN_GE end
+    return 0
+end
+
+proc parse_cmp() -> u64 in compile
+    var e = parse_add()
+    if e == 0 then return 0 end
+    loop
+        op = ps_cmp_op()
+        if op == 0 then return e end
+        line = ps_line()
+        ps_next()
+        r = parse_add()
+        if r == 0 then return 0 end
+        e <- ps_binary(op, e, r, line)
+        if e == 0 then return 0 end
+    end
+end
+
+proc ps_add_op() -> u64 in any
+    if ps_is_kw(KW_XOR) then return BIN_BITXOR end
+    if ps_kind() != TOK_PUNCT then return 0 end
+    p = ps_val()
+    if p == P_PLUS then return BIN_ADD end
+    if p == P_MINUS then return BIN_SUB end
+    if p == P_PIPE then return BIN_BITOR end
+    return 0
+end
+
+proc parse_add() -> u64 in compile
+    var e = parse_mul()
+    if e == 0 then return 0 end
+    loop
+        op = ps_add_op()
+        if op == 0 then return e end
+        line = ps_line()
+        ps_next()
+        r = parse_mul()
+        if r == 0 then return 0 end
+        e <- ps_binary(op, e, r, line)
+        if e == 0 then return 0 end
+    end
+end
+
+proc ps_mul_op() -> u64 in any
+    if ps_kind() != TOK_PUNCT then return 0 end
+    p = ps_val()
+    if p == P_STAR then return BIN_MUL end
+    if p == P_SLASH then return BIN_DIV end
+    if p == P_PERCENT then return BIN_REM end
+    if p == P_SHL then return BIN_SHL end
+    if p == P_SHR then return BIN_SHR end
+    if p == P_AMP then return BIN_BITAND end
+    return 0
+end
+
+proc parse_mul() -> u64 in compile
+    var e = parse_cast()
+    if e == 0 then return 0 end
+    loop
+        op = ps_mul_op()
+        if op == 0 then return e end
+        line = ps_line()
+        ps_next()
+        r = parse_cast()
+        if r == 0 then return 0 end
+        e <- ps_binary(op, e, r, line)
+        if e == 0 then return 0 end
+    end
+end
+
+proc parse_cast() -> u64 in compile
+    var e = parse_unary()
+    if e == 0 then return 0 end
+    loop
+        line = ps_line()
+        if ps_eat_kw(KW_AS) then
+            ty = parse_type()
+            if ty == 0 then return 0 end
+            e <- ps_node(N_CAST, line, e, ty, 0, 0)
+        elif ps_eat_kw(KW_IS) then
+            case_name = ps_ident()
+            if case_name == 0 then return 0 end
+            var bind: u64 = 0
+            if ps_eat_punct(P_LPAREN) then
+                bind <- ps_ident()
+                if bind == 0 then return 0 end
+                if not ps_expect_punct(P_RPAREN) then return 0 end
+            end
+            e <- ps_node(N_IS, line, e, 0, 0, case_name)
+            if e != 0 and bind != 0 then
+                n = ast_node(e)
+                n.cval <- bind
+                n.flags <- FLAG_BINDS as u32
+            end
+        else
+            return e
+        end
+        if e == 0 then return 0 end
+    end
+end
+
+proc parse_unary() -> u64 in compile
+    line = ps_line()
+    var op: u64 = 0
+    if ps_eat_punct(P_MINUS) then
+        op <- UN_NEG
+    elif ps_eat_punct(P_TILDE) then
+        op <- UN_BITNOT
+    elif ps_eat_kw(KW_NOT) then
+        op <- UN_NOT
+    end
+    if op != 0 then
+        operand = parse_unary()
+        if operand == 0 then return 0 end
+        return ps_node(N_UNARY, line, operand, op, 0, 0)
+    end
+    if ps_eat_punct(P_AMP) then
+        target = parse_unary()
+        if target == 0 then return 0 end
+        return ps_node(N_ADDR, line, target, 0, 0, 0)
+    end
+    if ps_eat_kw(KW_TRUST) then
+        ty = parse_type()
+        if ty == 0 then return 0 end
+        value = parse_unary()
+        if value == 0 then return 0 end
+        return ps_node(N_TRUST, line, ty, value, 0, 0)
+    end
+    return parse_postfix()
+end
+
+-- Parses comma-separated expressions up to the closing punctuation (not consumed); returns the head, check ps_failed.
+proc ps_expr_list(close: u64) -> u64 in compile
+    var items: AstList
+    ast_list_clear(&items)
+    if not ps_is_punct(close) then
+        loop
+            item = parse_expr()
+            if item == 0 then return 0 end
+            ast_list_append(&items, item)
+            if not ps_eat_punct(P_COMMA) then break end
+        end
+    end
+    return items.head
+end
+
+proc parse_postfix() -> u64 in compile
+    var e = parse_atom()
+    if e == 0 then return 0 end
+    loop
+        line = ps_line()
+        if ps_eat_punct(P_CARET) then
+            e <- ps_node(N_DEREF, line, e, 0, 0, 0)
+        elif ps_eat_punct(P_LBRACKET) then
+            index = parse_expr()
+            if index == 0 then return 0 end
+            if not ps_expect_punct(P_RBRACKET) then return 0 end
+            e <- ps_node(N_INDEX, line, e, index, 0, 0)
+        elif ps_eat_punct(P_DOT) then
+            field = ps_ident()
+            if field == 0 then return 0 end
+            e <- ps_node(N_FIELD, line, e, 0, 0, field)
+        elif ps_eat_punct(P_LPAREN) then
+            args = ps_expr_list(P_RPAREN)
+            if ps_failed then return 0 end
+            if not ps_expect_punct(P_RPAREN) then return 0 end
+            e <- ps_node(N_CALL, line, e, args, 0, 0)
+        else
+            return e
+        end
+        if e == 0 then return 0 end
+    end
+end
+
+proc parse_atom() -> u64 in compile
+    line = ps_line()
+    k = ps_kind()
+    if k == TOK_NEWLINE or k == TOK_EOF or ps_is_kw(KW_END) then
+        ps_error_found("expected an expression", ps_pos)
+        return 0
+    end
+    i = ps_pos
+    ps_next()
+    v = tok_arena[i].val
+    if k == TOK_INT or k == TOK_CHAR then
+        return ps_node(N_INT, line, 0, 0, 0, v)
+    end
+    if k == TOK_FLOAT then
+        return ps_float(line, v)
+    end
+    if k == TOK_STR then
+        return ps_node(N_STR, line, 0, 0, 0, v)
+    end
+    if k == TOK_IDENT then
+        return ps_node(N_NAME, line, 0, 0, 0, v)
+    end
+    if k == TOK_KW then
+        if v == KW_TRUE then
+            return ps_node(N_BOOL, line, 0, 0, 0, 1)
+        end
+        if v == KW_FALSE then
+            return ps_node(N_BOOL, line, 0, 0, 0, 0)
+        end
+        if v == KW_SIZEOF then
+            if not ps_expect_punct(P_LPAREN) then return 0 end
+            ty = parse_type()
+            if ty == 0 then return 0 end
+            if not ps_expect_punct(P_RPAREN) then return 0 end
+            return ps_node(N_SIZEOF, line, ty, 0, 0, 0)
+        end
+        if v == KW_EMBED then
+            j = ps_pos
+            ps_next()
+            if tok_arena[j].kind as u64 != TOK_STR then
+                ps_error_found("embed needs a file name string", j)
+                return 0
+            end
+            return ps_node(N_EMBED, line, 0, 0, 0, tok_arena[j].val)
+        end
+        if v == KW_ARENA then
+            return ps_arena_call(line)
+        end
+    end
+    if k == TOK_PUNCT then
+        if v == P_LPAREN then
+            inner = parse_expr()
+            if inner == 0 then return 0 end
+            if not ps_expect_punct(P_RPAREN) then return 0 end
+            return inner
+        end
+        if v == P_LBRACKET then
+            items = ps_expr_list(P_RBRACKET)
+            if ps_failed then return 0 end
+            if not ps_expect_punct(P_RBRACKET) then return 0 end
+            return ps_node(N_ARRAYLIT, line, items, 0, 0, 0)
+        end
+    end
+    ps_error_found("expected an expression", i)
+    return 0
+end
+
+-- arena.op(name, args...) after the keyword: a call of the field op of the name arena, which no identifier can spell, whose first argument is a name.
+proc ps_arena_call(line: u64) -> u64 in compile
+    dot_line = ps_line()
+    if not ps_expect_punct(P_DOT) then return 0 end
+    op = ps_ident()
+    if op == 0 then return 0 end
+    call_line = ps_line()
+    if not ps_expect_punct(P_LPAREN) then return 0 end
+    name_line = ps_line()
+    target = ps_ident()
+    if target == 0 then return 0 end
+    ns = name_intern_lit("arena")
+    if ns == 0 then
+        ps_error("too many names")
+        return 0
+    end
+    base = ps_node(N_NAME, line, 0, 0, 0, ns)
+    if base == 0 then return 0 end
+    callee = ps_node(N_FIELD, dot_line, base, 0, 0, op)
+    if callee == 0 then return 0 end
+    var args: AstList
+    ast_list_clear(&args)
+    first = ps_node(N_NAME, name_line, 0, 0, 0, target)
+    if first == 0 then return 0 end
+    ast_list_append(&args, first)
+    while ps_eat_punct(P_COMMA) do
+        item = parse_expr()
+        if item == 0 then return 0 end
+        ast_list_append(&args, item)
+    end
+    if not ps_expect_punct(P_RPAREN) then return 0 end
+    return ps_node(N_CALL, call_line, callee, args.head, 0, 0)
+end
+
+-- Parses statements up to (not including) end, else, elif or case; returns the head, check ps_failed.
+proc parse_block() -> u64 in compile
+    var stmts: AstList
+    ast_list_clear(&stmts)
+    loop
+        ps_skip_newlines()
+        k = ps_kind()
+        if ps_is_kw(KW_END) or ps_is_kw(KW_ELSE) or ps_is_kw(KW_ELIF) or ps_is_kw(KW_CASE) then
+            return stmts.head
+        end
+        if k == TOK_EOF then
+            ps_error("unexpected end of file inside a block")
+            return 0
+        end
+        s = parse_stmt()
+        if s == 0 then return 0 end
+        ast_list_append(&stmts, s)
+    end
+end
+
+proc ps_stmt_var(line: u64) -> u64 in compile
+    ps_next()
+    name = ps_ident()
+    if name == 0 then return 0 end
+    var ty: u64 = 0
+    if ps_eat_punct(P_COLON) then
+        ty <- parse_type()
+        if ty == 0 then return 0 end
+    end
+    var value: u64 = 0
+    if ps_eat_punct(P_EQUALS) then
+        value <- parse_expr()
+        if value == 0 then return 0 end
+    end
+    if ty == 0 and value == 0 then
+        ps_error("var needs a type or an initial value")
+        return 0
+    end
+    if not ps_end_of_statement() then return 0 end
+    s = ps_node(N_BIND, line, ty, value, 0, name)
+    if s == 0 then return 0 end
+    ps_set_flags(s, FLAG_MUTABLE)
+    return s
+end
+
+-- One arm of an if: condition, then, block; line is that of the if or elif keyword.
+proc ps_if_arm(line: u64) -> u64 in compile
+    cond = parse_expr()
+    if cond == 0 then return 0 end
+    if not ps_expect_kw(KW_THEN) then return 0 end
+    body = parse_block()
+    if ps_failed then return 0 end
+    return ps_node(N_ARM, line, cond, body, 0, 0)
+end
+
+proc ps_stmt_if(line: u64) -> u64 in compile
+    ps_next()
+    var arms: AstList
+    ast_list_clear(&arms)
+    first = ps_if_arm(line)
+    if first == 0 then return 0 end
+    ast_list_append(&arms, first)
+    var otherwise: u64 = 0
+    var flags: u64 = 0
+    loop
+        arm_line = ps_line()
+        if ps_eat_kw(KW_ELIF) then
+            arm = ps_if_arm(arm_line)
+            if arm == 0 then return 0 end
+            ast_list_append(&arms, arm)
+        elif ps_eat_kw(KW_ELSE) then
+            otherwise <- parse_block()
+            if ps_failed then return 0 end
+            flags <- FLAG_HAS_ELSE
+            if not ps_expect_kw(KW_END) then return 0 end
+            break
+        else
+            if not ps_expect_kw(KW_END) then return 0 end
+            break
+        end
+    end
+    if not ps_end_of_statement() then return 0 end
+    s = ps_node(N_IF, line, arms.head, otherwise, 0, 0)
+    if s == 0 then return 0 end
+    ps_set_flags(s, flags)
+    return s
+end
+
+proc ps_stmt_while(line: u64) -> u64 in compile
+    ps_next()
+    cond = parse_expr()
+    if cond == 0 then return 0 end
+    if not ps_expect_kw(KW_DO) then return 0 end
+    body = parse_block()
+    if ps_failed then return 0 end
+    if not ps_expect_kw(KW_END) then return 0 end
+    if not ps_end_of_statement() then return 0 end
+    return ps_node(N_WHILE, line, cond, body, 0, 0)
+end
+
+proc ps_stmt_loop(line: u64) -> u64 in compile
+    ps_next()
+    body = parse_block()
+    if ps_failed then return 0 end
+    if not ps_expect_kw(KW_END) then return 0 end
+    if not ps_end_of_statement() then return 0 end
+    return ps_node(N_LOOP, line, body, 0, 0, 0)
+end
+
+proc ps_stmt_for(line: u64) -> u64 in compile
+    ps_next()
+    name = ps_ident()
+    if name == 0 then return 0 end
+    if not ps_expect_kw(KW_IN) then return 0 end
+    from = parse_expr()
+    if from == 0 then return 0 end
+    if not ps_expect_punct(P_RANGE) then return 0 end
+    to = parse_expr()
+    if to == 0 then return 0 end
+    if not ps_expect_kw(KW_DO) then return 0 end
+    body = parse_block()
+    if ps_failed then return 0 end
+    if not ps_expect_kw(KW_END) then return 0 end
+    if not ps_end_of_statement() then return 0 end
+    return ps_node(N_FOR, line, from, to, body, name)
+end
+
+-- One arm of a match: case Name {, Name} [(binding)] then block; the case keyword is consumed and the names after the first become N_NAME nodes in a.
+proc ps_match_arm(line: u64) -> u64 in compile
+    case_name = ps_ident()
+    if case_name == 0 then return 0 end
+    var extra: AstList
+    ast_list_clear(&extra)
+    while ps_eat_punct(P_COMMA) do
+        nline = ps_line()
+        other = ps_ident()
+        if other == 0 then return 0 end
+        nn = ps_node(N_NAME, nline, 0, 0, 0, other)
+        if nn == 0 then return 0 end
+        ast_list_append(&extra, nn)
+    end
+    var bind: u64 = 0
+    var flags: u64 = 0
+    if ps_eat_punct(P_LPAREN) then
+        if extra.head != 0 then
+            ps_error("a binding needs a single case")
+            return 0
+        end
+        bind <- ps_ident()
+        if bind == 0 then return 0 end
+        if not ps_expect_punct(P_RPAREN) then return 0 end
+        flags <- FLAG_BINDS
+    end
+    if not ps_expect_kw(KW_THEN) then return 0 end
+    body = parse_block()
+    if ps_failed then return 0 end
+    arm = ps_node(N_CASE, line, extra.head, body, 0, case_name)
+    if arm == 0 then return 0 end
+    n = ast_node(arm)
+    n.cval <- bind
+    n.flags <- flags as u32
+    return arm
+end
+
+proc ps_stmt_match(line: u64) -> u64 in compile
+    ps_next()
+    subject = parse_expr()
+    if subject == 0 then return 0 end
+    ps_skip_newlines()
+    var arms: AstList
+    ast_list_clear(&arms)
+    loop
+        arm_line = ps_line()
+        if not ps_expect_kw(KW_CASE) then return 0 end
+        arm = ps_match_arm(arm_line)
+        if arm == 0 then return 0 end
+        ast_list_append(&arms, arm)
+        if not ps_is_kw(KW_CASE) then break end
+    end
+    var otherwise: u64 = 0
+    var flags: u64 = 0
+    if ps_eat_kw(KW_ELSE) then
+        otherwise <- parse_block()
+        if ps_failed then return 0 end
+        flags <- FLAG_HAS_ELSE
+    end
+    if not ps_expect_kw(KW_END) then return 0 end
+    if not ps_end_of_statement() then return 0 end
+    s = ps_node(N_MATCH, line, subject, arms.head, otherwise, 0)
+    if s == 0 then return 0 end
+    ps_set_flags(s, flags)
+    return s
+end
+
+proc ps_stmt_return(line: u64) -> u64 in compile
+    ps_next()
+    var value: u64 = 0
+    k = ps_kind()
+    if not (k == TOK_NEWLINE or k == TOK_EOF or ps_is_kw(KW_END)) then
+        value <- parse_expr()
+        if value == 0 then return 0 end
+    end
+    if not ps_end_of_statement() then return 0 end
+    return ps_node(N_RETURN, line, value, 0, 0, 0)
+end
+
+-- Statements without a keyword: an immutable binding, an assignment or an expression.
+proc ps_stmt_simple(line: u64) -> u64 in compile
+    if ps_kind() == TOK_IDENT and ps_kind_at(1) == TOK_PUNCT and ps_val_at(1) == P_EQUALS then
+        name = ps_val()
+        ps_next()
+        ps_next()
+        value = parse_expr()
+        if value == 0 then return 0 end
+        if not ps_end_of_statement() then return 0 end
+        return ps_node(N_BIND, line, 0, value, 0, name)
+    end
+    e = parse_expr()
+    if e == 0 then return 0 end
+    if ps_eat_punct(P_ASSIGN) then
+        value2 = parse_expr()
+        if value2 == 0 then return 0 end
+        if not ps_end_of_statement() then return 0 end
+        return ps_node(N_ASSIGN, line, e, value2, 0, 0)
+    end
+    if not ps_end_of_statement() then return 0 end
+    return ps_node(N_EXPR, line, e, 0, 0, 0)
+end
+
+-- The call proc_name(&lock) of a locked statement.
+proc ps_lock_call(proc_name: str, lock: u64, line: u64) -> u64 in compile
+    pn = name_intern_lit(proc_name)
+    if pn == 0 then
+        ps_error("too many names")
+        return 0
+    end
+    callee = ps_node(N_NAME, line, 0, 0, 0, pn)
+    nm = ps_node(N_NAME, line, 0, 0, 0, lock)
+    addr = ps_node(N_ADDR, line, nm, 0, 0, 0)
+    return ps_node(N_CALL, line, callee, addr, 0, 0)
+end
+
+-- locked NAME do ... end; two names in a row start no expression, so the word stays free as a name.
+proc ps_stmt_locked(line: u64) -> u64 in compile
+    ps_next()
+    lock = ps_ident()
+    if lock == 0 then return 0 end
+    take = ps_lock_call("lock_take", lock, line)
+    if take == 0 then return 0 end
+    give = ps_lock_call("lock_give", lock, line)
+    if give == 0 then return 0 end
+    if not ps_expect_kw(KW_DO) then return 0 end
+    body = parse_block()
+    if ps_failed then return 0 end
+    if not ps_expect_kw(KW_END) then return 0 end
+    if not ps_end_of_statement() then return 0 end
+    return ps_node(N_LOCKED, line, take, body, give, lock)
+end
+
+-- enter NAME do ... end (ADR 0069): an N_LOCKED of the domain's static with FLAG_DOMAIN and the domain's name id in d.
+proc ps_stmt_enter(line: u64) -> u64 in compile
+    ps_next()
+    name = ps_ident()
+    if name == 0 then return 0 end
+    lock = ps_domain_lock(name)
+    if lock == 0 then return 0 end
+    take = ps_lock_call("domain_enter", lock, line)
+    if take == 0 then return 0 end
+    give = ps_lock_call("domain_leave", lock, line)
+    if give == 0 then return 0 end
+    if not ps_expect_kw(KW_DO) then return 0 end
+    body = parse_block()
+    if ps_failed then return 0 end
+    if not ps_expect_kw(KW_END) then return 0 end
+    if not ps_end_of_statement() then return 0 end
+    s = ps_node(N_LOCKED, line, take, body, give, lock)
+    if s == 0 then return 0 end
+    ast_nodes[s].flags <- FLAG_DOMAIN as u32
+    ast_nodes[s].d <- name as u32
+    return s
+end
+
+proc parse_stmt() -> u64 in compile
+    line = ps_line()
+    if ps_kind() == TOK_IDENT and ps_kind_at(1) == TOK_IDENT and name_is(ps_val(), "locked") then
+        return ps_stmt_locked(line)
+    end
+    if ps_kind() == TOK_IDENT and ps_kind_at(1) == TOK_IDENT and name_is(ps_val(), "enter") then
+        return ps_stmt_enter(line)
+    end
+    if ps_kind() == TOK_KW then
+        k = ps_val()
+        if k == KW_VAR then return ps_stmt_var(line) end
+        if k == KW_IF then return ps_stmt_if(line) end
+        if k == KW_WHILE then return ps_stmt_while(line) end
+        if k == KW_LOOP then return ps_stmt_loop(line) end
+        if k == KW_FOR then return ps_stmt_for(line) end
+        if k == KW_MATCH then return ps_stmt_match(line) end
+        if k == KW_BREAK or k == KW_CONTINUE then
+            ps_next()
+            if not ps_end_of_statement() then return 0 end
+            if k == KW_BREAK then
+                return ps_node(N_BREAK, line, 0, 0, 0, 0)
+            end
+            return ps_node(N_CONTINUE, line, 0, 0, 0, 0)
+        end
+        if k == KW_RETURN then return ps_stmt_return(line) end
+    end
+    return ps_stmt_simple(line)
+end
+
+-- Parses name: type pairs up to the closing parenthesis (not consumed); returns the head, check ps_failed.
+proc ps_params() -> u64 in compile
+    var params: AstList
+    ast_list_clear(&params)
+    if not ps_is_punct(P_RPAREN) then
+        loop
+            line = ps_line()
+            name = ps_ident()
+            if name == 0 then return 0 end
+            if not ps_expect_punct(P_COLON) then return 0 end
+            ty = parse_type()
+            if ty == 0 then return 0 end
+            prm = ps_node(N_PARAM, line, ty, 0, 0, name)
+            if prm == 0 then return 0 end
+            ast_list_append(&params, prm)
+            if not ps_eat_punct(P_COMMA) then break end
+        end
+    end
+    return params.head
+end
+
+proc parse_record() -> u64 in compile
+    line = ps_line()
+    if not ps_expect_kw(KW_RECORD) then return 0 end
+    name = ps_ident()
+    if name == 0 then return 0 end
+    var fields: AstList
+    ast_list_clear(&fields)
+    var pending_align: u64 = 0
+    loop
+        ps_skip_newlines()
+        if ps_eat_kw(KW_END) then break end
+        if ps_eat_kw(KW_ALIGN) then
+            pending_align <- parse_expr()
+            if pending_align == 0 then return 0 end
+            if not ps_end_of_statement() then return 0 end
+            continue
+        end
+        fline = ps_line()
+        fname = ps_ident()
+        if fname == 0 then return 0 end
+        if not ps_expect_punct(P_COLON) then return 0 end
+        ty = parse_type()
+        if ty == 0 then return 0 end
+        f = ps_node(N_FIELD_DECL, fline, ty, pending_align, 0, fname)
+        if f == 0 then return 0 end
+        pending_align <- 0
+        ast_list_append(&fields, f)
+        if not (ps_kind() == TOK_IDENT or ps_is_kw(KW_END)) then
+            if not ps_end_of_statement() then return 0 end
+        end
+    end
+    if pending_align != 0 then
+        ps_error("align must be followed by a field")
+        return 0
+    end
+    return ps_node(N_RECORD, line, fields.head, 0, 0, name)
+end
+
+proc parse_union() -> u64 in compile
+    line = ps_line()
+    if not ps_expect_kw(KW_UNION) then return 0 end
+    name = ps_ident()
+    if name == 0 then return 0 end
+    var cases: AstList
+    ast_list_clear(&cases)
+    loop
+        ps_skip_newlines()
+        if ps_eat_kw(KW_END) then break end
+        cline = ps_line()
+        cname = ps_ident()
+        if cname == 0 then return 0 end
+        var ty: u64 = 0
+        if ps_eat_punct(P_COLON) then
+            ty <- parse_type()
+            if ty == 0 then return 0 end
+        end
+        c = ps_node(N_CASE_DECL, cline, ty, 0, 0, cname)
+        if c == 0 then return 0 end
+        ast_list_append(&cases, c)
+        if not (ps_kind() == TOK_IDENT or ps_is_kw(KW_END)) then
+            if not ps_end_of_statement() then return 0 end
+        end
+    end
+    return ps_node(N_UNION, line, cases.head, 0, 0, name)
+end
+
+proc parse_proc(is_asm: bool) -> u64 in compile
+    line = ps_line()
+    if not ps_expect_kw(KW_PROC) then return 0 end
+    name = ps_ident()
+    if name == 0 then return 0 end
+    if not ps_expect_punct(P_LPAREN) then return 0 end
+    params = ps_params()
+    if ps_failed then return 0 end
+    if not ps_expect_punct(P_RPAREN) then return 0 end
+    var ret: u64 = 0
+    if ps_eat_punct(P_ARROW) then
+        ret <- parse_type()
+        if ret == 0 then return 0 end
+    end
+    var ctx = CTX_ANY
+    if ps_eat_kw(KW_IN) then
+        ctx <- parse_ctx()
+        if ps_failed then return 0 end
+    end
+    var body: u64 = 0
+    var flags: u64 = 0
+    if is_asm then
+        ps_skip_newlines()
+        i = ps_pos
+        ps_next()
+        if tok_arena[i].kind as u64 != TOK_ASM then
+            ps_error_found("expected the asm body", i)
+            return 0
+        end
+        body <- ps_node(N_STR, tok_arena[i].line as u64, 0, 0, 0, tok_arena[i].val)
+        if body == 0 then return 0 end
+        flags <- FLAG_ASM
+        if not ps_expect_kw(KW_END) then return 0 end
+    else
+        body <- parse_block()
+        if ps_failed then return 0 end
+        if not ps_expect_kw(KW_END) then return 0 end
+    end
+    if not ps_end_of_statement() then return 0 end
+    p = ps_node(N_PROC, line, params, ret, body, name)
+    if p == 0 then return 0 end
+    n = ast_node(p)
+    n.d <- ctx as u32
+    n.flags <- flags as u32
+    return p
+end
+
+proc parse_handler() -> u64 in compile
+    line = ps_line()
+    if not ps_expect_kw(KW_HANDLER) then return 0 end
+    name = ps_ident()
+    if name == 0 then return 0 end
+    at = ps_ident()
+    if at == 0 then return 0 end
+    if not name_is(at, "at") then
+        ps_error("a handler is declared as: handler name at <vector> (f: @IrqFrame)")
+        return 0
+    end
+    vector = parse_atom()
+    if vector == 0 then return 0 end
+    if not ps_expect_punct(P_LPAREN) then return 0 end
+    params = ps_params()
+    if ps_failed then return 0 end
+    if not ps_expect_punct(P_RPAREN) then return 0 end
+    body = parse_block()
+    if ps_failed then return 0 end
+    if not ps_expect_kw(KW_END) then return 0 end
+    if not ps_end_of_statement() then return 0 end
+    p = ps_node(N_PROC, line, params, 0, body, name)
+    if p == 0 then return 0 end
+    n = ast_node(p)
+    n.d <- CTX_IRQ as u32
+    n.e <- vector as u32
+    return p
+end
+
+proc parse_use(line: u64) -> u64 in compile
+    ps_next()
+    i = ps_pos
+    ps_next()
+    if tok_arena[i].kind as u64 != TOK_STR then
+        ps_error_found("use needs a file name string", i)
+        return 0
+    end
+    u = ps_node(N_USE, line, 0, 0, 0, tok_arena[i].val)
+    if u == 0 then return 0 end
+    if not ps_end_of_statement() then return 0 end
+    return u
+end
+
+proc parse_const(line: u64) -> u64 in compile
+    ps_next()
+    name = ps_ident()
+    if name == 0 then return 0 end
+    if not ps_expect_punct(P_COLON) then return 0 end
+    ty = parse_type()
+    if ty == 0 then return 0 end
+    if not ps_expect_punct(P_EQUALS) then return 0 end
+    value = parse_expr()
+    if value == 0 then return 0 end
+    if not ps_end_of_statement() then return 0 end
+    return ps_node(N_CONST, line, ty, value, 0, name)
+end
+
+-- type Name = IntType; the checker requires the integer base type.
+proc parse_type_decl(line: u64) -> u64 in compile
+    ps_next()
+    name = ps_ident()
+    if name == 0 then return 0 end
+    if not ps_expect_punct(P_EQUALS) then return 0 end
+    base = parse_type()
+    if base == 0 then return 0 end
+    if not ps_end_of_statement() then return 0 end
+    return ps_node(N_TYPE_DECL, line, base, 0, 0, name)
+end
+
+proc parse_static(line: u64) -> u64 in compile
+    ps_next()
+    name = ps_ident()
+    if name == 0 then return 0 end
+    if not ps_expect_punct(P_COLON) then return 0 end
+    ty = parse_type()
+    if ty == 0 then return 0 end
+    -- A static in core is one the other cores may use; c carries the mark, e the name id of a domain (ADR 0069).
+    var core: u64 = 0
+    var domain: u64 = 0
+    if ps_eat_kw(KW_IN) then
+        ctx = ps_ident()
+        if ctx == 0 then return 0 end
+        if name_is(ctx, "core") then
+            core <- STATIC_CORE
+        elif ps_builtin_ctx(ctx) then
+            ps_error("only core or a domain may follow the in of a static")
+            return 0
+        else
+            domain <- ctx
+        end
+    end
+    -- shared and guarded by are words only here, so they stay free as names elsewhere.
+    var guard: u64 = 0
+    if core == 0 and domain == 0 and ps_kind() == TOK_IDENT and name_is(ps_val(), "shared") then
+        ps_next()
+        core <- STATIC_SHARED
+    elif core == 0 and domain == 0 and ps_kind() == TOK_IDENT and name_is(ps_val(), "guarded") then
+        ps_next()
+        by = ps_ident()
+        if by == 0 then return 0 end
+        if not name_is(by, "by") then
+            ps_error("guarded is followed by: by lock")
+            return 0
+        end
+        guard <- ps_ident()
+        if guard == 0 then return 0 end
+    end
+    var init: u64 = 0
+    if ps_eat_punct(P_EQUALS) then
+        init <- parse_expr()
+        if init == 0 then return 0 end
+    end
+    if not ps_end_of_statement() then return 0 end
+    s = ps_node(N_STATIC, line, ty, init, core, name)
+    ast_nodes[s].d <- guard as u32
+    ast_nodes[s].e <- domain as u32
+    return s
+end
+
+-- True for the names of the built-in contexts.
+proc ps_builtin_ctx(n: u64) -> bool in compile
+    return name_is(n, "boot") or name_is(n, "irq") or name_is(n, "thread") or name_is(n, "any") or name_is(n, "core") or name_is(n, "worker")
+end
+
+-- The name id of "domain NAME", the static that holds who is inside a domain; the space keeps it apart from every name a program can write.
+proc ps_domain_lock(name: u64) -> u64 in compile
+    len = name_len(name)
+    if len + 7 > 256 then
+        ps_error("the name of a domain is too long")
+        return 0
+    end
+    mem.copy(&ps_lock_buf[0], &"domain ".bytes[0], 7)
+    mem.copy(&ps_lock_buf[7], name_ptr(name), len)
+    id = name_intern(&ps_lock_buf[0], len + 7)
+    if id == 0 then ps_error("too many names") end
+    return id
+end
+
+-- domain NAME after A, B: an N_DOMAIN with the names after after as N_NAME nodes from a, and its static of type u64, shared, appended to the statics.
+proc parse_domain(line: u64) -> bool in compile
+    ps_next()
+    name = ps_ident()
+    if name == 0 then return false end
+    if ps_builtin_ctx(name) then
+        ps_error_begin()
+        diag_byte('\'')
+        diag_name(name)
+        diag_text("' is a built-in context, not a domain")
+        return diag_end()
+    end
+    var first: u64 = 0
+    var last: u64 = 0
+    if ps_kind() == TOK_IDENT and name_is(ps_val(), "after") then
+        ps_next()
+        loop
+            a = ps_ident()
+            if a == 0 then return false end
+            nm = ps_node(N_NAME, line, 0, 0, 0, a)
+            if nm == 0 then return false end
+            if first == 0 then
+                first <- nm
+            else
+                ast_nodes[last].next <- nm as u32
+            end
+            last <- nm
+            if not ps_eat_punct(P_COMMA) then break end
+        end
+    end
+    if not ps_end_of_statement() then return false end
+    lock = ps_domain_lock(name)
+    if lock == 0 then return false end
+    u = name_intern_lit("u64")
+    if u == 0 then return ps_error("too many names") end
+    ty = ps_node(T_NAME, line, 0, 0, 0, u)
+    if ty == 0 then return false end
+    st = ps_node(N_STATIC, line, ty, 0, STATIC_SHARED, lock)
+    if st == 0 then return false end
+    ast_list_append(&prog_statics, st)
+    d = ps_node(N_DOMAIN, line, first, 0, 0, name)
+    if d == 0 then return false end
+    ast_list_append(&prog_domains, d)
+    return true
+end
+
+-- arena NAME : [T; N] in LIFETIME; the name may not be a built-in space, the lifetime not a built-in context.
+proc parse_arena(line: u64) -> u64 in compile
+    ps_next()
+    name = ps_ident()
+    if name == 0 then return 0 end
+    if ps_space(name) != PS_NO_SPACE then
+        ps_error_begin()
+        diag_byte('\'')
+        diag_name(name)
+        diag_text("' is a built-in space, not an arena")
+        diag_end()
+        return 0
+    end
+    if not ps_expect_punct(P_COLON) then return 0 end
+    if not ps_is_punct(P_LBRACKET) then
+        ps_error("an arena is declared as: arena name : [T; N] in lifetime")
+        return 0
+    end
+    ty = parse_type()
+    if ty == 0 then return 0 end
+    if not ps_expect_kw(KW_IN) then return 0 end
+    life = ps_ident()
+    if life == 0 then return 0 end
+    if name_is(life, "boot") or name_is(life, "irq") or name_is(life, "thread") or name_is(life, "any") or name_is(life, "core") or name_is(life, "worker") then
+        ps_error_begin()
+        diag_byte('\'')
+        diag_name(life)
+        diag_text("' is a built-in context, not a lifetime")
+        diag_end()
+        return 0
+    end
+    if not ps_end_of_statement() then return 0 end
+    return ps_node(N_ARENA, line, ty, life, 0, name)
+end
+
+proc parse_program() -> bool in compile
+    loop
+        ps_skip_newlines()
+        line = ps_line()
+        k = ps_kind()
+        if k == TOK_EOF then
+            return true
+        end
+        var kw: u64 = 0
+        if k == TOK_KW then
+            kw <- ps_val()
+        end
+        if kw == KW_USE then
+            u = parse_use(line)
+            if u == 0 then return false end
+            ast_list_append(&prog_uses, u)
+        elif kw == KW_RECORD then
+            r = parse_record()
+            if r == 0 then return false end
+            ast_list_append(&prog_records, r)
+        elif kw == KW_UNION then
+            un = parse_union()
+            if un == 0 then return false end
+            ast_list_append(&prog_unions, un)
+        elif kw == KW_TYPE then
+            td = parse_type_decl(line)
+            if td == 0 then return false end
+            ast_list_append(&prog_types, td)
+        elif kw == KW_CONST then
+            c = parse_const(line)
+            if c == 0 then return false end
+            ast_list_append(&prog_consts, c)
+        elif kw == KW_STATIC then
+            s = parse_static(line)
+            if s == 0 then return false end
+            ast_list_append(&prog_statics, s)
+        elif k == TOK_IDENT and ps_kind_at(1) == TOK_IDENT and name_is(ps_val(), "domain") then
+            -- Two names in a row start no other declaration, so the word stays free as a name.
+            if not parse_domain(line) then return false end
+        elif kw == KW_ARENA then
+            ar = parse_arena(line)
+            if ar == 0 then return false end
+            ast_list_append(&prog_statics, ar)
+        elif kw == KW_PROC then
+            p = parse_proc(false)
+            if p == 0 then return false end
+            ast_list_append(&prog_procs, p)
+        elif kw == KW_HANDLER then
+            h = parse_handler()
+            if h == 0 then return false end
+            ast_list_append(&prog_procs, h)
+        elif kw == KW_ASM then
+            ps_next()
+            a = parse_proc(true)
+            if a == 0 then return false end
+            ast_list_append(&prog_procs, a)
+        else
+            return ps_error_found("expected a declaration", ps_pos)
+        end
+    end
+end
+
+-- Parses the token arena of one file; clears prog_uses first and appends declarations to the program lists.
+proc parse_file(file: u64) -> bool in compile
+    ps_pos <- 0
+    ps_file <- file
+    ps_failed <- false
+    ast_list_clear(&prog_uses)
+    if tok_count == 0 then
+        return true
+    end
+    return parse_program()
+end

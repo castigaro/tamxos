@@ -1,0 +1,137 @@
+-- Host test of share.tmxl and the share band of proc.tmxl (M56b) on a tree of frames from a test pmm: a share's frames, its entries in two windows, read-only and writable, unmaps that leave the frames to the share, the last unmap that frees them, the rules of who may map, ids of freed shares, and the band of a program's window with its places.
+use "../proc.tmxl"
+
+const T_ARENA_SIZE: u64 = 1056768
+const T_FRAMES: u64 = 256
+const T_TABLE_SIZE: u64 = 65536
+const T_BASE: u64 = 0xFFFF800000000000
+const T_SIZE: u64 = 0x40000000
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+static t_heaps: [WinHeap; 3]
+static t_p : Process
+static t_q : Process
+
+proc t_frame_of(va: u64) -> u64 in any
+    return win_entry(va) & WIN_ADDR
+end
+
+proc t_shares() -> u64 in any
+    -- 2: a share of four pages takes four zeroed frames of programs and a page for its list.
+    prog0 = pmm_owned_frames(PMM_OWN_PROGRAM)
+    ix = share_make(4, 5, SHARE_READ)
+    if ix == SHARE_NONE or share_pages(ix) != 4 or share_refs(ix) != 0 or share_count() != 1 or share_frames() != 4 then return 2 end
+    if pmm_owned_frames(PMM_OWN_PROGRAM) != prog0 + 4 then return 2 end
+    id = share_id_of(ix)
+    if id == 0 or share_find(id) != ix or share_find(id + 256) != SHARE_NONE then return 2 end
+    f0 = share_frame(&share_table[ix], 0)
+    if (trust @u64 f0)^ != 0 then return 2 end
+
+    -- 3: mapped writable in window 0 and read-only in window 1, both entries name the same frames as shared, without execution.
+    va0 = T_BASE + 0x100000
+    va1 = T_BASE + T_SIZE + 0x200000
+    if not share_map_at(ix, va0, true) or not share_map_at(ix, va1, false) or share_refs(ix) != 2 then return 3 end
+    e0 = win_entry(va0 + 3 * WIN_PAGE)
+    e1 = win_entry(va1 + 3 * WIN_PAGE)
+    if e0 & WIN_PRESENT == 0 or e0 & WIN_WRITE == 0 or e0 & WIN_SHARED == 0 or e0 & WIN_NO_EXEC == 0 then return 3 end
+    if e1 & WIN_PRESENT == 0 or e1 & WIN_WRITE != 0 or e1 & WIN_SHARED == 0 then return 3 end
+    if e0 & WIN_ADDR != e1 & WIN_ADDR or t_frame_of(va0) != f0 then return 3 end
+
+    -- 4: dropping a window's range clears a shared entry but gives no frame back.
+    if win_drop(va1, 4 * WIN_PAGE) != 0 or win_entry(va1) != 0 or pmm_owned_frames(PMM_OWN_PROGRAM) != prog0 + 4 then return 4 end
+    if not share_map_at(ix, va1, false) or share_refs(ix) != 3 then return 4 end
+
+    -- 5: unmaps count down; the last one frees the frames and the list, and the old id names nothing.
+    share_unmap_at(ix, va1)
+    share_unmap_at(ix, va0)
+    if share_refs(ix) != 1 or share_count() != 1 or win_entry(va0) != 0 then return 5 end
+    share_unmap_at(ix, va1)
+    if share_count() != 0 or share_frames() != 0 or pmm_owned_frames(PMM_OWN_PROGRAM) != prog0 or share_find(id) != SHARE_NONE then return 5 end
+
+    -- 6: who may map: the maker's user or an admin, writable only from a share made for writing, nobody else for a private one.
+    a = share_make(1, 5, SHARE_READ)
+    b = share_make(1, 5, SHARE_WRITE)
+    c = share_make(1, 5, SHARE_PRIVATE)
+    if a == SHARE_NONE or b == SHARE_NONE or c == SHARE_NONE then return 6 end
+    if not share_allowed(a, 5, false, false) or share_allowed(a, 5, false, true) or share_allowed(a, 6, false, false) or not share_allowed(a, 6, true, false) then return 6 end
+    if not share_allowed(b, 5, false, true) or share_allowed(c, 5, false, false) or share_allowed(c, 6, true, false) then return 6 end
+    -- 6: an entry used again gets a new id.
+    old = share_id_of(a)
+    share_free(a)
+    a2 = share_make(2, 5, SHARE_READ)
+    if a2 != a or share_id_of(a2) == old or share_find(old) != SHARE_NONE then return 6 end
+    share_free(a2)
+    share_free(b)
+    share_free(c)
+
+    -- 7: a share beyond the free frames is refused and leaves no frame behind.
+    if share_make(T_FRAMES * 2, 5, SHARE_READ) != SHARE_NONE or share_count() != 0 or pmm_owned_frames(PMM_OWN_PROGRAM) != prog0 then return 7 end
+    return 0
+end
+
+-- 8 to 10: the band of a program's window, a quarter of it below the thread stacks, its places, and the ranges that count as the program's.
+proc t_band() -> u64 in any
+    p = &t_p
+    p.base <- T_BASE
+    p.cap <- T_SIZE
+    p.high <- 0x100000
+    p.tmax <- 4
+    p.tstack <- 0x10000
+    p.share_n <- 0
+    hi = proc_share_hi(p)
+    lo = proc_share_lo(p)
+    if hi != T_SIZE - 0x100000 - 4 * (PROC_GUARD + 0x10000) - PROC_HEAP_GAP or lo != hi - T_SIZE / 4 then return 8 end
+    -- 9: shares take places one after another and a freed place is taken again.
+    ix = share_make(2, 5, SHARE_WRITE)
+    iy = share_make(1, 5, SHARE_WRITE)
+    if ix == SHARE_NONE or iy == SHARE_NONE then return 9 end
+    at0 = proc_share_add(p, ix, true)
+    at1 = proc_share_add(p, iy, false)
+    if at0 != T_BASE + lo or at1 != at0 + 2 * WIN_PAGE or p.share_n != 2 then return 9 end
+    if not proc_in_share(p, lo, 2 * WIN_PAGE, true) or proc_in_share(p, lo, 3 * WIN_PAGE, false) or not proc_in_share(p, lo + 2 * WIN_PAGE, 8, false) or proc_in_share(p, lo + 2 * WIN_PAGE, 8, true) then return 9 end
+    proc_share_remove(p, 0)
+    if p.share_n != 1 or p.share_ix[0] != iy or win_entry(at0) != 0 or share_count() != 1 then return 9 end
+    iz = share_make(1, 5, SHARE_WRITE)
+    if proc_share_add(p, iz, true) != at0 then return 9 end
+    -- 10: another program maps the same share; releasing the first leaves it to the second, releasing the second frees it.
+    q = &t_q
+    q.base <- T_BASE + T_SIZE
+    q.cap <- T_SIZE
+    q.high <- 0x100000
+    q.tmax <- 4
+    q.tstack <- 0x10000
+    q.share_n <- 0
+    if proc_share_add(q, iy, false) != T_BASE + T_SIZE + lo or share_refs(iy) != 2 then return 10 end
+    proc_share_release(p)
+    if p.share_n != 0 or share_count() != 1 or share_refs(iy) != 1 then return 10 end
+    proc_share_release(q)
+    if share_count() != 0 then return 10 end
+    return 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- T_FRAMES * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    if not pmm_init(&t_info, KERNEL_LOAD) then return 1 end
+    root = pmm_alloc_table()
+    if root == 0 or not win_setup(root, &t_heaps[0], 3, T_BASE, T_SIZE, false) then return 1 end
+    r = t_shares()
+    if r != 0 then return r end
+    return t_band()
+end

@@ -1,0 +1,145 @@
+-- The split virtqueue of a legacy virtio device (M60a, ADR 0086) in the guest's memory: the descriptor table at pfn * 4096, the available ring after it, the used ring at the next page, read and written through guest@ pointers and the readers of guestmem.tmxl, every place of the ring read once per handling (M61).
+
+use "guest.tmxl"
+use "ept.tmxl"
+use "guestmem.tmxl"
+
+-- The answer of vmvq_next when no chain waits.
+const VMVQ_NONE: u64 = 0x10000
+-- Descriptor flags: the chain goes on in next, and the device writes the buffer.
+const VMVQ_F_NEXT: u64 = 1
+const VMVQ_F_WRITE: u64 = 2
+-- The available ring's flag that asks for no interrupt.
+const VMVQ_AVAIL_NO_INTERRUPT: u64 = 1
+-- The legacy interface's ring alignment.
+const VMVQ_ALIGN: u64 = 4096
+
+-- One descriptor as read from the guest: the buffer's guest physical address and length, its flags and the next descriptor of the chain.
+record VmvqDesc
+    addr  : u64
+    len   : u64
+    flags : u64
+    next  : u64
+end
+
+-- A walk along a chain: the descriptor read next, how many were read, whether the chain ended, and whether it was broken (a descriptor out of range or unreadable, or more descriptors than the queue has, which a cycle makes).
+record VmvqWalk
+    next  : u64
+    count : u64
+    done  : bool
+    bad   : bool
+end
+
+-- The guest physical address of the queue's descriptor table.
+proc vmvq_desc_at(q: @VmVirtq) -> u64 in any
+    return q.pfn * VMVQ_ALIGN
+end
+
+-- The guest physical address of the queue's available ring, right after the descriptors.
+proc vmvq_avail_at(q: @VmVirtq) -> u64 in any
+    return vmvq_desc_at(q) + 16 * q.size
+end
+
+-- The guest physical address of the queue's used ring, at the first page boundary after the available ring and its used_event.
+proc vmvq_used_at(q: @VmVirtq) -> u64 in any
+    e = vmvq_avail_at(q) + 6 + 2 * q.size
+    return (e + VMVQ_ALIGN - 1) & ~(VMVQ_ALIGN - 1)
+end
+
+-- True while the queue has a ring and entries.
+proc vmvq_ready(q: @VmVirtq) -> bool in any
+    return q.pfn != 0 and q.size != 0
+end
+
+-- The head of the next chain the guest made available, which it takes; VMVQ_NONE when none waits or the ring cannot be read; the index and the ring entry are each read once.
+proc vmvq_next(g: @Guest, q: @VmVirtq) -> u64 in any
+    if not vmvq_ready(q) then return VMVQ_NONE end
+    a = trust guest@VirtqAvailG vmvq_avail_at(q)
+    var idx: u64 = 0
+    if not gm_rd16(g, &a.idx, &idx) then return VMVQ_NONE end
+    if idx == q.last_avail & 0xFFFF then return VMVQ_NONE end
+    var head: u64 = 0
+    if not gm_rd16(g, &a.ring[q.last_avail % q.size], &head) then return VMVQ_NONE end
+    q.last_avail <- q.last_avail + 1
+    return head
+end
+
+-- Reads descriptor i (below the queue's size) into the copy out, each of its four fields once; false out of range or unreadable.
+proc vmvq_desc(g: @Guest, q: @VmVirtq, i: u64, out: @VmvqDesc) -> bool in any
+    if not vmvq_ready(q) or i >= q.size then return false end
+    d = trust guest@VirtqDescG (vmvq_desc_at(q) + 16 * i)
+    var addr: u64 = 0
+    var len: u64 = 0
+    var flags: u64 = 0
+    var next: u64 = 0
+    if not gm_rd64(g, &d.addr, &addr) or not gm_rd32(g, &d.len, &len) then return false end
+    if not gm_rd16(g, &d.flags, &flags) or not gm_rd16(g, &d.next, &next) then return false end
+    out.addr <- addr
+    out.len <- len
+    out.flags <- flags
+    out.next <- next
+    return true
+end
+
+-- Starts a walk along the chain from head.
+proc vmvq_walk_begin(w: @VmvqWalk, head: u64) in any
+    w.next <- head
+    w.count <- 0
+    w.done <- false
+    w.bad <- false
+end
+
+-- The chain's next descriptor into out; false at its end or when it is broken, which sets bad; never more descriptors than the queue has.
+proc vmvq_walk_next(g: @Guest, q: @VmVirtq, w: @VmvqWalk, out: @VmvqDesc) -> bool in any
+    if w.done then return false end
+    if w.count >= q.size or not vmvq_desc(g, q, w.next, out) then
+        w.done <- true
+        w.bad <- true
+        return false
+    end
+    w.count <- w.count + 1
+    if out.flags & VMVQ_F_NEXT != 0 then
+        w.next <- out.next
+    else
+        w.done <- true
+    end
+    return true
+end
+
+-- Copies the chain from head into out (room for cap descriptors), each descriptor read once; the count, or VMVQ_NONE when the chain is broken or longer than cap.
+proc vmvq_chain(g: @Guest, q: @VmVirtq, head: u64, out: @VmvqDesc, cap: u64) -> u64 in any
+    var w: VmvqWalk
+    var dsc: VmvqDesc
+    var n: u64 = 0
+    vmvq_walk_begin(&w, head)
+    while vmvq_walk_next(g, q, &w, &dsc) do
+        if n >= cap then return VMVQ_NONE end
+        c = &out[n]
+        c.addr <- dsc.addr
+        c.len <- dsc.len
+        c.flags <- dsc.flags
+        c.next <- dsc.next
+        n <- n + 1
+    end
+    if w.bad then return VMVQ_NONE end
+    return n
+end
+
+-- Hands the chain from head back to the guest with the bytes written into it: the used element first, then the used index; false when the ring cannot be written.
+proc vmvq_push(g: @Guest, q: @VmVirtq, head: u64, len: u64) -> bool in any
+    if not vmvq_ready(q) then return false end
+    u = trust guest@VirtqUsedG vmvq_used_at(q)
+    k = q.used_idx % q.size
+    if not gm_wr32(g, &u.ring[k].id, head) or not gm_wr32(g, &u.ring[k].len, len) then return false end
+    q.used_idx <- q.used_idx + 1
+    return gm_wr16(g, &u.idx, q.used_idx & 0xFFFF)
+end
+
+-- True when the guest asked for no interrupt in the available ring's flags.
+proc vmvq_no_interrupt(g: @Guest, q: @VmVirtq) -> bool in any
+    if not vmvq_ready(q) then return false end
+    a = trust guest@VirtqAvailG vmvq_avail_at(q)
+    var flags: u64 = 0
+    if not gm_rd16(g, &a.flags, &flags) then return false end
+    return flags & VMVQ_AVAIL_NO_INTERRUPT != 0
+end

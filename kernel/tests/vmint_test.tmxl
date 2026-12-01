@@ -1,0 +1,278 @@
+-- Host test of vmint.tmxl: the APIC timer in TSC-deadline and periodic mode taken as its vector, the serial line through the 8259 and LINT0 with its edges, the 8254's IRQ 0 with the next due instant, nothing through a masked LINT0, the APIC before the 8259s, since M60a a virtio device's MSI-X entries and INTx line, since M60b a frame in the network card's tap reaching the guest through the card's MSI-X vector, and since M61 a vsock packet through the vsock's.
+
+use "../vmint.tmxl"
+
+static g : Guest
+-- The MSI-X table and PBA of the virtio device in slot 1 (M60a).
+static t_page : [u8; 4096]
+-- The frames the pmm hands out for the guest's memory and its EPT tables (M60b).
+const T_FRAMES: u64 = 64
+const T_ARENA_SIZE: u64 = 266240
+const T_TABLE_SIZE: u64 = 8192
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+static t_frame: [u8; 64]
+
+-- A TSC of 1193182000 Hz, so one 8254 tick is 1000 TSC counts.
+const T_HZ: u64 = 1193182000
+const T_TICK: u64 = 1000
+
+-- A fresh Linux guest after its APIC setup: software-enabled, LINT0 ExtINT and unmasked, the 8259s initialized as Linux does with every line masked.
+proc fresh() in any
+    mem.set(trust @u8 &g, 0, sizeof(Guest))
+    g.kind <- VM_KIND_LINUX
+    g.tsc_hz <- T_HZ
+    vmserial_init(&g)
+    vmpic_reset(&g)
+    vmapic_write_at(&g, 0x80F, 0x1FF, 0)
+    vmapic_write_at(&g, 0x835, 0x700, 0)
+    vmapic_write_at(&g, 0x832, 0x10000, 0)
+    wr(0x20, 0x11, 0)
+    wr(0x21, 0x30, 0)
+    wr(0x21, 0x04, 0)
+    wr(0x21, 0x01, 0)
+    wr(0xA0, 0x11, 0)
+    wr(0xA1, 0x38, 0)
+    wr(0xA1, 0x02, 0)
+    wr(0xA1, 0x01, 0)
+    wr(0x21, 0xFF, 0)
+    wr(0xA1, 0xFF, 0)
+end
+
+-- Gives the pmm the arena's first frames as its usable RAM.
+proc t_setup(start: u64, frames: u64) -> bool in boot
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- frames * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    return pmm_init(&t_info, KERNEL_LOAD) and pmm_free_frames() == frames
+end
+
+proc wr(port: u64, v: u64, now: u64) in any
+    vmdev_out_at(&g, port, 1, v, now)
+end
+
+proc rd(port: u64, now: u64) -> u64 in any
+    return vmdev_in_at(&g, port, 1, now)
+end
+
+proc kmain(info: u64) -> u64 in boot
+    -- 1: nothing armed: nothing pending, nothing to take, nothing due.
+    fresh()
+    vmint_poll(&g, 100)
+    if vmint_pending(&g) or vmint_take(&g) != VMINT_NONE or vmint_due_tsc(&g, 100) != 0 or g.injected != 0 then return 1 end
+    -- 2: the timer in TSC-deadline mode (vector 0xEC, as Linux sets it) is due at its deadline, fires at its instant and is taken as its vector.
+    vmapic_write_at(&g, 0x832, 0x400EC, 1000)
+    vmapic_deadline_write(&g, 50000)
+    if vmint_due_tsc(&g, 1000) != 50000 then return 2 end
+    vmint_poll(&g, 49999)
+    if vmint_pending(&g) then return 2 end
+    vmint_poll(&g, 50000)
+    if not vmint_pending(&g) or vmint_due_tsc(&g, 50000) != 50000 then return 2 end
+    if vmint_take(&g) != 0xEC or g.injected != 1 or vmint_pending(&g) or g.msrs.tsc_deadline != 0 then return 2 end
+    vmapic_write_at(&g, 0x80B, 0, 50100)
+    if vmint_due_tsc(&g, 50100) != 0 then return 2 end
+    -- 3: the periodic timer fires twice, once per period, and a due instant in the past is now.
+    vmapic_write_at(&g, 0x832, 0x200EF, 60000)
+    vmapic_write_at(&g, 0x83E, 0xB, 60000)
+    vmapic_write_at(&g, 0x838, 2000, 60000)
+    if vmint_due_tsc(&g, 60000) != 62000 or vmint_due_tsc(&g, 63000) != 63000 then return 3 end
+    vmint_poll(&g, 62000)
+    if vmint_take(&g) != 0xEF then return 3 end
+    vmapic_write_at(&g, 0x80B, 0, 62000)
+    vmint_poll(&g, 63000)
+    if vmint_pending(&g) or vmint_due_tsc(&g, 63000) != 64000 then return 3 end
+    vmint_poll(&g, 64000)
+    if vmint_take(&g) != 0xEF or g.injected != 3 then return 3 end
+    vmapic_write_at(&g, 0x80B, 0, 64000)
+    vmapic_write_at(&g, 0x838, 0, 64000)
+    -- 4: a pushed byte with IER's receive bit, LINT0 ExtINT and IRQ 4 unmasked is pending and taken as 0x34 with IRQ 4 in service; a specific EOI ends it.
+    fresh()
+    wr(0x21, 0xEF, 0)
+    wr(0x3F9, 0x01, 0)
+    if not vmserial_push(&g, 'a') then return 4 end
+    vmint_poll(&g, 0)
+    if not vmint_pending(&g) or vmint_take(&g) != 0x34 or g.pic.isr[0] != 0x10 then return 4 end
+    wr(0x20, 0x64, 0)
+    if g.pic.isr[0] != 0 or vmint_pending(&g) then return 4 end
+    -- 5: a second byte while the first still waits leaves the line high and raises nothing new; read empty and pushed again it does.
+    if not vmserial_push(&g, 'b') then return 5 end
+    vmint_poll(&g, 0)
+    if vmint_pending(&g) then return 5 end
+    if rd(0x3F8, 0) != 'a' as u64 or rd(0x3F8, 0) != 'b' as u64 or rd(0x3FD, 0) & 1 != 0 then return 5 end
+    vmint_poll(&g, 0)
+    if vmint_pending(&g) then return 5 end
+    if not vmserial_push(&g, 'c') then return 5 end
+    vmint_poll(&g, 0)
+    if not vmint_pending(&g) or vmint_take(&g) != 0x34 then return 5 end
+    wr(0x20, 0x64, 0)
+    if rd(0x3F8, 0) != 'c' as u64 then return 5 end
+    -- 6: the transmitter's empty interrupt as the 8250 driver starts a transmission: IER's transmit bit raises IRQ 4, reading IIR lowers it, a byte written raises it again.
+    wr(0x3F9, 0x03, 0)
+    vmint_poll(&g, 0)
+    if vmint_take(&g) != 0x34 then return 6 end
+    if rd(0x3FA, 0) != 0x02 then return 6 end
+    vmint_poll(&g, 0)
+    wr(0x20, 0x64, 0)
+    if vmint_pending(&g) then return 6 end
+    wr(0x3F8, 'x', 0)
+    vmint_poll(&g, 0)
+    if vmint_take(&g) != 0x34 or rd(0x3FA, 0) != 0x02 or rd(0x3FA, 0) != 0x01 then return 6 end
+    wr(0x20, 0x64, 0)
+    wr(0x3F9, 0x01, 0)
+    -- 7: the 8254 in mode 2 with 1000 ticks gives IRQ 0 edges: due at its next edge, none before it, one at it as vector 0x30, the next named after it.
+    wr(0x21, 0xEE, 0)
+    t0 = 1000000
+    wr(0x43, 0x34, t0)
+    wr(0x40, 1000 & 0xFF, t0)
+    wr(0x40, 1000 >> 8, t0)
+    if vmint_due_tsc(&g, t0) != t0 + 1000 * T_TICK then return 7 end
+    vmint_poll(&g, t0 + 999 * T_TICK)
+    if vmint_pending(&g) then return 7 end
+    vmint_poll(&g, t0 + 1000 * T_TICK)
+    if not vmint_pending(&g) or vmint_take(&g) != 0x30 then return 7 end
+    wr(0x20, 0x60, t0)
+    if vmint_pending(&g) or vmint_due_tsc(&g, t0 + 1500 * T_TICK) != t0 + 2000 * T_TICK then return 7 end
+    -- 8: several missed periods give one request, and the APIC timer when earlier is due first.
+    vmint_poll(&g, t0 + 4500 * T_TICK)
+    if vmint_take(&g) != 0x30 or vmint_pending(&g) then return 8 end
+    wr(0x20, 0x60, t0)
+    vmapic_write_at(&g, 0x832, 0xEF, t0)
+    vmapic_write_at(&g, 0x83E, 0xB, t0)
+    vmapic_write_at(&g, 0x838, 300 * T_TICK, t0 + 4500 * T_TICK)
+    if vmint_due_tsc(&g, t0 + 4500 * T_TICK) != t0 + 4800 * T_TICK then return 8 end
+    vmapic_write_at(&g, 0x838, 0, t0)
+    -- 9: with LINT0 masked nothing of the 8259s is pending or taken, nor due from the 8254; unmasked again the request is there.
+    vmapic_write_at(&g, 0x835, 0x10700, t0)
+    vmint_poll(&g, t0 + 5000 * T_TICK)
+    if g.pic.irr[0] & 1 == 0 or vmint_pending(&g) or vmint_take(&g) != VMINT_NONE then return 9 end
+    if vmint_due_tsc(&g, t0 + 5000 * T_TICK) != 0 then return 9 end
+    vmapic_write_at(&g, 0x835, 0x700, t0)
+    if not vmint_pending(&g) then return 9 end
+    -- 10: the APIC goes before the 8259s when both are ready; then the 8259's request follows.
+    vmapic_write_at(&g, 0x83F, 0x41, t0)
+    if vmint_take(&g) != 0x41 then return 10 end
+    if vmint_take(&g) != 0x30 then return 10 end
+    if vmint_take(&g) != VMINT_NONE then return 10 end
+    -- 11: a virtio device with MSI-X enabled: a fired entry reaches the APIC's requests as the low byte of its data.
+    fresh()
+    g.pci.devs[0].present <- true
+    d = &g.pci.devs[1]
+    d.present <- true
+    d.kind <- VM_VIRTIO_CONSOLE
+    d.line <- 10
+    d.msix_frame <- trust u64 &t_page[0]
+    d.msix_ctrl <- 0x8000
+    page = trust @u32 d.msix_frame
+    page[2] <- 0x45
+    page[7] <- 1
+    page[6] <- 0x46
+    vmpci_msix_fire(&g, d, 0)
+    vmint_poll(&g, 0)
+    if not vmint_pending(&g) or vmint_take(&g) != 0x45 then return 11 end
+    vmapic_write_at(&g, 0x80B, 0, 0)
+    -- 12: a masked entry waits in the PBA through polls and is delivered by the first poll after its mask clears.
+    vmpci_msix_fire(&g, d, 1)
+    vmint_poll(&g, 0)
+    if vmint_pending(&g) or page[512] != 2 then return 12 end
+    page[7] <- 0
+    if vmint_pending(&g) then return 12 end
+    vmint_poll(&g, 0)
+    if page[512] != 0 or d.msix_pending != 0 or vmint_take(&g) != 0x46 then return 12 end
+    vmapic_write_at(&g, 0x80B, 0, 0)
+    -- 13: without MSI-X the device's INTx raises line 10 on the slave, taken as 0x3A; reading its ISR status lowers the line, and a new interrupt raises it again.
+    d.msix_ctrl <- 0
+    wr(0x21, 0xFB, 0)
+    wr(0xA1, 0xFB, 0)
+    d.intx <- true
+    d.isr <- 1
+    vmint_poll(&g, 0)
+    if not vmint_pending(&g) or vmint_take(&g) != 0x3A then return 13 end
+    wr(0xA0, 0x20, 0)
+    wr(0x20, 0x20, 0)
+    if vmdev_in_at(&g, 0xC053, 1, 0) != 1 or d.intx or g.pic.lines[1] & 4 != 0 then return 13 end
+    vmint_poll(&g, 0)
+    if vmint_pending(&g) then return 13 end
+    d.intx <- true
+    vmint_poll(&g, 0)
+    if not vmint_pending(&g) or vmint_take(&g) != 0x3A then return 13 end
+    -- 14: the command register's INTx disable holds the line low.
+    wr(0xA0, 0x20, 0)
+    wr(0x20, 0x20, 0)
+    vmdev_in_at(&g, 0xC053, 1, 0)
+    d.command <- 0x400
+    d.intx <- true
+    vmint_poll(&g, 0)
+    if vmint_pending(&g) or g.pic.lines[1] & 4 != 0 then return 14 end
+    -- 15: the network card with MSI-X: a frame pushed into its tap is polled into the receive queue and is pending as the vector of the queue's entry.
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    if not t_setup(start, T_FRAMES) then return 15 end
+    fresh()
+    g.used <- true
+    var frames: u64 = 0
+    g.ept <- ept_build(16 * VM_PAGE, &frames)
+    if g.ept == 0 or not vmpci_setup(&g) then return 15 end
+    nd = &g.pci.devs[2]
+    if nd.kind != VM_VIRTIO_NET then return 15 end
+    vmpci_cfg_write(&g, 2, 0x43, 0x80)
+    np = trust @u32 nd.msix_frame
+    np[2] <- 0x47
+    np[3] <- 0
+    vmvirtio_out(&g, 2, 0x12, 1, 3)
+    vmvirtio_out(&g, 2, 0x0E, 2, 0)
+    vmvirtio_out(&g, 2, 0x08, 4, 4)
+    vmvirtio_out(&g, 2, 0x16, 2, 0)
+    vmvirtio_out(&g, 2, 0x12, 1, 7)
+    if nd.vq[0].vector != 0 or not vmpci_msix_on(nd) then return 15 end
+    if not gm_value_out(&g, 0x4000, 8, 0x9000) or not gm_value_out(&g, 0x4008, 4, 1536) or not gm_value_out(&g, 0x400C, 2, VMVQ_F_WRITE) then return 15 end
+    if not gm_value_out(&g, 0x4804, 2, 0) or not gm_value_out(&g, 0x4802, 2, 1) then return 15 end
+    vmint_poll(&g, 0)
+    if vmint_pending(&g) then return 15 end
+    t = vmtap_open(&g.net.mac[0])
+    if t == VMTAP_NONE then return 15 end
+    g.net.tap <- t + 1
+    for i in 0 .. 64 do t_frame[i] <- 0xFF end
+    if not vmtap_test_push(t, &t_frame[0], 64) then return 15 end
+    vmint_poll(&g, 0)
+    ok = vmint_pending(&g) and vmint_take(&g) == 0x47 and g.net.rx_frames == 1
+    vmtap_close(t)
+    if not ok then return 15 end
+    -- 16: the vsock with MSI-X (M61): a connection's REQUEST owed to the guest is polled into the receive queue and is pending as the vector of the queue's entry.
+    vmapic_write_at(&g, 0x80B, 0, 0)
+    vd = &g.pci.devs[3]
+    if vd.kind != VM_VIRTIO_VSOCK then return 16 end
+    g.vsock.cid <- 3
+    vmpci_cfg_write(&g, 3, 0x43, 0x80)
+    vp = trust @u32 vd.msix_frame
+    vp[2] <- 0x48
+    vp[3] <- 0
+    vmvirtio_out(&g, 3, 0x12, 1, 3)
+    vmvirtio_out(&g, 3, 0x0E, 2, 0)
+    vmvirtio_out(&g, 3, 0x08, 4, 10)
+    vmvirtio_out(&g, 3, 0x16, 2, 0)
+    vmvirtio_out(&g, 3, 0x12, 1, 7)
+    if not gm_value_out(&g, 0xA000, 8, 0xC000) or not gm_value_out(&g, 0xA008, 4, 4140) or not gm_value_out(&g, 0xA00C, 2, VMVQ_F_WRITE) then return 16 end
+    if not gm_value_out(&g, 0xA804, 2, 0) or not gm_value_out(&g, 0xA802, 2, 1) then return 16 end
+    vmint_poll(&g, 0)
+    if vmint_pending(&g) or g.vsock.rx_packets != 0 then return 16 end
+    c = &g.vsock.conns[0]
+    c.local_port <- 1024
+    c.peer_port <- 5000
+    c.state <- VM_VSOCK_CONNECTING
+    c.pending <- VMVSOCK_PEND_REQUEST
+    vmint_poll(&g, 0)
+    if not vmint_pending(&g) or vmint_take(&g) != 0x48 or g.vsock.rx_packets != 1 or c.pending != 0 or g.vsock.lock != 0 then return 16 end
+    return 0
+end

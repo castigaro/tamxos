@@ -1,0 +1,274 @@
+-- Host test of vmtap.tmxl: open and close with the card's promiscuous mode, the ring filling and wrapping, frames too long, unicast for a tap kept from the stack, broadcasts to both, two taps, and sending through the link.
+
+use "../net.tmxl"
+
+static mac_a : [u8; 6] = [0x02, 0x54, 0x58, 0x12, 0x34, 0x57]
+static mac_b : [u8; 6] = [0x02, 0x54, 0x58, 0x12, 0x34, 0x58]
+static mac_bad : [u8; 6] = [0x03, 0x54, 0x58, 0x12, 0x34, 0x59]
+
+static frame : [u8; 2048]
+static got : [u8; 2048]
+
+-- What the fake card saw: promiscuous calls and their last value, frames sent, frames waiting to be received.
+static promisc_calls : u64 in net
+static promisc_last : bool in net
+static link_on : bool in net
+static sent_count : u64 in net
+static sent_len : u64 in net
+static sent : [u8; 2048] in net
+static rx_queue : [u8; 2048] in net
+static rx_queue_len : u64 in net
+static stack_count : u64 in net
+static stack_len : u64 in net
+
+proc fake_promisc(on: bool) in net
+    promisc_calls <- promisc_calls + 1
+    promisc_last <- on
+end
+
+proc fake_send(f: @u8, len: u64) in net
+    mem.copy(&sent[0], f, len)
+    sent_len <- len
+    sent_count <- sent_count + 1
+end
+
+-- Hands out the one queued frame once.
+proc fake_recv(buf: @u8, max: u64) -> u64 in net
+    len = rx_queue_len
+    if len == 0 or len > max then return 0 end
+    mem.copy(buf, &rx_queue[0], len)
+    rx_queue_len <- 0
+    return len
+end
+
+proc fake_link() -> bool in net
+    return link_on
+end
+
+proc fake_name() -> str in net
+    return "fake"
+end
+
+proc fake_zero() -> u64 in net
+    return 0
+end
+
+proc fake_ack() in net
+end
+
+proc fake_test() -> bool in net
+    return true
+end
+
+proc fake_stack(f: @u8, len: u64) in net
+    stack_count <- stack_count + 1
+    stack_len <- len
+end
+
+-- Fills frame with a header to dst and a body from seed, len bytes in all.
+proc fill_at(f: @u8, dst: @u8, len: u64, seed: u64) in any
+    for i in 0 .. 6 do f[i] <- dst[i] end
+    for i in 6 .. len do f[i] <- ((i * 7 + seed) & 0xFF) as u8 end
+end
+
+-- Fills the test's frame buffer.
+proc fill(dst: @u8, len: u64, seed: u64) in boot
+    fill_at(&frame[0], dst, len, seed)
+end
+
+proc same(a: @u8, b: @u8, n: u64) -> bool in any
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+-- Puts frame into the fake card and runs the pump's receive pass.
+proc deliver(f: @u8, len: u64) -> u64 in net
+    mem.copy(&rx_queue[0], f, len)
+    rx_queue_len <- len
+    return net_poll()
+end
+
+proc t_hooks() in net
+    nic_use(NIC_VIRTIO, fake_send, fake_recv, fake_link, fake_name, fake_zero, fake_ack, fake_test, fake_promisc)
+    net_rx_hook <- fake_stack
+    net_up <- true
+    link_on <- true
+end
+
+proc promisc_is(calls: u64, last: bool) -> bool in net
+    return promisc_calls == calls and promisc_last == last and nic_promisc_state() == last
+end
+
+-- The pump's part: unicast for tap a stays from the stack, a broadcast reaches both taps and the stack, other unicast only the stack.
+proc t_input(a: u64, b: u64, f: @u8, ma: @u8) -> u64 in net
+    fill_at(f, ma, 60, 1)
+    if deliver(f, 60) != 1 then return 40 end
+    if stack_count != 0 or not vmtap_pending(a) or vmtap_pending(b) then return 41 end
+    var bcast: [u8; 6]
+    for i in 0 .. 6 do bcast[i] <- 0xFF end
+    fill_at(f, &bcast[0], 80, 2)
+    deliver(f, 80)
+    if stack_count != 1 or stack_len != 80 then return 42 end
+    var other: [u8; 6]
+    for i in 0 .. 6 do other[i] <- ma[i] end
+    other[5] <- 0x77
+    fill_at(f, &other[0], 90, 3)
+    deliver(f, 90)
+    if stack_count != 2 or stack_len != 90 then return 43 end
+    -- A multicast (IPv6 neighbour discovery) reaches both taps and the stack.
+    var mcast: [u8; 6]
+    mcast[0] <- 0x33
+    mcast[1] <- 0x33
+    mcast[2] <- 0xFF
+    mcast[3] <- 0
+    mcast[4] <- 0
+    mcast[5] <- 1
+    fill_at(f, &mcast[0], 70, 4)
+    deliver(f, 70)
+    if stack_count != 3 then return 44 end
+    -- A frame shorter than a header is the stack's.
+    if vmtap_input(f, 10) then return 45 end
+    return 0
+end
+
+proc t_send() -> u64 in net
+    if sent_count != 1 or sent_len != 100 then return 50 end
+    return 0
+end
+
+proc t_link(on: bool) in net
+    link_on <- on
+end
+
+proc t_counts(calls: u64, last: bool) -> bool in net
+    return promisc_is(calls, last)
+end
+
+proc t_stack() -> u64 in net
+    return stack_count
+end
+
+proc kmain(u: u64) -> u64 in boot
+    enter net do
+        t_hooks()
+    end
+
+    -- 1: a group MAC is refused and nothing opens.
+    if vmtap_open(&mac_bad[0]) != VMTAP_NONE then return 1 end
+    if vmtap_open_count() != 0 or vmtap_pending(0) then return 2 end
+
+    -- 2: the first tap turns the card promiscuous, the second does not call again.
+    a = vmtap_open(&mac_a[0])
+    if a != 0 then return 3 end
+    var ok = false
+    enter net do ok <- t_counts(1, true) end
+    if not ok then return 4 end
+    b = vmtap_open(&mac_b[0])
+    if b != 1 or vmtap_open_count() != 2 then return 5 end
+    enter net do ok <- t_counts(1, true) end
+    if not ok then return 6 end
+
+    -- 3: an empty ring, then a frame pushed and taken back whole.
+    if vmtap_pending(a) or vmtap_recv(a, &got[0], 2048) != 0 then return 10 end
+    fill(&mac_a[0], 1514, 9)
+    if not vmtap_test_push(a, &frame[0], 1514) then return 11 end
+    if not vmtap_pending(a) or vmtap_pending(b) then return 12 end
+    if vmtap_recv(a, &got[0], 2048) != 1514 or not same(&got[0], &frame[0], 1514) then return 13 end
+    if vmtap_pending(a) then return 14 end
+
+    -- 4: the ring holds 64 frames, refuses the 65th, and wraps over three rounds.
+    for i in 0 .. VMTAP_RING do
+        fill(&mac_a[0], 60 + i, i)
+        if not vmtap_test_push(a, &frame[0], 60 + i) then return 15 end
+    end
+    if vmtap_test_push(a, &frame[0], 60) then return 16 end
+    for i in 0 .. VMTAP_RING do
+        fill(&mac_a[0], 60 + i, i)
+        if vmtap_recv(a, &got[0], 2048) != 60 + i or not same(&got[0], &frame[0], 60 + i) then return 17 end
+    end
+    for i in 0 .. 3 * VMTAP_RING do
+        len = 60 + (i * 13) % 1400
+        fill(&mac_a[0], len, i + 3)
+        if not vmtap_test_push(a, &frame[0], len) then return 18 end
+        if vmtap_recv(a, &got[0], 2048) != len or not same(&got[0], &frame[0], len) then return 19 end
+    end
+    var st: VmTapStats
+    vmtap_stats(a, &st)
+    if st.received != 1 + 64 + 192 or st.dropped != 1 or st.sent != 0 then return 20 end
+
+    -- 5: a frame longer than VMTAP_FRAME is refused, one longer than the reader's buffer is dropped and the next one read.
+    if vmtap_test_push(a, &frame[0], VMTAP_FRAME + 1) then return 21 end
+    fill(&mac_a[0], 500, 5)
+    vmtap_test_push(a, &frame[0], 500)
+    fill(&mac_a[0], 100, 6)
+    vmtap_test_push(a, &frame[0], 100)
+    if vmtap_recv(a, &got[0], 200) != 100 or not same(&got[0], &frame[0], 100) then return 22 end
+    vmtap_stats(a, &st)
+    if st.dropped != 3 or vmtap_pending(a) then return 23 end
+
+    -- 6: the pump's input.
+    var r: u64 = 0
+    fp = &frame[0]
+    map = &mac_a[0]
+    enter net do r <- t_input(a, b, fp, map) end
+    if r != 0 then return r end
+    -- Tap a: its unicast, the broadcast, the multicast; tap b: the broadcast and the multicast.
+    if vmtap_recv(a, &got[0], 2048) != 60 or got[0] != mac_a[0] then return 46 end
+    if vmtap_recv(a, &got[0], 2048) != 80 or got[0] != 0xFF then return 47 end
+    if vmtap_recv(a, &got[0], 2048) != 70 or got[0] != 0x33 then return 48 end
+    if vmtap_recv(a, &got[0], 2048) != 0 then return 49 end
+    if vmtap_recv(b, &got[0], 2048) != 80 or vmtap_recv(b, &got[0], 2048) != 70 or vmtap_pending(b) then return 39 end
+
+    -- 7: sending goes to the link unchanged while it is up and counts; a down link, a closed tap and a runt are refused.
+    fill(&mac_b[0], 100, 8)
+    if not vmtap_send(a, &frame[0], 100) then return 51 end
+    enter net do r <- t_send() end
+    if r != 0 then return r end
+    enter net do ok <- same(&sent[0], fp, 100) end
+    if not ok then return 52 end
+    if vmtap_send(a, &frame[0], 10) or vmtap_send(3, &frame[0], 100) or vmtap_send(9, &frame[0], 100) then return 53 end
+    enter net do t_link(false) end
+    if vmtap_send(a, &frame[0], 100) then return 54 end
+    enter net do t_link(true) end
+    vmtap_stats(a, &st)
+    if st.sent != 1 then return 55 end
+
+    -- 8: closing one tap keeps the card promiscuous, closing the last ends it; a closed tap takes nothing.
+    vmtap_close(a)
+    enter net do ok <- t_counts(1, true) end
+    if not ok or vmtap_open_count() != 1 then return 60 end
+    if vmtap_test_push(a, &frame[0], 100) or vmtap_pending(a) then return 61 end
+    vmtap_close(a)
+    vmtap_close(b)
+    enter net do ok <- t_counts(2, false) end
+    if not ok or vmtap_open_count() != 0 then return 62 end
+    -- With no tap, a unicast for the old MAC reaches the stack.
+    fill(&mac_a[0], 60, 1)
+    var before: u64 = 0
+    enter net do
+        before <- t_stack()
+        deliver(fp, 60)
+        r <- t_stack()
+    end
+    if r != before + 1 then return 63 end
+
+    -- 9: a reopened tap starts empty with fresh counts and turns promiscuous mode on again.
+    vmtap_test_push(0, &frame[0], 60)
+    c = vmtap_open(&mac_b[0])
+    if c != 0 or vmtap_pending(c) then return 70 end
+    vmtap_stats(c, &st)
+    if st.received != 0 or st.dropped != 0 or st.sent != 0 then return 71 end
+    enter net do ok <- t_counts(3, true) end
+    if not ok then return 72 end
+    -- Four taps at most.
+    for i in 0 .. 3 do
+        if vmtap_open(&mac_a[0]) != i + 1 then return 73 end
+    end
+    if vmtap_open(&mac_a[0]) != VMTAP_NONE then return 74 end
+    for i in 0 .. 4 do vmtap_close(i) end
+    enter net do ok <- t_counts(4, false) end
+    if not ok then return 75 end
+    return 0
+end

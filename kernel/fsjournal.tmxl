@@ -1,0 +1,660 @@
+-- The TamFS 3 journal and fs_check: a transaction gathers the metadata blocks of one change in memory, writes them as one record into the journal and then to their homes, and a mount replays the newest record when its homes fell behind.
+
+use "fs.tmxl"
+use "crypto/sha2.tmxl"
+
+const FS_J_DESC: str = "TAMJDESC"
+const FS_J_COMMIT: str = "TAMJCOMT"
+-- Metadata blocks one transaction holds at most; the descriptor and the commit block come on top.
+const FS_TX_CAP: u64 = 126
+const FS_TX_SLOTS: u64 = FS_TX_CAP + 2
+-- Journal sizes: 1/64 of the blocks within these bounds, at most 1/8 of the blocks, and none below FS_J_MIN.
+const FS_J_DEFAULT_MIN: u64 = 256
+const FS_J_MAX: u64 = 8192
+const FS_J_MIN: u64 = 32
+-- Blocks of a record written or read per device request.
+const FS_J_CHUNK: u64 = 64
+-- Offset of the block list in a descriptor, which lists at most FS_TX_CAP blocks.
+const FS_J_LIST: u64 = 24
+-- Runs of blocks freed in the current transaction that are remembered; beyond them every data write goes through the journal.
+const FS_TXF_MAX: u64 = 32
+-- Dirty cached blocks that a flush can add to the transaction: bitmap, indirect, inode table and superblock.
+const FS_TX_CACHED: u64 = 4
+-- Bits fs_check keeps per pass, in the transaction buffer.
+const FS_CK_BITS: u64 = FS_TX_SLOTS * FS_BLOCK * 8
+
+-- Start of a descriptor and of a commit block; the descriptor's block list and the commit's SHA-256 follow at byte 24.
+record TamJournalHead
+    magic : [u8; 8]
+    seq   : u64
+    count : u64
+end
+
+-- What fs_check found; every count but blocks, used, files and dirs is a fault, and faults is their sum.
+record FsCheck
+    blocks       : u64
+    used         : u64
+    files        : u64
+    dirs         : u64
+    unreferenced : u64
+    unmarked     : u64
+    twice        : u64
+    bad_entries  : u64
+    bad_inodes   : u64
+    faults       : u64
+end
+
+-- Journal area of the mounted file system, length 0 for none.
+static fs_j_start : u64 in fs
+static fs_j_len : u64 in fs
+-- Head and sequence number as the superblock at home records them; recovery follows the records from there, and a head at the end of the journal means none follow.
+static fs_j_head : u64 in fs
+static fs_j_hseq : u64 in fs
+-- Position and sequence number of the next record.
+static fs_j_pos : u64 in fs
+static fs_j_seq : u64 in fs
+-- Transactions the last mount replayed.
+static fs_j_replays : u64 in fs
+-- Home blocks of the newest record behind the head, which recovery would replay; they are never written in place.
+static fs_j_last : [u64; FS_TX_CAP] in fs
+static fs_j_last_n : u64 in fs
+
+-- Transaction buffer: slot 0 the descriptor, slots 1 to n the block images, slot n + 1 the commit block.
+static fs_tx_buf : [u8; FS_TX_SLOTS * FS_BLOCK] in fs
+static fs_tx_block : [u64; FS_TX_CAP] in fs
+static fs_tx_count : u64 in fs
+-- True when a change needed more blocks than one transaction holds.
+static fs_tx_full : bool in fs
+-- Runs of blocks freed in the current transaction, which committed metadata may still name.
+static fs_txf_start : [u64; FS_TXF_MAX] in fs
+static fs_txf_len : [u64; FS_TXF_MAX] in fs
+static fs_txf_n : u64 in fs
+static fs_txf_over : bool in fs
+
+-- Range of blocks or inodes the current fs_check pass covers, and whether it is the first pass.
+static fs_ck_lo : u64 in fs
+static fs_ck_hi : u64 in fs
+static fs_ck_first : bool in fs
+
+-- Journal length for a file system of count blocks, 0 when it is too small for one.
+proc fs_journal_size(count: u64) -> u64 in fs
+    var j = count / 64
+    if j < FS_J_DEFAULT_MIN then j <- FS_J_DEFAULT_MIN end
+    if j > FS_J_MAX then j <- FS_J_MAX end
+    if j > count / 8 then j <- count / 8 end
+    if j < FS_J_MIN then return 0 end
+    return j
+end
+
+proc fs_j_headp(p: @u8) -> @TamJournalHead in fs
+    return trust @TamJournalHead p
+end
+
+proc fs_j_word(p: @u8, i: u64) -> @u64 in fs
+    return trust @u64 &p[FS_J_LIST + i * 8]
+end
+
+-- Image slot i of the transaction buffer.
+proc fs_tx_slot(i: u64) -> @u8 in fs
+    return &fs_tx_buf[(i + 1) * FS_BLOCK]
+end
+
+-- Blocks one transaction may hold in the mounted journal.
+proc fs_tx_cap() -> u64 in fs
+    if fs_j_len < 3 then return 0 end
+    if fs_j_len - 2 > FS_TX_CAP then return FS_TX_CAP end
+    return fs_j_len - 2
+end
+
+proc fs_tx_find(block: u64) -> u64 in fs
+    for i in 0 .. fs_tx_count do
+        if fs_tx_block[i] == block then return i end
+    end
+    return FS_NONE
+end
+
+proc fs_tx_reset() in fs
+    fs_tx_count <- 0
+    fs_tx_full <- false
+    fs_txf_n <- 0
+    fs_txf_over <- false
+end
+
+-- Puts a block image into the current transaction; a full transaction fails the call.
+proc fs_tx_put(block: u64, buf: @u8) -> bool in fs
+    var i = fs_tx_find(block)
+    if i == FS_NONE then
+        if fs_tx_count >= fs_tx_cap() then
+            fs_tx_full <- true
+            fs_io_bad <- true
+            return false
+        end
+        i <- fs_tx_count
+        fs_tx_block[i] <- block
+        fs_tx_count <- i + 1
+    end
+    mem.copy(fs_tx_slot(i), buf, FS_BLOCK)
+    return true
+end
+
+-- Remembers that the current transaction freed block b.
+proc fs_tx_note_free(b: u64) in fs
+    if fs_txf_n > 0 then
+        k = fs_txf_n - 1
+        if fs_txf_start[k] + fs_txf_len[k] == b then
+            fs_txf_len[k] <- fs_txf_len[k] + 1
+            return
+        end
+        if fs_txf_start[k] == b + 1 then
+            fs_txf_start[k] <- b
+            fs_txf_len[k] <- fs_txf_len[k] + 1
+            return
+        end
+    end
+    if fs_txf_n >= FS_TXF_MAX then
+        fs_txf_over <- true
+        return
+    end
+    fs_txf_start[fs_txf_n] <- b
+    fs_txf_len[fs_txf_n] <- 1
+    fs_txf_n <- fs_txf_n + 1
+end
+
+proc fs_tx_freed(b: u64) -> bool in fs
+    if fs_txf_over then return true end
+    for i in 0 .. fs_txf_n do
+        if b >= fs_txf_start[i] and b - fs_txf_start[i] < fs_txf_len[i] then return true end
+    end
+    return false
+end
+
+proc fs_j_in_last(b: u64) -> bool in fs
+    for i in 0 .. fs_j_last_n do
+        if fs_j_last[i] == b then return true end
+    end
+    return false
+end
+
+-- True when a data write to block b must go through the journal instead of in place.
+proc fs_tx_guarded(b: u64) -> bool in fs
+    if fs_j_len == 0 then return false end
+    return fs_tx_find(b) != FS_NONE or fs_tx_freed(b) or fs_j_in_last(b)
+end
+
+-- Writes a metadata block: into the current transaction, or in place on a file system without a journal.
+proc fs_meta_write(block: u64, buf: @u8) -> bool in fs
+    if fs_j_len == 0 then return fs_home_write(block, buf) end
+    return fs_tx_put(block, buf)
+end
+
+proc fs_j_sector(pos: u64) -> u64 in fs
+    return fs_base + (fs_j_start + pos) * FS_BLOCK_SECTORS
+end
+
+-- Writes k slots of the transaction buffer from slot first to the journal at pos, past the block cache.
+proc fs_j_put(pos: u64, first: u64, k: u64) -> bool in fs
+    var done: u64 = 0
+    while done < k do
+        var m = k - done
+        if m > FS_J_CHUNK then m <- FS_J_CHUNK end
+        if not blk_write_sectors(fs_j_sector(pos + done), m * FS_BLOCK_SECTORS, &fs_tx_buf[(first + done) * FS_BLOCK]) then
+            fs_io_bad <- true
+            return false
+        end
+        for i in 0 .. m do
+            fs_cache_drop(fs_j_start + pos + done + i)
+        end
+        done <- done + m
+    end
+    return true
+end
+
+-- Reads k journal blocks from pos into the transaction buffer from slot first on, past the block cache.
+proc fs_j_get(pos: u64, first: u64, k: u64) -> bool in fs
+    var done: u64 = 0
+    while done < k do
+        var m = k - done
+        if m > FS_J_CHUNK then m <- FS_J_CHUNK end
+        if not blk_read_sectors(fs_j_sector(pos + done), m * FS_BLOCK_SECTORS, &fs_tx_buf[(first + done) * FS_BLOCK]) then
+            fs_io_bad <- true
+            return false
+        end
+        done <- done + m
+    end
+    return true
+end
+
+-- Writes count zero blocks from block start on, past the block cache.
+proc fs_zero_run(start: u64, count: u64) -> bool in fs
+    mem.set(&fs_tx_buf[0], 0, FS_J_CHUNK * FS_BLOCK)
+    var done: u64 = 0
+    while done < count do
+        var m = count - done
+        if m > FS_J_CHUNK then m <- FS_J_CHUNK end
+        if not blk_write_sectors(fs_base + (start + done) * FS_BLOCK_SECTORS, m * FS_BLOCK_SECTORS, &fs_tx_buf[0]) then
+            fs_io_bad <- true
+            return false
+        end
+        for i in 0 .. m do
+            fs_cache_drop(start + done + i)
+        end
+        done <- done + m
+    end
+    return true
+end
+
+-- Number of 512-byte sectors in which a block image differs from the block at home; all of them when the home cannot be read.
+proc fs_tx_sectors_changed(block: u64, img: @u8) -> u64 in fs
+    home = fs_home_peek(block)
+    if home == 0 then return FS_BLOCK_SECTORS end
+    var n: u64 = 0
+    for s in 0 .. FS_BLOCK_SECTORS do
+        if not fs_same(&home[s * BLK_SECTOR], &img[s * BLK_SECTOR], BLK_SECTOR) then n <- n + 1 end
+    end
+    return n
+end
+
+proc fs_j_magic(p: @u8, magic: str) -> bool in fs
+    return fs_same(p, &magic.bytes[0], FS_MAGIC_LEN)
+end
+
+-- SHA-256 over the descriptor of n blocks up to the end of its block list, which is zero behind it, and the n images.
+proc fs_j_sum(n: u64, out: @u8) in fs
+    var h: Sha256
+    sha256_init(&h)
+    sha256_update(&h, &fs_tx_buf[0], FS_J_LIST + n * 8)
+    sha256_update(&h, fs_tx_slot(0), n * FS_BLOCK)
+    sha256_final(&h, out)
+end
+
+-- Fills the descriptor and the commit block around the n images of the transaction buffer.
+proc fs_j_seal(n: u64) in fs
+    d = &fs_tx_buf[0]
+    mem.set(d, 0, FS_BLOCK)
+    mem.copy(d, &FS_J_DESC.bytes[0], FS_MAGIC_LEN)
+    dh = fs_j_headp(d)
+    dh.seq <- fs_j_seq
+    dh.count <- n
+    for i in 0 .. n do
+        w = fs_j_word(d, i)
+        w^ <- fs_tx_block[i]
+    end
+    c = &fs_tx_buf[(n + 1) * FS_BLOCK]
+    mem.set(c, 0, FS_BLOCK)
+    mem.copy(c, &FS_J_COMMIT.bytes[0], FS_MAGIC_LEN)
+    ch = fs_j_headp(c)
+    ch.seq <- fs_j_seq
+    ch.count <- n
+    fs_j_sum(n, &c[FS_J_LIST])
+end
+
+-- Writes the n images of the transaction home, the superblock first, so an upgrade to TamFS 3 is never left half switched.
+proc fs_tx_checkpoint(n: u64) -> bool in fs
+    i0 = fs_tx_find(0)
+    if i0 != FS_NONE and not fs_home_write(0, fs_tx_slot(i0)) then return false end
+    for i in 0 .. n do
+        if i != i0 and not fs_home_write(fs_tx_block[i], fs_tx_slot(i)) then return false end
+    end
+    return true
+end
+
+-- Sets the head fields of a superblock image.
+proc fs_j_head_into(p: @u8, head: u64, seq: u64) in fs
+    s = trust @TamSuper p
+    s.journal_head <- head
+    s.journal_seq <- seq
+end
+
+-- Starts the journal over at its first block; the superblock at home learns the new head first, so recovery never follows records about to be overwritten.
+proc fs_j_wrap() -> bool in fs
+    home = fs_home_peek(0)
+    if home == 0 then return false end
+    mem.copy(&fs_data_buf[0], home, FS_BLOCK)
+    fs_j_head_into(&fs_data_buf[0], 0, fs_j_seq)
+    if not fs_home_write(0, &fs_data_buf[0]) then return false end
+    fs_j_head_into(&fs_super_buf[0], 0, fs_j_seq)
+    i = fs_tx_find(0)
+    if i != FS_NONE then fs_j_head_into(fs_tx_slot(i), 0, fs_j_seq) end
+    fs_j_head <- 0
+    fs_j_hseq <- fs_j_seq
+    fs_j_pos <- 0
+    fs_j_last_n <- 0
+    return true
+end
+
+-- Moves the head stored at home behind the newest record, so that a block it holds can be written in place without recovery ever replaying the older image.
+proc fs_j_retire() -> bool in fs
+    home = fs_home_peek(0)
+    if home == 0 then return false end
+    mem.copy(&fs_data_buf[0], home, FS_BLOCK)
+    fs_j_head_into(&fs_data_buf[0], fs_j_pos, fs_j_seq)
+    if not fs_home_write(0, &fs_data_buf[0]) then return false end
+    fs_j_head_into(&fs_super_buf[0], fs_j_pos, fs_j_seq)
+    fs_j_head <- fs_j_pos
+    fs_j_hseq <- fs_j_seq
+    fs_j_last_n <- 0
+    return true
+end
+
+-- Commits the current transaction: a single block that changes in one sector goes home in place, which a sector write does atomically, anything else as a record into the journal and then home.
+proc fs_tx_commit() -> bool in fs
+    n = fs_tx_count
+    if n == 0 then
+        fs_tx_reset()
+        return true
+    end
+    if fs_io_bad then return false end
+    b0 = fs_tx_block[0]
+    if n == 1 and fs_tx_sectors_changed(b0, fs_tx_slot(0)) <= 1 then
+        if fs_j_in_last(b0) then
+            if b0 == 0 then
+                fs_j_head_into(fs_tx_slot(0), fs_j_pos, fs_j_seq)
+                fs_j_head_into(&fs_super_buf[0], fs_j_pos, fs_j_seq)
+                fs_j_head <- fs_j_pos
+                fs_j_hseq <- fs_j_seq
+                fs_j_last_n <- 0
+            elif not fs_j_retire() then
+                return false
+            end
+        end
+        ok = fs_home_write(b0, fs_tx_slot(0))
+        fs_tx_reset()
+        return ok
+    end
+    if fs_j_pos + n + 2 > fs_j_len then
+        if not fs_j_wrap() then return false end
+    end
+    fs_j_seal(n)
+    if not fs_j_put(fs_j_pos, 0, n + 2) then return false end
+    if not fs_tx_checkpoint(n) then return false end
+    for i in 0 .. n do
+        fs_j_last[i] <- fs_tx_block[i]
+    end
+    fs_j_last_n <- n
+    fs_j_pos <- fs_j_pos + n + 2
+    fs_j_seq <- fs_j_seq + 1
+    fs_tx_reset()
+    return true
+end
+
+-- Commits the transaction so far once it fills half of what one may hold; called where the file system is consistent between two steps of a large change.
+proc fs_tx_point() -> bool in fs
+    if fs_io_bad then return false end
+    if fs_j_len == 0 then return true end
+    if (fs_tx_count + FS_TX_CACHED) * 2 < fs_tx_cap() then return true end
+    return fs_sync()
+end
+
+-- Takes the journal fields of a TamFS 3 superblock; false when they do not fit the file system.
+proc fs_j_take(s: @TamSuper) -> bool in fs
+    fs_j_start <- 0
+    fs_j_len <- 0
+    fs_j_head <- 0
+    fs_j_hseq <- 0
+    fs_j_last_n <- 0
+    len = s.journal_blocks
+    if len == 0 then return true end
+    start = s.journal_start
+    count = s.block_count
+    if len < FS_J_MIN or start < 1 + s.bitmap_blocks or start >= count or len > count - start or s.journal_head > len then return false end
+    fs_j_start <- start
+    fs_j_len <- len
+    fs_j_head <- s.journal_head
+    fs_j_hseq <- s.journal_seq
+    return true
+end
+
+-- Checks the record of n images in the transaction buffer: the SHA-256 in its commit block and home blocks inside the file system but outside the journal; fills fs_tx_block from its descriptor.
+proc fs_j_valid(n: u64, count: u64) -> bool in fs
+    var sum: [u8; 32]
+    fs_j_sum(n, &sum[0])
+    if not fs_same(&sum[0], &fs_tx_buf[(n + 1) * FS_BLOCK + FS_J_LIST], 32) then return false end
+    for i in 0 .. n do
+        b = fs_j_word(&fs_tx_buf[0], i)^
+        if b >= count or (b >= fs_j_start and b - fs_j_start < fs_j_len) then return false end
+        fs_tx_block[i] <- b
+    end
+    return true
+end
+
+-- Follows the records from the persisted head and replays the newest when it is whole and a home block differs from it; leaves fs_j_pos and fs_j_seq behind the chain.
+proc fs_j_recover(count: u64) -> bool in fs
+    fs_j_replays <- 0
+    fs_j_last_n <- 0
+    fs_tx_reset()
+    var pos = fs_j_head
+    var seq = fs_j_hseq
+    var last = FS_NONE
+    var last_n: u64 = 0
+    while fs_j_len > 0 and pos + 3 <= fs_j_len do
+        if not fs_j_get(pos, 0, 1) then return false end
+        d = fs_j_headp(&fs_tx_buf[0])
+        n = d.count
+        if not fs_j_magic(&fs_tx_buf[0], FS_J_DESC) or d.seq != seq or n == 0 or n > FS_TX_CAP or n + 2 > fs_j_len - pos then break end
+        if not fs_j_get(pos + n + 1, 1, 1) then return false end
+        c = fs_j_headp(fs_tx_slot(0))
+        if not fs_j_magic(fs_tx_slot(0), FS_J_COMMIT) or c.seq != seq or c.count != n then break end
+        last <- pos
+        last_n <- n
+        pos <- pos + n + 2
+        seq <- seq + 1
+    end
+    if last != FS_NONE then
+        if not fs_j_get(last, 0, last_n + 2) then return false end
+        if fs_j_valid(last_n, count) then
+            var behind = false
+            for i in 0 .. last_n do
+                home = fs_home_peek(fs_tx_block[i])
+                if home == 0 then return false end
+                if not fs_same(home, fs_tx_slot(i), FS_BLOCK) then behind <- true end
+            end
+            if behind then
+                fs_tx_count <- last_n
+                ok = fs_tx_checkpoint(last_n)
+                fs_tx_count <- 0
+                if not ok then return false end
+                fs_j_replays <- 1
+            end
+            for i in 0 .. last_n do
+                fs_j_last[i] <- fs_tx_block[i]
+            end
+            fs_j_last_n <- last_n
+        else
+            pos <- last
+            seq <- seq - 1
+        end
+    end
+    fs_j_pos <- pos
+    fs_j_seq <- seq
+    fs_tx_reset()
+    return true
+end
+
+proc fs_journal_blocks() -> u64 in fs
+    if not fs_is_mounted then return 0 end
+    return fs_j_len
+end
+
+-- Transactions the last mount replayed from the journal.
+proc fs_journal_replays() -> u64 in fs
+    return fs_j_replays
+end
+
+proc fs_ck_bit(i: u64) -> bool in fs
+    return (fs_tx_buf[i / 8] as u64 >> (i % 8)) & 1 != 0
+end
+
+proc fs_ck_set(i: u64) in fs
+    fs_tx_buf[i / 8] <- (fs_tx_buf[i / 8] as u64 | (1 << (i % 8))) as u8
+end
+
+-- Marks blocks start to start + count - 1 as referenced where they lie in the range of this pass; a second reference is a fault.
+proc fs_ck_mark(out: @FsCheck, start: u64, count: u64) in fs
+    var lo = start
+    var hi = start + count
+    if lo < fs_ck_lo then lo <- fs_ck_lo end
+    if hi > fs_ck_hi then hi <- fs_ck_hi end
+    var b = lo
+    while b < hi do
+        i = b - fs_ck_lo
+        if fs_ck_bit(i) then out.twice <- out.twice + 1 else fs_ck_set(i) end
+        b <- b + 1
+    end
+end
+
+-- True when blocks start to start + count - 1 lie in the data area.
+proc fs_ck_inside(start: u64, count: u64) -> bool in fs
+    return start >= fs_data_block and start < fs_block_count and count <= fs_block_count - start
+end
+
+-- Marks the blocks of inode d and in the first pass counts it when its fields or extents are broken; false on a device error.
+proc fs_ck_inode(out: @FsCheck, d: @TamInode) -> bool in fs
+    n = d.extents as u64
+    var bad = d.kind as u64 > FS_KIND_DIR or d.mode as u64 > FS_MODE_MAX or n > FS_EXT_MAX
+    if d.kind as u64 == FS_KIND_DIR and d.size % FS_DIRENT_SIZE != 0 then bad <- true end
+    ind = d.indirect as u64
+    if ind != 0 then
+        if n <= FS_EXT_INODE or not fs_ck_inside(ind, 1) then bad <- true end
+        if fs_ck_inside(ind, 1) then fs_ck_mark(out, ind, 1) end
+    elif n > FS_EXT_INODE then
+        bad <- true
+    end
+    var m = n
+    if m > FS_EXT_MAX then m <- FS_EXT_INODE end
+    if m > FS_EXT_INODE and not fs_ck_inside(ind, 1) then m <- FS_EXT_INODE end
+    var next: u64 = 0
+    for i in 0 .. m do
+        e = fs_ext(d, i)
+        if e == 0 then return false end
+        el = e.logical as u64
+        es = e.start as u64
+        ec = e.count as u64
+        if ec == 0 or el < next or el + ec > FS_MAX_BLOCKS then bad <- true end
+        next <- el + ec
+        if fs_ck_inside(es, ec) then fs_ck_mark(out, es, ec) else bad <- true end
+    end
+    if bad and fs_ck_first then out.bad_inodes <- out.bad_inodes + 1 end
+    return true
+end
+
+-- One pass over the blocks from fs_ck_lo to fs_ck_hi: marks what the journal and the inodes reference and compares it with the bitmap.
+proc fs_ck_blocks(out: @FsCheck) -> bool in fs
+    mem.set(&fs_tx_buf[0], 0, (fs_ck_hi - fs_ck_lo + 7) / 8)
+    if fs_j_len != 0 then fs_ck_mark(out, fs_j_start, fs_j_len) end
+    var d: TamInode
+    mem.copy(fs_bytes(&d), fs_bytes(fs_table()), FS_INODE_SIZE)
+    if not fs_ck_inode(out, &d) then return false end
+    for n in FS_ROOT .. fs_inode_count do
+        if not fs_iget(n, &d) then return false end
+        if d.kind != 0 then
+            if fs_ck_first then
+                if d.kind as u64 == FS_KIND_DIR then out.dirs <- out.dirs + 1 else out.files <- out.files + 1 end
+            end
+            if not fs_ck_inode(out, &d) then return false end
+        end
+    end
+    var b = fs_ck_lo
+    if b < fs_data_block then b <- fs_data_block end
+    while b < fs_ck_hi do
+        if not fs_bmp_at(b) then return false end
+        off = b % FS_BITS_PER_BLOCK
+        used = (fs_bmp_buf[off / 8] as u64 >> (off % 8)) & 1 != 0
+        referenced = fs_ck_bit(b - fs_ck_lo)
+        if used then out.used <- out.used + 1 end
+        if used and not referenced then out.unreferenced <- out.unreferenced + 1 end
+        if referenced and not used then out.unmarked <- out.unmarked + 1 end
+        b <- b + 1
+    end
+    return true
+end
+
+-- True when the entry names a valid child of directory dn.
+proc fs_ck_entry_ok(e: @TamDirEntry, dn: u64) -> bool in fs
+    c = e.inode as u64
+    nl = e.len as u64
+    if c <= FS_ROOT or c >= fs_inode_count or nl == 0 or nl > FS_NAME_MAX then return false end
+    for k in 0 .. nl do
+        if e.name[k] == '/' or e.name[k] == 0 then return false end
+    end
+    for k in nl .. FS_NAME_MAX do
+        if e.name[k] != 0 then return false end
+    end
+    if e.name[0] == '.' and (nl == 1 or (nl == 2 and e.name[1] == '.')) then return false end
+    var child: TamInode
+    if not fs_iget(c, &child) then return false end
+    return child.kind != 0 and child.kind == e.kind and child.parent as u64 == dn
+end
+
+-- One pass over the inodes from fs_ck_lo to fs_ck_hi: walks every directory, counts broken entries in the first pass, and inodes named twice or never.
+proc fs_ck_links(out: @FsCheck) -> bool in fs
+    mem.set(&fs_tx_buf[0], 0, (fs_ck_hi - fs_ck_lo + 7) / 8)
+    var d: TamInode
+    var ent: [u8; 64]
+    for dn in FS_ROOT .. fs_inode_count do
+        if not fs_iget(dn, &d) then return false end
+        if d.kind as u64 == FS_KIND_DIR then
+            slots = d.size / FS_DIRENT_SIZE
+            for s in 0 .. slots do
+                p = fs_dir_entry(&d, s)
+                if p == 0 then return false end
+                mem.copy(&ent[0], &fs_ent[0], FS_DIRENT_SIZE)
+                e = fs_dirent(&ent[0], 0)
+                c = e.inode as u64
+                if c == 0 then
+                    var dirty = false
+                    for k in 0 .. FS_DIRENT_SIZE do
+                        if ent[k] != 0 then dirty <- true end
+                    end
+                    if dirty and fs_ck_first then out.bad_entries <- out.bad_entries + 1 end
+                elif not fs_ck_entry_ok(e, dn) then
+                    if fs_io_bad then return false end
+                    if fs_ck_first then out.bad_entries <- out.bad_entries + 1 end
+                elif c >= fs_ck_lo and c < fs_ck_hi then
+                    if fs_ck_bit(c - fs_ck_lo) then out.bad_entries <- out.bad_entries + 1 else fs_ck_set(c - fs_ck_lo) end
+                end
+            end
+        end
+    end
+    var n = fs_ck_lo
+    if n <= FS_ROOT then n <- FS_ROOT + 1 end
+    while n < fs_ck_hi do
+        if not fs_iget(n, &d) then return false end
+        if d.kind != 0 and not fs_ck_bit(n - fs_ck_lo) then out.bad_inodes <- out.bad_inodes + 1 end
+        n <- n + 1
+    end
+    return true
+end
+
+-- Compares the bitmap with what the journal and the inodes reference and walks every directory; false when nothing is mounted or a device access failed, otherwise the faults are in out.
+proc fs_check(out: @FsCheck) -> bool in fs
+    mem.set(trust @u8 out, 0, sizeof(FsCheck))
+    if not fs_begin() then return false end
+    out.blocks <- fs_block_count - fs_data_block
+    var root: TamInode
+    if not fs_iget(FS_ROOT, &root) then return fs_done() and false end
+    if root.kind as u64 != FS_KIND_DIR or root.parent as u64 != FS_ROOT then out.bad_inodes <- out.bad_inodes + 1 end
+    fs_ck_first <- true
+    var lo: u64 = 0
+    while lo < fs_block_count do
+        fs_ck_lo <- lo
+        var hi = fs_block_count
+        if hi - lo > FS_CK_BITS then hi <- lo + FS_CK_BITS end
+        fs_ck_hi <- hi
+        if not fs_ck_blocks(out) then return fs_done() and false end
+        fs_ck_first <- false
+        lo <- hi
+    end
+    fs_ck_first <- true
+    lo <- 0
+    while lo < fs_inode_count do
+        fs_ck_lo <- lo
+        var top = fs_inode_count
+        if top - lo > FS_CK_BITS then top <- lo + FS_CK_BITS end
+        fs_ck_hi <- top
+        if not fs_ck_links(out) then return fs_done() and false end
+        fs_ck_first <- false
+        lo <- top
+    end
+    out.faults <- out.unreferenced + out.unmarked + out.twice + out.bad_entries + out.bad_inodes
+    return fs_done()
+end

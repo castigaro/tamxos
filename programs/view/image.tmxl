@@ -1,0 +1,262 @@
+-- The viewer's pictures: BMP with 1, 4, 8, 24 or 32 bits per pixel without compression, and PPM and PGM in binary or text form up to 255, read in place from the file's bytes.
+
+const VI_NONE: u64 = 0
+const VI_BMP: u64 = 1
+const VI_PNM: u64 = 2
+
+-- Why a picture could not be shown.
+const VI_OK: u64 = 0
+const VI_E_SHORT: u64 = 1
+const VI_E_HEADER: u64 = 2
+const VI_E_SIZE: u64 = 3
+const VI_E_DEPTH: u64 = 4
+const VI_E_COMPRESSED: u64 = 5
+const VI_E_MAXVAL: u64 = 6
+const VI_E_DATA: u64 = 7
+
+-- The largest side the viewer takes.
+const VI_MAX_SIDE: u64 = 16384
+
+-- A parsed picture: where its pixels start in the file, how a row is laid out, and for a BMP the palette and the order of the rows.
+record VwImage
+    kind      : u64
+    width     : u64
+    height    : u64
+    bpp       : u64
+    data      : u64
+    stride    : u64
+    bottom_up : bool
+    palette   : u64
+    colours   : u64
+    -- For a PNM: 3 channels or 1, and the largest sample value.
+    channels  : u64
+    maxval    : u64
+    -- For a 32-bit BMP: the shift of each 8-bit channel.
+    rshift    : u64
+    gshift    : u64
+    bshift    : u64
+end
+
+proc vi_u16(p: @u8, at: u64) -> u64 in any
+    return p[at] as u64 | (p[at + 1] as u64) << 8
+end
+
+proc vi_u32(p: @u8, at: u64) -> u64 in any
+    return vi_u16(p, at) | vi_u16(p, at + 2) << 16
+end
+
+-- The kind the first bytes announce: BM, or P2, P3, P5, P6.
+proc vi_sniff(p: @u8, n: u64) -> u64 in any
+    if n < 2 then return VI_NONE end
+    if p[0] == 'B' and p[1] == 'M' then return VI_BMP end
+    if p[0] == 'P' and (p[1] == '2' or p[1] == '3' or p[1] == '5' or p[1] == '6') then return VI_PNM end
+    return VI_NONE
+end
+
+proc vi_error_text(code: u64) -> str in any
+    if code == VI_E_SHORT then return "the file ends early" end
+    if code == VI_E_HEADER then return "a broken header" end
+    if code == VI_E_SIZE then return "a width or height of 0 or above 16384" end
+    if code == VI_E_DEPTH then return "a colour depth the viewer does not know" end
+    if code == VI_E_COMPRESSED then return "a compressed BMP" end
+    if code == VI_E_MAXVAL then return "samples above 255" end
+    if code == VI_E_DATA then return "a bad sample" end
+    return "not a picture"
+end
+
+-- The shift of a mask that is eight set bits in a row, or 32 for any other mask.
+proc vi_mask_shift(mask: u64) -> u64 in any
+    for s in 0 .. 25 do
+        if mask == 0xFF << s then return s end
+    end
+    return 32
+end
+
+proc vi_parse_bmp(p: @u8, n: u64, img: @VwImage) -> u64 in any
+    if n < 54 then return VI_E_SHORT end
+    data = vi_u32(p, 10)
+    hdr = vi_u32(p, 14)
+    if hdr < 40 or 14 + hdr > n then return VI_E_HEADER end
+    w = vi_u32(p, 18)
+    var h = vi_u32(p, 22)
+    img.bottom_up <- true
+    -- A negative height is a picture stored from the top.
+    if h & 0x80000000 != 0 then
+        h <- (0x100000000 - h) & 0xFFFFFFFF
+        img.bottom_up <- false
+    end
+    if w == 0 or h == 0 or w > VI_MAX_SIDE or h > VI_MAX_SIDE or w & 0x80000000 != 0 then return VI_E_SIZE end
+    bpp = vi_u16(p, 28)
+    comp = vi_u32(p, 30)
+    if bpp != 1 and bpp != 4 and bpp != 8 and bpp != 24 and bpp != 32 then return VI_E_DEPTH end
+    img.rshift <- 16
+    img.gshift <- 8
+    img.bshift <- 0
+    if comp == 3 and bpp == 32 then
+        if 14 + 40 + 12 > n then return VI_E_HEADER end
+        img.rshift <- vi_mask_shift(vi_u32(p, 54))
+        img.gshift <- vi_mask_shift(vi_u32(p, 58))
+        img.bshift <- vi_mask_shift(vi_u32(p, 62))
+        if img.rshift == 32 or img.gshift == 32 or img.bshift == 32 then return VI_E_DEPTH end
+    elif comp != 0 then
+        return VI_E_COMPRESSED
+    end
+    img.colours <- 0
+    img.palette <- 14 + hdr
+    if bpp <= 8 then
+        var used = vi_u32(p, 46)
+        if used == 0 or used > (1 << bpp) then used <- 1 << bpp end
+        if img.palette + used * 4 > n then return VI_E_SHORT end
+        img.colours <- used
+    end
+    stride = (w * bpp + 31) / 32 * 4
+    if data > n or stride * h > n - data then return VI_E_SHORT end
+    img.kind <- VI_BMP
+    img.width <- w
+    img.height <- h
+    img.bpp <- bpp
+    img.data <- data
+    img.stride <- stride
+    return VI_OK
+end
+
+-- Skips blanks and comments of a PNM header from at; the position of the next token.
+proc vi_pnm_skip(p: @u8, n: u64, at: u64) -> u64 in any
+    var i = at
+    while i < n do
+        c = p[i]
+        if c == '#' then
+            while i < n and p[i] != 10 do i <- i + 1 end
+        elif c == ' ' or c == 9 or c == 10 or c == 13 then
+            i <- i + 1
+        else
+            return i
+        end
+    end
+    return i
+end
+
+-- Reads a decimal number from at into out; the position after it, or n + 1 when none is there.
+proc vi_pnm_number(p: @u8, n: u64, at: u64, out: @u64) -> u64 in any
+    var i = vi_pnm_skip(p, n, at)
+    if i >= n or p[i] < '0' or p[i] > '9' then return n + 1 end
+    var v: u64 = 0
+    while i < n and p[i] >= '0' and p[i] <= '9' do
+        v <- v * 10 + (p[i] - '0') as u64
+        if v > 0xFFFFFFFF then return n + 1 end
+        i <- i + 1
+    end
+    out^ <- v
+    return i
+end
+
+-- A text PNM's samples are rewritten in place as one byte each, which never overtakes the reading.
+proc vi_pnm_pack(p: @u8, n: u64, at: u64, count: u64) -> u64 in any
+    var r = at
+    for k in 0 .. count do
+        var v: u64 = 0
+        r <- vi_pnm_number(p, n, r, &v)
+        if r > n then return VI_E_SHORT end
+        if v > 255 then return VI_E_DATA end
+        p[at + k] <- v as u8
+    end
+    return VI_OK
+end
+
+proc vi_parse_pnm(p: @u8, n: u64, img: @VwImage) -> u64 in any
+    text = p[1] == '2' or p[1] == '3'
+    var channels: u64 = 1
+    if p[1] == '3' or p[1] == '6' then channels <- 3 end
+    var w: u64 = 0
+    var h: u64 = 0
+    var maxval: u64 = 0
+    var at = vi_pnm_number(p, n, 2, &w)
+    if at > n then return VI_E_HEADER end
+    at <- vi_pnm_number(p, n, at, &h)
+    if at > n then return VI_E_HEADER end
+    at <- vi_pnm_number(p, n, at, &maxval)
+    if at >= n then return VI_E_HEADER end
+    if w == 0 or h == 0 or w > VI_MAX_SIDE or h > VI_MAX_SIDE then return VI_E_SIZE end
+    if maxval == 0 or maxval > 255 then return VI_E_MAXVAL end
+    -- One blank ends the header of a binary PNM.
+    at <- at + 1
+    count = w * h * channels
+    if text then
+        code = vi_pnm_pack(p, n, at, count)
+        if code != VI_OK then return code end
+    elif at > n or count > n - at then
+        return VI_E_SHORT
+    end
+    img.kind <- VI_PNM
+    img.width <- w
+    img.height <- h
+    img.bpp <- channels * 8
+    img.data <- at
+    img.stride <- w * channels
+    img.bottom_up <- false
+    img.channels <- channels
+    img.maxval <- maxval
+    return VI_OK
+end
+
+-- Parses the picture in the n bytes at p; VI_OK with img filled, or why not.
+proc vi_parse(p: @u8, n: u64, img: @VwImage) -> u64 in any
+    kind = vi_sniff(p, n)
+    if kind == VI_BMP then return vi_parse_bmp(p, n, img) end
+    if kind == VI_PNM then return vi_parse_pnm(p, n, img) end
+    return VI_E_HEADER
+end
+
+proc vi_scale(v: u64, maxval: u64) -> u64 in any
+    if maxval == 255 then return v end
+    var s = v * 255 / maxval
+    if s > 255 then s <- 255 end
+    return s
+end
+
+-- The colour 0xRRGGBB of the pixel at x, y counted from the top left.
+proc vi_pixel(p: @u8, img: @VwImage, x: u64, y: u64) -> u32 in any
+    var row = y
+    if img.bottom_up then row <- img.height - 1 - y end
+    at = img.data + row * img.stride
+    if img.kind == VI_PNM then
+        if img.channels == 1 then
+            g = vi_scale(p[at + x] as u64, img.maxval)
+            return (g << 16 | g << 8 | g) as u32
+        end
+        q = at + x * 3
+        r = vi_scale(p[q] as u64, img.maxval)
+        g = vi_scale(p[q + 1] as u64, img.maxval)
+        b = vi_scale(p[q + 2] as u64, img.maxval)
+        return (r << 16 | g << 8 | b) as u32
+    end
+    if img.bpp == 24 then
+        q = at + x * 3
+        return ((p[q + 2] as u64) << 16 | (p[q + 1] as u64) << 8 | p[q] as u64) as u32
+    end
+    if img.bpp == 32 then
+        v = vi_u32(p, at + x * 4)
+        return ((v >> img.rshift & 0xFF) << 16 | (v >> img.gshift & 0xFF) << 8 | v >> img.bshift & 0xFF) as u32
+    end
+    var index: u64 = 0
+    if img.bpp == 8 then
+        index <- p[at + x] as u64
+    elif img.bpp == 4 then
+        b = p[at + x / 2] as u64
+        if x % 2 == 0 then index <- b >> 4 else index <- b & 0xF end
+    else
+        b = p[at + x / 8] as u64
+        index <- b >> (7 - x % 8) & 1
+    end
+    if index >= img.colours then return 0 end
+    e = img.palette + index * 4
+    return ((p[e + 2] as u64) << 16 | (p[e + 1] as u64) << 8 | p[e] as u64) as u32
+end
+
+-- The largest zoom up to 1 that shows a picture of w x h whole in an area of aw x ah, as numerator << 32 | denominator.
+proc vi_fit(w: u64, h: u64, aw: u64, ah: u64) -> u64 in any
+    if w == 0 or h == 0 or aw == 0 or ah == 0 then return 1 << 32 | 1 end
+    if w <= aw and h <= ah then return 1 << 32 | 1 end
+    if aw * h <= ah * w then return aw << 32 | w end
+    return ah << 32 | h
+end

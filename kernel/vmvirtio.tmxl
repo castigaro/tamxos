@@ -1,0 +1,181 @@
+-- The legacy virtio-pci transport of a guest's virtio devices (M60a, ADR 0086): the registers in BAR0's I/O ports as Linux's virtio_pci_legacy drives them, the notifications that run a device, and the interrupts by MSI-X or INTx.
+
+use "vmvirtq.tmxl"
+use "vmpci.tmxl"
+use "vmblk.tmxl"
+use "vmvcon.tmxl"
+use "vmnet.tmxl"
+use "vmvsock.tmxl"
+
+-- The legacy registers' offsets in BAR0.
+const VMVIRTIO_FEATURES: u64 = 0x00
+const VMVIRTIO_GUEST_FEATURES: u64 = 0x04
+const VMVIRTIO_QUEUE_PFN: u64 = 0x08
+const VMVIRTIO_QUEUE_NUM: u64 = 0x0C
+const VMVIRTIO_QUEUE_SEL: u64 = 0x0E
+const VMVIRTIO_QUEUE_NOTIFY: u64 = 0x10
+const VMVIRTIO_STATUS: u64 = 0x12
+const VMVIRTIO_ISR: u64 = 0x13
+const VMVIRTIO_CONFIG_VECTOR: u64 = 0x14
+const VMVIRTIO_QUEUE_VECTOR: u64 = 0x16
+-- Where the device configuration starts with MSI-X enabled and without.
+const VMVIRTIO_CONFIG_MSIX: u64 = 0x18
+const VMVIRTIO_CONFIG_PLAIN: u64 = 0x14
+-- The ISR status bit of a used buffer.
+const VMVIRTIO_ISR_QUEUE: u64 = 1
+
+-- True when n names a present virtio device, not the bridge, the shared memory or an empty slot.
+proc vmvirtio_dev(g: @Guest, n: u64) -> bool in any
+    if n == 0 or n >= VM_PCI_DEVS then return false end
+    d = vmpci_dev(g, n)
+    return d.present and d.kind != VM_VIRTIO_NONE and d.kind != VM_PCI_SHM
+end
+
+-- True when the selected queue lies within the device's queues.
+proc vmvirtio_selected(d: @VmPciDev) -> bool in any
+    return d.queue_sel < vmpci_queues(d.kind) and d.queue_sel < VM_VQ_PER_DEV
+end
+
+-- Byte off of a device's configuration, answered by its kind.
+proc vmvirtio_config(g: @Guest, d: @VmPciDev, off: u64) -> u64 in any
+    if d.kind == VM_VIRTIO_BLK then return vmblk_config(g, d, off) as u64 end
+    if d.kind == VM_VIRTIO_CONSOLE then return vmvcon_config(g, d, off) as u64 end
+    if d.kind == VM_VIRTIO_NET then return vmnet_config(g, d, off) as u64 end
+    if d.kind == VM_VIRTIO_VSOCK then return vmvsock_config(g, d, off) as u64 end
+    return 0
+end
+
+-- Resets a device after a write of 0 to its status: the queues' rings, indexes and vectors, the features taken, the ISR status with the INTx line, and the configuration vector.
+proc vmvirtio_reset(g: @Guest, d: @VmPciDev) in any
+    for k in 0 .. VM_VQ_PER_DEV do
+        q = &d.vq[k]
+        q.pfn <- 0
+        q.last_avail <- 0
+        q.used_idx <- 0
+        q.vector <- VM_PCI_NONE
+    end
+    d.guest_features <- 0
+    d.isr <- 0
+    d.status <- 0
+    d.queue_sel <- 0
+    d.config_vector <- VM_PCI_NONE
+    d.intx <- false
+    vmpci_intx_sync(g, d)
+end
+
+-- Raises a device's interrupt for a queue unless the guest asked for none: the ISR status, the queue's count, and its MSI-X entry while MSI-X is enabled, else the INTx line.
+proc vmvirtio_interrupt(g: @Guest, d: @VmPciDev, q: @VmVirtq) in any
+    if vmvq_no_interrupt(g, q) then return end
+    d.isr <- d.isr | VMVIRTIO_ISR_QUEUE
+    q.interrupts <- q.interrupts + 1
+    if vmpci_msix_on(d) then
+        if q.vector != VM_PCI_NONE then vmpci_msix_fire(g, d, q.vector) end
+    else
+        d.intx <- true
+        vmpci_intx_sync(g, d)
+    end
+end
+
+-- A notification of queue k: its count up and the device drains it.
+proc vmvirtio_notify(g: @Guest, d: @VmPciDev, k: u64) in any
+    if k >= vmpci_queues(d.kind) or k >= VM_VQ_PER_DEV then return end
+    q = &d.vq[k % VM_VQ_PER_DEV]
+    q.kicks <- q.kicks + 1
+    if not vmvq_ready(q) then return end
+    if d.kind == VM_VIRTIO_BLK then
+        vmblk_kick(g, d, q)
+    elif d.kind == VM_VIRTIO_CONSOLE then
+        vmvcon_kick(g, d, q)
+    elif d.kind == VM_VIRTIO_NET then
+        vmnet_kick(g, d, q)
+    elif d.kind == VM_VIRTIO_VSOCK then
+        vmvsock_kick(g, d, q)
+    end
+end
+
+-- A vector a guest writes, kept only when it names an MSI-X entry.
+proc vmvirtio_vector(v: u64) -> u64 in any
+    if v < VM_PCI_MSIX_ENTRIES then return v end
+    return VM_PCI_NONE
+end
+
+-- A read of size bytes (1, 2 or 4) at offset of device n's BAR0; all ones for a device that is not there and for offsets nothing answers.
+proc vmvirtio_in(g: @Guest, n: u64, offset: u64, size: u64) -> u64 in any
+    ones = vmpci_ones(size)
+    if not vmvirtio_dev(g, n) then return ones end
+    d = vmpci_dev(g, n)
+    msix = vmpci_msix_on(d)
+    var config = VMVIRTIO_CONFIG_PLAIN
+    if msix then config <- VMVIRTIO_CONFIG_MSIX end
+    if offset >= config then
+        var cv: u64 = 0
+        for i in 0 .. 4 do
+            if i < size then cv <- cv | (vmvirtio_config(g, d, offset - config + i) << (i * 8)) end
+        end
+        return cv
+    end
+    sel = vmvirtio_selected(d)
+    q = &d.vq[d.queue_sel % VM_VQ_PER_DEV]
+    var v: u64 = ones
+    if offset == VMVIRTIO_FEATURES then
+        v <- d.features
+    elif offset == VMVIRTIO_GUEST_FEATURES then
+        v <- d.guest_features
+    elif offset == VMVIRTIO_QUEUE_PFN then
+        v <- 0
+        if sel then v <- q.pfn end
+    elif offset == VMVIRTIO_QUEUE_NUM then
+        v <- 0
+        if sel then v <- q.size end
+    elif offset == VMVIRTIO_QUEUE_SEL then
+        v <- d.queue_sel
+    elif offset == VMVIRTIO_QUEUE_NOTIFY then
+        v <- 0
+    elif offset == VMVIRTIO_STATUS then
+        v <- d.status
+    elif offset == VMVIRTIO_ISR then
+        v <- d.isr
+        d.isr <- 0
+        d.intx <- false
+        vmpci_intx_sync(g, d)
+    elif offset == VMVIRTIO_CONFIG_VECTOR and msix then
+        v <- d.config_vector
+    elif offset == VMVIRTIO_QUEUE_VECTOR and msix then
+        v <- VM_PCI_NONE
+        if sel then v <- q.vector end
+    end
+    return v & ones
+end
+
+-- A write of size bytes (1, 2 or 4) of value at offset of device n's BAR0; nothing for a device that is not there and for read-only offsets.
+proc vmvirtio_out(g: @Guest, n: u64, offset: u64, size: u64, value: u64) in any
+    if not vmvirtio_dev(g, n) then return end
+    d = vmpci_dev(g, n)
+    v = value & vmpci_ones(size)
+    sel = vmvirtio_selected(d)
+    q = &d.vq[d.queue_sel % VM_VQ_PER_DEV]
+    msix = vmpci_msix_on(d)
+    if offset == VMVIRTIO_GUEST_FEATURES then
+        d.guest_features <- v & d.features
+    elif offset == VMVIRTIO_QUEUE_PFN then
+        if sel then
+            q.pfn <- v
+            q.last_avail <- 0
+            q.used_idx <- 0
+        end
+    elif offset == VMVIRTIO_QUEUE_SEL then
+        d.queue_sel <- v & 0xFFFF
+    elif offset == VMVIRTIO_QUEUE_NOTIFY then
+        vmvirtio_notify(g, d, v & 0xFFFF)
+    elif offset == VMVIRTIO_STATUS then
+        if v & 0xFF == 0 then
+            vmvirtio_reset(g, d)
+        else
+            d.status <- v & 0xFF
+        end
+    elif offset == VMVIRTIO_CONFIG_VECTOR and msix then
+        d.config_vector <- vmvirtio_vector(v & 0xFFFF)
+    elif offset == VMVIRTIO_QUEUE_VECTOR and msix then
+        if sel then q.vector <- vmvirtio_vector(v & 0xFFFF) end
+    end
+end

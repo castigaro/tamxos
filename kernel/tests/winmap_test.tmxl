@@ -1,0 +1,195 @@
+-- Host test of winmap.tmxl: a tree of frames from a pmm over a static arena stands for the windows' tables; charges, promises, fills around a fault, pins, cuts, clears, the gate that keeps promised frames for their heaps, and the slots of the swap with its clock and its room.
+use "../winmap.tmxl"
+
+const T_ARENA_SIZE: u64 = 1056768
+const T_FRAMES: u64 = 256
+const T_TABLE_SIZE: u64 = 65536
+const T_BASE: u64 = 0xFFFF800000000000
+const T_SIZE: u64 = 0x40000000
+const T_LO: u64 = 0xFFFF800000010000
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+static t_heaps: [WinHeap; 3]
+
+static t_victim: WinVictim
+static t_swapped: WinSwapped
+static t_tag: [u8; 16]
+
+-- The address of the leaf entry for va in the test's tree, 0 when a level is missing.
+proc t_leaf_at(root: u64, va: u64) -> u64 in any
+    var table = root
+    var shift: u64 = 39
+    loop
+        at = table + ((va >> shift) & 0x1FF) * 8
+        if shift == 12 then return at end
+        entry = (trust @u64 at)^
+        if entry & WIN_PRESENT == 0 then return 0 end
+        table <- entry & WIN_ADDR
+        shift <- shift - 9
+    end
+    return 0
+end
+
+-- The leaf entry for va in the test's tree, 0 when a level is missing.
+proc t_leaf(root: u64, va: u64) -> u64 in any
+    var table = root
+    var shift: u64 = 39
+    loop
+        entry = (trust @u64 table)[(va >> shift) & 0x1FF]
+        if entry & WIN_PRESENT == 0 or shift == 12 then return entry end
+        table <- entry & WIN_ADDR
+        shift <- shift - 9
+    end
+    return 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- T_FRAMES * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    if not pmm_init(&t_info, KERNEL_LOAD) or pmm_free_frames() != T_FRAMES then return 1 end
+    -- 2: without setup nothing is charged on demand.
+    if win_demand() or win_fill(T_BASE, T_LO) != WIN_NONE or not win_pin(T_BASE, T_LO, 8) then return 2 end
+    -- 3: setup makes the PDPT over the three windows.
+    root = pmm_alloc_table()
+    if root == 0 or not win_setup(root, &t_heaps[0], 3, T_BASE, T_SIZE, false) or not win_demand() then return 3 end
+    if pmm_free_frames() != T_FRAMES - 2 or t_leaf(root, T_BASE) != 0 then return 3 end
+    free0 = pmm_free_frames()
+    -- 4: a charge of 64 pages promises them and two tables, and takes no frame.
+    if not win_grow(0, T_LO, T_LO + 64 * WIN_PAGE) then return 4 end
+    if win_heap_promised(0) != 66 or pmm_promised_frames() != 66 or pmm_free_frames() != free0 - 66 then return 4 end
+    if pmm_owned_frames(PMM_OWN_PROGRAM) != 0 or win_present(T_LO) then return 4 end
+    -- 5: a charge beyond the free frames is refused with nothing changed.
+    if win_grow(1, T_BASE + T_SIZE + 0x10000, T_BASE + T_SIZE + 0x10000 + 4096 * WIN_PAGE) or win_heap_promised(1) != 0 or pmm_promised_frames() != 66 then return 5 end
+    -- 6: a fault fills its 64 KiB around it from the promise, the tables too; the entries are writable, not executable and point at zeroed frames.
+    if win_fill(T_BASE, T_LO + 0x5123) != 16 then return 6 end
+    if win_heap_promised(0) != 48 or pmm_promised_frames() != 48 or pmm_free_frames() != free0 - 66 then return 6 end
+    if pmm_owned_frames(PMM_OWN_PROGRAM) != 16 or not win_present(T_LO) or not win_present(T_LO + 0xF000) or win_present(T_LO + 0x10000) then return 6 end
+    e = t_leaf(root, T_LO + 0x5000)
+    if e & WIN_PRESENT == 0 or e & WIN_WRITE == 0 or e & WIN_NO_EXEC == 0 then return 6 end
+    f = trust @u64 (e & WIN_ADDR)
+    if f[0] != 0 or f[511] != 0 then return 6 end
+    -- 7: the same page again fills nothing; outside the heap or in another window's nothing is filled.
+    if win_fill(T_BASE, T_LO + 0x5000) != 0 then return 7 end
+    if win_fill(T_BASE, T_LO - 8) != WIN_NONE or win_fill(T_BASE, T_LO + 64 * WIN_PAGE) != WIN_NONE then return 7 end
+    if win_fill(T_BASE + T_SIZE, T_LO + 0x20000) != WIN_NONE or win_fill(T_BASE + 8, T_LO + 0x20000) != WIN_NONE then return 7 end
+    -- 8: the end of the heap bounds the pages around a fault.
+    if win_fill(T_BASE, T_LO + 63 * WIN_PAGE) != 16 or win_heap_promised(0) != 32 then return 8 end
+    -- 9: a pin fills only the pages of its range that lie in the heap.
+    if not win_pin(T_BASE, T_LO + 0x20FF0, 0x20) or win_heap_promised(0) != 30 then return 9 end
+    if not win_present(T_LO + 0x20000) or not win_present(T_LO + 0x21000) or win_present(T_LO + 0x22000) then return 9 end
+    if not win_pin(T_BASE, T_LO - 0x2000, 0x1000) or not win_pin(T_BASE, T_LO, 0) then return 9 end
+    -- 10: a cut gives the pages from its end on back and keeps what the rest may need.
+    win_cut(0, T_LO + 0x8000)
+    if pmm_owned_frames(PMM_OWN_PROGRAM) != 8 or win_present(T_LO + 0x8000) or not win_present(T_LO + 0x7000) then return 10 end
+    if win_heap_promised(0) != 0 or pmm_promised_frames() != 0 then return 10 end
+    -- 11: a charge grows again from the cut, and a clear takes every promise back.
+    if not win_grow(0, T_LO, T_LO + 0x10000) or win_heap_promised(0) != 10 then return 11 end
+    if win_fill(T_BASE, T_LO + 0x9000) != 8 then return 11 end
+    win_clear(0)
+    if win_heap_promised(0) != 0 or pmm_promised_frames() != 0 or win_fill(T_BASE, T_LO) != WIN_NONE then return 11 end
+    if win_drop(T_LO, 0x10000) != 16 or pmm_owned_frames(PMM_OWN_PROGRAM) != 0 then return 11 end
+    -- 12: with every free frame promised a plain allocation is refused, while the heap still gets its pages.
+    free1 = pmm_free_frames()
+    lo1 = T_BASE + T_SIZE + 0x10000
+    if not win_grow(1, lo1, lo1 + (free1 - 2) * WIN_PAGE) or pmm_free_frames() != 0 then return 12 end
+    if pmm_alloc() != 0 or win_fresh(T_BASE + 2 * T_SIZE, WIN_PAGE, 0) != 0 then return 12 end
+    if win_fill(T_BASE + T_SIZE, lo1) != 16 or not win_present(lo1 + 0xF000) then return 12 end
+    win_clear(1)
+    if pmm_promised_frames() != 0 or win_drop(lo1, 0x10000) != 16 then return 12 end
+    -- 13: fresh frames map at once and stop at the free bytes they must leave.
+    va2 = T_BASE + 2 * T_SIZE
+    if win_fresh(va2, 3 * WIN_PAGE, 0) != 3 * WIN_PAGE or not win_present(va2 + 0x2000) then return 13 end
+    keep = (pmm_free_frames() - 4) * WIN_PAGE
+    if win_fresh(va2 + 0x3000, 16 * WIN_PAGE, keep) != 4 * WIN_PAGE then return 13 end
+    if win_drop(va2, 16 * WIN_PAGE) != 7 or win_present(va2) then return 13 end
+    t_swap(root)
+    return t_swap_result
+end
+
+static t_swap_result: u64
+
+-- Sections 14 to 21: swap's slots, the clock, a page out and back, the commit's room and stalls.
+proc t_swap(root: u64) in any
+    t_swap_result <- t_swap_in(root)
+end
+
+proc t_swap_in(root: u64) -> u64 in any
+    -- 14: eight slots in one frame count as room for promises.
+    tf = pmm_alloc()
+    win_swap_table(0, tf)
+    enter win do
+        win_low <- 4
+    end
+    before = pmm_free_frames()
+    if not win_swap_start(8) or win_swap_slots() != 8 or win_swap_free() != 8 or pmm_free_frames() != before + 8 then return 14 end
+    if win_swap_start(8) then return 14 end
+    -- 15: the clock clears a set accessed bit and takes the next page, holding a slot for it.
+    if not win_grow(0, T_LO, T_LO + 32 * WIN_PAGE) then return 15 end
+    if win_fill(T_BASE, T_LO) != 16 then return 15 end
+    a0 = trust @u64 t_leaf_at(root, T_LO)
+    a0^ <- a0^ | WIN_ACCESSED
+    room = pmm_free_frames()
+    if not win_victim(T_BASE, &t_victim) then return 15 end
+    if t_victim.va != T_LO + WIN_PAGE or t_victim.slot != 0 then return 15 end
+    if a0^ & WIN_ACCESSED != 0 or win_swap_free() != 7 then return 15 end
+    if pmm_free_frames() != room - 1 then return 15 end
+    if t_victim.frame != t_leaf(root, T_LO + WIN_PAGE) & WIN_ADDR then return 15 end
+    -- 16: out: the entry holds the slot, the frame goes back, the room is as before.
+    for i in 0 .. 16 do
+        t_tag[i] <- (i + 1) as u8
+    end
+    programs = pmm_owned_frames(PMM_OWN_PROGRAM)
+    if not win_swap_out(T_BASE, &t_victim, &t_tag[0], 77) then return 16 end
+    if t_leaf(root, T_LO + WIN_PAGE) != WIN_SWAPPED or pmm_owned_frames(PMM_OWN_PROGRAM) != programs - 1 or pmm_free_frames() != room then return 16 end
+    if win_heap_present(0) != 15 or win_heap_swapped(0) != 1 or win_heap_outs(0) != 1 then return 16 end
+    -- 17: a fault or a pin on it names the slot; win_slot_of gives its tag and counter.
+    if win_fill(T_BASE, T_LO + WIN_PAGE + 8) != WIN_IN_SLOT or win_pin_at(T_BASE, T_LO, 3 * WIN_PAGE) != T_LO + WIN_PAGE or win_pin(T_BASE, T_LO, 8) == false then return 17 end
+    if win_slot_of(T_LO + WIN_PAGE + 8, &t_swapped) != 2 or t_swapped.slot != 0 or t_swapped.counter != 77 or t_swapped.tag[15] != 16 then return 17 end
+    if win_slot_of(T_LO, &t_swapped) != 1 or win_slot_of(T_LO + 0x10000, &t_swapped) != 0 then return 17 end
+    -- 18: the clock passes over the kept range.
+    win_keep(T_BASE, T_LO, T_LO + 4 * WIN_PAGE)
+    if not win_victim(T_BASE, &t_victim) or t_victim.va != T_LO + 4 * WIN_PAGE then return 18 end
+    win_slot_release(t_victim.slot)
+    if win_swap_free() != 7 then return 18 end
+    win_keep(T_BASE, 0, 0)
+    -- 19: back: a frame taken whatever is promised, the slot free again, a stale slot refused.
+    f = pmm_pick_as(PMM_OWN_PROGRAM)
+    if f == 0 or not win_swap_in(T_BASE, T_LO + WIN_PAGE, 0, f) or t_leaf(root, T_LO + WIN_PAGE) & WIN_ADDR != f then return 19 end
+    if win_swap_free() != 8 or win_heap_present(0) != 16 or win_heap_swapped(0) != 0 or win_heap_ins(0) != 1 or pmm_free_frames() != room then return 19 end
+    if win_swap_in(T_BASE, T_LO + WIN_PAGE, 0, f) then return 19 end
+    -- 20: a cut gives the slots of swapped pages back.
+    if not win_victim(T_BASE, &t_victim) or not win_swap_out(T_BASE, &t_victim, &t_tag[0], 78) or win_swap_free() != 7 then return 20 end
+    win_cut(0, T_LO)
+    if win_swap_free() != 8 or win_heap_swapped(0) != 0 or win_heap_present(0) != 0 or pmm_promised_frames() != 0 then return 20 end
+    -- 21: a charge beyond the frames takes the slots' room; then swap cannot stop, and a stall refuses what needs the slots.
+    nfree = pmm_frames_left()
+    lo1 = T_BASE + T_SIZE + 0x10000
+    pages = nfree + 2
+    if not win_grow(1, lo1, lo1 + pages * WIN_PAGE) or pmm_promised_frames() != pages + 2 then return 21 end
+    if win_swap_stop() or win_swap_slots() != 8 then return 21 end
+    win_clear(1)
+    pmm_stall(true)
+    if win_grow(1, lo1, lo1 + pages * WIN_PAGE) or not win_grow(1, lo1, lo1 + 4 * WIN_PAGE) then return 21 end
+    win_clear(1)
+    pmm_stall(false)
+    free2 = pmm_free_frames()
+    if not win_swap_stop() or win_swap_slots() != 0 or pmm_free_frames() != free2 - 8 then return 21 end
+    pmm_free(tf)
+    return 0
+end

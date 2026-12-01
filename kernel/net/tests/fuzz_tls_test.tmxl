@@ -1,0 +1,390 @@
+-- Host fuzz test of the TLS server of the domain net: mutated ClientHellos, client Finished records and application records from a fixed xorshift64 seed into tls.tmxl, checking bounds, guard bytes and states (split from fuzz_web_test in M53c, since TLS runs inside net).
+
+use "../tls.tmxl"
+use "../x509.tmxl"
+use "tls_client.tmxl"
+
+const FZ_SEED: u64 = 0x9E3779B97F4A7C15
+const FZ_GUARD: u8 = 0xA5
+const FZ_GUARD_LEN: u64 = 64
+const FZ_FIELDS_MAX: u64 = 8
+const FZ_HELLO_STRIDE: u64 = 1024
+-- Payload of the large TLS record behind the small ones in the record seed.
+const FZ_TLS_BIG: u64 = 4000
+const FZ_TLS_CALLS_MAX: u64 = 4000
+
+static fz_rng : u64 in net
+static fz_work : [u8; 66112] in net
+static fz_fpos : [u64; 8] in net
+static fz_fwidth : [u64; 8] in net
+static fz_fcount : u64 in net
+static fz_interesting : [u8; 12] in net = [0x00, 0xFF, 0x0D, 0x0A, 0x20, 0x3A, 0x2C, 0x3D, 0x7F, 0x80, 0x7E, 0x09]
+static fz_payload : [u8; 65536] in net
+
+static fz_srv : TlsConn in net
+static fz_snap_fin : TlsConn in net
+static fz_snap_ready : TlsConn in net
+static fz_cli : TlsClient in net
+static fz_key : [secret u8; 32] in net = [
+    0x51, 0x9b, 0x42, 0x3d, 0x71, 0x5f, 0x8b, 0x58, 0x1f, 0x4f, 0xa8, 0xee, 0x59, 0xf4, 0x77, 0x1a,
+    0x5b, 0x44, 0xc8, 0x13, 0x0b, 0x4e, 0x3e, 0xac, 0xca, 0x54, 0xa5, 0x6d, 0xda, 0x72, 0xb4, 0x64
+]
+static fz_pub : [u8; 65] in net
+static fz_cert : [u8; 1024] in net
+static fz_cert_len : u64 in net
+static fz_hellos : [u8; 3072] in net
+static fz_hello_len : [u64; 3] in net
+static fz_fin_seed : [u8; 256] in net
+static fz_fin_len : u64 in net
+static fz_rec_seed : [u8; 8192] in net
+static fz_rec_len : u64 in net
+static fz_expect : [u8; 8192] in net
+static fz_expect_len : u64 in net
+static fz_plain : [u8; 16448] in net
+static fz_sink : [u8; 4096] in net
+static fz_tls_caps : [u64; 6] in net = [0, 1, 7, 100, 4096, 16384]
+-- Plaintext bytes seen in the current feed and whether they still equal fz_expect.
+static fz_seen : u64 in net
+static fz_match : bool in net
+
+-- Random numbers and mutations
+
+-- One step of xorshift64.
+proc fz_next() -> u64 in net
+    var x = fz_rng
+    x <- x xor (x << 13)
+    x <- x xor (x >> 7)
+    x <- x xor (x << 17)
+    fz_rng <- x
+    return x
+end
+
+proc fz_below(n: u64) -> u64 in net
+    if n == 0 then return 0 end
+    return fz_next() % n
+end
+
+proc fz_guard_set(p: @u8) in net
+    mem.set(p, FZ_GUARD, FZ_GUARD_LEN)
+end
+
+proc fz_guard_ok(p: @u8) -> bool in net
+    for i in 0 .. FZ_GUARD_LEN do
+        if p[i] != FZ_GUARD then return false end
+    end
+    return true
+end
+
+proc fz_fields_clear() in net
+    fz_fcount <- 0
+end
+
+-- Remembers a length field of the seed at pos, width bytes big-endian, for the boundary pokes.
+proc fz_field(pos: u64, width: u64) in net
+    if fz_fcount >= FZ_FIELDS_MAX then return end
+    fz_fpos[fz_fcount] <- pos
+    fz_fwidth[fz_fcount] <- width
+    fz_fcount <- fz_fcount + 1
+end
+
+-- A boundary value for a length field followed by rest bytes: 0, 1, 125, 126, 127, 65535, all ones, rest - 1, rest or rest + 1.
+proc fz_boundary(rest: u64) -> u64 in net
+    k = fz_below(10)
+    if k == 0 then return 0 end
+    if k == 1 then return 1 end
+    if k == 2 then return 125 end
+    if k == 3 then return 126 end
+    if k == 4 then return 127 end
+    if k == 5 then return 65535 end
+    if k == 6 then return 0xFFFFFFFFFFFFFFFF end
+    if k == 7 then return rest - 1 end
+    if k == 8 then return rest end
+    return rest + 1
+end
+
+-- Writes v big-endian into width bytes at buf[pos], keeping its low bytes.
+proc fz_put(buf: @u8, pos: u64, width: u64, v: u64) in net
+    for i in 0 .. width do
+        buf[pos + i] <- (v >> (8 * (width - 1 - i))) as u8
+    end
+end
+
+-- Applies one to four random mutations to buf[0..len], never growing it past max, and returns the new length.
+proc fz_mutate(buf: @u8, len: u64, max: u64) -> u64 in net
+    var n = len
+    rounds = 1 + fz_below(4)
+    for r in 0 .. rounds do
+        op = fz_below(6)
+        if op == 0 then
+            if n > 0 then
+                p = fz_below(n)
+                var bit: u8 = 1
+                buf[p] <- buf[p] xor (bit << fz_below(8))
+            end
+        elif op == 1 then
+            if n > 0 then
+                p = fz_below(n)
+                if fz_below(2) == 0 then
+                    buf[p] <- fz_next() as u8
+                else
+                    buf[p] <- fz_interesting[fz_below(12)]
+                end
+            end
+        elif op == 2 then
+            k = fz_below(8)
+            if k < 3 then
+                if k < n then n <- k end
+            else
+                n <- fz_below(n + 1)
+            end
+        elif op == 3 then
+            var add = 1 + fz_below(64)
+            if n + add > max then add <- max - n end
+            for i in 0 .. add do
+                buf[n + i] <- fz_next() as u8
+            end
+            n <- n + add
+        elif op == 4 then
+            var pos: u64 = 0
+            var width: u64 = 1 + fz_below(2)
+            if fz_fcount > 0 and fz_below(4) != 0 then
+                f = fz_below(fz_fcount)
+                pos <- fz_fpos[f]
+                width <- fz_fwidth[f]
+            elif n > 0 then
+                pos <- fz_below(n)
+            end
+            if pos + width <= n then
+                fz_put(buf, pos, width, fz_boundary(n - pos - width))
+            end
+        else
+            if n > 0 then
+                p = fz_below(n)
+                var run = 1 + fz_below(8)
+                if p + run > n then run <- n - p end
+                mem.set(&buf[p], fz_interesting[fz_below(12)], run)
+            end
+        end
+    end
+    return n
+end
+
+-- True when [start, start + len) lies within [0, n).
+proc fz_within(start: u64, len: u64, n: u64) -> bool in net
+    return start <= n and len <= n - start
+end
+
+-- 5: TLS
+
+-- The connection's fill counters lie within their buffers.
+proc fz_conn_ok(c: @TlsConn) -> bool in net
+    if c.rec_len > TLS_REC_CAP or c.hs_len > TLS_HS_CAP or c.out_len > TLS_OUT_CAP then return false end
+    if c.plain_pos > c.plain_end or c.plain_end > TLS_REC_CAP then return false end
+    return c.sid_len <= 32 and c.state <= TLS_ST_FAILED
+end
+
+-- Hands everything the server queued to the test client.
+proc fz_s2c() in net
+    loop
+        n = tls_output(&fz_srv, &fz_sink[0], 4096)
+        if n == 0 then break end
+        tlc_input(&fz_cli, &fz_sink[0], n)
+    end
+end
+
+-- Feeds the client's queued bytes to the server in one piece.
+proc fz_c2s() in net
+    var got: u64 = 0
+    tls_input(&fz_srv, &fz_cli.out[0], fz_cli.out_len, &fz_plain[0], TLS_MAX_PLAIN, &got)
+    fz_cli.out_len <- 0
+end
+
+-- Feeds data[0..len] to fz_srv in chunks of random size (0 and 1 byte among them) with random plaintext caps, drains its output between calls and checks the bounds; returns 0 or base plus the failed check.
+proc fz_tls_feed(data: @u8, len: u64, base: u64) -> u64 in net
+    var pos: u64 = 0
+    var calls: u64 = 0
+    fz_seen <- 0
+    fz_match <- true
+    loop
+        if pos >= len and fz_srv.plain_pos >= fz_srv.plain_end then break end
+        calls <- calls + 1
+        if calls > FZ_TLS_CALLS_MAX then return base + 5 end
+        k = fz_below(6)
+        var n = len - pos
+        if k == 0 then
+            n <- 0
+        elif k == 1 then
+            n <- 1
+        elif k == 2 then
+            n <- 1 + fz_below(16)
+        elif k == 3 then
+            n <- 1 + fz_below(600)
+        end
+        if n > len - pos then n <- len - pos end
+        cap = fz_tls_caps[fz_below(6)]
+        fz_guard_set(&fz_plain[cap])
+        var got: u64 = 0xDEAD
+        used = tls_input(&fz_srv, &data[pos], n, &fz_plain[0], cap, &got)
+        if used > n then return base + 1 end
+        if got > cap then return base + 2 end
+        if not fz_guard_ok(&fz_plain[cap]) then return base + 3 end
+        if not fz_conn_ok(&fz_srv) then return base + 4 end
+        for i in 0 .. got do
+            if fz_seen + i >= fz_expect_len or fz_plain[i] != fz_expect[fz_seen + i] then fz_match <- false end
+        end
+        fz_seen <- fz_seen + got
+        pos <- pos + used
+        sink = 1 + fz_below(4096)
+        if tls_output(&fz_srv, &fz_sink[0], sink) > sink then return base + 6 end
+        if not fz_conn_ok(&fz_srv) then return base + 4 end
+    end
+    return 0
+end
+
+-- Makes the certificate, the three ClientHellos, the client Finished and the records after a handshake, with server snapshots before the last two.
+proc fz_tls_setup() -> u64 in net
+    p256_keypair(&fz_key[0], &fz_pub[0])
+    var serial: [u8; 16]
+    for i in 0 .. 16 do
+        serial[i] <- (i + 1) as u8
+    end
+    fz_cert_len <- x509_self_signed(&fz_key[0], &fz_pub[0], &"fuzz".bytes[0], 4, &serial[0], X509_DEFAULT_NOT_BEFORE, &fz_cert[0], 1024)
+    if fz_cert_len == 0 or fz_cert_len > TLS_CERT_MAX then return 500 end
+    for k in 0 .. 3 do
+        var opts: u64 = 0
+        if k == 1 then opts <- TLC_OPT_SID end
+        if k == 2 then opts <- TLC_OPT_NO_SHARE end
+        tlc_init(&fz_cli, opts)
+        if fz_cli.out_len > FZ_HELLO_STRIDE - 64 then return 500 end
+        mem.copy(&fz_hellos[k * FZ_HELLO_STRIDE], &fz_cli.out[0], fz_cli.out_len)
+        fz_hello_len[k] <- fz_cli.out_len
+    end
+    tls_init(&fz_srv, &fz_cert[0], fz_cert_len, &fz_key[0])
+    tlc_init(&fz_cli, 0)
+    fz_c2s()
+    fz_s2c()
+    if fz_cli.state != TLC_ST_READY or fz_srv.state != TLS_ST_FINISH or fz_cli.out_len > 192 then return 501 end
+    mem.copy(trust @u8 &fz_snap_fin, trust @u8 &fz_srv, sizeof(TlsConn))
+    mem.copy(&fz_fin_seed[0], &fz_cli.out[0], fz_cli.out_len)
+    fz_fin_len <- fz_cli.out_len
+    fz_c2s()
+    if not tls_ready(&fz_srv) then return 502 end
+    mem.copy(trust @u8 &fz_snap_ready, trust @u8 &fz_srv, sizeof(TlsConn))
+    -- Records of 300, 1, 200 and FZ_TLS_BIG bytes with a KeyUpdate before the third, then close_notify.
+    tlc_send(&fz_cli, &fz_payload[0], 300)
+    tlc_send(&fz_cli, &fz_payload[300], 1)
+    tlc_key_update(&fz_cli, true)
+    tlc_send(&fz_cli, &fz_payload[301], 200)
+    tlc_send(&fz_cli, &fz_payload[501], FZ_TLS_BIG)
+    tlc_close(&fz_cli)
+    if fz_cli.out_len > 8192 - 64 then return 503 end
+    mem.copy(&fz_rec_seed[0], &fz_cli.out[0], fz_cli.out_len)
+    fz_rec_len <- fz_cli.out_len
+    fz_cli.out_len <- 0
+    fz_expect_len <- 501 + FZ_TLS_BIG
+    mem.copy(&fz_expect[0], &fz_payload[0], fz_expect_len)
+    return 0
+end
+
+-- Records the header length field of every record in buf[0..len] for the pokes.
+proc fz_record_fields(buf: @u8, len: u64) in net
+    fz_fields_clear()
+    var off: u64 = 0
+    while off + 5 <= len do
+        fz_field(off + 3, 2)
+        off <- off + 5 + tls_get16(&buf[off + 3])
+    end
+end
+
+-- Mutated ClientHellos into a fresh server; every eighth goes in whole and must get the server's answer.
+proc fz_tls_hello(iters: u64) -> u64 in net
+    w = &fz_work[0]
+    for it in 0 .. iters do
+        k = fz_below(3)
+        tls_init(&fz_srv, &fz_cert[0], fz_cert_len, &fz_key[0])
+        len = fz_hello_len[k]
+        mem.copy(w, &fz_hellos[k * FZ_HELLO_STRIDE], len)
+        fz_fields_clear()
+        fz_field(3, 2)
+        fz_field(6, 3)
+        fz_field(43, 1)
+        fz_field(44 + w[43] as u64, 2)
+        var n = len
+        if it % 8 != 0 then n <- fz_mutate(w, len, len + 64) end
+        fz_guard_set(&fz_work[n])
+        r = fz_tls_feed(w, n, 510)
+        if r != 0 then return r end
+        if not fz_guard_ok(&fz_work[n]) then return 520 end
+        if it % 8 == 0 then
+            if k == 2 and fz_srv.state != TLS_ST_RETRY then return 521 end
+            if k != 2 and fz_srv.state != TLS_ST_FINISH then return 522 end
+        end
+    end
+    return 0
+end
+
+-- Mutated client Finished records into the server snapshot that waits for them.
+proc fz_tls_fin(iters: u64) -> u64 in net
+    w = &fz_work[0]
+    for it in 0 .. iters do
+        mem.copy(trust @u8 &fz_srv, trust @u8 &fz_snap_fin, sizeof(TlsConn))
+        mem.copy(w, &fz_fin_seed[0], fz_fin_len)
+        fz_record_fields(w, fz_fin_len)
+        var n = fz_fin_len
+        if it % 8 != 0 then n <- fz_mutate(w, fz_fin_len, fz_fin_len + 64) end
+        fz_guard_set(&fz_work[n])
+        r = fz_tls_feed(w, n, 530)
+        if r != 0 then return r end
+        if not fz_guard_ok(&fz_work[n]) then return 540 end
+        if it % 8 == 0 and not tls_ready(&fz_srv) then return 541 end
+    end
+    return 0
+end
+
+-- Mutated application records, a KeyUpdate and close_notify into the snapshot of a finished handshake; unmutated runs must yield exactly the plaintext.
+proc fz_tls_records(iters: u64) -> u64 in net
+    w = &fz_work[0]
+    for it in 0 .. iters do
+        mem.copy(trust @u8 &fz_srv, trust @u8 &fz_snap_ready, sizeof(TlsConn))
+        mem.copy(w, &fz_rec_seed[0], fz_rec_len)
+        fz_record_fields(w, fz_rec_len)
+        var n = fz_rec_len
+        if it % 8 != 0 then n <- fz_mutate(w, fz_rec_len, fz_rec_len + 64) end
+        fz_guard_set(&fz_work[n])
+        r = fz_tls_feed(w, n, 550)
+        if r != 0 then return r end
+        if not fz_guard_ok(&fz_work[n]) then return 560 end
+        if it % 8 == 0 then
+            if not fz_match or fz_seen != fz_expect_len then return 561 end
+            if not tls_peer_closed(&fz_srv) or tls_failed(&fz_srv) then return 562 end
+        end
+    end
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in net
+    fz_rng <- FZ_SEED
+    for i in 0 .. 65536 do
+        fz_payload[i] <- fz_next() as u8
+    end
+    -- 500-562: TLS ClientHellos, the client Finished and records after the handshake.
+    r5 = fz_tls_setup()
+    if r5 != 0 then return r5 end
+    r6 = fz_tls_hello(150)
+    if r6 != 0 then return r6 end
+    r7 = fz_tls_fin(800)
+    if r7 != 0 then return r7 end
+    r8 = fz_tls_records(400)
+    if r8 != 0 then return r8 end
+    return 0
+end
+
+-- The test runs inside the domain net.
+proc kmain(u: u64) -> u64 in boot
+    random_init()
+    var r: u64 = 0
+    enter net do
+        r <- t_main(u)
+    end
+    return r
+end

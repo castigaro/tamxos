@@ -1,0 +1,785 @@
+-- NVMe disks: the driver interface of docs/kernel/m20-design.md over one polled admin and one polled I/O queue pair per controller.
+
+use "blk.tmxl"
+use "pci.tmxl"
+use "pit.tmxl"
+use "serial.tmxl"
+-- M62: a release asks the table of disks and the mounts whether a disk of the controller is in use.
+use "blkdev.tmxl"
+use "mounts.tmxl"
+
+const NVME_CLASS: u8 = 0x01
+const NVME_SUBCLASS: u8 = 0x08
+const NVME_PROG_IF: u8 = 0x02
+
+-- Register offsets in bytes from BAR0, NVMe 1.4 section 3.1.
+const NVME_REG_CAP: u64 = 0x00
+const NVME_REG_CC: u64 = 0x14
+const NVME_REG_CSTS: u64 = 0x1C
+const NVME_REG_AQA: u64 = 0x24
+const NVME_REG_ASQ: u64 = 0x28
+const NVME_REG_ACQ: u64 = 0x30
+const NVME_REG_DOORBELL: u64 = 0x1000
+
+const NVME_CC_EN: u32 = 0x1
+-- I/O submission entries of 2^6 bytes in bits 19:16, completion entries of 2^4 bytes in bits 23:20.
+const NVME_CC_IOSQES: u32 = 0x60000
+const NVME_CC_IOCQES: u32 = 0x400000
+const NVME_CSTS_RDY: u32 = 0x1
+const NVME_CSTS_CFS: u32 = 0x2
+
+const NVME_ADMIN_ENTRIES: u64 = 16
+const NVME_IO_ENTRIES: u64 = 64
+const NVME_SQ_ENTRY: u64 = 64
+const NVME_CQ_ENTRY: u64 = 16
+
+const NVME_ADMIN_CREATE_SQ: u32 = 0x01
+const NVME_ADMIN_CREATE_CQ: u32 = 0x05
+const NVME_ADMIN_IDENTIFY: u32 = 0x06
+const NVME_IO_FLUSH: u32 = 0x00
+const NVME_IO_WRITE: u32 = 0x01
+const NVME_IO_READ: u32 = 0x02
+
+const NVME_CNS_NAMESPACE: u32 = 0
+const NVME_CNS_CONTROLLER: u32 = 1
+const NVME_CNS_ACTIVE_LIST: u32 = 2
+
+const NVME_MAX_DISKS: u64 = 4
+const NVME_MAX_CTRLS: u64 = 4
+const NVME_MAX_NSIDS: u64 = 16
+const NVME_MODEL_CAP: u64 = 40
+const NVME_PAGE: u64 = 4096
+const NVME_SECTOR: u64 = 512
+const NVME_BOUNCE_PAGES: u64 = 32
+const NVME_BOUNCE_SECTORS: u64 = 256
+-- Pages of DMA memory: bounce buffer, PRP list, identify buffer, then four queue pages per controller.
+const NVME_PAGE_PRP: u64 = 32
+const NVME_PAGE_IDENTIFY: u64 = 33
+const NVME_PAGE_QUEUES: u64 = 34
+const NVME_DMA_SIZE: u64 = 208896
+const NVME_TIMEOUT_S: u64 = 5
+-- Polls without a tick before a wait gives up, for interrupts being off.
+const NVME_SPIN_LIMIT: u64 = 200000000
+const NVME_MSG_CAP: u64 = 120
+
+record NvmeCtrl
+    bus         : u8
+    dev         : u8
+    func        : u8
+    base        : u64
+    stride      : u64
+    ready_ticks : u64
+    max_sectors : u64
+    asq         : u64
+    acq         : u64
+    iosq        : u64
+    iocq        : u64
+    io_entries  : u64
+    admin_tail  : u64
+    admin_head  : u64
+    admin_phase : u32
+    io_tail     : u64
+    io_head     : u64
+    io_phase    : u32
+    cid         : u32
+    failed      : bool
+    model       : [u8; 40]
+    model_len   : u64
+    -- Handed to a guest by nvme_release (M62) until nvme_reclaim sets it up again.
+    released    : bool
+end
+
+record NvmeDisk
+    ctrl    : u64
+    nsid    : u32
+    sectors : u64
+end
+
+static nvme_ctrls : [NvmeCtrl; 4] in fs
+static nvme_ctrl_count : u64 in fs
+static nvme_disks : [NvmeDisk; 4] in fs
+static nvme_disk_count : u64 in fs
+static nvme_dma : [u8; 208896] in fs
+static nvme_dma_base : u64 in fs
+-- The 16 dwords of the next submission entry, filled before nvme_exec.
+static nvme_cmd : [u32; 16] in fs
+static nvme_last_status : u32 in fs
+static nvme_errors : u64 in fs
+static nvme_nsids : [u32; 16] in fs
+static nvme_msg : [u8; 120] in fs
+static nvme_msg_len : u64 in fs
+static nvme_wait_last : u64 in fs
+static nvme_wait_left : u64 in fs
+static nvme_wait_spins : u64 in fs
+
+proc nvme_mmio_read(addr: u64) -> u32 in fs
+    p = trust mmio@u32 addr
+    return p[0]
+end
+
+proc nvme_mmio_write(addr: u64, value: u32) in fs
+    p = trust mmio@u32 addr
+    p[0] <- value
+end
+
+-- Register access, mapping, clock and log sit behind hooks, so host tests run against a controller model.
+static nvme_read32 : proc(u64) -> u32 in fs in fs = nvme_mmio_read
+static nvme_write32 : proc(u64, u32) in fs in fs = nvme_mmio_write
+static nvme_map : proc(u64, u64) -> bool in fs in fs = fs_map_none
+static nvme_clock : proc() -> u64 in fs in fs = fs_ticks
+static nvme_log : proc(@u8, u64) in fs in fs = fs_klog
+
+proc nvme_msg_str(s: str) in fs
+    for i in 0 .. s.len do
+        if nvme_msg_len < NVME_MSG_CAP then
+            nvme_msg[nvme_msg_len] <- s.bytes[i]
+            nvme_msg_len <- nvme_msg_len + 1
+        end
+    end
+end
+
+proc nvme_msg_bytes(p: @u8, n: u64) in fs
+    for i in 0 .. n do
+        if nvme_msg_len < NVME_MSG_CAP then
+            nvme_msg[nvme_msg_len] <- p[i]
+            nvme_msg_len <- nvme_msg_len + 1
+        end
+    end
+end
+
+proc nvme_msg_dec(v: u64) in fs
+    var digits: [u8; 20]
+    var d: u64 = 20
+    var x = v
+    loop
+        d <- d - 1
+        digits[d] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    for i in d .. 20 do
+        if nvme_msg_len < NVME_MSG_CAP then
+            nvme_msg[nvme_msg_len] <- digits[i]
+            nvme_msg_len <- nvme_msg_len + 1
+        end
+    end
+end
+
+proc nvme_msg_hex2(v: u64) in fs
+    for k in 0 .. 2 do
+        nibble = (v >> ((1 - k) * 4)) & 0xF
+        if nvme_msg_len < NVME_MSG_CAP then
+            if nibble < 10 then
+                nvme_msg[nvme_msg_len] <- ('0' as u64 + nibble) as u8
+            else
+                nvme_msg[nvme_msg_len] <- ('a' as u64 + nibble - 10) as u8
+            end
+            nvme_msg_len <- nvme_msg_len + 1
+        end
+    end
+end
+
+proc nvme_msg_end() in fs
+    nvme_log(&nvme_msg[0], nvme_msg_len)
+    nvme_msg_len <- 0
+end
+
+-- Starts a message with "nvme: controller bb:dd.f ".
+proc nvme_msg_ctrl(c: @NvmeCtrl) in fs
+    nvme_msg_len <- 0
+    nvme_msg_str("nvme: controller ")
+    nvme_msg_hex2(c.bus as u64)
+    nvme_msg_str(":")
+    nvme_msg_hex2(c.dev as u64)
+    nvme_msg_str(".")
+    nvme_msg_dec(c.func as u64)
+    nvme_msg_str(" ")
+end
+
+proc nvme_fail(c: @NvmeCtrl, why: str) in fs
+    c.failed <- true
+    nvme_msg_ctrl(c)
+    nvme_msg_str(why)
+    nvme_msg_end()
+end
+
+proc nvme_hz() -> u64 in fs
+    if timer_rate() == 0 then return 100 end
+    return timer_rate()
+end
+
+proc nvme_wait_begin(ticks: u64) in fs
+    nvme_wait_last <- nvme_clock()
+    nvme_wait_left <- ticks
+    nvme_wait_spins <- 0
+end
+
+-- Accounts one poll of a wait; false once its ticks have passed or the clock stood still for too long.
+proc nvme_wait_step() -> bool in fs
+    now = nvme_clock()
+    if now != nvme_wait_last then
+        elapsed = now - nvme_wait_last
+        nvme_wait_last <- now
+        nvme_wait_spins <- 0
+        if elapsed >= nvme_wait_left then return false end
+        nvme_wait_left <- nvme_wait_left - elapsed
+        return true
+    end
+    nvme_wait_spins <- nvme_wait_spins + 1
+    if nvme_wait_spins > NVME_SPIN_LIMIT then return false end
+    cpu.pause()
+    return true
+end
+
+proc nvme_reg(c: @NvmeCtrl, offset: u64) -> u32 in fs
+    return nvme_read32(c.base + offset)
+end
+
+proc nvme_set_reg(c: @NvmeCtrl, offset: u64, value: u32) in fs
+    nvme_write32(c.base + offset, value)
+end
+
+-- Writes a 64-bit register as two dwords, low then high.
+proc nvme_set_reg64(c: @NvmeCtrl, offset: u64, value: u64) in fs
+    nvme_write32(c.base + offset, value as u32)
+    nvme_write32(c.base + offset + 4, (value >> 32) as u32)
+end
+
+-- Waits until CSTS.RDY equals want; false on a timeout or a fatal status.
+proc nvme_wait_ready(c: @NvmeCtrl, want: u32) -> bool in fs
+    nvme_wait_begin(c.ready_ticks)
+    loop
+        csts = nvme_reg(c, NVME_REG_CSTS)
+        if want != 0 and csts & NVME_CSTS_CFS != 0 then return false end
+        if csts & NVME_CSTS_RDY == want then return true end
+        if not nvme_wait_step() then return false end
+    end
+    return false
+end
+
+proc nvme_page(n: u64) -> u64 in fs
+    return nvme_dma_base + n * NVME_PAGE
+end
+
+proc nvme_cmd_clear(opcode: u32, nsid: u32) in fs
+    for k in 0 .. 16 do
+        nvme_cmd[k] <- 0
+    end
+    nvme_cmd[0] <- opcode
+    nvme_cmd[1] <- nsid
+end
+
+proc nvme_cmd_prp(prp1: u64, prp2: u64) in fs
+    nvme_cmd[6] <- prp1 as u32
+    nvme_cmd[7] <- (prp1 >> 32) as u32
+    nvme_cmd[8] <- prp2 as u32
+    nvme_cmd[9] <- (prp2 >> 32) as u32
+end
+
+-- Submits nvme_cmd on the admin queue or I/O queue 1 and polls its completion; false on an error status or a timeout.
+proc nvme_exec(c: @NvmeCtrl, io: bool) -> bool in fs
+    if c.failed then return false end
+    var sq = c.asq
+    var cq = c.acq
+    var entries = NVME_ADMIN_ENTRIES
+    var tail = c.admin_tail
+    var head = c.admin_head
+    var phase = c.admin_phase
+    var qid: u64 = 0
+    if io then
+        sq <- c.iosq
+        cq <- c.iocq
+        entries <- c.io_entries
+        tail <- c.io_tail
+        head <- c.io_head
+        phase <- c.io_phase
+        qid <- 1
+    end
+    cid = c.cid
+    c.cid <- (cid + 1) & 0xFFFF
+    nvme_cmd[0] <- (nvme_cmd[0] & 0xFFFF) | cid << 16
+    entry = trust @u32 (sq + tail * NVME_SQ_ENTRY)
+    for k in 0 .. 16 do
+        entry[k] <- nvme_cmd[k]
+    end
+    tail <- (tail + 1) % entries
+    if io then c.io_tail <- tail else c.admin_tail <- tail end
+    nvme_set_reg(c, NVME_REG_DOORBELL + 2 * qid * c.stride, tail as u32)
+
+    done = trust @u32 (cq + head * NVME_CQ_ENTRY)
+    nvme_wait_begin(NVME_TIMEOUT_S * nvme_hz())
+    while (done[3] >> 16) & 1 != phase do
+        if not nvme_wait_step() then
+            nvme_fail(c, "timed out; its disks are offline")
+            return false
+        end
+    end
+    dw3 = done[3]
+    head <- head + 1
+    if head == entries then
+        head <- 0
+        phase <- phase xor 1
+    end
+    if io then
+        c.io_head <- head
+        c.io_phase <- phase
+    else
+        c.admin_head <- head
+        c.admin_phase <- phase
+    end
+    nvme_set_reg(c, NVME_REG_DOORBELL + (2 * qid + 1) * c.stride, head as u32)
+    nvme_last_status <- (dw3 >> 17) & 0x7FFF
+    if nvme_last_status != 0 or dw3 & 0xFFFF != cid then
+        nvme_errors <- nvme_errors + 1
+        return false
+    end
+    return true
+end
+
+proc nvme_identify(c: @NvmeCtrl, cns: u32, nsid: u32) -> bool in fs
+    buf = nvme_page(NVME_PAGE_IDENTIFY)
+    mem.set(trust @u8 buf, 0, NVME_PAGE)
+    nvme_cmd_clear(NVME_ADMIN_IDENTIFY, nsid)
+    nvme_cmd_prp(buf, 0)
+    nvme_cmd[10] <- cns
+    return nvme_exec(c, false)
+end
+
+proc nvme_get16(p: @u8, off: u64) -> u64 in fs
+    return p[off] as u64 | (p[off + 1] as u64) << 8
+end
+
+proc nvme_get32(p: @u8, off: u64) -> u64 in fs
+    return nvme_get16(p, off) | nvme_get16(p, off + 2) << 16
+end
+
+proc nvme_get64(p: @u8, off: u64) -> u64 in fs
+    return nvme_get32(p, off) | nvme_get32(p, off + 4) << 32
+end
+
+-- Keeps the model number (bytes 24 to 63 of identify controller) without leading and trailing blanks.
+proc nvme_parse_controller(c: @NvmeCtrl, id: @u8) in fs
+    var first: u64 = 24
+    var last: u64 = 64
+    while first < last and (id[first] == ' ' or id[first] == 0) do
+        first <- first + 1
+    end
+    while last > first and (id[last - 1] == ' ' or id[last - 1] == 0) do
+        last <- last - 1
+    end
+    c.model_len <- last - first
+    for k in 0 .. c.model_len do
+        c.model[k] <- id[first + k]
+    end
+    -- MDTS at byte 77 limits a transfer to 2^MDTS pages of 4 KiB; 0 means no limit.
+    mdts = id[77] as u64
+    c.max_sectors <- NVME_BOUNCE_SECTORS
+    if mdts != 0 and mdts < 5 then
+        c.max_sectors <- 8 << mdts
+    end
+end
+
+-- Returns the namespace size in sectors from identify namespace when its format has 512-byte sectors without metadata, else 0 and the sector size in nvme_last_status.
+proc nvme_parse_namespace(id: @u8) -> u64 in fs
+    nsze = nvme_get64(id, 0)
+    nlbaf = id[25] as u64
+    format = (id[26] & 0xF) as u64
+    if format > nlbaf then
+        nvme_last_status <- 0
+        return 0
+    end
+    lbaf = 128 + format * 4
+    ms = nvme_get16(id, lbaf)
+    lbads = id[lbaf + 2] as u64
+    if lbads != 9 or ms != 0 then
+        nvme_last_status <- 0
+        if lbads < 32 then nvme_last_status <- (1 << lbads) as u32 end
+        return 0
+    end
+    return nsze
+end
+
+-- Fills nvme_nsids from the active namespace list, or with 1 to NN for a controller without that list; returns the count.
+proc nvme_list_namespaces(c: @NvmeCtrl, nn: u64) -> u64 in fs
+    var count: u64 = 0
+    if nvme_identify(c, NVME_CNS_ACTIVE_LIST, 0) then
+        list = trust @u8 nvme_page(NVME_PAGE_IDENTIFY)
+        while count < NVME_MAX_NSIDS do
+            nsid = nvme_get32(list, count * 4)
+            if nsid == 0 then break end
+            nvme_nsids[count] <- nsid as u32
+            count <- count + 1
+        end
+        return count
+    end
+    if c.failed then return 0 end
+    while count < nn and count < NVME_MAX_NSIDS do
+        nvme_nsids[count] <- (count + 1) as u32
+        count <- count + 1
+    end
+    return count
+end
+
+-- The place of controller index's namespace nsid in nvme_disks: its old place when it was offered before a release (M62), so its name stays, else the next free one.
+proc nvme_disk_slot(index: u64, nsid: u32) -> u64 in fs
+    for j in 0 .. nvme_disk_count do
+        if nvme_disks[j].ctrl == index and nvme_disks[j].nsid == nsid then return j end
+    end
+    return nvme_disk_count
+end
+
+proc nvme_add_namespaces(index: u64, c: @NvmeCtrl, nn: u64) in fs
+    found = nvme_list_namespaces(c, nn)
+    for k in 0 .. found do
+        nsid = nvme_nsids[k]
+        if nvme_disk_slot(index, nsid) >= NVME_MAX_DISKS then return end
+        if not nvme_identify(c, NVME_CNS_NAMESPACE, nsid) then
+            if c.failed then return end
+        else
+            sectors = nvme_parse_namespace(trust @u8 nvme_page(NVME_PAGE_IDENTIFY))
+            if sectors != 0 then
+                at = nvme_disk_slot(index, nsid)
+                disk = &nvme_disks[at % NVME_MAX_DISKS]
+                disk.ctrl <- index
+                disk.nsid <- nsid
+                disk.sectors <- sectors
+                nvme_msg_len <- 0
+                nvme_msg_str("nvme: nvme")
+                nvme_msg_dec(at)
+                nvme_msg_str(" namespace ")
+                nvme_msg_dec(nsid as u64)
+                nvme_msg_str(" ")
+                nvme_msg_bytes(&c.model[0], c.model_len)
+                nvme_msg_str(", ")
+                nvme_msg_dec(sectors)
+                nvme_msg_str(" sectors")
+                nvme_msg_end()
+                if at == nvme_disk_count then nvme_disk_count <- nvme_disk_count + 1 end
+            elif nvme_get64(trust @u8 nvme_page(NVME_PAGE_IDENTIFY), 0) != 0 then
+                nvme_msg_len <- 0
+                nvme_msg_str("nvme: namespace ")
+                nvme_msg_dec(nsid as u64)
+                if nvme_last_status != 0 then
+                    nvme_msg_str(" has ")
+                    nvme_msg_dec(nvme_last_status as u64)
+                    nvme_msg_str("-byte sectors")
+                else
+                    nvme_msg_str(" has an unknown format")
+                end
+                nvme_msg_str(", not offered")
+                nvme_msg_end()
+            end
+        end
+    end
+end
+
+-- Resets and enables one controller, creates its I/O queue pair and offers its 512-byte namespaces.
+proc nvme_setup(index: u64, d: @PciDevice) in fs
+    c = &nvme_ctrls[index]
+    c.bus <- d.bus
+    c.dev <- d.dev
+    c.func <- d.func
+    pci_claim(d)
+    c.failed <- false
+    c.model_len <- 0
+    bar = pci_bar_address(d, 0)
+    if bar == 0 then
+        nvme_fail(c, "has no memory BAR")
+        return
+    end
+    if not nvme_map(bar, NVME_PAGE) then
+        nvme_fail(c, "cannot be mapped")
+        return
+    end
+    c.base <- bar
+    cap_lo = nvme_reg(c, NVME_REG_CAP) as u64
+    cap_hi = nvme_reg(c, NVME_REG_CAP + 4) as u64
+    c.stride <- 4 << (cap_hi & 0xF)
+    if not nvme_map(bar, NVME_REG_DOORBELL + 4 * c.stride) then
+        nvme_fail(c, "cannot be mapped")
+        return
+    end
+    -- CAP.TO counts 500 ms units.
+    c.ready_ticks <- ((cap_lo >> 24) & 0xFF) * nvme_hz() / 2
+    if c.ready_ticks == 0 then c.ready_ticks <- NVME_TIMEOUT_S * nvme_hz() end
+    if (cap_hi >> 5) & 1 == 0 or (cap_hi >> 16) & 0xF != 0 then
+        nvme_fail(c, "lacks the NVM command set or 4 KiB pages")
+        return
+    end
+    c.io_entries <- NVME_IO_ENTRIES
+    if (cap_lo & 0xFFFF) + 1 < NVME_IO_ENTRIES then
+        c.io_entries <- (cap_lo & 0xFFFF) + 1
+    end
+    if c.io_entries < 2 then
+        nvme_fail(c, "has too small queues")
+        return
+    end
+
+    cc = nvme_reg(c, NVME_REG_CC)
+    if cc & NVME_CC_EN != 0 then
+        nvme_set_reg(c, NVME_REG_CC, cc & ~NVME_CC_EN)
+    end
+    if not nvme_wait_ready(c, 0) then
+        nvme_fail(c, "does not stop")
+        return
+    end
+
+    page = NVME_PAGE_QUEUES + index * 4
+    c.asq <- nvme_page(page)
+    c.acq <- nvme_page(page + 1)
+    c.iosq <- nvme_page(page + 2)
+    c.iocq <- nvme_page(page + 3)
+    mem.set(trust @u8 c.asq, 0, 4 * NVME_PAGE)
+    c.admin_tail <- 0
+    c.admin_head <- 0
+    c.admin_phase <- 1
+    c.io_tail <- 0
+    c.io_head <- 0
+    c.io_phase <- 1
+    c.cid <- 0
+    nvme_set_reg(c, NVME_REG_AQA, ((NVME_ADMIN_ENTRIES - 1) << 16 | (NVME_ADMIN_ENTRIES - 1)) as u32)
+    nvme_set_reg64(c, NVME_REG_ASQ, c.asq)
+    nvme_set_reg64(c, NVME_REG_ACQ, c.acq)
+    nvme_set_reg(c, NVME_REG_CC, NVME_CC_IOCQES | NVME_CC_IOSQES | NVME_CC_EN)
+    if not nvme_wait_ready(c, NVME_CSTS_RDY) then
+        nvme_fail(c, "failed to enable")
+        return
+    end
+
+    if not nvme_identify(c, NVME_CNS_CONTROLLER, 0) then
+        nvme_fail(c, "failed identify")
+        return
+    end
+    id = trust @u8 nvme_page(NVME_PAGE_IDENTIFY)
+    nvme_parse_controller(c, id)
+    nn = nvme_get32(id, 516)
+
+    qsize = ((c.io_entries - 1) << 16 | 1) as u32
+    nvme_cmd_clear(NVME_ADMIN_CREATE_CQ, 0)
+    nvme_cmd_prp(c.iocq, 0)
+    nvme_cmd[10] <- qsize
+    nvme_cmd[11] <- 1
+    if not nvme_exec(c, false) then
+        nvme_fail(c, "refused its I/O completion queue")
+        return
+    end
+    nvme_cmd_clear(NVME_ADMIN_CREATE_SQ, 0)
+    nvme_cmd_prp(c.iosq, 0)
+    nvme_cmd[10] <- qsize
+    nvme_cmd[11] <- 1 << 16 | 1
+    if not nvme_exec(c, false) then
+        nvme_fail(c, "refused its I/O submission queue")
+        return
+    end
+    nvme_add_namespaces(index, c, nn)
+end
+
+-- The PCI part stays the first core's at boot; each controller is then set up inside the domain.
+proc nvme_init() -> u64 in boot
+    enter fs do
+        nvme_ctrl_count <- 0
+        nvme_disk_count <- 0
+        nvme_errors <- 0
+        nvme_dma_base <- (trust u64 &nvme_dma[0] + NVME_PAGE - 1) & ~(NVME_PAGE - 1)
+    end
+    for i in 0 .. pci_count() do
+        d = pci_device(i)
+        if d.class == NVME_CLASS and d.subclass == NVME_SUBCLASS and d.prog_if == NVME_PROG_IF then
+            command = pci_read32(d.bus, d.dev, d.func, PCI_REG_COMMAND) & 0xFFFF
+            pci_write32(d.bus, d.dev, d.func, PCI_REG_COMMAND, command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE)
+            enter fs do
+                if nvme_ctrl_count < NVME_MAX_CTRLS and nvme_disk_count < NVME_MAX_DISKS then
+                    nvme_ctrl_count <- nvme_ctrl_count + 1
+                    nvme_setup(nvme_ctrl_count - 1, d)
+                end
+            end
+        end
+    end
+    var n: u64 = 0
+    enter fs do
+        if nvme_disk_count == 0 then
+            nvme_msg_len <- 0
+            nvme_msg_str("nvme: none")
+            nvme_msg_end()
+        end
+        n <- nvme_disk_count
+    end
+    return n
+end
+
+proc nvme_count() -> u64 in fs
+    return nvme_disk_count
+end
+
+proc nvme_sectors(i: u64) -> u64 in fs
+    if i >= nvme_disk_count then return 0 end
+    return nvme_disks[i].sectors
+end
+
+-- Points PRP1 at the bounce buffer and PRP2 at its second page or at a PRP list of the pages after the first.
+proc nvme_set_prps(bytes: u64) in fs
+    bounce = nvme_page(0)
+    pages = (bytes + NVME_PAGE - 1) / NVME_PAGE
+    var prp2: u64 = 0
+    if pages == 2 then
+        prp2 <- bounce + NVME_PAGE
+    elif pages > 2 then
+        list = trust @u64 nvme_page(NVME_PAGE_PRP)
+        for k in 1 .. pages do
+            list[k - 1] <- bounce + k * NVME_PAGE
+        end
+        prp2 <- nvme_page(NVME_PAGE_PRP)
+    end
+    nvme_cmd_prp(bounce, prp2)
+end
+
+-- Moves count sectors between buf and the namespace in pieces that fit the bounce buffer and the controller's limit.
+proc nvme_transfer(i: u64, opcode: u32, sector: u64, count: u64, buf: @u8) -> bool in fs
+    if i >= nvme_disk_count then return false end
+    disk = &nvme_disks[i]
+    c = &nvme_ctrls[disk.ctrl]
+    if c.failed then return false end
+    if count > disk.sectors or sector > disk.sectors - count then return false end
+    bounce = trust @u8 nvme_page(0)
+    var done: u64 = 0
+    while done < count do
+        var n = count - done
+        if n > c.max_sectors then n <- c.max_sectors end
+        bytes = n * NVME_SECTOR
+        at = &buf[done * NVME_SECTOR]
+        if opcode == NVME_IO_WRITE then mem.copy(bounce, at, bytes) end
+        lba = sector + done
+        nvme_cmd_clear(opcode, disk.nsid)
+        nvme_set_prps(bytes)
+        nvme_cmd[10] <- lba as u32
+        nvme_cmd[11] <- (lba >> 32) as u32
+        nvme_cmd[12] <- (n - 1) as u32
+        if not nvme_exec(c, true) then return false end
+        if opcode == NVME_IO_READ then mem.copy(at, bounce, bytes) end
+        done <- done + n
+    end
+    return true
+end
+
+proc nvme_read(i: u64, sector: u64, count: u64, buf: @u8) -> bool in fs
+    return nvme_transfer(i, NVME_IO_READ, sector, count, buf)
+end
+
+proc nvme_write(i: u64, sector: u64, count: u64, buf: @u8) -> bool in fs
+    return nvme_transfer(i, NVME_IO_WRITE, sector, count, buf)
+end
+
+proc nvme_flush(i: u64) -> bool in fs
+    if i >= nvme_disk_count then return false end
+    disk = &nvme_disks[i]
+    nvme_cmd_clear(NVME_IO_FLUSH, disk.nsid)
+    return nvme_exec(&nvme_ctrls[disk.ctrl], true)
+end
+
+proc nvme_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    if i >= nvme_disk_count then return 0 end
+    c = &nvme_ctrls[nvme_disks[i].ctrl]
+    var n = c.model_len
+    if n > cap then n <- cap end
+    for k in 0 .. n do
+        out[k] <- c.model[k]
+    end
+    return n
+end
+
+-- Handing a controller to a guest (M62)
+
+const NVME_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- The controller set up for the function d, NVME_NONE when there is none.
+proc nvme_ctrl_of(d: @PciDevice) -> u64 in fs
+    for i in 0 .. nvme_ctrl_count do
+        c = &nvme_ctrls[i]
+        if c.bus == d.bus and c.dev == d.dev and c.func == d.func then return i end
+    end
+    return NVME_NONE
+end
+
+-- True when the namespace behind entry i of the disk table belongs to controller ci.
+proc nvme_entry_on(i: u64, ci: u64) -> bool in fs
+    if i == BLKDEV_NONE or blkdev_kind(i) != BLKDEV_NVME then return false end
+    n = blkdev_driver_index(i)
+    return n < nvme_disk_count and nvme_disks[n].ctrl == ci
+end
+
+-- True when a disk of controller ci is the root or holds a mount.
+proc nvme_ctrl_busy(ci: u64) -> bool in fs
+    if nvme_entry_on(blkdev_root(), ci) then return true end
+    for k in 0 .. MOUNTS_MAX do
+        m = mounts_slot(k)
+        if m.used and nvme_entry_on(m.dev, ci) then return true end
+    end
+    return false
+end
+
+-- Stops controller ci for a guest: CC.EN cleared and awaited, its namespaces offered with no sectors, so the disk table keeps their places without them; false when a disk is in use or the controller does not stop.
+proc nvme_release_in(d: @PciDevice) -> bool in fs
+    ci = nvme_ctrl_of(d)
+    if ci == NVME_NONE then return false end
+    c = &nvme_ctrls[ci]
+    if c.released then return false end
+    if nvme_ctrl_busy(ci) then
+        nvme_msg_ctrl(c)
+        nvme_msg_str("is in use")
+        nvme_msg_end()
+        return false
+    end
+    if not c.failed then
+        cc = nvme_reg(c, NVME_REG_CC)
+        nvme_set_reg(c, NVME_REG_CC, cc & ~NVME_CC_EN)
+        if not nvme_wait_ready(c, 0) then
+            nvme_fail(c, "does not stop")
+            return false
+        end
+    end
+    c.failed <- true
+    c.released <- true
+    for j in 0 .. nvme_disk_count do
+        if nvme_disks[j].ctrl == ci then nvme_disks[j].sectors <- 0 end
+    end
+    blkdev_refresh()
+    nvme_msg_ctrl(c)
+    nvme_msg_str("released")
+    nvme_msg_end()
+    return true
+end
+
+-- Releases the NVMe controller of the function d before it goes to a guest; false when TamXOs has none there or one of its disks is the root or mounted.
+proc nvme_release(d: @PciDevice) -> bool in any
+    var ok = false
+    enter fs do
+        ok <- nvme_release_in(d)
+    end
+    return ok
+end
+
+-- Takes back the controller of the function d that nvme_release stopped: its BARs and command register as the scan found them, the setup again, its namespaces in their old places; false when it was not released or does not come up.
+proc nvme_reclaim(d: @PciDevice) -> bool in any
+    var known = false
+    enter fs do
+        ci = nvme_ctrl_of(d)
+        known <- ci != NVME_NONE and nvme_ctrls[ci].released
+    end
+    if not known then return false end
+    -- A function-level reset of the guest's driver may have cleared the BARs, which TamXOs never moves.
+    for b in 0 .. 6 do
+        pci_write32(d.bus, d.dev, d.func, (PCI_REG_BAR0 as u64 + 4 * b) as u8, d.bar[b])
+    end
+    command = pci_read32(d.bus, d.dev, d.func, PCI_REG_COMMAND) & 0xFFFF
+    pci_write32(d.bus, d.dev, d.func, PCI_REG_COMMAND, command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE)
+    var ok = false
+    enter fs do
+        ci = nvme_ctrl_of(d)
+        c = &nvme_ctrls[ci % NVME_MAX_CTRLS]
+        c.released <- false
+        nvme_setup(ci, d)
+        blkdev_refresh()
+        ok <- not c.failed
+    end
+    return ok
+end

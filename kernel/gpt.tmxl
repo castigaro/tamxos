@@ -1,0 +1,546 @@
+-- GPT partition table: reads the primary or the backup, writes one on a TamXOs disk and completes a pending one once the disk has grown.
+
+use "blk.tmxl"
+use "fs.tmxl"
+use "crc32.tmxl"
+use "ssh/random.tmxl"
+
+-- The TamFS partition of a legacy disk and of a new GPT starts behind the 4 MiB boot area.
+const GPT_FS_FIRST: u64 = 8192
+const GPT_BIOS_FIRST: u64 = 34
+const GPT_ESP_SECTORS: u64 = 73728
+const GPT_ALIGN: u64 = 2048
+const GPT_ENTRIES: u64 = 128
+const GPT_ENTRY_SIZE: u64 = 128
+const GPT_ARRAY_SECTORS: u64 = 32
+const GPT_ARRAY_BYTES: u64 = 16384
+-- Sectors of one GPT copy at the end of the disk: the entry array and the header.
+const GPT_TAIL: u64 = 33
+const GPT_HEADER_SIZE: u32 = 92
+const GPT_REVISION: u32 = 0x00010000
+-- A new GPT needs at least this many sectors for the TamFS partition, else the disk keeps the legacy layout.
+const GPT_MIN_FS: u64 = 2048
+const GPT_MBR_TABLE: u64 = 0x1BE
+const GPT_MBR_SIGNATURE: u64 = 0x1B8
+const GPT_MSG_CAP: u64 = 120
+const GPT_SIGNATURE: str = "EFI PART"
+const GPT_STAGE1_MSG: str = "TamXOs: stage 2 read failed"
+
+const GPT_KIND_NONE: u64 = 0
+const GPT_KIND_BIOS: u64 = 1
+const GPT_KIND_TAMFS: u64 = 2
+const GPT_KIND_ESP: u64 = 3
+const GPT_KIND_OTHER: u64 = 4
+
+-- The header in the first 92 bytes of its sector; the rest of the sector is zero.
+record GptHeader
+    signature    : [u8; 8]
+    revision     : u32
+    header_size  : u32
+    header_crc   : u32
+    reserved     : u32
+    my_lba       : u64
+    alternate    : u64
+    first_usable : u64
+    last_usable  : u64
+    disk_guid    : [u8; 16]
+    entries_lba  : u64
+    entry_count  : u32
+    entry_size   : u32
+    entries_crc  : u32
+end
+
+record GptEntry
+    type_guid  : [u8; 16]
+    part_guid  : [u8; 16]
+    first      : u64
+    last       : u64
+    attributes : u64
+    name       : [u8; 72]
+end
+
+-- Partition type GUIDs in their on-disk byte order (the first three fields little-endian).
+static gpt_type_bios : [u8; 16] in fs = [0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6F, 0x6E, 0x74, 0x4E, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49]
+static TAMXOS_GUID_TAMFS : [u8; 16] in fs = [0x58, 0x6D, 0x61, 0x54, 0x53, 0x4F, 0x46, 0x54, 0x53, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+static gpt_type_esp : [u8; 16] in fs = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B]
+
+static gpt_present : bool in fs
+static gpt_pending : bool in fs
+-- The root disk is shared with another system: its sector 0 is not TamXOs's, so TamXOs writes only its TamFS partition and below /boot/EFI/TamXOs.
+static gpt_shared : bool in fs
+static gpt_alternate : u64 in fs
+static gpt_fs_start : u64 in fs
+static gpt_fs_sectors : u64 in fs
+static gpt_esp_start : u64 in fs
+static gpt_esp_sectors : u64 in fs
+-- Entries of the table in gpt_entries.
+static gpt_count : u64 in fs
+
+proc gpt_log_unset(p: @u8, n: u64) in fs
+    return
+end
+
+-- Line output for the gpt messages; main.tmxl points it at the serial console.
+static gpt_log : proc(@u8, u64) in fs in fs = gpt_log_unset
+-- Source of the GUIDs and the disk signature; tests replace it for fixed bytes.
+static gpt_random : proc(@u8, u64) in fs in fs = fs_random
+
+static gpt_hdr : [u8; 512] in fs
+static gpt_other : [u8; 512] in fs
+static gpt_sector : [u8; 512] in fs
+static gpt_entries : [u8; 16384] in fs
+static gpt_check : [u8; 16384] in fs
+static gpt_msg : [u8; 120] in fs
+static gpt_msg_len : u64 in fs
+
+proc gpt_msg_str(s: str) in fs
+    for i in 0 .. s.len do
+        if gpt_msg_len < GPT_MSG_CAP then
+            gpt_msg[gpt_msg_len] <- s.bytes[i]
+            gpt_msg_len <- gpt_msg_len + 1
+        end
+    end
+end
+
+proc gpt_msg_dec(v: u64) in fs
+    var digits: [u8; 20]
+    var d: u64 = 20
+    var x = v
+    loop
+        d <- d - 1
+        digits[d] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    for i in d .. 20 do
+        if gpt_msg_len < GPT_MSG_CAP then
+            gpt_msg[gpt_msg_len] <- digits[i]
+            gpt_msg_len <- gpt_msg_len + 1
+        end
+    end
+end
+
+proc gpt_msg_range(first: u64, sectors: u64) in fs
+    gpt_msg_dec(first)
+    gpt_msg_str("-")
+    gpt_msg_dec(first + sectors - 1)
+end
+
+proc gpt_msg_end() in fs
+    gpt_log(&gpt_msg[0], gpt_msg_len)
+    gpt_msg_len <- 0
+end
+
+proc gpt_line(s: str) in fs
+    gpt_msg_len <- 0
+    gpt_msg_str(s)
+    gpt_msg_end()
+end
+
+proc gpt_header() -> @GptHeader in fs
+    return trust @GptHeader &gpt_hdr[0]
+end
+
+proc gpt_entry(i: u64) -> @GptEntry in fs
+    return trust @GptEntry &gpt_entries[i * GPT_ENTRY_SIZE]
+end
+
+proc gpt_same16(a: @u8, b: @u8) -> bool in fs
+    for i in 0 .. 16 do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+proc gpt_zero(p: @u8, n: u64) -> bool in fs
+    for i in 0 .. n do
+        if p[i] != 0 then return false end
+    end
+    return true
+end
+
+-- True when the sector holds TamXOs's stage 1, recognised by its message bytes before the patch fields.
+proc gpt_stage1(p: @u8) -> bool in fs
+    m = GPT_STAGE1_MSG
+    if p[510] != 0x55 or p[511] != 0xAA then return false end
+    var i: u64 = 0
+    while i + m.len <= GPT_MBR_SIGNATURE do
+        var same = true
+        for k in 0 .. m.len do
+            if p[i + k] != m.bytes[k] then
+                same <- false
+                break
+            end
+        end
+        if same then return true end
+        i <- i + 1
+    end
+    return false
+end
+
+-- True when one of the four MBR entries of the sector has the protective type 0xEE.
+proc gpt_mbr_protective(p: @u8) -> bool in fs
+    for i in 0 .. 4 do
+        if p[GPT_MBR_TABLE + i * 16 + 4] == 0xEE then return true end
+    end
+    return false
+end
+
+proc gpt_kind(e: @GptEntry) -> u64 in fs
+    if gpt_zero(&e.type_guid[0], 16) then return GPT_KIND_NONE end
+    if gpt_same16(&e.type_guid[0], &gpt_type_bios[0]) then return GPT_KIND_BIOS end
+    if gpt_same16(&e.type_guid[0], &TAMXOS_GUID_TAMFS[0]) then return GPT_KIND_TAMFS end
+    if gpt_same16(&e.type_guid[0], &gpt_type_esp[0]) then return GPT_KIND_ESP end
+    return GPT_KIND_OTHER
+end
+
+-- Checks the signature, the header CRC, the sector it names as its own and the entry geometry.
+proc gpt_header_ok(p: @u8, lba: u64) -> bool in fs
+    sig = GPT_SIGNATURE
+    for i in 0 .. 8 do
+        if p[i] != sig.bytes[i] then return false end
+    end
+    h = trust @GptHeader p
+    size = h.header_size as u64
+    if size < GPT_HEADER_SIZE as u64 or size > BLK_SECTOR then return false end
+    if h.my_lba != lba then return false end
+    saved = h.header_crc
+    h.header_crc <- 0
+    c = crc32(p, size)
+    h.header_crc <- saved
+    if c != saved then return false end
+    if h.entry_size as u64 != GPT_ENTRY_SIZE or h.entry_count == 0 or h.entry_count as u64 > GPT_ENTRIES then return false end
+    return h.first_usable <= h.last_usable
+end
+
+-- Reads the entry array the header names into out, zero-padded to 128 entries, and checks its CRC.
+proc gpt_read_entries(h: @GptHeader, out: @u8) -> bool in fs
+    bytes = h.entry_count as u64 * GPT_ENTRY_SIZE
+    sectors = (bytes + BLK_SECTOR - 1) / BLK_SECTOR
+    mem.set(out, 0, GPT_ARRAY_BYTES)
+    if h.entries_lba < 2 or not blk_read_raw(h.entries_lba, sectors, out) then return false end
+    return crc32(out, bytes) == h.entries_crc
+end
+
+proc gpt_seal(p: @u8) in fs
+    h = trust @GptHeader p
+    h.header_crc <- 0
+    h.header_crc <- crc32(p, GPT_HEADER_SIZE as u64)
+end
+
+-- Sets the results from the entries of the header in gpt_hdr; a partition outside the usable range is ignored.
+proc gpt_scan() in fs
+    h = gpt_header()
+    gpt_count <- h.entry_count as u64
+    for i in 0 .. gpt_count do
+        e = gpt_entry(i)
+        k = gpt_kind(e)
+        fits = e.first >= h.first_usable and e.last >= e.first and e.last <= h.last_usable
+        if k == GPT_KIND_TAMFS and fits and gpt_fs_sectors == 0 then
+            gpt_fs_start <- e.first
+            gpt_fs_sectors <- e.last - e.first + 1
+        elif k == GPT_KIND_ESP and fits and gpt_esp_sectors == 0 then
+            gpt_esp_start <- e.first
+            gpt_esp_sectors <- e.last - e.first + 1
+        end
+    end
+end
+
+-- True when sector 0 holds TamXOs's stage 1 and the table has a TamFS partition, so TamXOs may write the table.
+proc gpt_ours() -> bool in fs
+    if gpt_fs_sectors == 0 then return false end
+    if not blk_read_raw(0, 1, &gpt_sector[0]) then return false end
+    return gpt_stage1(&gpt_sector[0])
+end
+
+-- Writes the protective MBR entry for the device's size and a disk signature when sector 0 lacks them; the boot code stays.
+proc gpt_protect() -> bool in fs
+    return gpt_protect_on(blk_read_raw, blk_write_raw, blk_device_sectors)
+end
+
+-- Writes the protective MBR entry for a device of size sectors and a disk signature when its sector 0 lacks them, through rd and wr.
+proc gpt_protect_on(rd: proc(u64, u64, @u8) -> bool in fs, wr: proc(u64, u64, @u8) -> bool in fs, sectors: u64) -> bool in fs
+    if not rd(0, 1, &gpt_sector[0]) then return false end
+    var size = sectors - 1
+    if size > 0xFFFFFFFF then size <- 0xFFFFFFFF end
+    var entry: [u8; 16]
+    entry[2] <- 0x02
+    entry[4] <- 0xEE
+    entry[5] <- 0xFF
+    entry[6] <- 0xFF
+    entry[7] <- 0xFF
+    entry[8] <- 1
+    for i in 0 .. 4 do
+        entry[12 + i] <- (size >> (i * 8)) as u8
+    end
+    p = &gpt_sector[0]
+    var same = not gpt_zero(&p[GPT_MBR_SIGNATURE], 4) and p[GPT_MBR_SIGNATURE + 4] == 0 and p[GPT_MBR_SIGNATURE + 5] == 0
+    same <- same and gpt_same16(&p[GPT_MBR_TABLE], &entry[0]) and gpt_zero(&p[GPT_MBR_TABLE + 16], 48)
+    if same then return true end
+    if gpt_zero(&p[GPT_MBR_SIGNATURE], 4) then gpt_random(&p[GPT_MBR_SIGNATURE], 4) end
+    p[GPT_MBR_SIGNATURE + 4] <- 0
+    p[GPT_MBR_SIGNATURE + 5] <- 0
+    mem.copy(&p[GPT_MBR_TABLE], &entry[0], 16)
+    mem.set(&p[GPT_MBR_TABLE + 16], 0, 48)
+    return wr(0, 1, p)
+end
+
+-- True when the backup header at gpt_alternate is valid and carries the primary's entries.
+proc gpt_backup_ok() -> bool in fs
+    if not blk_read_raw(gpt_alternate, 1, &gpt_other[0]) then return false end
+    if not gpt_header_ok(&gpt_other[0], gpt_alternate) then return false end
+    b = trust @GptHeader &gpt_other[0]
+    if b.entries_crc != gpt_header().entries_crc then return false end
+    return gpt_read_entries(b, &gpt_check[0])
+end
+
+-- Writes the backup of the primary in gpt_hdr: the entries first, then the header in the sector gpt_alternate.
+proc gpt_write_backup() -> bool in fs
+    return gpt_write_backup_on(&gpt_hdr[0], &gpt_entries[0], gpt_alternate, blk_write_raw)
+end
+
+-- Writes the backup of the primary header hdr through wr: the entry array first, then the header in sector alt.
+proc gpt_write_backup_on(hdr: @u8, entries: @u8, alt: u64, wr: proc(u64, u64, @u8) -> bool in fs) -> bool in fs
+    mem.copy(&gpt_other[0], hdr, BLK_SECTOR)
+    b = trust @GptHeader &gpt_other[0]
+    b.my_lba <- alt
+    b.alternate <- 1
+    b.entries_lba <- alt - GPT_ARRAY_SECTORS
+    gpt_seal(&gpt_other[0])
+    if not wr(b.entries_lba, GPT_ARRAY_SECTORS, entries) then return false end
+    return wr(alt, 1, &gpt_other[0])
+end
+
+proc gpt_reset() in fs
+    gpt_present <- false
+    gpt_shared <- false
+    gpt_pending <- false
+    gpt_alternate <- 0
+    gpt_fs_start <- GPT_FS_FIRST
+    gpt_fs_sectors <- 0
+    gpt_esp_start <- 0
+    gpt_esp_sectors <- 0
+    gpt_count <- 0
+end
+
+proc gpt_report() in fs
+    gpt_msg_len <- 0
+    if gpt_fs_sectors == 0 then
+        gpt_msg_str("gpt: no TamFS partition, file system left alone")
+        gpt_msg_end()
+        return
+    end
+    gpt_msg_str("gpt: tamfs ")
+    gpt_msg_range(gpt_fs_start, gpt_fs_sectors)
+    if gpt_esp_sectors == 0 then
+        gpt_msg_str(", no esp")
+    else
+        gpt_msg_str(", esp ")
+        gpt_msg_range(gpt_esp_start, gpt_esp_sectors)
+    end
+    if gpt_pending then gpt_msg_str(", pending") end
+    if gpt_shared then gpt_msg_str(", shared") end
+    gpt_msg_end()
+end
+
+-- Reads the primary GPT, else the backup in the last sector, and sets the results; without one the legacy window [8192, device end) stays.
+proc gpt_init() in fs
+    gpt_reset()
+    d = blk_device_sectors
+    if d > GPT_FS_FIRST then gpt_fs_sectors <- d - GPT_FS_FIRST end
+    if d < 2 * GPT_TAIL + 2 then return end
+    h = gpt_header()
+    var primary = false
+    if blk_read_raw(1, 1, &gpt_hdr[0]) and gpt_header_ok(&gpt_hdr[0], 1) and gpt_read_entries(h, &gpt_entries[0]) then
+        primary <- true
+    elif blk_read_raw(d - 1, 1, &gpt_hdr[0]) and gpt_header_ok(&gpt_hdr[0], d - 1) and gpt_read_entries(h, &gpt_entries[0]) then
+        gpt_line("gpt: primary damaged, using the backup")
+    else
+        gpt_line("gpt: none, legacy layout")
+        return
+    end
+    gpt_present <- true
+    gpt_fs_start <- GPT_FS_FIRST
+    gpt_fs_sectors <- 0
+    gpt_scan()
+    ours = gpt_ours()
+    gpt_shared <- gpt_fs_sectors > 0 and not ours
+    if primary then
+        gpt_alternate <- h.alternate
+        if gpt_alternate >= d then
+            gpt_pending <- true
+        elif ours and gpt_alternate > h.last_usable + GPT_ARRAY_SECTORS and not gpt_backup_ok() then
+            -- The disk has grown to hold the backup that the migration left out.
+            if gpt_write_backup() then
+                gpt_line("gpt: backup written, esp ready")
+            else
+                gpt_line("gpt: cannot write the backup")
+            end
+        end
+    else
+        gpt_alternate <- d - 1
+    end
+    if ours and not gpt_protect() then gpt_line("gpt: cannot write the protective MBR") end
+    gpt_report()
+end
+
+proc gpt_put_entry(i: u64, kind: @u8, first: u64, last: u64, name: str) in fs
+    e = gpt_entry(i)
+    mem.copy(&e.type_guid[0], kind, 16)
+    gpt_guid(&e.part_guid[0])
+    e.first <- first
+    e.last <- last
+    e.attributes <- 0
+    for k in 0 .. name.len do
+        e.name[k * 2] <- name.bytes[k]
+    end
+end
+
+-- A random GUID of version 4.
+proc gpt_guid(out: @u8) in fs
+    gpt_random(out, 16)
+    out[7] <- (out[7] & 0x0F) | 0x40
+    out[8] <- (out[8] & 0x3F) | 0x80
+end
+
+-- True when the first and the last 4 KiB block of [8192, device end) are zero, by fs_area_blank on that window.
+proc gpt_device_blank() -> bool in fs
+    base = fs_base_sector()
+    end_sector = blk_sectors
+    fs_set_base(GPT_FS_FIRST)
+    blk_sectors <- blk_device_sectors
+    blank = fs_area_blank()
+    blk_sectors <- end_sector
+    fs_set_base(base)
+    return blank
+end
+
+-- Fills hdr with a sealed primary header for the 128 entries and the backup in sector alt, with a new disk GUID.
+proc gpt_build_header(hdr: @u8, entries: @u8, alt: u64) in fs
+    mem.set(hdr, 0, BLK_SECTOR)
+    h = trust @GptHeader hdr
+    mem.copy(&h.signature[0], &GPT_SIGNATURE.bytes[0], 8)
+    h.revision <- GPT_REVISION
+    h.header_size <- GPT_HEADER_SIZE
+    h.my_lba <- 1
+    h.alternate <- alt
+    h.first_usable <- GPT_BIOS_FIRST
+    h.last_usable <- alt - GPT_TAIL
+    gpt_guid(&h.disk_guid[0])
+    h.entries_lba <- 2
+    h.entry_count <- GPT_ENTRIES as u32
+    h.entry_size <- GPT_ENTRY_SIZE as u32
+    h.entries_crc <- crc32(entries, GPT_ARRAY_BYTES)
+    gpt_seal(hdr)
+end
+
+-- Creates the GPT on a disk whose sector 0 holds TamXOs's stage 1 and no partition table: the full layout on a blank disk, else a pending primary that keeps the TamFS partition where it is.
+proc gpt_setup() in fs
+    if gpt_present then return end
+    d = blk_device_sectors
+    if not blk_read_raw(0, 1, &gpt_sector[0]) or not gpt_stage1(&gpt_sector[0]) then
+        gpt_line("gpt: no TamXOs boot sector, disk left alone")
+        return
+    end
+    -- The old layout keeps stage 1's patch fields at 0x1F8, so a non-zero table area means the boot area is not of this layout.
+    if not gpt_zero(&gpt_sector[GPT_MBR_TABLE], 64) then
+        gpt_line("gpt: sector 0 holds a partition table or the old boot layout, disk left alone")
+        return
+    end
+    if d <= GPT_FS_FIRST + GPT_MIN_FS then
+        gpt_line("gpt: disk too small, legacy layout kept")
+        return
+    end
+    blank = gpt_device_blank()
+    var fs_end: u64 = d
+    var esp: u64 = 0
+    var alt: u64 = 0
+    if blank then
+        if d < GPT_FS_FIRST + GPT_MIN_FS + GPT_ESP_SECTORS + GPT_ALIGN + GPT_TAIL then
+            gpt_line("gpt: disk too small for an esp, legacy layout kept")
+            return
+        end
+        esp <- (d - GPT_TAIL - GPT_ESP_SECTORS) / GPT_ALIGN * GPT_ALIGN
+        fs_end <- esp
+        alt <- d - 1
+    else
+        esp <- (d + GPT_ALIGN - 1) / GPT_ALIGN * GPT_ALIGN
+        alt <- esp + GPT_ESP_SECTORS + GPT_ARRAY_SECTORS
+    end
+    mem.set(&gpt_entries[0], 0, GPT_ARRAY_BYTES)
+    gpt_put_entry(0, &gpt_type_bios[0], GPT_BIOS_FIRST, GPT_FS_FIRST - 1, "BIOS boot")
+    gpt_put_entry(1, &TAMXOS_GUID_TAMFS[0], GPT_FS_FIRST, fs_end - 1, "TamFS")
+    gpt_put_entry(2, &gpt_type_esp[0], esp, esp + GPT_ESP_SECTORS - 1, "EFI system")
+    gpt_build_header(&gpt_hdr[0], &gpt_entries[0], alt)
+    gpt_alternate <- alt
+    if blank and not gpt_write_backup() then
+        gpt_line("gpt: cannot write the backup")
+        return
+    end
+    -- The protective MBR comes last, so an interrupted write leaves a disk that the next boot sets up again or reads.
+    if not blk_write_raw(2, GPT_ARRAY_SECTORS, &gpt_entries[0]) or not blk_write_raw(1, 1, &gpt_hdr[0]) or not gpt_protect() then
+        gpt_line("gpt: cannot write the table")
+        return
+    end
+    gpt_present <- true
+    gpt_pending <- alt >= d
+    gpt_count <- GPT_ENTRIES
+    gpt_fs_start <- GPT_FS_FIRST
+    gpt_fs_sectors <- fs_end - GPT_FS_FIRST
+    gpt_esp_start <- esp
+    gpt_esp_sectors <- GPT_ESP_SECTORS
+    gpt_msg_len <- 0
+    if gpt_pending then
+        gpt_msg_str("gpt: written; the disk must grow to ")
+        gpt_msg_dec(alt + 1)
+        gpt_msg_str(" sectors for the ESP")
+    else
+        gpt_msg_str("gpt: written")
+    end
+    gpt_msg_end()
+    gpt_report()
+end
+
+-- Points the file system at the TamFS partition, an empty window when the GPT has none that fits the device, or [8192, device end) without a GPT.
+proc gpt_window() in fs
+    d = blk_device_sectors
+    if gpt_present then
+        if gpt_fs_sectors > 0 and gpt_fs_start + gpt_fs_sectors <= d then
+            fs_set_base(gpt_fs_start)
+            blk_sectors <- gpt_fs_start + gpt_fs_sectors
+        else
+            fs_set_base(GPT_FS_FIRST)
+            blk_sectors <- GPT_FS_FIRST
+        end
+        return
+    end
+    fs_set_base(GPT_FS_FIRST)
+    blk_sectors <- d
+end
+
+-- True when the disk has a GPT or at least its protective MBR, so its sectors 1 to 33 must stay.
+proc gpt_disk() -> bool in fs
+    if gpt_present then return true end
+    if not blk_read_raw(0, 1, &gpt_sector[0]) then return false end
+    return gpt_mbr_protective(&gpt_sector[0])
+end
+
+proc gpt_entry_count() -> u64 in fs
+    if not gpt_present then return 0 end
+    return gpt_count
+end
+
+proc gpt_part_kind(i: u64) -> u64 in fs
+    if i >= gpt_entry_count() then return GPT_KIND_NONE end
+    return gpt_kind(gpt_entry(i))
+end
+
+proc gpt_part_first(i: u64) -> u64 in fs
+    if i >= gpt_entry_count() then return 0 end
+    return gpt_entry(i).first
+end
+
+proc gpt_part_last(i: u64) -> u64 in fs
+    if i >= gpt_entry_count() then return 0 end
+    return gpt_entry(i).last
+end

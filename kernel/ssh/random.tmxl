@@ -1,0 +1,219 @@
+-- A SHA-256 pool seeded from rdrand when the processor has it and from timing jitter otherwise.
+
+use "../crypto/sha2.tmxl"
+use "../domain.tmxl"
+
+
+const RANDOM_BOOT_RDRAND: u64 = 64
+const RANDOM_BOOT_JITTER: u64 = 256
+const RANDOM_RESEED_RDRAND: u64 = 4
+const RANDOM_RESEED_JITTER: u64 = 16
+
+static random_pool : [u8; 32] in rand
+static random_counter : u64 in rand
+static random_scratch : [u8; 80] in rand
+static random_rdrand_ok : bool in rand
+
+-- Returns bit 30 of CPUID leaf 1 ECX, which is set when rdrand exists.
+asm proc random_cpu_has_rdrand() -> u64 in rand
+    push rbx
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    mov rax, rcx
+    shr rax, 30
+    and rax, 1
+    pop rbx
+    ret
+end
+
+-- Stores one rdrand value at out and returns 1, or returns 0 after ten attempts without the carry flag.
+asm proc random_rdrand(out: @u64) -> u64 in rand
+    mov rcx, 10
+.retry:
+    db 0x48, 0x0F, 0xC7, 0xF0
+    jc .got
+    dec rcx
+    jnz .retry
+    xor eax, eax
+    ret
+.got:
+    mov rdx, [rsp + 8]
+    mov [rdx], rax
+    mov eax, 1
+    ret
+end
+
+proc random_stir() in rand
+    s = &random_scratch[0]
+    mem.copy(s, &random_pool[0], 32)
+    t = cpu.rdtsc()
+    for i in 0 .. 8 do
+        s[32 + i] <- (t >> (i * 8)) as u8
+    end
+    random_counter <- random_counter + 1
+    for i in 0 .. 8 do
+        s[40 + i] <- (random_counter >> (i * 8)) as u8
+    end
+    sha256(s, 48, &random_pool[0])
+end
+
+proc random_add_in(value: u64) in rand
+    s = &random_scratch[0]
+    mem.copy(s, &random_pool[0], 32)
+    for i in 0 .. 8 do
+        s[32 + i] <- (value >> (i * 8)) as u8
+    end
+    sha256(s, 40, &random_pool[0])
+end
+
+proc random_add(value: u64) in any
+    enter rand do
+        random_add_in(value)
+    end
+end
+
+-- Mixes the difference of two time-stamp counter reads around a short loop into the pool.
+proc random_add_jitter() in rand
+    t0 = cpu.rdtsc()
+    var x: u64 = 0
+    for i in 0 .. 24 do
+        x <- x * 31 + i
+    end
+    t1 = cpu.rdtsc()
+    random_add_in(t1 - t0 + (x & 1))
+    random_stir()
+end
+
+-- Mixes one hardware random value into the pool; false when rdrand is absent or keeps failing.
+proc random_add_rdrand() -> bool in rand
+    if not random_rdrand_ok then return false end
+    var v: u64 = 0
+    if random_rdrand(&v) == 0 then return false end
+    random_add_in(v)
+    return true
+end
+
+proc random_init_in() in rand
+    random_rdrand_ok <- random_cpu_has_rdrand() == 1
+    if random_rdrand_ok then
+        for i in 0 .. RANDOM_BOOT_RDRAND do
+            if not random_add_rdrand() then
+                random_rdrand_ok <- false
+            end
+        end
+    end
+    if not random_rdrand_ok then
+        for i in 0 .. RANDOM_BOOT_JITTER do
+            random_add_jitter()
+        end
+    end
+    for i in 0 .. 64 do
+        random_stir()
+    end
+end
+
+proc random_init() in boot
+    enter rand do
+        random_init_in()
+    end
+end
+
+-- 1 when the pool was seeded from rdrand, 0 when from timing jitter.
+proc random_source_in() -> u64 in rand
+    if random_rdrand_ok then return 1 end
+    return 0
+end
+
+proc random_source() -> u64 in any
+    var r: u64 = 0
+    enter rand do
+        r <- random_source_in()
+    end
+    return r
+end
+
+-- Mixes fresh hardware or jitter input into the pool; the key exchange calls it before every ephemeral key.
+proc random_reseed_in() in rand
+    if random_rdrand_ok then
+        for i in 0 .. RANDOM_RESEED_RDRAND do
+            if not random_add_rdrand() then
+                random_add_jitter()
+            end
+        end
+    else
+        for i in 0 .. RANDOM_RESEED_JITTER do
+            random_add_jitter()
+        end
+    end
+    random_stir()
+end
+
+proc random_reseed() in any
+    enter rand do
+        random_reseed_in()
+    end
+end
+
+proc random_bytes_in(out: @u8, len: u64) in rand
+    var done: u64 = 0
+    var block: [u8; 32]
+    while done < len do
+        random_stir()
+        s = &random_scratch[0]
+        mem.copy(s, &random_pool[0], 32)
+        s[32] <- 0x52
+        sha256(s, 33, &block[0])
+        var n = len - done
+        if n > 32 then n <- 32 end
+        mem.copy(&out[done], &block[0], n)
+        done <- done + n
+    end
+end
+
+proc random_bytes(out: @u8, len: u64) in any
+    enter rand do
+        random_bytes_in(out, len)
+    end
+end
+
+-- True when the two 32-byte blocks are identical.
+proc random_same32(a: @u8, b: @u8) -> bool in any
+    for i in 0 .. 32 do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+-- Checks that the pool changes on a reseed, that outputs differ and are not zero, and that rdrand values differ when it is in use.
+proc random_selftest_in() -> bool in rand
+    var before: [u8; 32]
+    mem.copy(&before[0], &random_pool[0], 32)
+    random_reseed_in()
+    if random_same32(&before[0], &random_pool[0]) then return false end
+    var a: [u8; 32]
+    var b: [u8; 32]
+    random_bytes_in(&a[0], 32)
+    random_bytes_in(&b[0], 32)
+    if random_same32(&a[0], &b[0]) then return false end
+    var acc: u8 = 0
+    for i in 0 .. 32 do
+        acc <- acc | a[i] | b[i]
+    end
+    if acc == 0 then return false end
+    if random_source_in() == 1 then
+        var v1: u64 = 0
+        var v2: u64 = 0
+        if random_rdrand(&v1) == 0 or random_rdrand(&v2) == 0 then return false end
+        if v1 == v2 then return false end
+    end
+    return true
+end
+
+proc random_selftest() -> bool in any
+    var r: bool = false
+    enter rand do
+        r <- random_selftest_in()
+    end
+    return r
+end

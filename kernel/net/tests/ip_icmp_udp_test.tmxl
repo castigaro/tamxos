@@ -1,0 +1,240 @@
+-- Host test of ip.tmxl, icmp.tmxl and udp.tmxl: routing, header checksums, ICMP and UDP echo, drops and the TCP hook.
+
+use "../eth.tmxl"
+
+const PEER_IP: u32 = 0x0A000202
+const REMOTE_IP: u32 = 0x08080808
+const UNKNOWN_IP: u32 = 0x0A000232
+const PEER_PORT: u16 = 40000
+
+static our_mac : [u8; 6] in net = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+static gw_mac : [u8; 6] in net = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]
+static note : [u8; 9] in net = [0x68, 0x65, 0x6C, 0x6C, 0x6F, 0x20, 0x75, 0x64, 0x70]
+
+static rx : [u8; ETH_FRAME_MAX] in net
+static cap : [u8; ETH_FRAME_MAX] in net
+static cap_len : u64 in net
+static cap_count : u64 in net
+
+static tcp_src : u32 in net
+static tcp_dst : u32 in net
+static tcp_len : u64 in net
+static tcp_first : u8 in net
+static tcp_calls : u64 in net
+
+-- Link hook that keeps the last frame and counts frames.
+proc capture(frame: @u8, len: u64) in net
+    mem.copy(&cap[0], frame, len)
+    cap_len <- len
+    cap_count <- cap_count + 1
+end
+
+-- TCP hook that records what IP handed over.
+proc tcp_probe(src: u32, dst: u32, seg: @u8, len: u64) in net
+    tcp_src <- src
+    tcp_dst <- dst
+    tcp_len <- len
+    tcp_first <- seg[0]
+    tcp_calls <- tcp_calls + 1
+end
+
+-- Wraps the payload already at rx[34] into IPv4 and Ethernet headers from the gateway MAC; returns the frame length.
+proc build_ip(src: u32, dst: u32, proto: u8, len: u64) -> u64 in net
+    e = trust @EthHeader &rx[0]
+    mac_copy(&e.dst[0], &our_mac[0])
+    mac_copy(&e.src[0], &gw_mac[0])
+    e.ethertype <- ETHERTYPE_IPV4
+    h = trust @IpHeader &rx[ETH_HEADER_LEN]
+    h.ver_ihl <- 0x45
+    h.tos <- 0
+    h.total_len <- (IP_HEADER_LEN + len) as u16
+    h.id <- 0x0777
+    h.flags_frag <- 0
+    h.ttl <- 64
+    h.proto <- proto
+    h.checksum <- 0
+    h.src <- src
+    h.dst <- dst
+    h.checksum <- checksum(&rx[ETH_HEADER_LEN], IP_HEADER_LEN)
+    return ETH_HEADER_LEN + IP_HEADER_LEN + len
+end
+
+-- Writes an ICMP echo message with a 16-byte payload at rx[34]; returns its length.
+proc build_echo(kind: u8, id: u16, seq: u16) -> u64 in net
+    b = &rx[ETH_HEADER_LEN + IP_HEADER_LEN]
+    m = trust @IcmpHeader b
+    m.kind <- kind
+    m.code <- 0
+    m.checksum <- 0
+    m.id <- id
+    m.seq <- seq
+    for i in 0 .. 16 do
+        b[ICMP_HEADER_LEN + i] <- (0xA0 + i) as u8
+    end
+    m.checksum <- checksum(b, ICMP_HEADER_LEN + 16)
+    return ICMP_HEADER_LEN + 16
+end
+
+-- Writes a UDP datagram carrying note from src_port to dst_port at rx[34]; returns its length.
+proc build_udp(src: u32, dst: u32, src_port: u16, dst_port: u16) -> u64 in net
+    b = &rx[ETH_HEADER_LEN + IP_HEADER_LEN]
+    d = trust @UdpHeader b
+    n = UDP_HEADER_LEN + 9
+    d.src_port <- src_port
+    d.dst_port <- dst_port
+    d.len <- n as u16
+    d.checksum <- 0
+    mem.copy(&b[UDP_HEADER_LEN], &note[0], 9)
+    d.checksum <- udp_checksum(src, dst, b, n)
+    return n
+end
+
+-- True when the captured frame carries a valid IPv4 header from us to dst with the given protocol and payload length.
+proc captured_ip(eth_dst: @u8, dst: u32, proto: u8, len: u64) -> bool in net
+    e = trust @EthHeader &cap[0]
+    if not mac_equal(&e.dst[0], eth_dst) or not mac_equal(&e.src[0], &our_mac[0]) then return false end
+    if e.ethertype != ETHERTYPE_IPV4 or cap_len < ETH_HEADER_LEN + IP_HEADER_LEN + len then return false end
+    h = trust @IpHeader &cap[ETH_HEADER_LEN]
+    if checksum(&cap[ETH_HEADER_LEN], IP_HEADER_LEN) != 0 then return false end
+    if h.ver_ihl != 0x45 or h.total_len as u64 != IP_HEADER_LEN + len or h.flags_frag != 0x4000 then return false end
+    if h.ttl != 64 or h.proto != proto or h.src != net_ip or h.dst != dst then return false end
+    return true
+end
+
+proc t_main(u: u64) -> u64 in net
+    -- The echo answers only where /etc/access opens it (M40); these tests need it.
+    udp_echo_on <- true
+    mac_copy(&net_mac[0], &our_mac[0])
+    link_send <- capture
+    pl = &cap[ETH_HEADER_LEN + IP_HEADER_LEN]
+
+    e = trust @EthHeader &rx[0]
+    mac_copy(&e.dst[0], &our_mac[0])
+    mac_copy(&e.src[0], &gw_mac[0])
+    e.ethertype <- ETHERTYPE_ARP
+    a = trust @ArpPacket &rx[ETH_HEADER_LEN]
+    a.htype <- 1
+    a.ptype <- ETHERTYPE_IPV4
+    a.hlen <- 6
+    a.plen <- 4
+    a.oper <- ARP_OP_REPLY
+    mac_copy(&a.sha[0], &gw_mac[0])
+    a.spa <- net_gateway
+    mac_copy(&a.tha[0], &our_mac[0])
+    a.tpa <- net_ip
+    eth_input(&rx[0], ETH_HEADER_LEN + ARP_PACKET_LEN)
+    if cap_count != 0 then return 1 end
+
+    if not ip_send(PEER_IP, IP_PROTO_UDP, &note[0], 9) or cap_count != 1 then return 2 end
+    if not captured_ip(&gw_mac[0], PEER_IP, IP_PROTO_UDP, 9) or cap_len != ETH_FRAME_MIN then return 3 end
+    for i in 0 .. 9 do
+        if pl[i] != note[i] then return 4 end
+    end
+    first_id = (trust @IpHeader &cap[ETH_HEADER_LEN]).id
+    if not ip_send(REMOTE_IP, IP_PROTO_UDP, &note[0], 9) or cap_count != 2 then return 5 end
+    if not captured_ip(&gw_mac[0], REMOTE_IP, IP_PROTO_UDP, 9) then return 6 end
+    if (trust @IpHeader &cap[ETH_HEADER_LEN]).id != first_id + 1 then return 7 end
+    if ip_send(UNKNOWN_IP, IP_PROTO_UDP, &note[0], 9) or cap_count != 3 or ip_unresolved_count() != 1 then return 8 end
+    ar = trust @ArpPacket &cap[ETH_HEADER_LEN]
+    if ar.oper != ARP_OP_REQUEST or ar.tpa != UNKNOWN_IP then return 9 end
+    if ip_send(PEER_IP, IP_PROTO_UDP, &rx[0], IP_PAYLOAD_MAX + 1) or cap_count != 3 then return 10 end
+    if ip_tx_count() != 2 then return 11 end
+
+    n = build_ip(PEER_IP, net_ip, IP_PROTO_ICMP, build_echo(ICMP_ECHO_REQUEST, 0x1234, 7))
+    eth_input(&rx[0], n)
+    if cap_count != 4 or not captured_ip(&gw_mac[0], PEER_IP, IP_PROTO_ICMP, 24) then return 12 end
+    reply = trust @IcmpHeader pl
+    if reply.kind != ICMP_ECHO_REPLY or reply.code != 0 or reply.id != 0x1234 or reply.seq != 7 then return 13 end
+    if checksum(pl, 24) != 0 then return 14 end
+    for i in 0 .. 16 do
+        if pl[ICMP_HEADER_LEN + i] != (0xA0 + i) as u8 then return 15 end
+    end
+    if icmp_echo_count() != 1 or icmp_reply_count() != 0 then return 16 end
+
+    if not icmp_ping(net_gateway, 5) or cap_count != 5 then return 17 end
+    if not captured_ip(&gw_mac[0], net_gateway, IP_PROTO_ICMP, 40) or checksum(pl, 40) != 0 then return 18 end
+    ping = trust @IcmpHeader pl
+    if ping.kind != ICMP_ECHO_REQUEST or ping.code != 0 or ping.id != 0x5458 or ping.seq != 5 then return 19 end
+    for i in 0 .. 32 do
+        if pl[ICMP_HEADER_LEN + i] != i as u8 then return 20 end
+    end
+    n2 = build_ip(net_gateway, net_ip, IP_PROTO_ICMP, build_echo(ICMP_ECHO_REPLY, 0x5458, 5))
+    eth_input(&rx[0], n2)
+    if cap_count != 5 or icmp_reply_count() != 1 then return 21 end
+    if icmp_last_reply_seq() != 5 or icmp_last_reply_id() != 0x5458 then return 22 end
+    rx[ETH_HEADER_LEN + IP_HEADER_LEN + 9] <- 0
+    eth_input(&rx[0], n2)
+    if icmp_reply_count() != 1 or icmp_dropped() != 1 then return 23 end
+
+    n3 = build_ip(PEER_IP, net_ip, IP_PROTO_UDP, build_udp(PEER_IP, net_ip, PEER_PORT, UDP_ECHO_PORT))
+    eth_input(&rx[0], n3)
+    if cap_count != 6 or not captured_ip(&gw_mac[0], PEER_IP, IP_PROTO_UDP, 17) then return 24 end
+    echo = trust @UdpHeader pl
+    if echo.src_port != UDP_ECHO_PORT or echo.dst_port != PEER_PORT or echo.len != 17 then return 25 end
+    if echo.checksum == 0 or udp_checksum(net_ip, PEER_IP, pl, 17) != 0 then return 26 end
+    for i in 0 .. 9 do
+        if pl[UDP_HEADER_LEN + i] != note[i] then return 27 end
+    end
+    if udp_echo_count() != 1 or udp_rx_count() != 1 then return 28 end
+    sent = trust @UdpHeader &rx[ETH_HEADER_LEN + IP_HEADER_LEN]
+    sent.checksum <- 0
+    eth_input(&rx[0], n3)
+    if cap_count != 7 or udp_echo_count() != 2 then return 29 end
+    sent.checksum <- 0x1234
+    eth_input(&rx[0], n3)
+    if cap_count != 7 or udp_echo_count() != 2 or udp_dropped() != 1 then return 30 end
+    n4 = build_ip(PEER_IP, net_ip, IP_PROTO_UDP, build_udp(PEER_IP, net_ip, PEER_PORT, 9))
+    eth_input(&rx[0], n4)
+    if cap_count != 7 or udp_dropped() != 2 or udp_rx_count() != 4 then return 31 end
+    if not udp_send(REMOTE_IP, 1234, 53, &note[0], 9) or cap_count != 8 then return 32 end
+    if not captured_ip(&gw_mac[0], REMOTE_IP, IP_PROTO_UDP, 17) or udp_checksum(net_ip, REMOTE_IP, pl, 17) != 0 then return 33 end
+
+    dropped = ip_dropped()
+    n5 = build_ip(PEER_IP, net_ip, IP_PROTO_ICMP, build_echo(ICMP_ECHO_REQUEST, 1, 1))
+    rx[ETH_HEADER_LEN + 10] <- rx[ETH_HEADER_LEN + 10] xor 0x40
+    eth_input(&rx[0], n5)
+    if cap_count != 8 or ip_dropped() != dropped + 1 then return 34 end
+    n6 = build_ip(PEER_IP, net_ip, IP_PROTO_ICMP, build_echo(ICMP_ECHO_REQUEST, 1, 1))
+    eth_input(&rx[0], n6 - 1)
+    if cap_count != 8 or ip_dropped() != dropped + 2 then return 35 end
+    frag = trust @IpHeader &rx[ETH_HEADER_LEN]
+    frag.flags_frag <- 0x2000
+    frag.checksum <- 0
+    frag.checksum <- checksum(&rx[ETH_HEADER_LEN], IP_HEADER_LEN)
+    eth_input(&rx[0], n6)
+    if cap_count != 8 or ip_dropped() != dropped + 3 then return 36 end
+    n7 = build_ip(PEER_IP, 0x0A000263, IP_PROTO_ICMP, build_echo(ICMP_ECHO_REQUEST, 1, 1))
+    eth_input(&rx[0], n7)
+    if cap_count != 8 or ip_dropped() != dropped + 4 then return 37 end
+    rx[ETH_HEADER_LEN] <- 0x65
+    eth_input(&rx[0], n7)
+    if cap_count != 8 or ip_dropped() != dropped + 5 then return 38 end
+    n9 = build_ip(PEER_IP, net_ip, 47, 8)
+    eth_input(&rx[0], n9)
+    if ip_dropped() != dropped + 6 or ip_stat_proto != 1 then return 43 end
+    -- The drops by reason: one bad checksum, two bad lengths, one fragment, one for another host; UDP one bad checksum, one closed port.
+    if ip_stat_bad_sum != 1 or ip_stat_bad_len != 2 or ip_stat_frag != 1 or ip_stat_not_us != 1 then return 44 end
+    if udp_stat_bad_sum != 1 or udp_stat_no_port != 1 or udp_stat_bad_len != 0 then return 45 end
+
+    for i in 0 .. 4 do
+        rx[ETH_HEADER_LEN + IP_HEADER_LEN + i] <- (0x51 + i) as u8
+    end
+    n8 = build_ip(PEER_IP, net_ip, IP_PROTO_TCP, 4)
+    eth_input(&rx[0], n8)
+    if ip_tcp_unhandled_count() != 1 or tcp_calls != 0 then return 39 end
+    ip_tcp_input <- tcp_probe
+    eth_input(&rx[0], ETH_FRAME_MIN)
+    if tcp_calls != 1 or tcp_src != PEER_IP or tcp_dst != net_ip or tcp_len != 4 or tcp_first != 0x51 then return 40 end
+    if ip_tcp_unhandled_count() != 1 or cap_count != 8 then return 41 end
+    if not ip_send_tcp(PEER_IP, &note[0], 9) or not captured_ip(&gw_mac[0], PEER_IP, IP_PROTO_TCP, 9) then return 42 end
+    return 0
+end
+
+-- The test runs inside the domain net.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter net do
+        r <- t_main(u)
+    end
+    return r
+end

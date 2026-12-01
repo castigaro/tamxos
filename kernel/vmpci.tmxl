@@ -1,0 +1,383 @@
+-- The guest's PCI bus (M60a, ADR 0086): a host bridge, legacy virtio-pci devices and since M62 handed-over devices (vmpass.tmxl) behind the configuration ports 0xCF8 and 0xCFC, their registers in port I/O and an MSI-X table in a page of the guest's memory.
+
+use "guest.tmxl"
+use "ept.tmxl"
+use "pmm.tmxl"
+use "vmapic.tmxl"
+use "vmpic.tmxl"
+use "vmpass.tmxl"
+
+-- The address register and the first port of the data window of configuration mechanism 1.
+const VMPCI_ADDR_PORT: u64 = 0xCF8
+const VMPCI_DATA_PORT: u64 = 0xCFC
+-- The address register's enable bit.
+const VMPCI_ENABLE: u64 = 0x80000000
+-- The command register's bits a guest may set: I/O space, memory space, bus master and INTx disable.
+const VMPCI_CMD_WRITABLE: u64 = 0x407
+const VMPCI_CMD_INTX_OFF: u64 = 0x400
+-- The MSI-X message control's enable and function mask bits.
+const VMPCI_MSIX_ENABLE: u64 = 0x8000
+const VMPCI_MSIX_MASKALL: u64 = 0x4000
+-- Where the MSI-X capability lies in a virtio device's header.
+const VMPCI_CAP_MSIX: u64 = 0x40
+-- The queues a virtqueue's entry offers.
+const VMPCI_QUEUE_SIZE: u64 = 128
+-- A BAR the guest filled with ones to learn its size.
+const VMPCI_BAR_PROBE: u64 = 0xFFFFFFFF
+
+-- The bridge or virtio device n of the guest's bus.
+proc vmpci_dev(g: @Guest, n: u64) -> @VmPciDev in any
+    return &g.pci.devs[n % VM_PCI_DEVS]
+end
+
+-- The queues a virtio device of the kind has: one for a disk, receive and transmit for a console and a network card, and an event queue besides for a vsock.
+proc vmpci_queues(kind: u64) -> u64 in any
+    if kind == VM_VIRTIO_BLK then return 1 end
+    if kind == VM_VIRTIO_CONSOLE or kind == VM_VIRTIO_NET then return 2 end
+    if kind == VM_VIRTIO_VSOCK then return 3 end
+    return 0
+end
+
+-- The legacy PCI device id of a virtio kind.
+proc vmpci_device_id(kind: u64) -> u64 in any
+    if kind == VM_VIRTIO_BLK then return 0x1001 end
+    if kind == VM_VIRTIO_CONSOLE then return 0x1003 end
+    if kind == VM_VIRTIO_VSOCK then return 0x1012 end
+    if kind == VM_PCI_SHM then return 0x1110 end
+    return 0x1000
+end
+
+-- The class code (class, subclass, interface) of a virtio kind.
+proc vmpci_class(kind: u64) -> u64 in any
+    if kind == VM_VIRTIO_BLK then return 0x010000 end
+    if kind == VM_VIRTIO_CONSOLE or kind == VM_VIRTIO_VSOCK then return 0x078000 end
+    if kind == VM_PCI_SHM then return 0x050000 end
+    return 0x020000
+end
+
+-- The virtio device type a kind's subsystem id names.
+proc vmpci_subsystem(kind: u64) -> u64 in any
+    if kind == VM_VIRTIO_BLK then return 2 end
+    if kind == VM_VIRTIO_CONSOLE then return 3 end
+    if kind == VM_VIRTIO_VSOCK then return 19 end
+    if kind == VM_PCI_SHM then return 0x1110 end
+    return 1
+end
+
+-- The features a virtio kind offers: the MAC and the link status for a network card, none for the others.
+proc vmpci_features(kind: u64) -> u64 in any
+    if kind == VM_VIRTIO_NET then return 0x10020 end
+    return 0
+end
+
+-- The first I/O port of device n's BAR0.
+proc vmpci_io_base(n: u64) -> u64 in any
+    return VM_PCI_IO_BASE + n * VM_PCI_IO_STEP
+end
+
+-- The guest physical address of device n's BAR1 page.
+proc vmpci_mem_base(n: u64) -> u64 in any
+    return VM_PCI_MEM_BASE + n * VM_PAGE
+end
+
+-- What BAR i (0 or 1) of virtio device n reads: the size mask after a write of all ones, else the fixed base with its type bits.
+proc vmpci_bar(d: @VmPciDev, n: u64, i: u64) -> u64 in any
+    probe = d.bar_written[i & 1] == VMPCI_BAR_PROBE
+    if i == 0 then
+        if probe then return (~(VM_PCI_IO_STEP - 1) | 1) & 0xFFFFFFFF end
+        return vmpci_io_base(n) | 1
+    end
+    if probe then return ~(VM_PAGE - 1) & 0xFFFFFFFF end
+    return vmpci_mem_base(n)
+end
+
+-- The bytes BAR2 of the shared memory decodes: its pages rounded up to a power of two, at least 1 MiB.
+proc vmpci_shm_size(g: @Guest) -> u64 in any
+    var size: u64 = 1048576
+    while size < g.shm.pages * VM_PAGE and size < VM_SHM_MAX do size <- size * 2 end
+    return size
+end
+
+-- What BAR2 of the shared memory reads: the size mask after a write of all ones, else VM_SHM_BASE; both 32-bit prefetchable memory.
+proc vmpci_shm_bar(g: @Guest, d: @VmPciDev) -> u64 in any
+    if d.bar2_written == VMPCI_BAR_PROBE then return (~(vmpci_shm_size(g) - 1) & 0xFFFFFFFF) | 8 end
+    return VM_SHM_BASE | 8
+end
+
+-- Byte b (0 to 3) of a 32-bit value v.
+proc vmpci_byte_of(v: u64, b: u64) -> u64 in any
+    return (v >> ((b & 3) * 8)) & 0xFF
+end
+
+-- Byte off of the host bridge's configuration header: an Intel 440FX host bridge without BARs or capabilities.
+proc vmpci_bridge_byte(d: @VmPciDev, off: u64) -> u64 in any
+    if off < 4 then return vmpci_byte_of(0x12378086, off) end
+    if off == 4 or off == 5 then return vmpci_byte_of(d.command, off) end
+    if off == 0x0B then return 0x06 end
+    return 0
+end
+
+-- Byte off of virtio device n's configuration header: ids, command, status, class, the two BARs, the subsystem, the interrupt pin and line, and the MSI-X capability at 0x40.
+proc vmpci_virtio_byte(d: @VmPciDev, n: u64, off: u64) -> u64 in any
+    if off < 2 then return vmpci_byte_of(0x1AF4, off) end
+    if off < 4 then return vmpci_byte_of(vmpci_device_id(d.kind), off - 2) end
+    if off < 6 then return vmpci_byte_of(d.command, off) end
+    if off == 6 then return 0x10 end
+    if off >= 9 and off <= 0x0B then return vmpci_byte_of(vmpci_class(d.kind), off - 9) end
+    if off >= 0x10 and off < 0x18 then return vmpci_byte_of(vmpci_bar(d, n, (off - 0x10) / 4), off) end
+    if off == 0x2C then return 0xF4 end
+    if off == 0x2D then return 0x1A end
+    if off == 0x2E then return vmpci_subsystem(d.kind) end
+    if off == 0x34 then return VMPCI_CAP_MSIX end
+    if off == 0x3C then return d.irq_reg & 0xFF end
+    if off == 0x3D then return 1 end
+    if off == VMPCI_CAP_MSIX then return 0x11 end
+    if off == VMPCI_CAP_MSIX + 2 or off == VMPCI_CAP_MSIX + 3 then
+        return vmpci_byte_of((VM_PCI_MSIX_ENTRIES - 1) | (d.msix_ctrl & (VMPCI_MSIX_ENABLE | VMPCI_MSIX_MASKALL)), off - VMPCI_CAP_MSIX - 2)
+    end
+    if off >= VMPCI_CAP_MSIX + 4 and off < VMPCI_CAP_MSIX + 8 then return vmpci_byte_of(1, off) end
+    if off >= VMPCI_CAP_MSIX + 8 and off < VMPCI_CAP_MSIX + 12 then return vmpci_byte_of(VM_PCI_PBA | 1, off) end
+    return 0
+end
+
+-- Byte off of the shared memory's configuration header: the ids of ivshmem, command, revision 1, class RAM, BAR0 and BAR1 0, BAR2, the subsystem, the line register, no capabilities and no interrupt pin.
+proc vmpci_shm_byte(g: @Guest, d: @VmPciDev, off: u64) -> u64 in any
+    if off < 4 then return vmpci_byte_of(0x11101AF4, off) end
+    if off < 6 then return vmpci_byte_of(d.command, off) end
+    if off == 8 then return 1 end
+    if off >= 9 and off <= 0x0B then return vmpci_byte_of(0x050000, off - 9) end
+    if off >= 0x18 and off < 0x1C then return vmpci_byte_of(vmpci_shm_bar(g, d), off) end
+    if off >= 0x2C and off < 0x30 then return vmpci_byte_of(0x11101AF4, off) end
+    if off == 0x3C then return d.irq_reg & 0xFF end
+    return 0
+end
+
+-- Byte off (0 to 255) of device n's configuration header.
+proc vmpci_cfg_byte(g: @Guest, n: u64, off: u64) -> u64 in any
+    d = vmpci_dev(g, n)
+    if n == 0 then return vmpci_bridge_byte(d, off) end
+    if d.kind == VM_PCI_PASS then return vmpass_cfg_byte(g, d, off) end
+    if d.kind == VM_PCI_SHM then return vmpci_shm_byte(g, d, off) end
+    return vmpci_virtio_byte(d, n, off)
+end
+
+-- A write of byte v at off of device n's header: the command register, the BARs' probe values, the interrupt line, and the MSI-X enable and function mask; every other byte is read-only.
+proc vmpci_cfg_write(g: @Guest, n: u64, off: u64, v: u64) in any
+    d = vmpci_dev(g, n)
+    b = v & 0xFF
+    if n != 0 and d.kind == VM_PCI_PASS then
+        vmpass_cfg_write(g, d, off, b)
+        return
+    end
+    if off == 4 then
+        d.command <- ((d.command & ~0xFF) | b) & VMPCI_CMD_WRITABLE
+    elif off == 5 then
+        d.command <- ((d.command & 0xFF) | (b << 8)) & VMPCI_CMD_WRITABLE
+    elif n == 0 then
+        return
+    elif off >= 0x10 and off < 0x18 then
+        i = ((off - 0x10) / 4) & 1
+        shift = (off & 3) * 8
+        d.bar_written[i] <- (d.bar_written[i] & ~(0xFF << shift)) | (b << shift)
+    elif off >= 0x18 and off < 0x1C and d.kind == VM_PCI_SHM then
+        shift = (off & 3) * 8
+        d.bar2_written <- (d.bar2_written & ~(0xFF << shift)) | (b << shift)
+    elif off == 0x3C then
+        d.irq_reg <- b
+    elif d.kind == VM_PCI_SHM then
+        return
+    elif off == VMPCI_CAP_MSIX + 3 then
+        d.msix_ctrl <- (b << 8) & (VMPCI_MSIX_ENABLE | VMPCI_MSIX_MASKALL)
+    end
+end
+
+-- The device the address register selects, VM_PCI_DEVS when it selects none: enabled, bus 0, a present device, function 0.
+proc vmpci_selected(g: @Guest) -> u64 in any
+    a = g.pci.addr
+    if a & VMPCI_ENABLE == 0 or (a >> 16) & 0xFF != 0 or (a >> 8) & 7 != 0 then return VM_PCI_DEVS end
+    n = (a >> 11) & 0x1F
+    if n >= VM_PCI_DEVS or not vmpci_dev(g, n).present then return VM_PCI_DEVS end
+    return n
+end
+
+-- All ones in size bytes.
+proc vmpci_ones(size: u64) -> u64 in any
+    if size >= 4 then return 0xFFFFFFFF end
+    return ((1 as u64) << (size * 8)) - 1
+end
+
+-- A read of size bytes (1, 2 or 4) from the configuration ports 0xCF8 to 0xCFF; all ones on a bus without the host bridge, for an address that selects nothing, and for anything but a 32-bit read of the address register.
+proc vmpci_in(g: @Guest, port: u64, size: u64) -> u64 in any
+    if not vmpci_dev(g, 0).present then return vmpci_ones(size) end
+    if port == VMPCI_ADDR_PORT then
+        if size == 4 then return g.pci.addr end
+        return vmpci_ones(size)
+    end
+    if port < VMPCI_DATA_PORT or port > VMPCI_DATA_PORT + 3 then return vmpci_ones(size) end
+    n = vmpci_selected(g)
+    if n >= VM_PCI_DEVS then return vmpci_ones(size) end
+    reg = (g.pci.addr & 0xFC) + (port - VMPCI_DATA_PORT)
+    var v: u64 = 0
+    for i in 0 .. 4 do
+        if i < size then
+            var b: u64 = 0xFF
+            if reg + i < 256 then b <- vmpci_cfg_byte(g, n, reg + i) end
+            v <- v | (b << (i * 8))
+        end
+    end
+    return v
+end
+
+-- A write of size bytes (1, 2 or 4) of value to the configuration ports: a 32-bit write of the address register stores it, a write of the data window goes to the selected device byte by byte, anything else takes nothing.
+proc vmpci_out(g: @Guest, port: u64, size: u64, value: u64) in any
+    if not vmpci_dev(g, 0).present then return end
+    if port == VMPCI_ADDR_PORT then
+        if size == 4 then g.pci.addr <- value & 0xFFFFFFFF end
+        return
+    end
+    if port < VMPCI_DATA_PORT or port > VMPCI_DATA_PORT + 3 then return end
+    n = vmpci_selected(g)
+    if n >= VM_PCI_DEVS then return end
+    reg = (g.pci.addr & 0xFC) + (port - VMPCI_DATA_PORT)
+    for i in 0 .. 4 do
+        if i < size and reg + i < 256 then vmpci_cfg_write(g, n, reg + i, (value >> (i * 8)) & 0xFF) end
+    end
+end
+
+-- The 32-bit word at byte off of the MSI-X page of a device.
+proc vmpci_page_word(d: @VmPciDev, off: u64) -> @u32 in any
+    return trust @u32 (d.msix_frame + (off & (VM_PAGE - 4)))
+end
+
+-- True while MSI-X is enabled and the function is not masked.
+proc vmpci_msix_open(d: @VmPciDev) -> bool in any
+    return d.msix_ctrl & VMPCI_MSIX_ENABLE != 0 and d.msix_ctrl & VMPCI_MSIX_MASKALL == 0
+end
+
+-- True while MSI-X is enabled, masked or not.
+proc vmpci_msix_on(d: @VmPciDev) -> bool in any
+    return d.msix_ctrl & VMPCI_MSIX_ENABLE != 0
+end
+
+-- Sets or clears the PBA bit of an entry in the page and in msix_pending.
+proc vmpci_pba(d: @VmPciDev, entry: u64, set: bool) in any
+    w = vmpci_page_word(d, VM_PCI_PBA)
+    bit = (1 as u64) << entry
+    if set then
+        d.msix_pending <- d.msix_pending | bit
+        w^ <- ((w^ as u64) | bit) as u32
+    else
+        d.msix_pending <- d.msix_pending & ~bit
+        w^ <- ((w^ as u64) & ~bit) as u32
+    end
+end
+
+-- Fires MSI-X entry of the device: the vector in the low byte of its data reaches the guest's APIC when MSI-X is enabled and neither the function nor the entry is masked, otherwise the entry waits in the PBA; entries out of range and a device without its page take nothing.
+proc vmpci_msix_fire(g: @Guest, d: @VmPciDev, entry: u64) in any
+    if entry >= VM_PCI_MSIX_ENTRIES or d.msix_frame == 0 then return end
+    data = vmpci_page_word(d, entry * 16 + 8)^ as u64
+    control = vmpci_page_word(d, entry * 16 + 12)^ as u64
+    if vmpci_msix_open(d) and control & 1 == 0 then
+        vmapic_request(g, data & 0xFF)
+    else
+        vmpci_pba(d, entry, true)
+    end
+end
+
+-- Delivers every pending MSI-X entry whose mask has cleared while the function is open, clearing its PBA bit.
+proc vmpci_msix_poll(g: @Guest) in any
+    for n in 1 .. VM_PCI_DEVS do
+        d = vmpci_dev(g, n)
+        if d.present and d.msix_pending != 0 and d.msix_frame != 0 and vmpci_msix_open(d) then
+            for e in 0 .. VM_PCI_MSIX_ENTRIES do
+                if d.msix_pending & ((1 as u64) << e) != 0 and (vmpci_page_word(d, e * 16 + 12)^ as u64) & 1 == 0 then
+                    vmpci_pba(d, e, false)
+                    vmapic_request(g, (vmpci_page_word(d, e * 16 + 8)^ as u64) & 0xFF)
+                end
+            end
+        end
+    end
+end
+
+-- The level of a device's INTx line: raised by the device and not disabled in its command register.
+proc vmpci_intx(g: @Guest, d: @VmPciDev) -> bool in any
+    return d.present and d.intx and d.command & VMPCI_CMD_INTX_OFF == 0
+end
+
+-- Puts a virtio device's INTx level on its 8259 line at once, so that a fall and a new rise between two polls still make an edge; a device without a line has none.
+proc vmpci_intx_sync(g: @Guest, d: @VmPciDev) in any
+    if d.present and d.kind != VM_VIRTIO_NONE and d.line != VM_PCI_NONE then vmpic_set_line(g, d.line, vmpci_intx(g, d)) end
+end
+
+-- Puts the shared memory as device n on the bus: no queues, no line, no MSI-X page, BAR2 at VM_SHM_BASE.
+proc vmpci_add_shm(g: @Guest, n: u64) in any
+    d = vmpci_dev(g, n)
+    d.kind <- VM_PCI_SHM
+    d.present <- true
+    d.line <- VM_PCI_NONE
+    d.irq_reg <- 0xFF
+    d.config_vector <- VM_PCI_NONE
+    d.bar2_written <- VM_SHM_BASE | 8
+    for q in 0 .. VM_VQ_PER_DEV do d.vq[q].vector <- VM_PCI_NONE end
+end
+
+-- Puts a handed-over device as device n on the bus (M62, vmpass.tmxl fills the rest): no queues, no INTx line, no MSI-X page.
+proc vmpci_add_pass(g: @Guest, n: u64) in any
+    d = vmpci_dev(g, n)
+    d.kind <- VM_PCI_PASS
+    d.present <- true
+    d.line <- VM_PCI_NONE
+    d.irq_reg <- 0xFF
+    d.config_vector <- VM_PCI_NONE
+    for q in 0 .. VM_VQ_PER_DEV do d.vq[q].vector <- VM_PCI_NONE end
+end
+
+-- Puts virtio device n of the kind on the bus: its queues, every vector unset, its line, and its MSI-X page mapped into the guest with every entry masked; false when a frame runs out; the shared memory takes none of these.
+proc vmpci_add(g: @Guest, n: u64, kind: u64) -> bool in any
+    if kind == VM_PCI_SHM then
+        vmpci_add_shm(g, n)
+        return true
+    end
+    d = vmpci_dev(g, n)
+    frame = ept_frame()
+    if frame == 0 then return false end
+    var taken: u64 = 0
+    if not ept_map(g.ept, vmpci_mem_base(n), frame, &taken) then
+        g.frames <- g.frames + taken
+        pmm_free_as(frame, PMM_OWN_GUEST)
+        return false
+    end
+    g.frames <- g.frames + taken + 1
+    d.kind <- kind
+    d.features <- vmpci_features(kind)
+    d.present <- true
+    d.msix_frame <- frame
+    d.line <- VM_PCI_LINE_FIRST + n - 1
+    d.irq_reg <- d.line
+    d.config_vector <- VM_PCI_NONE
+    d.bar_written[0] <- vmpci_io_base(n) | 1
+    d.bar_written[1] <- vmpci_mem_base(n)
+    queues = vmpci_queues(kind)
+    for q in 0 .. VM_VQ_PER_DEV do
+        d.vq[q].vector <- VM_PCI_NONE
+        if q < queues then d.vq[q].size <- VMPCI_QUEUE_SIZE end
+    end
+    for e in 0 .. VM_PCI_MSIX_ENTRIES do
+        vmpci_page_word(d, e * 16 + 12)^ <- 1
+    end
+    return true
+end
+
+-- Sets the bus up before the guest's first entry: the host bridge, a virtio-blk device when the guest has a disk, a virtio-console, a virtio-net, a virtio-vsock and the shared memory; false when a frame for an MSI-X page runs out.
+proc vmpci_setup(g: @Guest) -> bool in any
+    if not g.used or g.ept == 0 then return false end
+    mem.set(trust @u8 &g.pci, 0, sizeof(VmPci))
+    vmpci_dev(g, 0).present <- true
+    var n: u64 = 1
+    if g.blk.sectors != 0 then
+        if not vmpci_add(g, n, VM_VIRTIO_BLK) then return false end
+        n <- n + 1
+    end
+    if not vmpci_add(g, n, VM_VIRTIO_CONSOLE) or not vmpci_add(g, n + 1, VM_VIRTIO_NET) or not vmpci_add(g, n + 2, VM_VIRTIO_VSOCK) then return false end
+    return vmpci_add(g, n + 3, VM_PCI_SHM)
+end

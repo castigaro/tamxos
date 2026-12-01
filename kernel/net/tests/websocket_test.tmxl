@@ -1,0 +1,409 @@
+-- Host test of websocket.tmxl and base64.tmxl: RFC 4648 and RFC 6455 vectors, frame edge cases and a masked round trip.
+-- Sources: RFC 4648 section 10, RFC 6455 sections 1.3 and 5.7; the chain digest and the second accept key were recomputed with .NET.
+
+use "../websocket.tmxl"
+
+const SENTINEL: u8 = 0xEE
+const HELLO: str = "Hello"
+const BIG_CAP: u64 = 65600
+
+static out_buf : [u8; 64]
+static work : [u8; 512]
+static ref : [u8; 512]
+static pat : [u8; 400]
+static big : [u8; 65536]
+static frame_buf : [u8; 65600]
+static rt_buf : [u8; 65600]
+static mask_key : [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+static rsv_bytes : [u8; 4] = [0xc1, 0xa1, 0x91, 0xf1]
+
+-- RFC 6455 section 5.7 examples.
+static f_hello : [u8; 7] = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+static f_hello_masked : [u8; 11] = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+static f_frag : [u8; 9] = [0x01, 0x03, 0x48, 0x65, 0x6c, 0x80, 0x02, 0x6c, 0x6f]
+static f_ping : [u8; 7] = [0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+static f_pong : [u8; 7] = [0x8a, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+static f_pong_masked : [u8; 11] = [0x8a, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+static f_64k : [u8; 10] = [0x82, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
+
+-- SHA-1 over the concatenated base64 encodings of pat[0..n] for n = 0..99, computed with .NET.
+static exp_b64_chain : [u8; 20] = [
+    0xd6, 0x80, 0x68, 0x3d, 0x3d, 0x9f, 0x0c, 0x49, 0x34, 0x32, 0x39, 0x96, 0x0a, 0x44, 0xc8, 0x62, 0x2d, 0xf2, 0xcc, 0x30
+]
+
+proc mem_eq(a: @u8, b: @u8, n: u64) -> bool in any
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+proc out_clear() in any
+    mem.set(&out_buf[0], SENTINEL, 64)
+end
+
+-- True when out_buf starts with the n bytes of exp and the rest still holds the sentinel.
+proc out_is(exp: @u8, n: u64) -> bool in any
+    if not mem_eq(&out_buf[0], exp, n) then return false end
+    for i in n .. 64 do
+        if out_buf[i] != SENTINEL then return false end
+    end
+    return true
+end
+
+proc check_b64(s: str, exp: str) -> bool in any
+    out_clear()
+    n = base64_encode(&s.bytes[0], s.len, &out_buf[0])
+    if n != exp.len then return false end
+    return out_is(&exp.bytes[0], n)
+end
+
+-- Every input length from 0 to 99 gives 4 * ceil(n / 3) characters, and their digest matches .NET.
+proc check_b64_chain() -> bool in any
+    var s: Sha1
+    var enc: [u8; 160]
+    var d: [u8; 20]
+    sha1_init(&s)
+    for n in 0 .. 100 do
+        mem.set(&enc[0], SENTINEL, 160)
+        m = base64_encode(&pat[0], n, &enc[0])
+        if m != (n + 2) / 3 * 4 then return false end
+        if enc[m] != SENTINEL then return false end
+        sha1_update(&s, &enc[0], m)
+    end
+    sha1_final(&s, &d[0])
+    return mem_eq(&d[0], &exp_b64_chain[0], 20)
+end
+
+proc check_accept(key: str, exp: str) -> bool in any
+    out_clear()
+    n = ws_accept_key(&key.bytes[0], key.len, &out_buf[0])
+    if n != 28 or exp.len != 28 then return false end
+    return out_is(&exp.bytes[0], 28)
+end
+
+-- Copies n bytes into work and fills the rest with the sentinel.
+proc load(src: @u8, n: u64) in any
+    mem.set(&work[0], SENTINEL, 512)
+    mem.copy(&work[0], src, n)
+end
+
+proc frame_is(f: @WsFrame, fin: bool, opcode: u8, payload: u64, len: u64) -> bool in any
+    return f.fin == fin and f.opcode == opcode and f.payload == payload and f.len == len
+end
+
+proc check_parse_hello() -> bool in any
+    var f: WsFrame
+    load(&f_hello[0], 7)
+    if ws_parse_frame(&work[0], 7, &f) != 7 then return false end
+    if not frame_is(&f, true, 1, 2, 5) then return false end
+    if not mem_eq(&work[2], &HELLO.bytes[0], 5) then return false end
+    if ws_parse_frame(&work[0], 512, &f) != 7 then return false end
+    return frame_is(&f, true, 1, 2, 5) and mem_eq(&work[2], &HELLO.bytes[0], 5)
+end
+
+-- The masked example unmasks in place, zeroes its mask key and parses the same a second time.
+proc check_parse_masked() -> bool in any
+    var f: WsFrame
+    load(&f_hello_masked[0], 11)
+    if ws_parse_frame(&work[0], 11, &f) != 11 then return false end
+    if not frame_is(&f, true, 1, 6, 5) then return false end
+    if not mem_eq(&work[6], &HELLO.bytes[0], 5) then return false end
+    if work[11] != SENTINEL then return false end
+    for i in 2 .. 6 do
+        if work[i] != 0 then return false end
+    end
+    if ws_parse_frame(&work[0], 11, &f) != 11 then return false end
+    return frame_is(&f, true, 1, 6, 5) and mem_eq(&work[6], &HELLO.bytes[0], 5)
+end
+
+proc check_parse_ping_pong() -> bool in any
+    var f: WsFrame
+    load(&f_ping[0], 7)
+    if ws_parse_frame(&work[0], 7, &f) != 7 then return false end
+    if not frame_is(&f, true, 9, 2, 5) then return false end
+    if not mem_eq(&work[2], &HELLO.bytes[0], 5) then return false end
+    load(&f_pong_masked[0], 11)
+    if ws_parse_frame(&work[0], 11, &f) != 11 then return false end
+    if not frame_is(&f, true, 10, 6, 5) then return false end
+    return mem_eq(&work[6], &HELLO.bytes[0], 5)
+end
+
+-- The fragmented "Hel" + "lo" example: FIN clear with opcode 1, then FIN set with continuation opcode 0.
+proc check_parse_fragments() -> bool in any
+    var f: WsFrame
+    load(&f_frag[0], 9)
+    if ws_parse_frame(&work[0], 9, &f) != 5 then return false end
+    if not frame_is(&f, false, 1, 2, 3) then return false end
+    if not mem_eq(&work[2], &HELLO.bytes[0], 3) then return false end
+    if ws_parse_frame(&work[5], 4, &f) != 4 then return false end
+    if not frame_is(&f, true, 0, 2, 2) then return false end
+    return mem_eq(&work[7], &HELLO.bytes[3], 2)
+end
+
+-- A masked text frame followed by an unmasked ping in one buffer parse one after the other.
+proc check_parse_back_to_back() -> bool in any
+    var f: WsFrame
+    mem.set(&work[0], SENTINEL, 512)
+    mem.copy(&work[0], &f_hello_masked[0], 11)
+    mem.copy(&work[11], &f_ping[0], 7)
+    if ws_parse_frame(&work[0], 18, &f) != 11 then return false end
+    if not frame_is(&f, true, 1, 6, 5) then return false end
+    if not mem_eq(&work[6], &HELLO.bytes[0], 5) then return false end
+    if not mem_eq(&work[11], &f_ping[0], 7) then return false end
+    if ws_parse_frame(&work[11], 7, &f) != 7 then return false end
+    if not frame_is(&f, true, 9, 2, 5) then return false end
+    return mem_eq(&work[13], &HELLO.bytes[0], 5)
+end
+
+-- The 256-byte binary example with the 16-bit length form.
+proc check_parse_256() -> bool in any
+    var f: WsFrame
+    mem.set(&work[0], SENTINEL, 512)
+    work[0] <- 0x82
+    work[1] <- 0x7e
+    work[2] <- 0x01
+    work[3] <- 0x00
+    mem.copy(&work[4], &pat[0], 256)
+    if ws_parse_frame(&work[0], 260, &f) != 260 then return false end
+    if not frame_is(&f, true, 2, 4, 256) then return false end
+    if not mem_eq(&work[4], &pat[0], 256) then return false end
+    if ws_parse_frame(&work[0], 512, &f) != 260 then return false end
+    return frame_is(&f, true, 2, 4, 256)
+end
+
+-- The 64 KiB example uses the 64-bit length form and is rejected with frame.len 0, masked or not, complete or not.
+proc check_parse_64k() -> bool in any
+    var f: WsFrame
+    mem.set(&frame_buf[0], 0x41, BIG_CAP)
+    mem.copy(&frame_buf[0], &f_64k[0], 10)
+    f.len <- 99
+    f.opcode <- 7
+    if ws_parse_frame(&frame_buf[0], 65546, &f) != 0 then return false end
+    if f.len != 0 or f.opcode != 0 then return false end
+    f.len <- 99
+    if ws_parse_frame(&frame_buf[0], 10, &f) != 0 or f.len != 0 then return false end
+    f.len <- 99
+    if ws_parse_frame(&frame_buf[0], 2, &f) != 0 or f.len != 0 then return false end
+    frame_buf[1] <- 0xff
+    f.len <- 99
+    if ws_parse_frame(&frame_buf[0], 65550, &f) != 0 or f.len != 0 then return false end
+    return frame_buf[10] == 0x41
+end
+
+-- Every proper prefix of the masked example returns 0 and leaves the bytes untouched.
+proc check_parse_incomplete_masked() -> bool in any
+    var f: WsFrame
+    for n in 0 .. 11 do
+        load(&f_hello_masked[0], 11)
+        f.len <- 99
+        if ws_parse_frame(&work[0], n, &f) != 0 then return false end
+        if f.len != 0 then return false end
+        if not mem_eq(&work[0], &f_hello_masked[0], 11) then return false end
+    end
+    return true
+end
+
+-- Every proper prefix of a masked 256-byte frame returns 0 untouched; the whole frame then parses.
+proc check_parse_incomplete_long() -> bool in any
+    var f: WsFrame
+    mem.set(&ref[0], SENTINEL, 512)
+    ref[0] <- 0x82
+    ref[1] <- 0xfe
+    ref[2] <- 0x01
+    ref[3] <- 0x00
+    mem.copy(&ref[4], &mask_key[0], 4)
+    for i in 0 .. 256 do
+        ref[8 + i] <- pat[i] xor mask_key[i % 4]
+    end
+    for n in 0 .. 264 do
+        mem.copy(&work[0], &ref[0], 512)
+        if ws_parse_frame(&work[0], n, &f) != 0 then return false end
+        if not mem_eq(&work[0], &ref[0], 512) then return false end
+    end
+    if ws_parse_frame(&work[0], 264, &f) != 264 then return false end
+    if not frame_is(&f, true, 2, 8, 256) then return false end
+    return mem_eq(&work[8], &pat[0], 256) and work[264] == SENTINEL
+end
+
+-- Any of the three reserved bits rejects the frame.
+proc check_parse_reserved() -> bool in any
+    var f: WsFrame
+    for i in 0 .. 4 do
+        load(&f_hello[0], 7)
+        work[0] <- rsv_bytes[i]
+        f.len <- 99
+        if ws_parse_frame(&work[0], 7, &f) != 0 then return false end
+        if f.len != 0 then return false end
+    end
+    return true
+end
+
+-- Empty payloads, unmasked and masked, and the 125/126 boundary of the 7-bit length.
+proc check_parse_sizes() -> bool in any
+    var f: WsFrame
+    mem.set(&work[0], SENTINEL, 512)
+    work[0] <- 0x88
+    work[1] <- 0x00
+    if ws_parse_frame(&work[0], 2, &f) != 2 then return false end
+    if not frame_is(&f, true, 8, 2, 0) then return false end
+    work[1] <- 0x80
+    mem.copy(&work[2], &mask_key[0], 4)
+    if ws_parse_frame(&work[0], 5, &f) != 0 then return false end
+    if ws_parse_frame(&work[0], 6, &f) != 6 then return false end
+    if not frame_is(&f, true, 8, 6, 0) then return false end
+    mem.set(&work[0], SENTINEL, 512)
+    work[0] <- 0x82
+    work[1] <- 125
+    mem.copy(&work[2], &pat[0], 125)
+    if ws_parse_frame(&work[0], 126, &f) != 0 then return false end
+    if ws_parse_frame(&work[0], 127, &f) != 127 then return false end
+    if not frame_is(&f, true, 2, 2, 125) then return false end
+    work[1] <- 126
+    work[2] <- 0
+    work[3] <- 126
+    mem.copy(&work[4], &pat[0], 126)
+    if ws_parse_frame(&work[0], 129, &f) != 0 then return false end
+    if ws_parse_frame(&work[0], 130, &f) != 130 then return false end
+    return frame_is(&f, true, 2, 4, 126) and mem_eq(&work[4], &pat[0], 126)
+end
+
+-- Builds into frame_buf, filled with the sentinel first, and compares the exp_len bytes written with exp.
+proc build_is(cap: u64, opcode: u8, payload: @u8, len: u64, exp: @u8, exp_len: u64) -> bool in any
+    mem.set(&frame_buf[0], SENTINEL, BIG_CAP)
+    n = ws_build_frame(&frame_buf[0], cap, opcode, payload, len)
+    if n != exp_len then return false end
+    if not mem_eq(&frame_buf[0], exp, exp_len) then return false end
+    return frame_buf[exp_len] == SENTINEL
+end
+
+proc check_build_examples() -> bool in any
+    h = &HELLO.bytes[0]
+    if not build_is(BIG_CAP, 1, h, 5, &f_hello[0], 7) then return false end
+    if not build_is(BIG_CAP, 9, h, 5, &f_ping[0], 7) then return false end
+    if not build_is(BIG_CAP, 10, h, 5, &f_pong[0], 7) then return false end
+    mem.set(&ref[0], SENTINEL, 512)
+    ref[0] <- 0x82
+    ref[1] <- 0x7e
+    ref[2] <- 0x01
+    ref[3] <- 0x00
+    mem.copy(&ref[4], &pat[0], 256)
+    if not build_is(BIG_CAP, 2, &pat[0], 256, &ref[0], 260) then return false end
+    ref[0] <- 0x88
+    ref[1] <- 0x00
+    return build_is(BIG_CAP, 8, &pat[0], 0, &ref[0], 2)
+end
+
+-- 125 bytes keep the 7-bit length, 126 and 65535 take the 16-bit form, 65536 does not fit the contract.
+proc check_build_sizes() -> bool in any
+    mem.set(&ref[0], SENTINEL, 512)
+    ref[0] <- 0x82
+    ref[1] <- 125
+    mem.copy(&ref[2], &pat[0], 125)
+    if not build_is(BIG_CAP, 2, &pat[0], 125, &ref[0], 127) then return false end
+    ref[1] <- 126
+    ref[2] <- 0
+    ref[3] <- 126
+    mem.copy(&ref[4], &pat[0], 126)
+    if not build_is(BIG_CAP, 2, &pat[0], 126, &ref[0], 130) then return false end
+    mem.set(&frame_buf[0], SENTINEL, BIG_CAP)
+    if ws_build_frame(&frame_buf[0], BIG_CAP, 2, &big[0], 65535) != 65539 then return false end
+    if frame_buf[0] != 0x82 or frame_buf[1] != 0x7e or frame_buf[2] != 0xff or frame_buf[3] != 0xff then return false end
+    if not mem_eq(&frame_buf[4], &big[0], 65535) then return false end
+    if frame_buf[65539] != SENTINEL then return false end
+    return build_is(BIG_CAP, 2, &big[0], 65536, &ref[0], 0)
+end
+
+-- An exact cap fits; one byte less returns 0 and writes nothing.
+proc check_build_cap() -> bool in any
+    h = &HELLO.bytes[0]
+    if not build_is(7, 1, h, 5, &f_hello[0], 7) then return false end
+    if not build_is(6, 1, h, 5, &f_hello[0], 0) then return false end
+    if not build_is(0, 1, h, 5, &f_hello[0], 0) then return false end
+    mem.set(&ref[0], SENTINEL, 512)
+    ref[0] <- 0x82
+    ref[1] <- 0x7e
+    ref[2] <- 0x01
+    ref[3] <- 0x00
+    mem.copy(&ref[4], &pat[0], 256)
+    if not build_is(260, 2, &pat[0], 256, &ref[0], 260) then return false end
+    if not build_is(259, 2, &pat[0], 256, &ref[0], 0) then return false end
+    if not build_is(129, 2, &pat[0], 126, &ref[0], 0) then return false end
+    ref[0] <- 0x88
+    ref[1] <- 0x00
+    if not build_is(2, 8, &pat[0], 0, &ref[0], 2) then return false end
+    return build_is(1, 8, &pat[0], 0, &ref[0], 0)
+end
+
+-- Builds a frame, masks it by hand as a client would and checks that parsing restores the payload.
+proc check_round_trip(opcode: u8, len: u64) -> bool in any
+    var f: WsFrame
+    total = ws_build_frame(&frame_buf[0], BIG_CAP, opcode, &big[0], len)
+    var header: u64 = 2
+    if len >= 126 then header <- 4 end
+    if total != header + len then return false end
+    mem.set(&rt_buf[0], SENTINEL, BIG_CAP)
+    mem.copy(&rt_buf[0], &frame_buf[0], header)
+    rt_buf[1] <- rt_buf[1] | 0x80
+    mem.copy(&rt_buf[header], &mask_key[0], 4)
+    for i in 0 .. len do
+        rt_buf[header + 4 + i] <- frame_buf[header + i] xor mask_key[i % 4]
+    end
+    if len > 0 and rt_buf[header + 4] == big[0] then return false end
+    n = ws_parse_frame(&rt_buf[0], total + 4, &f)
+    if n != total + 4 then return false end
+    if not frame_is(&f, true, opcode, header + 4, len) then return false end
+    if not mem_eq(&rt_buf[header + 4], &big[0], len) then return false end
+    return rt_buf[total + 4] == SENTINEL
+end
+
+proc kmain(u: u64) -> u64 in boot
+    for i in 0 .. 400 do
+        pat[i] <- (i * 13 + 5) as u8
+    end
+    for i in 0 .. 65536 do
+        big[i] <- (i * 7 + 3 + i / 251) as u8
+    end
+
+    -- 1-8: RFC 4648 base64 vectors and every length up to 99.
+    if not check_b64("", "") then return 1 end
+    if not check_b64("f", "Zg==") then return 2 end
+    if not check_b64("fo", "Zm8=") then return 3 end
+    if not check_b64("foo", "Zm9v") then return 4 end
+    if not check_b64("foob", "Zm9vYg==") then return 5 end
+    if not check_b64("fooba", "Zm9vYmE=") then return 6 end
+    if not check_b64("foobar", "Zm9vYmFy") then return 7 end
+    if not check_b64_chain() then return 8 end
+
+    -- 9-10: Sec-WebSocket-Accept for the RFC 6455 section 1.3 key and a second key.
+    if not check_accept("dGhlIHNhbXBsZSBub25jZQ==", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") then return 9 end
+    if not check_accept("x3JJHMbDL1EzLkh9GBhXDw==", "HSmrc0sMlYUkAGmm5OPpG2HaGWk=") then return 10 end
+
+    -- 11-21: frame parsing.
+    if not check_parse_hello() then return 11 end
+    if not check_parse_masked() then return 12 end
+    if not check_parse_ping_pong() then return 13 end
+    if not check_parse_fragments() then return 14 end
+    if not check_parse_back_to_back() then return 15 end
+    if not check_parse_256() then return 16 end
+    if not check_parse_64k() then return 17 end
+    if not check_parse_incomplete_masked() then return 18 end
+    if not check_parse_incomplete_long() then return 19 end
+    if not check_parse_reserved() then return 20 end
+    if not check_parse_sizes() then return 21 end
+
+    -- 22-24: frame building.
+    if not check_build_examples() then return 22 end
+    if not check_build_sizes() then return 23 end
+    if not check_build_cap() then return 24 end
+
+    -- 25-31: build, mask by hand, parse.
+    if not check_round_trip(8, 0) then return 25 end
+    if not check_round_trip(1, 1) then return 26 end
+    if not check_round_trip(2, 5) then return 27 end
+    if not check_round_trip(2, 125) then return 28 end
+    if not check_round_trip(2, 126) then return 29 end
+    if not check_round_trip(2, 300) then return 30 end
+    if not check_round_trip(2, 65535) then return 31 end
+    return 0
+end

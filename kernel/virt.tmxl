@@ -1,0 +1,326 @@
+-- What the processor and the platform offer a hypervisor (M57, ADR 0082): VT-x with its secondary features and EPT from CPUID and the VMX MSRs, and the IOMMUs of ACPI's DMAR table with the devices each covers.
+
+use "acpi.tmxl"
+use "pci.tmxl"
+
+const VIRT_MSR_FEATURE: u32 = 0x3A
+const VIRT_MSR_BASIC: u32 = 0x480
+const VIRT_MSR_PROCBASED: u32 = 0x482
+const VIRT_MSR_PROCBASED2: u32 = 0x48B
+const VIRT_MSR_EPT_VPID: u32 = 0x48C
+
+const VIRT_UNITS: u64 = 8
+const VIRT_SCOPES: u64 = 64
+const VIRT_RESERVED: u64 = 8
+const VIRT_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- Device scope kinds of the DMAR table.
+const VIRT_SCOPE_ENDPOINT: u64 = 1
+const VIRT_SCOPE_BRIDGE: u64 = 2
+const VIRT_SCOPE_IOAPIC: u64 = 3
+const VIRT_SCOPE_HPET: u64 = 4
+
+-- What the processor offers: VMX and whether the firmware left it usable, the VMCS revision and size, the secondary controls and what EPT can do.
+record VirtCpu
+    vmx          : bool
+    locked       : bool
+    usable       : bool
+    revision     : u64
+    vmcs         : u64
+    true_ctls    : bool
+    secondary    : bool
+    ept          : bool
+    vpid         : bool
+    unrestricted : bool
+    ept_walk4    : bool
+    ept_wb       : bool
+    ept_2m       : bool
+    ept_1g       : bool
+end
+
+-- One IOMMU: its register block, its PCI segment, whether it covers every device its segment's other units leave, its version and capability registers, and its device scopes.
+record VirtUnit
+    base    : u64
+    segment : u64
+    all     : bool
+    ver     : u64
+    cap     : u64
+    ecap    : u64
+    scope   : u64
+    scopes  : u64
+end
+
+-- One device scope entry: its kind, start bus, the first element of its path and the path's length, and the unit (or VIRT_UNITS plus the reserved region) it belongs to.
+record VirtScope
+    kind  : u64
+    bus   : u64
+    dev   : u64
+    func  : u64
+    depth : u64
+    owner : u64
+end
+
+-- A region the firmware keeps devices using (RMRR): its first and last byte and its device scopes.
+record VirtReserved
+    base   : u64
+    limit  : u64
+    scope  : u64
+    scopes : u64
+end
+
+static virt_cpu : VirtCpu
+static virt_units : [VirtUnit; 8]
+static virt_unit_n : u64
+static virt_scopes : [VirtScope; 64]
+static virt_scope_n : u64
+static virt_reserved : [VirtReserved; 8]
+static virt_reserved_n : u64
+static virt_dmar_found : bool
+static virt_width : u64
+static virt_dmar_ir : bool
+-- The secondary and subordinate bus of a bridge as sec | sub << 8; host tests replace it, since port I/O faults there.
+static virt_bridge_buses : proc(u64, u64, u64) -> u64 = virt_bridge_pci
+
+-- ECX of CPUID leaf 1, whose bit 5 says VMX.
+asm proc virt_cpuid1_ecx() -> u64
+    push rbx
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    mov rax, rcx
+    pop rbx
+    ret
+end
+
+proc virt_bridge_pci(bus: u64, dev: u64, func: u64) -> u64 in any
+    v = pci_read32(bus as u8, dev as u8, func as u8, 0x18) as u64
+    return (v >> 8) & 0xFFFF
+end
+
+-- Works out what the processor offers from CPUID leaf 1's ECX and the feature control, VMX basic, processor-based, secondary and EPT/VPID MSRs.
+proc virt_decode(c: @VirtCpu, ecx1: u64, feature: u64, basic: u64, proc1: u64, proc2: u64, ept: u64) in any
+    c.vmx <- ecx1 & 0x20 != 0
+    c.locked <- feature & 1 != 0
+    c.usable <- c.vmx and (not c.locked or feature & 4 != 0)
+    c.revision <- basic & 0x7FFFFFFF
+    c.vmcs <- (basic >> 32) & 0x1FFF
+    c.true_ctls <- basic & 0x80000000000000 != 0
+    c.secondary <- c.vmx and proc1 & 0x8000000000000000 != 0
+    c.ept <- c.secondary and proc2 & 0x200000000 != 0
+    c.vpid <- c.secondary and proc2 & 0x2000000000 != 0
+    c.unrestricted <- c.secondary and proc2 & 0x8000000000 != 0
+    c.ept_walk4 <- c.ept and ept & 0x40 != 0
+    c.ept_wb <- c.ept and ept & 0x4000 != 0
+    c.ept_2m <- c.ept and ept & 0x10000 != 0
+    c.ept_1g <- c.ept and ept & 0x20000 != 0
+end
+
+-- Reads CPUID and, when VMX is there, the MSRs that exist with it.
+proc virt_read_cpu() in boot
+    ecx = virt_cpuid1_ecx()
+    if ecx & 0x20 == 0 then
+        virt_decode(&virt_cpu, ecx, 0, 0, 0, 0, 0)
+        return
+    end
+    feature = cpu.rdmsr(VIRT_MSR_FEATURE)
+    basic = cpu.rdmsr(VIRT_MSR_BASIC)
+    proc1 = cpu.rdmsr(VIRT_MSR_PROCBASED)
+    var proc2: u64 = 0
+    if proc1 & 0x8000000000000000 != 0 then proc2 <- cpu.rdmsr(VIRT_MSR_PROCBASED2) end
+    var ept: u64 = 0
+    if proc2 & 0x2200000000 != 0 then ept <- cpu.rdmsr(VIRT_MSR_EPT_VPID) end
+    virt_decode(&virt_cpu, ecx, feature, basic, proc1, proc2, ept)
+end
+
+-- Takes the device scope entries in [at, stop) of a unit or a reserved region.
+proc virt_scopes_read(p: @u8, at: u64, stop: u64, owner: u64) in any
+    var o = at
+    while o + 6 <= stop do
+        n = p[o + 1] as u64
+        if n < 6 or o + n > stop then return end
+        if virt_scope_n < VIRT_SCOPES then
+            s = &virt_scopes[virt_scope_n]
+            s.kind <- p[o] as u64
+            s.bus <- p[o + 5] as u64
+            s.depth <- (n - 6) / 2
+            s.dev <- 0
+            s.func <- 0
+            if s.depth > 0 then
+                s.dev <- p[o + 6] as u64
+                s.func <- p[o + 7] as u64
+            end
+            s.owner <- owner
+            virt_scope_n <- virt_scope_n + 1
+        end
+        o <- o + n
+    end
+end
+
+-- Reads a DMAR table of len bytes: the host address width, the interrupt remapping flag, every IOMMU unit and every reserved region with their device scopes.
+proc virt_parse_dmar(p: @u8, len: u64) -> bool in any
+    virt_unit_n <- 0
+    virt_scope_n <- 0
+    virt_reserved_n <- 0
+    virt_dmar_found <- false
+    if len < 48 or not acpi_sig_is(p, "DMAR") then return false end
+    virt_width <- p[36] as u64 + 1
+    virt_dmar_ir <- p[37] & 1 != 0
+    var off: u64 = 48
+    while off + 4 <= len do
+        kind = acpi_u16(&p[off]) as u64
+        n = acpi_u16(&p[off + 2]) as u64
+        if n < 4 or off + n > len then break end
+        if kind == 0 and n >= 16 and virt_unit_n < VIRT_UNITS then
+            u = &virt_units[virt_unit_n]
+            u.all <- p[off + 4] & 1 != 0
+            u.segment <- acpi_u16(&p[off + 6]) as u64
+            u.base <- acpi_u64(&p[off + 8])
+            u.ver <- 0
+            u.cap <- 0
+            u.ecap <- 0
+            u.scope <- virt_scope_n
+            virt_scopes_read(p, off + 16, off + n, virt_unit_n)
+            u.scopes <- virt_scope_n - u.scope
+            virt_unit_n <- virt_unit_n + 1
+        elif kind == 1 and n >= 24 and virt_reserved_n < VIRT_RESERVED then
+            r = &virt_reserved[virt_reserved_n]
+            r.base <- acpi_u64(&p[off + 8])
+            r.limit <- acpi_u64(&p[off + 16])
+            r.scope <- virt_scope_n
+            virt_scopes_read(p, off + 24, off + n, VIRT_UNITS + virt_reserved_n)
+            r.scopes <- virt_scope_n - r.scope
+            virt_reserved_n <- virt_reserved_n + 1
+        end
+        off <- off + n
+    end
+    virt_dmar_found <- true
+    return true
+end
+
+-- The unit that translates the device at bus:dev.func: its own endpoint scope, a bridge scope whose buses hold it, else segment 0's unit for every other device; VIRT_NONE without one.
+proc virt_unit_of(bus: u64, dev: u64, func: u64) -> u64 in any
+    var bridge = VIRT_NONE
+    for i in 0 .. virt_scope_n do
+        s = &virt_scopes[i]
+        if s.owner < VIRT_UNITS and s.depth == 1 then
+            if s.kind == VIRT_SCOPE_ENDPOINT and s.bus == bus and s.dev == dev and s.func == func then return s.owner end
+            if s.kind == VIRT_SCOPE_BRIDGE and bridge == VIRT_NONE then
+                r = virt_bridge_buses(s.bus, s.dev, s.func)
+                sec = r & 0xFF
+                sub = (r >> 8) & 0xFF
+                if sec != 0 and bus >= sec and bus <= sub then bridge <- s.owner end
+            end
+        end
+    end
+    if bridge != VIRT_NONE then return bridge end
+    for k in 0 .. virt_unit_n do
+        if virt_units[k].all and virt_units[k].segment == 0 then return k end
+    end
+    return VIRT_NONE
+end
+
+-- The number of devices a reserved region names.
+proc virt_reserved_devices(r: @VirtReserved) -> u64 in any
+    var n: u64 = 0
+    for i in r.scope .. r.scope + r.scopes do
+        if i < VIRT_SCOPES and virt_scopes[i].kind == VIRT_SCOPE_ENDPOINT then n <- n + 1 end
+    end
+    return n
+end
+
+-- Reads every unit's version, capability and extended capability registers through an uncached map of its block.
+proc virt_read_units() in boot
+    for k in 0 .. virt_unit_n do
+        u = &virt_units[k]
+        if u.base != 0 and pci_map_uncached(u.base, 4096) then
+            r32 = trust mmio@u32 u.base
+            r64 = trust mmio@u64 u.base
+            u.ver <- r32[0] as u64 & 0xFF
+            u.cap <- r64[1]
+            u.ecap <- r64[2]
+        end
+    end
+end
+
+-- Interrupt remapping (ECAP bit 3), queued invalidation (bit 1), pass-through (bit 6), and 4-level tables (SAGAW bit 2 of CAP).
+proc virt_unit_ir(u: @VirtUnit) -> bool in any
+    return u.ecap & 0x8 != 0
+end
+
+proc virt_unit_qi(u: @VirtUnit) -> bool in any
+    return u.ecap & 0x2 != 0
+end
+
+proc virt_unit_pt(u: @VirtUnit) -> bool in any
+    return u.ecap & 0x40 != 0
+end
+
+proc virt_unit_4level(u: @VirtUnit) -> bool in any
+    return u.cap & 0x400 != 0
+end
+
+proc virt_yes(b: bool) -> str in any
+    if b then return "yes" end
+    return "no"
+end
+
+-- Reads the processor and the DMAR table the ACPI walk found, and logs both.
+proc virt_init() in boot
+    virt_read_cpu()
+    if acpi_dmar_addr != 0 then
+        p = acpi_table_at(acpi_dmar_addr)
+        if virt_parse_dmar(p, acpi_table_len(p)) then virt_read_units() end
+    end
+    virt_log()
+end
+
+proc virt_log() in boot
+    c = &virt_cpu
+    if not c.vmx then
+        serial_line("virt: vmx no")
+    elif not c.usable then
+        serial_line("virt: vmx off in the firmware")
+    else
+        serial_puts("virt: vmx yes, ept ")
+        serial_puts(virt_yes(c.ept))
+        serial_puts(", unrestricted ")
+        serial_puts(virt_yes(c.unrestricted))
+        serial_puts(", vpid ")
+        serial_puts(virt_yes(c.vpid))
+        serial_puts(", vmcs ")
+        serial_put_dec(c.vmcs)
+        serial_puts(" bytes rev ")
+        acpi_put_hex(c.revision)
+        serial_line("")
+    end
+    if not virt_dmar_found then
+        serial_line("virt: iommu none")
+        return
+    end
+    serial_puts("virt: iommu ")
+    serial_put_dec(virt_unit_n)
+    serial_puts(" units, width ")
+    serial_put_dec(virt_width)
+    serial_puts(" bits, interrupt remapping ")
+    serial_puts(virt_yes(virt_dmar_ir))
+    serial_puts(", reserved regions ")
+    serial_put_dec(virt_reserved_n)
+    serial_line("")
+    for k in 0 .. virt_unit_n do
+        u = &virt_units[k]
+        serial_puts("virt: iommu unit ")
+        serial_put_dec(k)
+        serial_puts(" at ")
+        acpi_put_hex(u.base)
+        serial_puts(" version ")
+        serial_put_dec(u.ver >> 4)
+        serial_putc('.')
+        serial_put_dec(u.ver & 0xF)
+        if u.all then serial_puts(", all devices") end
+        serial_puts(", ir ")
+        serial_puts(virt_yes(virt_unit_ir(u)))
+        serial_puts(", qi ")
+        serial_puts(virt_yes(virt_unit_qi(u)))
+        serial_line("")
+    end
+end

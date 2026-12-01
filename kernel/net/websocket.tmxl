@@ -1,0 +1,93 @@
+-- WebSocket handshake key and frame codec (RFC 6455) for the remote desktop.
+
+use "../crypto/sha1.tmxl"
+use "base64.tmxl"
+
+const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const WS_MAX_PAYLOAD: u64 = 65535
+
+record WsFrame
+    fin     : bool
+    opcode  : u8
+    payload : u64
+    len     : u64
+end
+
+-- Writes the 28-character Sec-WebSocket-Accept value for a Sec-WebSocket-Key and returns its length.
+proc ws_accept_key(key: @u8, len: u64, out: @u8) -> u64 in any
+    var s: Sha1
+    var digest: [u8; 20]
+    sha1_init(&s)
+    sha1_update(&s, key, len)
+    sha1_update(&s, &WS_GUID.bytes[0], WS_GUID.len)
+    sha1_final(&s, &digest[0])
+    return base64_encode(&digest[0], 20, out)
+end
+
+-- True when the frame starting at buf can never be parsed: reserved bits, a 64-bit length, or more bytes than cap holds.
+proc ws_frame_bad(buf: @u8, len: u64, cap: u64) -> bool in any
+    if len < 2 then return false end
+    if buf[0] & 0x70 != 0 or buf[1] & 0x7f == 127 then return true end
+    var n = (buf[1] & 0x7f) as u64
+    var head: u64 = 2
+    if n == 126 then
+        if len < 4 then return false end
+        n <- buf[2] as u64 << 8 | buf[3] as u64
+        head <- 4
+    end
+    if buf[1] & 0x80 != 0 then head <- head + 4 end
+    return head + n > cap
+end
+
+-- Parses one frame at buf, unmasks its payload in place and zeroes the mask key so a second parse sees the same bytes.
+proc ws_parse_frame(buf: @u8, len: u64, frame: @WsFrame) -> u64 in any
+    frame.fin <- false
+    frame.opcode <- 0
+    frame.payload <- 0
+    frame.len <- 0
+    if len < 2 then return 0 end
+    b0 = buf[0]
+    b1 = buf[1]
+    if b0 & 0x70 != 0 then return 0 end
+    var n = (b1 & 0x7f) as u64
+    if n == 127 then return 0 end
+    var pos: u64 = 2
+    if n == 126 then
+        if len < 4 then return 0 end
+        n <- buf[2] as u64 << 8 | buf[3] as u64
+        pos <- 4
+    end
+    masked = b1 & 0x80 != 0
+    key = pos
+    if masked then pos <- pos + 4 end
+    if len < pos + n then return 0 end
+    if masked then
+        for i in 0 .. n do
+            buf[pos + i] <- buf[pos + i] xor buf[key + i % 4]
+        end
+        mem.set(&buf[key], 0, 4)
+    end
+    frame.fin <- b0 & 0x80 != 0
+    frame.opcode <- b0 & 0x0f
+    frame.payload <- pos
+    frame.len <- n
+    return pos + n
+end
+
+-- Writes one unmasked final frame with a 7-bit or 16-bit length and returns its total length.
+proc ws_build_frame(out: @u8, cap: u64, opcode: u8, payload: @u8, len: u64) -> u64 in any
+    if len > WS_MAX_PAYLOAD then return 0 end
+    var header: u64 = 2
+    if len >= 126 then header <- 4 end
+    if cap < header + len then return 0 end
+    out[0] <- 0x80 | opcode & 0x0f
+    if header == 2 then
+        out[1] <- len as u8
+    else
+        out[1] <- 126
+        out[2] <- (len >> 8) as u8
+        out[3] <- len as u8
+    end
+    mem.copy(&out[header], payload, len)
+    return header + len
+end

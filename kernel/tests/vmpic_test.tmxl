@@ -1,0 +1,130 @@
+-- Host test of vmpic.tmxl: the reset state, Linux's initialization of the pair, edge-triggered lines, fixed priority with in-service blocking, the EOI forms Linux uses, OCW3's register reads, the slave behind line 2, auto EOI and a single chip.
+
+use "../vmpic.tmxl"
+
+static g : Guest
+
+proc wr(port: u64, v: u64) in any
+    vmpic_out(&g, port, v)
+end
+
+proc rd(port: u64) -> u64 in any
+    return vmpic_in(&g, port)
+end
+
+-- Linux's init_8259A with auto EOI off: masks, ICW1 to ICW4 for both chips, then the masks master and slave.
+proc linux_init(master: u64, slave: u64) in any
+    wr(0x21, 0xFF)
+    wr(0xA1, 0xFF)
+    wr(0x20, 0x11)
+    wr(0x21, 0x30)
+    wr(0x21, 0x04)
+    wr(0x21, 0x01)
+    wr(0xA0, 0x11)
+    wr(0xA1, 0x38)
+    wr(0xA1, 0x02)
+    wr(0xA1, 0x01)
+    wr(0x21, master)
+    wr(0xA1, slave)
+end
+
+-- Lowers and raises line irq, a fresh edge.
+proc pulse(irq: u64) in any
+    vmpic_set_line(&g, irq, false)
+    vmpic_set_line(&g, irq, true)
+end
+
+proc kmain(info: u64) -> u64 in boot
+    mem.set(trust @u8 &g, 0, sizeof(Guest))
+    vmpic_reset(&g)
+    -- 1: after reset: the bases 0x08 and 0x70, nothing masked, requested or pending, the command ports read the empty request register.
+    if g.pic.base[0] != 0x08 or g.pic.base[1] != 0x70 or rd(0x21) != 0 or rd(0xA1) != 0 or rd(0x20) != 0 then return 1 end
+    if vmpic_pending(&g) != VMPIC_NONE or vmpic_ack(&g) != VMPIC_NO_VECTOR then return 1 end
+    -- 2: Linux's sequence: the bases 0x30 and 0x38, ready again, no auto EOI, the masks as written.
+    linux_init(0xFB, 0xFF)
+    if g.pic.base[0] != 0x30 or g.pic.base[1] != 0x38 or g.pic.icw_step[0] != 0 or g.pic.icw_step[1] != 0 then return 2 end
+    if g.pic.auto_eoi[0] != 0 or g.pic.auto_eoi[1] != 0 or rd(0x21) != 0xFB or rd(0xA1) != 0xFF then return 2 end
+    -- 3: a rising edge on a masked line is requested but not delivered; unmasked it is, as vector 0x30 with its line in service.
+    vmpic_set_line(&g, 0, true)
+    if g.pic.irr[0] != 1 or vmpic_pending(&g) != VMPIC_NONE then return 3 end
+    wr(0x21, 0xFA)
+    if vmpic_pending(&g) != 0 or vmpic_ack(&g) != 0x30 or g.pic.irr[0] != 0 or g.pic.isr[0] != 1 then return 3 end
+    -- 4: a level that stays high requests nothing new; a new edge does, but waits while its line is in service; a non-specific EOI (0x20) lets it through.
+    vmpic_set_line(&g, 0, true)
+    if g.pic.irr[0] != 0 then return 4 end
+    pulse(0)
+    if g.pic.irr[0] != 1 or vmpic_pending(&g) != VMPIC_NONE then return 4 end
+    wr(0x20, 0x20)
+    if g.pic.isr[0] != 0 or vmpic_pending(&g) != 0 or vmpic_ack(&g) != 0x30 then return 4 end
+    wr(0x20, 0x20)
+    -- 5: fixed priority: IRQ 0 before IRQ 4; IRQ 4 waits while IRQ 0 is in service; IRQ 0 nests above an IRQ 4 in service; a non-specific EOI ends the highest, a specific one (0x60 | irq) the named line.
+    wr(0x21, 0xEA)
+    vmpic_set_line(&g, 4, true)
+    pulse(0)
+    if vmpic_pending(&g) != 0 or vmpic_ack(&g) != 0x30 then return 5 end
+    if vmpic_pending(&g) != VMPIC_NONE then return 5 end
+    wr(0x20, 0x60)
+    if vmpic_pending(&g) != 4 or vmpic_ack(&g) != 0x34 or g.pic.isr[0] != 0x10 then return 5 end
+    pulse(0)
+    if vmpic_pending(&g) != 0 or vmpic_ack(&g) != 0x30 or g.pic.isr[0] != 0x11 then return 5 end
+    wr(0x20, 0x20)
+    if g.pic.isr[0] != 0x10 then return 5 end
+    wr(0x20, 0x64)
+    if g.pic.isr[0] != 0 or vmpic_pending(&g) != VMPIC_NONE then return 5 end
+    -- 6: OCW3: 0x0B makes the command port read the in-service register, 0x0A the request register again; a poll bit changes nothing.
+    vmpic_set_line(&g, 4, false)
+    pulse(4)
+    pulse(0)
+    if vmpic_ack(&g) != 0x30 then return 6 end
+    wr(0x20, 0x0B)
+    if rd(0x20) != 0x01 then return 6 end
+    wr(0x20, 0x0C)
+    if rd(0x20) != 0x01 then return 6 end
+    wr(0x20, 0x0A)
+    if rd(0x20) != 0x10 or rd(0x21) != 0xEA then return 6 end
+    wr(0x20, 0x20)
+    if vmpic_ack(&g) != 0x34 then return 6 end
+    wr(0x20, 0x64)
+    -- 7: the slave: a line behind a masked IRQ 2 of the master waits, unmasked it comes as 0x38 + line with the master's line 2 in service; slave lines wait meanwhile; Linux's EOI to the slave and 0x62 to the master end it.
+    wr(0xA1, 0xEF)
+    wr(0x21, 0xEE)
+    vmpic_set_line(&g, 12, true)
+    if g.pic.irr[1] != 0x10 or vmpic_pending(&g) != VMPIC_NONE then return 7 end
+    wr(0x21, 0xEA)
+    if vmpic_pending(&g) != 12 or vmpic_ack(&g) != 0x3C then return 7 end
+    if g.pic.isr[1] != 0x10 or g.pic.isr[0] != 0x04 or g.pic.irr[1] != 0 then return 7 end
+    wr(0xA1, 0xEE)
+    pulse(8)
+    if vmpic_pending(&g) != VMPIC_NONE then return 7 end
+    pulse(0)
+    if vmpic_pending(&g) != 0 or vmpic_ack(&g) != 0x30 then return 7 end
+    wr(0x20, 0x20)
+    wr(0xA0, 0x64)
+    if vmpic_pending(&g) != VMPIC_NONE then return 7 end
+    wr(0x20, 0x62)
+    if g.pic.isr[0] != 0 or g.pic.isr[1] != 0 or vmpic_pending(&g) != 8 or vmpic_ack(&g) != 0x38 then return 7 end
+    wr(0xA0, 0x60)
+    wr(0x20, 0x62)
+    if g.pic.isr[0] != 0 or g.pic.isr[1] != 0 then return 7 end
+    -- 8: ICW1 clears the mask, the requests and what is in service; ICW4 with bit 1 is auto EOI, so a delivered line is never in service.
+    pulse(0)
+    wr(0x20, 0x11)
+    if g.pic.irr[0] != 0 or rd(0x21) != 0 or g.pic.icw_step[0] != 2 then return 8 end
+    wr(0x21, 0x20)
+    wr(0x21, 0x04)
+    wr(0x21, 0x03)
+    if g.pic.auto_eoi[0] != 1 or g.pic.base[0] != 0x20 or g.pic.icw_step[0] != 0 then return 8 end
+    pulse(0)
+    if vmpic_ack(&g) != 0x20 or g.pic.isr[0] != 0 or g.pic.irr[0] != 0 then return 8 end
+    -- 9: a single chip without ICW4: after ICW2 the next data byte is the mask.
+    wr(0x20, 0x12)
+    wr(0x21, 0x48)
+    wr(0x21, 0xFE)
+    if g.pic.base[0] != 0x48 or rd(0x21) != 0xFE or g.pic.icw_step[0] != 0 or g.pic.auto_eoi[0] != 0 then return 9 end
+    -- 10: an EOI with nothing in service changes nothing; rotation commands are ignored.
+    wr(0x20, 0x20)
+    wr(0x20, 0xC7)
+    wr(0x20, 0x80)
+    if g.pic.isr[0] != 0 or rd(0x21) != 0xFE then return 10 end
+    return 0
+end

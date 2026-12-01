@@ -1,0 +1,1654 @@
+-- Host test of fb.tmxl dirty tracking and desktop.tmxl: drawing, the terminal in its window, moving and resizing through both pointer entries, the status bar field, the shared session with logout, the scrollback, several windows with focus, chords and buttons, dialogs and the power menu, on a 320x200 framebuffer held in a static arena.
+
+use "../desktop.tmxl"
+use "desk_pool.tmxl"
+use "../ppm.tmxl"
+
+const W: u32 = 320
+const H: u32 = 200
+
+static pixels : [u32; 64000] in desk
+-- A screen of the largest size the UEFI loader picks.
+static big : [u32; 2304000] in desk
+-- The RAM copy the tests lend to the screens of sections 26 to 28.
+static t_shadow : [u32; 1024000] in desk
+static snap : [u32; 1024] in desk
+static t_log : [u8; 64] in desk
+static t_log_len : u64 in desk
+static t_remote_calls : u64 in desk
+static t_console_calls : u64 in desk
+static t_joins_seen : u64 in desk
+
+-- Captures the desktop's serial lines.
+-- The process table the program window's test plays with.
+static t_procs : [Process; 8] in desk
+
+proc cap_log(p: @u8, n: u64) in desk
+    var k = n
+    if k > 64 then k <- 64 end
+    mem.copy(&t_log[0], p, k)
+    t_log_len <- n
+end
+
+-- True when the last captured line is s; the capture is emptied either way.
+proc log_is(s: str) -> bool in desk
+    ok = t_log_len == s.len and users_bytes_equal(&t_log[0], &s.bytes[0], s.len)
+    t_log_len <- 0
+    return ok
+end
+
+proc t_admin(uid: u32) -> bool in desk
+    return uid == 1
+end
+
+proc t_remote_ended() in desk
+    t_remote_calls <- t_remote_calls + 1
+    t_joins_seen <- desktop_joins
+end
+
+-- The console's answers for the viewers' takeover (0.67.0): whether it is in, and how often it was locked.
+static t_console_in_flag : bool in desk
+static t_takeovers : u64 in desk
+
+proc t_console_in() -> bool in desk
+    return t_console_in_flag
+end
+
+proc t_takeover() in desk
+    t_takeovers <- t_takeovers + 1
+end
+
+proc t_console_ended() in desk
+    t_console_calls <- t_console_calls + 1
+end
+
+proc keys(s: str) in desk
+    for i in 0 .. s.len do
+        dkey(s.bytes[i])
+    end
+end
+
+-- The terminal of the window on top.
+proc tm() -> @Term in desk
+    return desk_win_term(desk_top())
+end
+
+proc write(s: str) in desk
+    desk_write(desk_top(), &s.bytes[0], s.len)
+end
+
+-- Moves the terminal cursor to the zero-based row and column through the CSI sequence the shell would send.
+proc cursor_to(row: u64, col: u64) in desk
+    var seq: [u8; 16]
+    seq[0] <- 27
+    seq[1] <- '['
+    var n = desk_put_dec(&seq[0], 2, row + 1)
+    seq[n] <- ';'
+    n <- desk_put_dec(&seq[0], n + 1, col + 1)
+    seq[n] <- 'H'
+    desk_write(desk_top(), &seq[0], n + 1)
+end
+
+proc put_at(row: u64, col: u64, c: u8) in desk
+    cursor_to(row, col)
+    var b: [u8; 1]
+    b[0] <- c
+    desk_write(desk_top(), &b[0], 1)
+end
+
+-- True when every pixel below the status bar outside the shown windows, the icon, the start screen's text and dialog, and the pointer shows the background.
+proc background_clean() -> bool in desk
+    -- The icons lie in rows from the first to the last (M66).
+    var icon: Rect
+    desk_icon_rect(&icon)
+    var one: Rect
+    for k in 1 .. desk_icon_count() do
+        desk_icon_rect_at(k, &one)
+        rect_union(&icon, &one)
+    end
+    var logo: Rect
+    rect_set(&logo, 0, desk_logo_y(), fb_width, 8 * DESK_LOGO_SCALE + 20)
+    var address: Rect
+    rect_set(&address, 0, fb_height - 24, fb_width, 8)
+    var r: Rect
+    for y in DESKTOP_STATUS_H .. fb_height do
+        for x in 0 as u32 .. fb_width do
+            var inside = desktop_pointer_overlaps(x, y, 1, 1)
+            if desktop_user != USERS_NONE and rect_contains(&icon, x, y) then inside <- true end
+            if desktop_user == USERS_NONE and (rect_contains(&logo, x, y) or rect_contains(&address, x, y)) then inside <- true end
+            if desktop_user == USERS_NONE and desk_login_step != DESK_LOGIN_OFF and rect_contains(&desk_login_rect, x, y) then inside <- true end
+            for i in 0 .. DESK_WINDOWS_MAX do
+                w = &desk_wins[i]
+                if w.used and not w.min then
+                    desk_rect(w, &r)
+                    if rect_contains(&r, x, y) then inside <- true end
+                end
+            end
+            if not inside and fb_read(x, y) != DESKTOP_COLOR_BACKGROUND then return false end
+        end
+    end
+    return true
+end
+
+-- True when the status bar shows character c in field column col.
+proc field_shows(col: u64, c: u8) -> bool in desk
+    glyph = (c - FONT_FIRST) as u64 * FONT_GLYPH_BYTES
+    x = desk_field_x + (col * 8) as u32
+    for r in 0 .. 8 do
+        bits = font8x8[glyph + r] as u64
+        for k in 0 .. 8 do
+            var want = DESKTOP_COLOR_STATUS
+            if bits & (0x80 >> k) != 0 then want <- DESKTOP_COLOR_STATUS_TEXT end
+            if fb_read(x + k as u32, DESKTOP_STATUS_TEXT_Y + r as u32) != want then return false end
+        end
+    end
+    return true
+end
+
+proc count_dirty() -> u64 in desk
+    var n: u64 = 0
+    for ty in 0 .. fb_tiles_y() do
+        for tx in 0 .. fb_tiles_x() do
+            if fb_tile_dirty(tx, ty) then n <- n + 1 end
+        end
+    end
+    return n
+end
+
+proc clear_dirty() in desk
+    for ty in 0 .. fb_tiles_y() do
+        for tx in 0 .. fb_tiles_x() do
+            fb_tile_clear(tx, ty)
+        end
+    end
+end
+
+proc cell_x(col: u64) -> u32 in desk
+    return tm().x + (col * 8) as u32
+end
+
+proc cell_y(row: u64) -> u32 in desk
+    return tm().y + (row * 10) as u32
+end
+
+-- True when the 8x10 cell shows glyph c in fg on bg in its top 8 rows and bg in the 2 rows below, pixel for pixel.
+proc cell_shows(row: u64, col: u64, c: u8, fg: u32, bg: u32) -> bool in desk
+    glyph = (c - FONT_FIRST) as u64 * FONT_GLYPH_BYTES
+    for r in 0 .. 10 do
+        var bits: u64 = 0
+        if r < 8 then bits <- font8x8[glyph + r] as u64 end
+        for k in 0 .. 8 do
+            var want = bg
+            if bits & (0x80 >> k) != 0 then want <- fg end
+            if fb_read(cell_x(col) + k as u32, cell_y(row) + r as u32) != want then return false end
+        end
+    end
+    return true
+end
+
+-- True when line row of the label under the first row's icon box at x shows s centred, in the labels' colour on the background, pixel for pixel.
+proc label_shows(x: u32, row: u32, s: str) -> bool in desk
+    lx = x + DESK_ICON_BOX / 2 - (s.len as u32) * 4
+    ly = DESK_ICON_Y + DESK_ICON_BOX + 4 + row * 8
+    for i in 0 .. s.len do
+        glyph = font_glyph(s.bytes[i])
+        for r in 0 .. 8 do
+            bits = font8x8[glyph + r] as u64
+            for k in 0 .. 8 do
+                var want = DESKTOP_COLOR_BACKGROUND
+                if bits & (0x80 >> k) != 0 then want <- DESKTOP_COLOR_STATUS_TEXT end
+                if fb_read(lx + (i as u32) * 8 + k as u32, ly + r as u32) != want then return false end
+            end
+        end
+    end
+    return true
+end
+
+proc cell_plain(row: u64, col: u64, c: u8) -> bool in desk
+    return cell_shows(row, col, c, DESKTOP_COLOR_TERM_FG, DESKTOP_COLOR_TERM_BG)
+end
+
+proc cell_cursor(row: u64, col: u64, c: u8) -> bool in desk
+    return cell_shows(row, col, c, DESKTOP_COLOR_TERM_BG, DESKTOP_COLOR_TERM_FG)
+end
+
+proc snap_cell(row: u64, col: u64) in desk
+    for r in 0 .. 10 do
+        for k in 0 .. 8 do
+            snap[r * 8 + k] <- fb_read(cell_x(col) + k as u32, cell_y(row) + r as u32)
+        end
+    end
+end
+
+proc cell_matches_snap(row: u64, col: u64) -> bool in desk
+    for r in 0 .. 10 do
+        for k in 0 .. 8 do
+            if snap[r * 8 + k] != fb_read(cell_x(col) + k as u32, cell_y(row) + r as u32) then return false end
+        end
+    end
+    return true
+end
+
+proc snap_uptime() in desk
+    for r in 0 .. 8 do
+        for k in 0 .. 128 do
+            snap[r * 128 + k] <- fb_read(desk_up_x + k as u32, DESKTOP_STATUS_TEXT_Y + r as u32)
+        end
+    end
+end
+
+proc uptime_changed_pixels() -> u64 in desk
+    var n: u64 = 0
+    for r in 0 .. 8 do
+        for k in 0 .. 128 do
+            if snap[r * 128 + k] != fb_read(desk_up_x + k as u32, DESKTOP_STATUS_TEXT_Y + r as u32) then n <- n + 1 end
+        end
+    end
+    return n
+end
+
+-- True when every dirty tile lies in tile row ty.
+proc dirty_only_in_row(ty: u64) -> bool in desk
+    for y in 0 .. fb_tiles_y() do
+        for x in 0 .. fb_tiles_x() do
+            if y != ty and fb_tile_dirty(x, y) then return false end
+        end
+    end
+    return true
+end
+
+proc row_blank(row: u64) -> bool in desk
+    t = tm()
+    for c in 0 .. t.cols do
+        if t.chars[row * t.cols + c] != ' ' then return false end
+    end
+    return true
+end
+
+-- True when the marker column right of the grid shows the accent colour anywhere.
+proc marker_lit() -> bool in desk
+    t = tm()
+    x = t.x + (t.cols * 8) as u32
+    for k in 0 .. t.rows * TERM_ROW_H do
+        if fb_read(x, t.y + k as u32) == DESKTOP_COLOR_ACCENT then return true end
+    end
+    return false
+end
+
+-- A click of the left button at the point.
+proc click(x: u32, y: u32) in desk
+    dmouse(x, y, 1)
+    dmouse(x, y, 0)
+end
+
+-- Opens a shell window with Enter on the empty desktop and checks its place and grid.
+proc open_first(x: u32, y: u32, cols: u64, rows: u64) -> bool in desk
+    if desk_count != 0 then return false end
+    dkey(13)
+    if desk_count != 1 then return false end
+    w = &desk_wins[desk_top()]
+    return w.kind == DESK_KIND_SHELL and w.x == x and w.y == y and w.cols == cols and w.rows == rows
+end
+
+static t_now : u64 in desk
+
+proc t_clock() -> u64 in desk
+    return t_now
+end
+
+proc t_main(u: u64) -> u64 in desk
+    desk_pool_terms()
+    desktop_log <- cap_log
+    desktop_user_admin <- t_admin
+    desktop_ended_console <- t_console_ended
+    t_clip_len <- 0
+
+    -- 1: the framebuffer on RAM tracks dirty tiles and refuses pixels outside the screen.
+    fb_init_raw(trust mmio@u32 &pixels[0], W * 4, W, H)
+    if not fb_ready() or fb_tiles_x() != 10 or fb_tiles_y() != 7 then return 1 end
+    if count_dirty() != 70 or fb_tile_dirty(10, 0) or fb_tile_dirty(0, 7) then return 1 end
+    clear_dirty()
+    if count_dirty() != 0 then return 1 end
+    fb_pixel(33, 70, 0x123456)
+    if count_dirty() != 1 or not fb_tile_dirty(1, 2) or fb_read(33, 70) != 0x123456 then return 1 end
+    fb_pixel(W, 0, 1)
+    fb_pixel(0, H, 1)
+    if count_dirty() != 1 or fb_read(W, 0) != 0 or fb_read(0, H) != 0 then return 1 end
+
+    -- 2: after desktop_init the status bar and the start screen are in place: the logo with its orange X, no window, no icon, no login dialog yet.
+    desktop_init_in(0, 0, 0)
+    if not desktop_ready or desk_count != 0 or desktop_session_user() != USERS_NONE or desk_login_step != DESK_LOGIN_OFF then return 2 end
+    if fb_read(0, 0) != DESKTOP_COLOR_STATUS or fb_read(0, 16) != DESKTOP_COLOR_BACKGROUND or fb_read(W - 1, H - 1) != DESKTOP_COLOR_BACKGROUND then return 2 end
+    if fb_read(DESK_ICON_X, DESK_ICON_Y) != DESKTOP_COLOR_BACKGROUND or not background_clean() then return 2 end
+    if fb_read(desk_power_x + 3, DESKTOP_STATUS_TEXT_Y) != DESKTOP_COLOR_ACCENT then return 2 end
+    if desk_logo_x() != 64 or fb_read(desk_logo_x() + 8, desk_logo_y()) != DESKTOP_COLOR_TERM_FG or fb_read(desk_logo_x() + 96, desk_logo_y()) != DESKTOP_COLOR_ACCENT then return 2 end
+    if fb_read(desk_logo_x() + 99, desk_logo_y() + 3) != DESKTOP_COLOR_ACCENT or fb_read(desk_logo_x() + 100, desk_logo_y()) != DESKTOP_COLOR_ACCENT then return 2 end
+
+    -- 3: every tile is dirty after init.
+    if count_dirty() != 70 then return 3 end
+
+    -- 4: a join shows the icon, Enter opens a shell window with the banner and the prompt, the cursor inverted after it, and the frame with its buttons.
+    if desktop_join(7) != DESKTOP_JOIN_OK or desk_count != 0 then return 4 end
+    if fb_read(DESK_ICON_X, DESK_ICON_Y) != DESKTOP_COLOR_BORDER or fb_read(DESK_ICON_X + 1, DESK_ICON_Y + 1) != DESKTOP_COLOR_TITLE then return 4 end
+    if not open_first(16, 32, 34, 12) then return 4 end
+    if tm().x != 18 or tm().y != 46 or desk_wins[0].w != 276 or desk_wins[0].h != 142 then return 4 end
+    if not cell_plain(0, 0, 'T') or not cell_plain(1, 0, 't') or not cell_plain(1, 7, '/') then return 4 end
+    if tm().row != 1 or tm().col != 10 or not cell_cursor(1, 10, ' ') then return 4 end
+    if fb_read(16, 32) != DESKTOP_COLOR_BORDER or fb_read(17, 33) != DESKTOP_COLOR_TITLE or fb_read(17, 167) != DESKTOP_COLOR_TITLE then return 4 end
+    if fb_read(274, 168) != DESKTOP_COLOR_ACCENT or fb_read(291, 170) != DESKTOP_COLOR_BORDER or fb_read(17, 173) != DESKTOP_COLOR_BORDER then return 4 end
+    if fb_read(262, 40) != DESKTOP_COLOR_ACCENT or fb_read(272, 35) != DESKTOP_COLOR_ACCENT or fb_read(282, 35) != DESKTOP_COLOR_ACCENT then return 4 end
+    if not background_clean() then return 4 end
+
+    -- 5: typing a key redraws only the cells around the cursor and shows the glyph.
+    snap_cell(1, 10)
+    clear_dirty()
+    dkey('a')
+    n = count_dirty()
+    if n == 0 or n > 4 then return 5 end
+    if not cell_plain(1, 10, 'a') or not cell_cursor(1, 11, ' ') then return 5 end
+
+    -- 6: backspace takes the glyph back.
+    dkey(8)
+    if not cell_matches_snap(1, 10) or not cell_plain(1, 11, ' ') or tm().col != 10 then return 6 end
+
+    -- 7: thirty line feeds scroll the prompt out of the grid into the history.
+    for i in 0 .. 30 do write("\r\n") end
+    if tm().row != 11 or tm().col != 0 or tm().hist_n != 20 or not row_blank(0) or not row_blank(11) then return 7 end
+    if not cell_cursor(11, 0, ' ') then return 7 end
+
+    -- 8: the pointer saves what it covers and puts it back.
+    dmouse(300, 100, 0)
+    if fb_read(300, 100) != DESKTOP_COLOR_POINTER_EDGE or fb_read(302, 103) != DESKTOP_COLOR_POINTER then return 8 end
+    clear_dirty()
+    dmouse(10, 10, 0)
+    if fb_read(300, 100) != DESKTOP_COLOR_BACKGROUND or fb_read(302, 103) != DESKTOP_COLOR_BACKGROUND then return 8 end
+    n8 = count_dirty()
+    if n8 == 0 or n8 > 4 or desktop_pointer_x() != 10 or desktop_pointer_y() != 10 then return 8 end
+    if fb_read(11, 12) != DESKTOP_COLOR_POINTER then return 8 end
+
+    -- 9: the uptime field changes once per second of ticks and only there.
+    snap_uptime()
+    clear_dirty()
+    dtick(100, 0, 0, t_now)
+    if uptime_changed_pixels() == 0 or not dirty_only_in_row(0) then return 9 end
+    if desk_up_text[3] != '1' or desk_up_text[5] != 's' then return 9 end
+    clear_dirty()
+    dtick(150, 0, 0, t_now)
+    if count_dirty() != 0 then return 9 end
+    dtick(12345, 0, 0, t_now)
+    if desk_up_text[3] != '2' or desk_up_text[4] != ' ' or desk_up_text[5] != 'm' or desk_up_text[7] != 'n' then return 9 end
+
+    -- 10: text written under the pointer survives the pointer moving away.
+    dmouse(cell_x(4), cell_y(11), 0)
+    write("\rABCDE")
+    dmouse(200, 190, 0)
+    if not cell_plain(11, 4, 'E') or not cell_cursor(11, 5, ' ') then return 10 end
+
+    -- 11: the pointer is clamped to the screen.
+    dmouse(5000, 5000, 0)
+    if desktop_pointer_x() != W - 1 or desktop_pointer_y() != H - 1 then return 11 end
+    if fb_read(W - 1, H - 1) != DESKTOP_COLOR_POINTER_EDGE then return 11 end
+    dmouse(10, 10, 0)
+    if fb_read(W - 1, H - 1) != DESKTOP_COLOR_BACKGROUND or desktop_pointer_x() != 10 then return 11 end
+
+    -- 12: erase and home sequences; other escape sequences are swallowed.
+    write("\x1b[2J\x1b[H")
+    if tm().row != 0 or tm().col != 0 or not row_blank(11) or not cell_plain(11, 0, ' ') then return 12 end
+    if not cell_cursor(0, 0, ' ') then return 12 end
+    write("ab\x1b[31mc\x1b[?25l\x1b[1;5Sd\x1bce")
+    t = tm()
+    if t.chars[0] != 'a' or t.chars[1] != 'b' or t.chars[2] != 'c' or t.chars[3] != 'd' or t.chars[4] != 'e' then return 12 end
+    if t.col != 5 or not cell_plain(0, 2, 'c') or not cell_cursor(0, 5, ' ') then return 12 end
+    -- The cursor moves left and right along the row, and the rest of the row is cleared, as the shell's line editing needs.
+    write("\x1b[3Dxy\x1b[K")
+    if t.chars[2] != 'x' or t.chars[3] != 'y' or t.chars[4] != ' ' or t.col != 4 then return 12 end
+    write("\x1b[9D\x1b[2C")
+    if t.col != 2 then return 12 end
+    write("\x1b[H\x1b[K")
+    write("\x1b[3;5H")
+    if t.row != 2 or t.col != 4 then return 12 end
+
+    -- 13: a full line wraps on the next byte and backspace walks back across the wrap.
+    write("\x1b[H\r\n")
+    for i in 0 .. 34 do
+        write("w")
+    end
+    if t.row != 1 or t.col != 33 or not t.wrap then return 13 end
+    write("\r\n")
+    if t.row != 2 or t.col != 0 or not row_blank(2) then return 13 end
+    write("\x1b[2;34Hwz")
+    if t.row != 2 or t.col != 1 or t.chars[2 * 34] != 'z' then return 13 end
+    write("\x08 \x08\x08 \x08")
+    if t.row != 1 or t.col != 33 or t.chars[34 + 33] != ' ' or t.chars[2 * 34] != ' ' then return 13 end
+    if not cell_cursor(1, 33, ' ') or not cell_plain(1, 32, 'w') then return 13 end
+
+    -- 14: exit closes the window and leaves the background; Enter opens a fresh one.
+    write("\x1b[2J\x1b[H")
+    keys("exit\r")
+    if desk_count != 0 or desk_wins[0].used or not background_clean() then return 14 end
+    if not open_first(16, 32, 34, 12) or not cell_plain(0, 0, 'T') or not cell_cursor(1, 10, ' ') then return 14 end
+
+    -- 15: the last leave ends the session: the window closes, the icon goes, the shell has no user.
+    dleave()
+    if desktop_user != USERS_NONE or desk_count != 0 or desk_wins[0].used or t_sh_gen[0] != 0 then return 15 end
+    if fb_read(DESK_ICON_X, DESK_ICON_Y) != DESKTOP_COLOR_BACKGROUND or not background_clean() then return 15 end
+
+    -- 16: later joins need the session's user or an admin, the session ends with its last leave, and a stray leave changes nothing.
+    if desktop_join(USERS_NONE) != DESKTOP_JOIN_BUSY or desktop_joins != 0 then return 16 end
+    if desktop_join(7) != DESKTOP_JOIN_OK or desktop_join(8) != DESKTOP_JOIN_BUSY or desktop_joins != 1 then return 16 end
+    if desktop_join(7) != DESKTOP_JOIN_OK or desktop_join(1) != DESKTOP_JOIN_OK or desktop_joins != 3 or desktop_session_user() != 7 then return 16 end
+    dleave()
+    dleave()
+    if desktop_session_user() != 7 or desktop_join(8) != DESKTOP_JOIN_BUSY then return 16 end
+    dleave()
+    if desktop_session_user() != USERS_NONE or desktop_joins != 0 then return 16 end
+    dleave()
+    if desktop_joins != 0 or desktop_join(8) != DESKTOP_JOIN_OK or desktop_session_user() != 8 then return 16 end
+    dleave()
+    if t_remote_calls != 0 or t_console_calls != 0 then return 16 end
+
+    -- 17: desktop_end_session ends the session for every participant at once and calls both hooks after the count is reset.
+    if desktop_join(1) != DESKTOP_JOIN_OK or desktop_join(1) != DESKTOP_JOIN_OK then return 17 end
+    if not open_first(16, 32, 34, 12) or t_sh_uid[0] != 1 then return 17 end
+    write("session text")
+    dend()
+    if t_remote_calls != 1 or t_console_calls != 1 or t_joins_seen != 0 then return 17 end
+    if desktop_joins != 0 or desktop_session_user() != USERS_NONE or t_sh_gen[0] != 0 or desk_count != 0 then return 17 end
+    if not background_clean() then return 17 end
+    dleave()
+    if desktop_joins != 0 or desktop_join(8) != DESKTOP_JOIN_OK or desktop_session_user() != 8 then return 17 end
+    dleave()
+
+    -- 18: exit closes the window within the session, logout ends the session for everybody, and the next join gets a working shell.
+    if desktop_join(1) != DESKTOP_JOIN_OK or desktop_join(1) != DESKTOP_JOIN_OK or not open_first(16, 32, 34, 12) then return 18 end
+    keys("exit\r")
+    if desk_count != 0 or desktop_session_user() != 1 or desktop_joins != 2 then return 18 end
+    if t_remote_calls != 1 or t_console_calls != 1 or not open_first(16, 32, 34, 12) then return 18 end
+    keys("logout\r")
+    if t_remote_calls != 2 or t_console_calls != 2 or desktop_joins != 0 or desktop_session_user() != USERS_NONE or desk_count != 0 then return 18 end
+    if desktop_join(8) != DESKTOP_JOIN_OK or not open_first(16, 32, 34, 12) or not cell_plain(0, 0, 'T') or tm().row != 1 or tm().col != 10 then return 18 end
+    dkey('x')
+    if not cell_plain(1, 10, 'x') or not cell_cursor(1, 11, ' ') then return 18 end
+
+    -- 19: dragging the title bar with the absolute entry moves the window and its text, restores the background and reports the end of the move.
+    write("\x1b[2J\x1b[Hmove me")
+    atomic.store(&pit_tick_count, 1000)
+    dmouse(100, 40, 0)
+    dmouse(100, 40, 1)
+    if desk_drag != DESKTOP_DRAG_MOVE or t_log_len != 0 then return 19 end
+    dmouse(110, 45, 1)
+    if desk_wins[0].x != 26 or desk_wins[0].y != 37 or tm().x != 28 or tm().y != 51 or t_log_len != 0 then return 19 end
+    dmouse(110, 45, 0)
+    if desk_drag != DESKTOP_DRAG_NONE or not log_is("desktop: window at 26,37 size 34x12") then return 19 end
+    if fb_read(26, 37) != DESKTOP_COLOR_BORDER or fb_read(27, 38) != DESKTOP_COLOR_TITLE or fb_read(16, 32) != DESKTOP_COLOR_BACKGROUND then return 19 end
+    if fb_read(27, 172) != DESKTOP_COLOR_TITLE or fb_read(284, 173) != DESKTOP_COLOR_ACCENT or fb_read(301, 173) != DESKTOP_COLOR_BORDER then return 19 end
+    if not cell_plain(0, 0, 'm') or not cell_plain(0, 6, 'e') or not cell_cursor(0, 7, ' ') or not background_clean() then return 19 end
+    if desktop_pointer_x() != 110 or fb_read(110, 45) != DESKTOP_COLOR_POINTER_EDGE then return 19 end
+
+    -- 20: with the relative entry the pointer and the window stop at the screen edges and the window stays below the status bar.
+    desktop_mouse_move(0, 0, 1)
+    if desk_drag != DESKTOP_DRAG_MOVE then return 20 end
+    desktop_mouse_move(1000, 1000, 1)
+    if desktop_pointer_x() != W - 1 or desktop_pointer_y() != H - 1 then return 20 end
+    desktop_mouse_move(0, 0, 0)
+    if not log_is("desktop: window at 44,58 size 34x12") or desk_wins[0].x != 44 or desk_wins[0].y != 58 or not background_clean() then return 20 end
+    desktop_mouse_move(-100, -135, 0)
+    if desktop_pointer_x() != 219 or desktop_pointer_y() != 64 then return 20 end
+    desktop_mouse_move(0, 0, 1)
+    desktop_mouse_move(-5000, -5000, 1)
+    if desktop_pointer_x() != 0 or desktop_pointer_y() != 0 then return 20 end
+    desktop_mouse_move(0, 0, 0)
+    if not log_is("desktop: window at 0,16 size 34x12") or desk_wins[0].x != 0 or desk_wins[0].y != 16 then return 20 end
+    if fb_read(0, 16) != DESKTOP_COLOR_BORDER or fb_read(0, 15) != DESKTOP_COLOR_STATUS or not background_clean() or not cell_plain(0, 0, 'm') then return 20 end
+
+    -- 21: a drag redraws at most every 4 ticks, the tick draws a frame that waited, the release always draws the final geometry, and a press in the body drags nothing.
+    dmouse(50, 20, 0)
+    dmouse(50, 20, 1)
+    atomic.store(&pit_tick_count, 2000)
+    dmouse(60, 20, 1)
+    if desk_wins[0].x != 10 or desk_wins[0].want_x != 10 then return 21 end
+    dmouse(70, 20, 1)
+    if desk_wins[0].x != 10 or desk_wins[0].want_x != 20 then return 21 end
+    dtick(2003, 0, 0, t_now)
+    if desk_wins[0].x != 10 then return 21 end
+    dtick(2004, 0, 0, t_now)
+    if desk_wins[0].x != 20 or not background_clean() then return 21 end
+    atomic.store(&pit_tick_count, 2005)
+    dmouse(80, 20, 1)
+    if desk_wins[0].x != 20 or desk_wins[0].want_x != 30 or t_log_len != 0 then return 21 end
+    dmouse(80, 20, 0)
+    if desk_wins[0].x != 30 or not log_is("desktop: window at 30,16 size 34x12") or not background_clean() then return 21 end
+    dmouse(200, 100, 1)
+    dmouse(250, 120, 1)
+    dmouse(250, 120, 0)
+    if desk_wins[0].x != 30 or desk_wins[0].y != 16 or t_log_len != 0 or desk_drag != DESKTOP_DRAG_NONE then return 21 end
+
+    -- 22: dragging the bottom bar resizes by whole cells truncated toward zero, keeps the text at the top left, cuts lines, keeps the cursor row visible and clamps the size.
+    write("\x1b[2J")
+    for r in 0 .. 12 do
+        put_at(r, 0, 'a' + r as u8)
+        put_at(r, 20, '5')
+        put_at(r, 33, 'Z')
+    end
+    cursor_to(11, 3)
+    t2 = tm()
+    if t2.row != 11 or t2.col != 3 or t2.chars[11 * 34] != 'l' or t2.chars[33] != 'Z' or t2.chars[20] != '5' then return 22 end
+    dmouse(200, 153, 0)
+    dmouse(200, 153, 1)
+    if desk_drag != DESKTOP_DRAG_RESIZE then return 22 end
+    dmouse(140, 128, 1)
+    dmouse(140, 128, 0)
+    if not log_is("desktop: window at 30,16 size 27x10") or t2.cols != 27 or t2.rows != 10 then return 22 end
+    if t2.row != 9 or t2.col != 3 or t2.wrap or not cell_cursor(9, 3, ' ') then return 22 end
+    if not cell_plain(0, 0, 'c') or not cell_plain(9, 0, 'l') or not cell_plain(0, 20, '5') or not cell_plain(0, 26, ' ') then return 22 end
+    if fb_read(31, 131) != DESKTOP_COLOR_TITLE or fb_read(249, 100) != DESKTOP_COLOR_BORDER or fb_read(280, 146) != DESKTOP_COLOR_BACKGROUND or not background_clean() then return 22 end
+    dmouse(200, 133, 1)
+    dmouse(300, 178, 1)
+    dmouse(300, 178, 0)
+    if not log_is("desktop: window at 30,16 size 35x14") or not cell_plain(0, 0, 'c') or not cell_plain(0, 33, ' ') or not row_blank(10) or not row_blank(13) then return 22 end
+    if t2.row != 9 or t2.col != 3 or not cell_cursor(9, 3, ' ') or not background_clean() then return 22 end
+    dmouse(200, 173, 1)
+    desktop_mouse_move(1000, 1000, 1)
+    desktop_mouse_move(0, 0, 0)
+    if not log_is("desktop: window at 30,16 size 35x16") or desk_win_h(t2.rows) + 16 > H then return 22 end
+    cursor_to(9, 30)
+    dmouse(200, 193, 0)
+    dmouse(200, 193, 1)
+    desktop_mouse_move(-1000, -1000, 1)
+    desktop_mouse_move(0, 0, 0)
+    if not log_is("desktop: window at 30,16 size 20x5") or t2.row != 4 or t2.col != 19 or not t2.wrap then return 22 end
+    if not cell_plain(0, 0, 'h') or not cell_plain(4, 0, 'l') or not cell_cursor(4, 19, ' ') or not background_clean() then return 22 end
+    write("Q")
+    if t2.chars[4 * 20] != 'Q' or t2.chars[3 * 20] != 'l' or not cell_plain(4, 0, 'Q') then return 22 end
+
+    -- 23: the status bar field shrinks to nothing at 320 pixels; at 640 it fills the room between the version text and the uptime, and the first window takes the screen's grid.
+    if desktop_status_field_cols() != 0 then return 23 end
+    clear_dirty()
+    desktop_status_field(&"login: ".bytes[0], 7)
+    if count_dirty() != 0 then return 23 end
+    fb_init_raw(trust mmio@u32 &pixels[0], 640 * 4, 640, 100)
+    desktop_init_in(0, 0, 0)
+    if desk_field_x != 8 + ((DESKTOP_VERSION.len + 1) * 8) as u32 or desktop_status_field_cols() != (232 - desk_field_x) as u64 / 8 - 1 or desk_up_x != 232 or desk_count != 0 then return 23 end
+    if not open_first(16, 32, 74, 2) then return 23 end
+    snap_uptime()
+    desktop_status_field(&"login: tam".bytes[0], 10)
+    if not field_shows(0, 'l') or not field_shows(6, ' ') or not field_shows(9, 'm') or not field_shows(12, ' ') then return 23 end
+    long = "password: abcdefghijklmnopqrstuvwxyz0123456789"
+    desktop_status_field(&long.bytes[0], long.len)
+    if not field_shows(0, 'p') or not field_shows(11, 'b') or not field_shows(12, 'c') or fb_read(224, 7) != DESKTOP_COLOR_STATUS then return 23 end
+    desktop_status_field(&"ok".bytes[0], 2)
+    if not field_shows(1, 'k') or not field_shows(2, ' ') or not field_shows(12, ' ') or uptime_changed_pixels() != 0 then return 23 end
+
+    -- 24-25: hidden, the desktop keeps its state but draws nothing; desktop_show repaints the whole screen from it.
+    desktop_hide()
+    clear_dirty()
+    write("[2J")
+    put_at(1, 5, 'Q')
+    desktop_status_field(&"abc".bytes[0], 3)
+    dmouse(300, 50, 0)
+    atomic.store(&pit_tick_count, pit_ticks() + 700)
+    dtick(pit_ticks(), 0, 0, t_now)
+    if count_dirty() != 0 or not desktop_hidden() or ptr_shown or ptr_x != 300 or tm().chars[tm().cols + 5] != 'Q' then return 24 end
+    fb_fill(0x123456)
+    desktop_show()
+    if desktop_hidden() or not ptr_shown or fb_read(300, 50) != DESKTOP_COLOR_POINTER_EDGE or fb_read(0, 0) != DESKTOP_COLOR_STATUS then return 25 end
+    if not background_clean() or not field_shows(0, 'a') or not field_shows(2, 'c') or not field_shows(3, ' ') then return 25 end
+    if not cell_plain(1, 5, 'Q') or not cell_plain(0, 0, 'T') or not cell_cursor(1, 6, ':') or uptime_changed_pixels() == 0 then return 25 end
+    desktop_show()
+    if fb_read(300, 50) != DESKTOP_COLOR_POINTER_EDGE then return 25 end
+
+    -- 26-28: the GOP sizes, 1280x800 as OVMF starts and 1920x1200 as the largest, keep the RAM copy that is lent; from a width of 1600 every pixel is drawn as 2x2 on half the size; without the copy, or with one too small, reads go to the device.
+    fb_init_raw(trust mmio@u32 &big[0], 1280 * 4, 1280, 800)
+    if fb_shadow_ok then return 26 end
+    desktop_init_in(0, 0, 0)
+    big[799 * 1280 + 1279] <- 0
+    if fb_read(1279, 799) != 0 then return 26 end
+    if not fb_shadow_lend(&t_shadow[0], 1024000) then return 26 end
+    desktop_init_in(0, 0, 0)
+    if not fb_shadow_ok or fb_tiles_x() != 40 or fb_tiles_y() != 25 or not open_first(16, 32, 80, 24) then return 26 end
+    if big[799 * 1280 + 1279] != DESKTOP_COLOR_BACKGROUND or ptr_x != 640 or ptr_y != 400 then return 26 end
+    big[799 * 1280 + 1279] <- 0
+    if fb_read(1279, 799) != DESKTOP_COLOR_BACKGROUND or fb_read(1280, 799) != 0 then return 26 end
+    -- 26: at yellow the copy goes back and reads reach the device; at green with room to grow it comes back with a repaint that fills it.
+    atomic.store(&mem_level_now, MEM_YELLOW)
+    desk_shadow_poll()
+    if fb_shadow_ok or fb_read(1279, 799) != 0 or fb_shadow_drops == 0 then return 26 end
+    atomic.store(&mem_level_now, MEM_GREEN)
+    desk_shadow_poll()
+    if fb_shadow_ok then return 26 end
+    atomic.store(&mem_grow_ok, 1)
+    desk_shadow_poll()
+    atomic.store(&mem_grow_ok, 0)
+    if not fb_shadow_ok or big[799 * 1280 + 1279] != DESKTOP_COLOR_BACKGROUND then return 26 end
+    big[799 * 1280 + 1279] <- 0
+    if fb_read(1279, 799) != DESKTOP_COLOR_BACKGROUND then return 26 end
+    fb_init_raw(trust mmio@u32 &big[0], 1920 * 4, 1920, 1200)
+    if not fb_shadow_take() then return 27 end
+    desktop_init_in(0, 0, 0)
+    if not fb_shadow_ok or fb_scale != 2 or fb_width != 960 or fb_height != 600 or fb_phys_width != 1920 then return 27 end
+    if fb_tiles_x() != 30 or fb_tiles_y() != 19 or desk_up_x != (960 - DESKTOP_MID_CHARS as u32 * 8) / 2 then return 27 end
+    if big[1199 * 1920 + 1919] != DESKTOP_COLOR_BACKGROUND or big[1198 * 1920 + 1918] != DESKTOP_COLOR_BACKGROUND then return 27 end
+    fb_pixel(1, 0, 0x123456)
+    if big[2] != 0x123456 or big[3] != 0x123456 or big[1922] != 0x123456 or big[1923] != 0x123456 or big[1] == 0x123456 or big[4] == 0x123456 then return 27 end
+    big[1199 * 1920 + 1919] <- 0
+    if fb_read(959, 599) != DESKTOP_COLOR_BACKGROUND or fb_read(1, 0) != 0x123456 then return 27 end
+    fb_init_raw(trust mmio@u32 &big[0], 1024 * 4, 2048, 1536)
+    if not fb_shadow_take() or fb_scale != 2 or fb_width != 1024 or fb_height != 768 then return 28 end
+    fb_init_raw(trust mmio@u32 &big[0], 1024 * 4, 1550, 1536)
+    if fb_shadow_take() or fb_scale != 1 or fb_width != 1550 or fb_height != 1536 then return 28 end
+    fb_shadow_lent <- 0
+
+    -- 30-37: the terminal keeps the lines that leave the top; Shift+PageUp, Ctrl+Home, Ctrl+End and the wheel move the view, new output and keys bring it back, and the session's end forgets it.
+    fb_init_raw(trust mmio@u32 &pixels[0], W * 4, W, H)
+    desktop_init_in(0, 0, 0)
+    if not open_first(16, 32, 34, 12) then return 30 end
+    t3 = tm()
+    if t3.hist_n != 0 or t3.view != 0 or marker_lit() then return 30 end
+    var line: [u8; 4]
+    for i in 0 .. 30 do
+        line[0] <- 'L'
+        line[1] <- '0' + (i % 10) as u8
+        line[2] <- 13
+        line[3] <- 10
+        write_line(&line[0])
+    end
+    if t3.hist_n != 20 or t3.view != 0 or not cell_plain(0, 0, 'L') or not cell_plain(0, 1, '9') or not cell_plain(0, 2, ' ') then return 30 end
+    keys("\x1b[5;2~")
+    if t3.view != 11 or desk_wins[0].key_n != 0 or not cell_plain(0, 0, 'L') or not cell_plain(0, 1, '8') or not cell_plain(0, 2, ' ') then return 31 end
+    if t3.cursor_drawn != TERM_NO_CELL or not marker_lit() then return 31 end
+    keys("\x1b[5;2~")
+    if t3.view != 20 or not cell_plain(0, 0, 'T') or not cell_plain(1, 0, 't') or not cell_plain(1, 10, 'L') then return 32 end
+    keys("\x1b[6;2~")
+    if t3.view != 9 or not cell_plain(0, 0, 'L') or not cell_plain(0, 1, '0') then return 32 end
+    keys("\x1b[1;5F")
+    if t3.view != 0 or not cell_plain(0, 1, '9') or not cell_plain(0, 2, ' ') or t3.cursor_drawn != term_cursor_cell(t3) or marker_lit() then return 33 end
+    keys("\x1b[1;5H")
+    if t3.view != 20 or not cell_plain(0, 0, 'T') then return 33 end
+    dwheel(1)
+    if t3.view != 17 then return 34 end
+    dwheel(-1)
+    if t3.view != 20 then return 34 end
+    dwheel(100)
+    if t3.view != 0 then return 34 end
+    dwheel(-2)
+    if t3.view != 6 or not marker_lit() then return 34 end
+    write("x")
+    if t3.view != 0 or not cell_plain(11, 0, 'x') or marker_lit() then return 35 end
+    dwheel(-2)
+    dkey('a')
+    if t3.view != 0 or not cell_plain(11, 1, 'a') then return 36 end
+    keys("\x1b[5~")
+    keys("\x1b[A")
+    if t3.view != 0 or desk_wins[0].key_n != 0 then return 36 end
+    dwheel(-1)
+    dleave()
+    if desktop_join(8) != DESKTOP_JOIN_OK or not open_first(16, 32, 34, 12) then return 37 end
+    if tm().hist_n != 0 or tm().view != 0 or marker_lit() then return 37 end
+
+    -- 40: the emergency chord opens a second shell window cascaded on top; the first loses the bright title bar.
+    dchord(DESK_CHORD_NEXT)
+    if desk_count != 1 then return 40 end
+    dchord(DESK_CHORD_EMERGENCY)
+    if desk_count != 2 or desk_top() != 1 then return 40 end
+    w1 = &desk_wins[1]
+    if w1.x != 40 or w1.y != 56 or w1.cols != 34 or w1.rows != 12 or not w1.used then return 40 end
+    if fb_read(17, 33) != DESKTOP_COLOR_TITLE_DIM or fb_read(41, 57) != DESKTOP_COLOR_TITLE or not cell_plain(0, 0, 'T') then return 40 end
+    if fb_read(300, 60) != DESKTOP_COLOR_TITLE or not background_clean() then return 40 end
+
+    -- 41: a click on the window below raises it, and Alt+Tab brings the window at the bottom back to the top; keys go to the top window.
+    click(20, 100)
+    if desk_top() != 0 or fb_read(17, 33) != DESKTOP_COLOR_TITLE or fb_read(300, 60) != DESKTOP_COLOR_TITLE_DIM then return 41 end
+    if fb_read(41, 57) == DESKTOP_COLOR_TITLE or not cell_plain(0, 0, 'T') then return 41 end
+    dchord(DESK_CHORD_NEXT)
+    if desk_top() != 1 or fb_read(300, 60) != DESKTOP_COLOR_TITLE or fb_read(17, 33) != DESKTOP_COLOR_TITLE_DIM then return 41 end
+    dkey('q')
+    if desk_wins[1].term.chars[34 + 10] != 'q' or desk_wins[0].term.chars[34 + 10] == 'q' then return 41 end
+    dkey(8)
+
+    -- 42: output of the window below shows only where the window on top does not cover it.
+    desk_write(0, &"\x1b[12;1Hbelow".bytes[0], 12)
+    if desk_wins[0].term.chars[11 * 34] != 'b' then return 42 end
+    if fb_read(18, 46 + 110) != DESKTOP_COLOR_TERM_BG and fb_read(18, 46 + 110) != DESKTOP_COLOR_TERM_FG then return 42 end
+    if fb_read(100, 46 + 110) == DESKTOP_COLOR_TERM_FG and desk_wins[1].term.chars[(156 - 70) / 10 * 34 + (100 - 42) / 8] == ' ' then return 42 end
+
+    -- 43: Alt+F4 closes the window on top, and so does its close button; the one below is on top again.
+    dchord(DESK_CHORD_CLOSE)
+    if desk_count != 1 or desk_top() != 0 or desk_wins[1].used or fb_read(17, 33) != DESKTOP_COLOR_TITLE or not background_clean() then return 43 end
+    dchord(DESK_CHORD_EMERGENCY)
+    click(desk_button_x(&desk_wins[1], 2) + 4, 62)
+    if desk_count != 1 or desk_wins[1].used or desk_top() != 0 or not background_clean() then return 43 end
+
+    -- 44: on the 640 pixel screen a minimized window becomes a button in the bar that brings it back, and the maximize button fills the screen below the bar and back.
+    fb_init_raw(trust mmio@u32 &pixels[0], 640 * 4, 640, 100)
+    desktop_init_in(0, 0, 0)
+    if not open_first(16, 32, 74, 2) then return 44 end
+    dchord(DESK_CHORD_EMERGENCY)
+    if desk_count != 2 or desk_wins[1].x != 40 or desk_wins[1].y != 56 then return 44 end
+    click(desk_button_x(&desk_wins[1], 0) + 4, 62)
+    if desk_count != 1 or not desk_wins[1].min or desk_top() != 0 or desk_minbtn_n != 1 or desk_minbtn_x[0] != 424 then return 44 end
+    if fb_read(desk_minbtn_x[0] + 2, 6) != DESKTOP_COLOR_BUTTON or not background_clean() then return 44 end
+    click(desk_minbtn_x[0] + 4, 8)
+    if desk_count != 2 or desk_wins[1].min or desk_top() != 1 or desk_minbtn_n != 0 or fb_read(424, 6) != DESKTOP_COLOR_STATUS then return 44 end
+    click(desk_button_x(&desk_wins[1], 1) + 4, 62)
+    if not desk_wins[1].max or desk_wins[1].x != 0 or desk_wins[1].y != 16 or desk_wins[1].cols != 79 or desk_wins[1].rows != 6 then return 44 end
+    if fb_read(0, 16) != DESKTOP_COLOR_BORDER or fb_read(1, 17) != DESKTOP_COLOR_TITLE then return 44 end
+    click(desk_button_x(&desk_wins[1], 1) + 4, 22)
+    if desk_wins[1].max or desk_wins[1].x != 40 or desk_wins[1].y != 56 or desk_wins[1].cols != 74 or desk_wins[1].rows != 2 or not background_clean() then return 44 end
+
+    -- 45: a dialog on top takes every click and key alone: a click outside does nothing, Escape (held, then released by the tick) cancels it.
+    fb_init_raw(trust mmio@u32 &pixels[0], W * 4, W, H)
+    desktop_init_in(0, 0, 0)
+    if not open_first(16, 32, 34, 12) then return 45 end
+    d = desk_open_dialog(DESK_DLG_POWER)
+    if d == DESK_NONE or desk_count != 2 or desk_top() != d or desk_wins[d].kind != DESK_KIND_DIALOG then return 45 end
+    wd = &desk_wins[d]
+    if wd.w != 176 or wd.h != 86 or wd.x != 72 or wd.y != 65 or wd.dialog.selected != 0 then return 45 end
+    if fb_read(72, 65) != DESKTOP_COLOR_BORDER or fb_read(73, 66) != DESKTOP_COLOR_TITLE or fb_read(80, 90) != DLG_COLOR_ACCENT then return 45 end
+    click(200, 190)
+    click(20, 100)
+    if desk_count != 2 or desk_top() != d then return 45 end
+    atomic.store(&pit_tick_count, 3000)
+    dkey(27)
+    if desk_count != 2 or wd.key_n != 1 then return 45 end
+    dtick(3010, 0, 0, t_now)
+    if desk_count != 2 then return 45 end
+    dtick(3021, 0, 0, t_now)
+    if desk_count != 1 or desk_wins[d].used or desk_top() != 0 or not background_clean() then return 45 end
+
+    -- 46: the power button opens the menu; a user without the admin role can only log out or cancel; the arrows move between the enabled buttons.
+    click(desk_power_x + 2, 8)
+    d2 = desk_top()
+    if desk_count != 2 or desk_wins[d2].kind != DESK_KIND_DIALOG or desk_wins[d2].dialog.purpose != DESK_DLG_POWER then return 46 end
+    if desk_wins[d2].dialog.enabled[1] or desk_wins[d2].dialog.enabled[2] or desk_wins[d2].dialog.selected != 0 then return 46 end
+    keys("\x1b[B")
+    if desk_wins[d2].dialog.selected != 3 then return 46 end
+    keys("\x1b[A")
+    if desk_wins[d2].dialog.selected != 0 then return 46 end
+    keys("\x1b[B")
+    dkey(13)
+    if desk_count != 1 or desk_wins[d2].used then return 46 end
+    click(desk_power_x + 2, 8)
+    dkey(13)
+    if t_remote_calls != 3 or t_console_calls != 3 or desktop_session_user() != USERS_NONE or desk_count != 0 then return 46 end
+    -- Without a session the power button opens the menu too: restart and shut down for anybody, no log out; the menu then takes the keys.
+    if desktop_dialog_open() then return 46 end
+    click(desk_power_x + 2, 8)
+    d5 = desk_top()
+    if desk_count != 1 or d5 == DESK_NONE or desk_wins[d5].dialog.purpose != DESK_DLG_POWER or not desktop_dialog_open() then return 46 end
+    if desk_wins[d5].dialog.enabled[0] or not desk_wins[d5].dialog.enabled[1] or not desk_wins[d5].dialog.enabled[2] or desk_wins[d5].dialog.selected != 1 then return 46 end
+    keys("\x1b[B")
+    keys("\x1b[B")
+    dkey(13)
+    if desk_count != 0 or desktop_dialog_open() then return 46 end
+    -- Ctrl+Alt+Delete opens the same menu, once.
+    dchord(DESK_CHORD_POWER)
+    dchord(DESK_CHORD_POWER)
+    if desk_count != 1 or desk_wins[desk_top()].dialog.purpose != DESK_DLG_POWER then return 46 end
+    keys("[B")
+    keys("[B")
+    dkey(13)
+    if desk_count != 0 then return 46 end
+
+    -- 47: an admin confirms a restart in a second dialog, which cancel leaves alone and restart carries out.
+    if desktop_join(1) != DESKTOP_JOIN_OK or not open_first(16, 32, 34, 12) then return 47 end
+    click(desk_power_x + 2, 8)
+    keys("\x1b[B")
+    d3 = desk_top()
+    if desk_wins[d3].dialog.selected != 1 or not desk_wins[d3].dialog.enabled[2] then return 47 end
+    dkey(13)
+    d4 = desk_top()
+    if desk_count != 2 or desk_wins[d4].kind != DESK_KIND_DIALOG or desk_wins[d4].dialog.purpose != DESK_DLG_REBOOT or desk_wins[d4].dialog.selected != 1 then return 47 end
+    keys("\x1b[B")
+    dkey(13)
+    if desk_count != 1 or t_power != 0 then return 47 end
+    click(desk_power_x + 2, 8)
+    keys("\x1b[B")
+    dkey(13)
+    if desk_count != 2 or desk_wins[desk_top()].dialog.purpose != DESK_DLG_REBOOT then return 47 end
+    dkey(13)
+    if desk_count != 1 or t_power != DESK_POWER_REBOOT or t_power_uid != 1 then return 47 end
+
+    -- 48: the emergency chord opens a shell even over a dialog, and takes the keys from it.
+    click(desk_power_x + 2, 8)
+    if desk_count != 2 then return 48 end
+    dchord(DESK_CHORD_EMERGENCY)
+    if desk_count != 3 or desk_wins[desk_top()].kind != DESK_KIND_SHELL then return 48 end
+    dkey('z')
+    if tm().chars[34 + 10] != 'z' then return 48 end
+    dend()
+    if desk_count != 0 or not background_clean() then return 48 end
+
+    -- 50-53: the start screen shows the login dialog as the console reports its steps: the name in its field, the secret as asterisks, the first start's rows, a click on a field or the button calling the console's hook with the row; a session takes the start screen away and the field in the bar over.
+    if fb_read(desk_logo_x() + 96, desk_logo_y()) != DESKTOP_COLOR_ACCENT then return 50 end
+    desktop_login(DESK_LOGIN_IDLE, &"".bytes[0], 0, 0, "us", "press Enter to log in")
+    if desk_login_step != DESK_LOGIN_IDLE or desk_login.rows != 3 or desk_login.selected != 0 then return 50 end
+    lr = &desk_login_rect
+    if lr.x != (W - lr.w) / 2 or lr.y != desk_logo_y() + 8 * DESK_LOGO_SCALE + 36 or fb_read(lr.x, lr.y) != DESKTOP_COLOR_BORDER or fb_read(lr.x + 1, lr.y + 1) != DESKTOP_COLOR_TITLE then return 50 end
+    if not background_clean() then return 50 end
+    desktop_login(DESK_LOGIN_NAME, &"ta".bytes[0], 2, 0, "us", "")
+    if desk_login.rows != 3 or desk_login.selected != 0 or desk_login.vlen[0] != 2 or desk_login.value[0] != 't' or desk_login.hidden[0] then return 51 end
+    fx = lr.x + DLG_PAD + ((DLG_FIELD_LABEL + 1) * 8) as u32
+    fy = dialog_row_y(lr.y, 0) + 2
+    if fb_read(fx + 4 + 16, fy) != DLG_COLOR_ACCENT or fb_read(fx + 4 + 16, fy + 7) != DLG_COLOR_ACCENT or fb_read(fx, fy) != DLG_COLOR_ACCENT then return 51 end
+    desktop_login(DESK_LOGIN_PASSWORD, &"tam".bytes[0], 3, 4, "de", "")
+    if desk_login.selected != 1 or desk_login.vlen[1] != 4 or not desk_login.hidden[1] or desk_login.vlen[0] != 3 then return 51 end
+    if fb_read(fx, fy) != DLG_COLOR_DIM or fb_read(fx, dialog_row_y(lr.y, 1) + 2) != DLG_COLOR_ACCENT then return 51 end
+    desktop_login(DESK_LOGIN_MESSAGE, &"tam".bytes[0], 3, 0, "us", "login incorrect")
+    if desk_login.rows != 4 or desk_login.len[3] != 15 or desk_login.kind[3] != DLG_ROW_TEXT then return 51 end
+    if desk_login.kind[2] != DLG_ROW_BUTTON then return 52 end
+    desktop_login_click <- t_click
+    click(lr.x + 20, dialog_row_y(lr.y, 2) + 4)
+    if t_toggles != 1 or t_row != 2 then return 52 end
+    click(lr.x + 20, dialog_row_y(lr.y, 0) + 4)
+    if t_toggles != 2 or t_row != 0 then return 52 end
+    click(lr.x + 20, dialog_row_y(lr.y, 3) + 4)
+    if t_toggles != 2 then return 52 end
+    desktop_login(DESK_LOGIN_LAYOUT, &"de".bytes[0], 2, 0, "us", "")
+    if desk_login.rows != 3 or desk_login.selected != 1 or desk_login.vlen[1] != 2 or desk_login.title[0] != 'f' then return 52 end
+    click(lr.x + 20, dialog_row_y(lr.y, 2) + 4)
+    if t_toggles != 2 then return 52 end
+    desktop_login(DESK_LOGIN_RETYPE, &"".bytes[0], 0, 3, "us", "")
+    if desk_login.rows != 3 or desk_login.selected != 2 or desk_login.vlen[1] != 8 or desk_login.vlen[2] != 3 or not desk_login.hidden[2] then return 52 end
+    -- The orange X of the logo is gone; on this small screen the editor's icon covers its place.
+    if desktop_join(8) != DESKTOP_JOIN_OK or fb_read(desk_logo_x() + 96, desk_logo_y()) == DESKTOP_COLOR_ACCENT then return 53 end
+    if fb_read(DESK_ICON_X, DESK_ICON_Y) != DESKTOP_COLOR_BORDER or not background_clean() then return 53 end
+    clear_dirty()
+    desktop_login(DESK_LOGIN_NAME, &"x".bytes[0], 1, 0, "us", "")
+    if count_dirty() != 0 then return 53 end
+    dleave()
+    if fb_read(desk_logo_x() + 96, desk_logo_y()) != DESKTOP_COLOR_ACCENT or fb_read(lr.x, lr.y) != DESKTOP_COLOR_BORDER or not background_clean() then return 53 end
+    desktop_login_off()
+    if desk_login_step != DESK_LOGIN_OFF or fb_read(lr.x, lr.y) != DESKTOP_COLOR_BACKGROUND or not background_clean() then return 53 end
+
+    -- 54: a program window blits the process's pixels under a title bar with two buttons; its process hears about the focus.
+    if desktop_join(8) != DESKTOP_JOIN_OK then return 54 end
+    for k in 0 .. 8 do t_procs[k].owner <- PROC_NONE end
+    pr = &t_procs[0]
+    pr.used <- true
+    pr.pid <- 77
+    pr.state <- PROC_READY
+    t_ev_n <- 0
+    pr.ev_head <- 0
+    pr.win <- PROC_NONE
+    for k in 0 .. 800 do t_px[k] <- 0x123456 end
+    if dopen(78, &t_px[0], 40, 20, &"pg".bytes[0], 2, 9, false) != DESK_NONE then return 54 end
+    if dopen(78, &t_px[0], 400, 20, &"pg".bytes[0], 2, 8, false) != DESK_NONE then return 54 end
+    pi = dopen(77, &t_px[0], 40, 20, &"pg".bytes[0], 2, 8, false)
+    if pi == DESK_NONE or desk_top() != pi or desk_count != 1 then return 54 end
+    -- The service keeps the window in the process; here the test does.
+    pr.win <- pi
+    pw = &desk_wins[pi]
+    if pw.kind != DESK_KIND_PROGRAM or pw.x != 16 or pw.y != 32 or pw.w != 42 or pw.h != 34 or pw.title_len != 2 then return 54 end
+    if fb_read(17, 45) != 0x123456 or fb_read(56, 64) != 0x123456 or fb_read(16, 32) != DESKTOP_COLOR_BORDER or fb_read(57, 45) != DESKTOP_COLOR_BORDER then return 54 end
+    if t_ev_n != 1 or t_ev[0] != PROC_EV_FOCUS or t_ev[1] != 1 then return 55 end
+    -- 56: a flush draws only the rectangle named; keys, presses, releases and the wheel become events with window coordinates.
+    t_px[0] <- 0xABCDEF
+    t_px[1] <- 0xABCDEF
+    desktop_program_flush(pi, 0, 0, 1, 1)
+    if fb_read(17, 45) != 0xABCDEF or fb_read(18, 45) != 0x123456 then return 56 end
+    dkey('x')
+    if t_ev_n != 2 or t_ev[4] != PROC_EV_KEY or t_ev[5] != 'x' as u64 then return 56 end
+    -- The pointer arrives in the body first, then the button goes down and up.
+    click(22, 51)
+    if t_ev_n != 5 or t_ev[8] != PROC_EV_MOVE or t_ev[9] != 5 or t_ev[10] != 6 or t_ev[11] != 1 then return 56 end
+    if t_ev[12] != PROC_EV_DOWN or t_ev[13] != 5 or t_ev[14] != 6 or t_ev[15] != 1 then return 56 end
+    if t_ev[16] != PROC_EV_UP or t_ev[17] != 5 or t_ev[18] != 6 or t_ev[19] != 0 then return 56 end
+    dwheel(2)
+    if t_ev_n != 6 or t_ev[20] != PROC_EV_WHEEL or t_ev[21] != 2 then return 56 end
+    -- 57: the close button sends the close event and keeps the window; a second later the process is killed and the window goes.
+    atomic.store(&pit_tick_count, 500)
+    click(desk_button_x(pw, 2) + 4, 37)
+    if t_ev_n != 7 or t_ev[24] != PROC_EV_CLOSE or not pw.used or pw.close_at == 0 then return 57 end
+    dtick(pit_ticks() + 1, 0, 0, t_now)
+    if not pw.used or t_killed != 0 then return 57 end
+    dtick(pw.close_at + DESK_CLOSE_GRACE, 0, 0, t_now)
+    if pw.used or desk_count != 0 or t_killed != 77 or not background_clean() then return 57 end
+    -- 58: Shift+Insert types the clipboard into a shell window; logout kills a process with a window.
+    t_clip[0] <- 'a'
+    t_clip[1] <- 'b'
+    t_clip_len <- 2
+    if not open_first(16, 32, 34, 12) then return 58 end
+    keys("\x1b[2;2~")
+    if not cell_plain(1, 10, 'a') or not cell_plain(1, 11, 'b') then return 58 end
+    pr.used <- true
+    pr.pid <- 79
+    pr.state <- PROC_READY
+    pr.win <- PROC_NONE
+    pj = dopen(79, &t_px[0], 40, 20, &"pg".bytes[0], 2, 8, false)
+    if pj == DESK_NONE or pr.win != PROC_NONE or desk_count != 2 then return 58 end
+    pr.win <- pj
+    dleave()
+    if desk_count != 0 or t_killed != 79 then return 58 end
+    pr.used <- false
+    -- 59: the empty desktop with the keyboard: Tab goes to the power button and on through the icons, the arrows and Shift+Tab move, Esc lets go after the hold, Space opens the icon's shell window.
+    if desktop_join(8) != DESKTOP_JOIN_OK or desk_count != 0 then return 59 end
+    keys("\x09")
+    if desk_focus != DESK_FOCUS_POWER or desk_icon_selected != DESK_NONE then return 59 end
+    keys("\x09")
+    if desk_focus != 0 or desk_icon_selected != 0 then return 59 end
+    keys("\x1b[C")
+    if desk_focus != 1 or desk_icon_selected != 1 then return 59 end
+    keys("\x1b[Z\x1b[Z")
+    if desk_focus != DESK_FOCUS_POWER or desk_icon_selected != DESK_NONE then return 59 end
+    keys("\x1b")
+    if desk_focus != DESK_FOCUS_POWER then return 59 end
+    desk_key_timeout(pit_ticks() + DESK_KEY_HOLD_TICKS + 1)
+    if desk_focus != DESK_NONE then return 59 end
+    keys("\x09\x09 ")
+    if desk_count != 1 or desk_focus != DESK_NONE or desk_icon_selected != DESK_NONE or desk_wins[desk_top()].kind != DESK_KIND_SHELL then return 59 end
+    dleave()
+    -- 60: a resizable program window: the maximize button, the request to the program, and the size it answers with at the top left, then back.
+    if desktop_join(8) != DESKTOP_JOIN_OK then return 60 end
+    pr.used <- true
+    pr.pid <- 80
+    pr.state <- PROC_READY
+    pr.win <- PROC_NONE
+    t_ev_n <- 0
+    pk = dopen(80, &t_px[0], 20, 10, &"pg".bytes[0], 2, 8, false)
+    if pk == DESK_NONE then return 60 end
+    rw = &desk_wins[pk]
+    if desk_hit(rw, desk_button_x(rw, 1) + 2, rw.y + 3) != DESK_HIT_MIN then return 60 end
+    desktop_program_resizable(pk, 40, 20)
+    if rw.max_pw != 40 or desk_hit(rw, desk_button_x(rw, 1) + 2, rw.y + 3) != DESK_HIT_MAX then return 60 end
+    nx = rw.x
+    ny = rw.y
+    t_ev_n <- 0
+    dmax(pk)
+    if not rw.max or t_ev_n != 1 or rw.pw != 20 then return 60 end
+    if desktop_program_resize(pk, 41, 20) or desktop_program_resize(pk, 40, 21) then return 60 end
+    if not desktop_program_resize(pk, 40, 20) or rw.pw != 40 or rw.ph != 20 or rw.x != 0 or rw.y != DESKTOP_STATUS_H or rw.w != 42 then return 60 end
+    dmax(pk)
+    if rw.max or t_ev_n != 2 then return 60 end
+    if not desktop_program_resize(pk, 20, 10) or rw.x != nx or rw.y != ny or rw.pw != 20 then return 60 end
+    dleave()
+    pr.used <- false
+
+    -- 61: a shell window takes a terminal from the pool and gives it back when it closes; a session opens no more slots than desk_set_windows allows, and a window whose terminal finds no frames is refused (M56a).
+    desk_session_stop()
+    fb_init_raw(trust mmio@u32 &pixels[0], W * 4, W, H)
+    desktop_init_in(0, 0, 0)
+    if t_terms_out() != 0 or desktop_join(9) != DESKTOP_JOIN_OK or desk_count != 0 then return 61 end
+    i0 = desk_open_shell()
+    if i0 == DESK_NONE or t_terms_out() != 1 or desk_wins[i0].term == 0 then return 61 end
+    desk_close(i0)
+    if desk_count != 0 or t_terms_out() != 0 or desk_wins[i0].term != 0 then return 61 end
+    desk_set_windows(3)
+    if desk_windows != 8 then return 61 end
+    for k in 0 .. 8 do
+        if desk_open_shell() == DESK_NONE then return 61 end
+    end
+    if desk_open_shell() != DESK_NONE or desk_count != 8 or t_terms_out() != 8 then return 61 end
+    desk_set_windows(12)
+    if desk_open_shell() != DESK_NONE or desk_count != 8 then return 61 end
+    desk_session_stop()
+    if desk_count != 0 or t_terms_out() != 0 then return 61 end
+    desk_set_windows(8)
+    -- 62: text selection in a shell window (M65): a drag in the body inverts the cells from the press to the pointer, the release hands the window and its text to the first core, the cells stay inverted until a key, output ends a selection too, a click on one cell copies nothing; a viewer's paste types the clipboard into a shell window on top and sends a program window the keys of Shift+Insert.
+    dleave()
+    fb_init_raw(trust mmio@u32 &pixels[0], W * 4, W, H)
+    desktop_init_in(0, 0, 0)
+    if desktop_join(9) != DESKTOP_JOIN_OK or not open_first(16, 32, 34, 12) then return 62 end
+    t_copy_len <- 0
+    t_copy_win <- DESK_NONE
+    dmouse(cell_x(1) + 2, cell_y(1) + 3, 1)
+    if desk_drag != DESKTOP_DRAG_SELECT or term_selected(tm()) or desk_sel_anchor != 34 + 1 then return 62 end
+    dmouse(cell_x(5) + 2, cell_y(1) + 3, 1)
+    if not term_selected(tm()) or tm().sel_a != 34 + 1 or tm().sel_b != 34 + 5 or t_copy_win != DESK_NONE then return 62 end
+    -- A tick during the selection redraws no drag: the window keeps its size and place.
+    dtick(pit_ticks() + DESKTOP_DRAG_TICKS + 1, 0, 0, t_now)
+    if desk_wins[desk_top()].cols != 34 or desk_wins[desk_top()].rows != 12 or desk_wins[desk_top()].x != 16 or desk_drag != DESKTOP_DRAG_SELECT then return 62 end
+    if not cell_cursor(1, 1, 'a') or not cell_cursor(1, 4, 'o') or not cell_plain(1, 0, 't') or not cell_plain(1, 7, '/') then return 62 end
+    dmouse(cell_x(5) + 2, cell_y(1) + 3, 0)
+    if desk_drag != DESKTOP_DRAG_NONE or t_copy_win != desk_top() or t_copy_len != 5 or t_copy[0] != 'a' or t_copy[4] != 's' then return 62 end
+    if not cell_cursor(1, 3, 'x') then return 62 end
+    dkey('q')
+    if term_selected(tm()) or not cell_plain(1, 3, 'x') or not cell_plain(1, 10, 'q') then return 62 end
+    t_copy_len <- 0
+    dmouse(cell_x(5) + 2, cell_y(1) + 3, 1)
+    dmouse(cell_x(20) + 2, cell_y(0) + 3, 1)
+    if tm().sel_a != 20 or tm().sel_b != 34 + 5 or not cell_cursor(0, 23, '.') or not cell_cursor(1, 0, 't') then return 62 end
+    dmouse(cell_x(20) + 2, cell_y(0) + 3, 0)
+    if t_copy_len != 11 or t_copy[0] != 'e' or t_copy[3] != '.' or t_copy[4] != 10 or t_copy[5] != 't' or t_copy[10] != 's' then return 62 end
+    write("x")
+    if term_selected(tm()) or not cell_plain(0, 22, 'p') or not cell_plain(1, 0, 't') then return 62 end
+    t_copy_len <- 99
+    click(cell_x(2) + 2, cell_y(0) + 3)
+    if term_selected(tm()) or t_copy_len != 99 or desk_drag != DESKTOP_DRAG_NONE then return 62 end
+    t_clip[0] <- 'p'
+    t_clip_len <- 1
+    desktop_paste()
+    t_fake()
+    if not cell_plain(1, 12, 'p') then return 62 end
+    pq = &t_procs[2]
+    pq.used <- true
+    pq.pid <- 81
+    pq.state <- PROC_READY
+    pq.win <- PROC_NONE
+    pm = dopen(81, &t_px[0], 40, 20, &"pg".bytes[0], 2, 9, false)
+    if pm == DESK_NONE or desk_top() != pm then return 62 end
+    pq.win <- pm
+    t_ev_n <- 0
+    desktop_paste()
+    t_fake()
+    if t_ev_n != 6 or t_ev[0] != PROC_EV_KEY or t_ev[1] != 27 or t_ev[4] != PROC_EV_KEY or t_ev[5] != '[' as u64 or t_ev[21] != '~' as u64 then return 62 end
+    -- 67 (M77): scan codes with press and release reach a program window only after it asked for them.
+    t_ev_n <- 0
+    desktop_key_raw(0x1E, true)
+    t_fake()
+    if t_ev_n != 0 then return 67 end
+    desktop_program_keys_raw(pm, true)
+    desktop_key_raw(0x1E, true)
+    desktop_key_raw(0x148, false)
+    t_fake()
+    if t_ev_n != 2 or t_ev[0] != PROC_EV_KEYCODE or t_ev[1] != 0x1E or t_ev[2] != 1 then return 67 end
+    if t_ev[4] != PROC_EV_KEYCODE or t_ev[5] != 0x148 or t_ev[6] != 0 then return 67 end
+    -- With raw keys on, the window gets no key bytes, an escape sequence included.
+    t_ev_n <- 0
+    desktop_key('a')
+    desktop_key(27)
+    desktop_key('[')
+    desktop_key('A')
+    t_fake()
+    if t_ev_n != 0 then return 67 end
+    -- 68 (M79): the mouse goes to the program only after it asked, as travel and buttons from the mice and the viewers' positions while the pointer stays hidden where it was; another window on top or the program letting go gives the pointer back.
+    px0 = desktop_pointer_x()
+    t_ev_n <- 0
+    desktop_mouse_move(5, 0, 0)
+    t_fake()
+    if desktop_pointer_x() != px0 + 5 then return 68 end
+    for e in 0 .. t_ev_n do
+        if t_ev[e * 4] == PROC_EV_MOUSERAW then return 68 end
+    end
+    desktop_program_mouse_raw(pm, true)
+    if not desktop_captured() or not desk_captured_was or ptr_shown then return 68 end
+    px1 = desktop_pointer_x()
+    py1 = desktop_pointer_y()
+    t_ev_n <- 0
+    desktop_mouse_move(7, -3, 0)
+    desktop_mouse_move(0, 0, 1)
+    desktop_mouse_move(0, 0, 1)
+    t_fake()
+    if t_ev_n != 2 or t_ev[0] != PROC_EV_MOUSERAW or t_ev[1] != 7 or t_ev[2] as i64 != -3 or t_ev[3] != 0 then return 68 end
+    if t_ev[4] != PROC_EV_MOUSERAW or t_ev[5] != 0 or t_ev[6] != 0 or t_ev[7] != 1 then return 68 end
+    desktop_mouse(100, 50, 1)
+    desktop_mouse(110, 45, 0)
+    t_fake()
+    last = (t_ev_n - 1) * 4
+    if t_ev[last] != PROC_EV_MOUSERAW or t_ev[last + 1] != 10 or t_ev[last + 2] as i64 != -5 or t_ev[last + 3] != 0 then return 68 end
+    if desktop_pointer_x() != px1 or desktop_pointer_y() != py1 or ptr_shown then return 68 end
+    dchord(DESK_CHORD_NEXT)
+    desktop_mouse_move(0, 0, 0)
+    if desktop_captured() or desk_captured_was or desk_top() == pm then return 68 end
+    dchord(DESK_CHORD_NEXT)
+    desktop_mouse_move(0, 0, 0)
+    if not desktop_captured() or desk_top() != pm then return 68 end
+    desktop_program_mouse_raw(pm, false)
+    if desktop_captured() or desk_captured_was or not ptr_shown then return 68 end
+    desktop_mouse_move(1, 0, 0)
+    if desktop_pointer_x() != px1 + 1 then return 68 end
+    desk_session_stop()
+    pq.used <- false
+    if desk_count != 0 then return 62 end
+    -- 63: the user's shortcuts (M65b): a session start asks the first core for them, desk_shortcuts_set draws them after the six icons on a screen wide enough, Tab and the arrows reach them, a double click on one asks the first core to run it, text for another user is ignored, a line without a command is skipped, and the session's end forgets them.
+    dleave()
+    fb_init_raw(trust mmio@u32 &big[0], 1024 * 4, 1024, 768)
+    desktop_init_in(0, 0, 0)
+    t_short_asked <- USERS_NONE as u64
+    if desktop_join(9) != DESKTOP_JOIN_OK then return 63 end
+    t_fake()
+    if t_short_asked != 9 or desk_shortcut_n != 0 or desk_icon_count() != DESK_ICONS then return 63 end
+    t63 = "GPU vm start gpu\n\n  View   start /programs/view/main.tmxl  \nnocommand\n"
+    desk_shortcuts_set(8, &t63.bytes[0], t63.len)
+    if desk_shortcut_n != 0 then return 63 end
+    desk_shortcuts_set(9, &t63.bytes[0], t63.len)
+    if desk_shortcut_n != 2 or desk_icon_count() != 8 or desk_shortcut_name_len[0] != 3 or desk_shortcut_cmd_len[1] != 30 or desk_shortcut_names[DESK_SHORTCUT_NAME] != 'V' then return 63 end
+    if fb_read(DESK_ICON_X + 6 * DESK_ICON_STEP, DESK_ICON_Y) != DESKTOP_COLOR_BORDER or fb_read(DESK_ICON_X + 7 * DESK_ICON_STEP, DESK_ICON_Y) != DESKTOP_COLOR_BORDER then return 63 end
+    if fb_read(DESK_ICON_X + 8 * DESK_ICON_STEP, DESK_ICON_Y) != DESKTOP_COLOR_BACKGROUND then return 63 end
+    var saw_accent = false
+    for yy in 0 .. 8 do
+        for xx in 0 .. 8 do
+            if fb_read(DESK_ICON_X + 6 * DESK_ICON_STEP + 12 + xx as u32, DESK_ICON_Y + 12 + yy as u32) == DESKTOP_COLOR_ACCENT then saw_accent <- true end
+        end
+    end
+    if not saw_accent then return 63 end
+    keys("\x09\x09\x09\x09\x09\x09\x09")
+    if desk_focus != 5 then return 63 end
+    keys("\x09")
+    if desk_focus != 6 or desk_icon_selected != 6 then return 63 end
+    keys("\x1b[C")
+    if desk_focus != 7 then return 63 end
+    keys("\x1b[C")
+    if desk_focus != 7 then return 63 end
+    keys("\x09")
+    if desk_focus != DESK_FOCUS_POWER then return 63 end
+    keys("\x1b[Z")
+    if desk_focus != 7 then return 63 end
+    desk_focus_set(DESK_NONE)
+    t_short_run <- DESK_NONE
+    click(DESK_ICON_X + 6 * DESK_ICON_STEP + 10, DESK_ICON_Y + 10)
+    if t_short_run != DESK_NONE or desk_icon_selected != 6 then return 63 end
+    click(DESK_ICON_X + 6 * DESK_ICON_STEP + 10, DESK_ICON_Y + 10)
+    if t_short_run != 0 or t_short_run_uid != 9 or desk_icon_selected != DESK_NONE then return 63 end
+    var c63: [u8; 64]
+    if desk_shortcut_cmd_at(1, &c63[0], 64) != 30 or c63[0] != 's' or c63[29] != 'l' or desk_shortcut_cmd_at(2, &c63[0], 64) != 0 then return 63 end
+    dleave()
+    if desk_shortcut_n != 0 or desk_icon_count() != DESK_ICONS then return 63 end
+    -- 63b: on a stick the installer's icon follows the six (M76): it is the seventh, a double click asks to start it, and the shortcuts move one further.
+    desk_install_icon <- true
+    if desktop_join(9) != DESKTOP_JOIN_OK then return 63 end
+    t_fake()
+    desk_shortcuts_set(9, &t63.bytes[0], t63.len)
+    if desk_icon_count() != 9 or fb_read(DESK_ICON_X + 8 * DESK_ICON_STEP, DESK_ICON_Y) != DESKTOP_COLOR_BORDER then return 63 end
+    t_started <- DESK_NONE
+    t_short_run <- DESK_NONE
+    click(DESK_ICON_X + 6 * DESK_ICON_STEP + 10, DESK_ICON_Y + 10)
+    click(DESK_ICON_X + 6 * DESK_ICON_STEP + 10, DESK_ICON_Y + 10)
+    if t_started != DESK_ICONS or t_short_run != DESK_NONE then return 63 end
+    click(DESK_ICON_X + 7 * DESK_ICON_STEP + 10, DESK_ICON_Y + 10)
+    click(DESK_ICON_X + 7 * DESK_ICON_STEP + 10, DESK_ICON_Y + 10)
+    if t_short_run != 0 then return 63 end
+    dleave()
+    desk_install_icon <- false
+    -- 63c: on a system installed from a stick the icon for guest sets takes that place (M76b) and starts the program of guest sets.
+    desk_guests_icon <- true
+    if desktop_join(9) != DESKTOP_JOIN_OK then return 63 end
+    t_fake()
+    if desk_icon_count() != 7 then return 63 end
+    t_started <- DESK_NONE
+    click(DESK_ICON_X + 6 * DESK_ICON_STEP + 10, DESK_ICON_Y + 10)
+    click(DESK_ICON_X + 6 * DESK_ICON_STEP + 10, DESK_ICON_Y + 10)
+    if t_started != DESK_START_GUESTS then return 63 end
+    dleave()
+    desk_guests_icon <- false
+    -- 63d: a line with a tab takes a name with spaces; a label breaks at its last space within eight characters, a word of more than eight after eight, a second line still too long ends in "..", and UTF-8 shows as Latin-1.
+    if desktop_join(9) != DESKTOP_JOIN_OK then return 63 end
+    t_fake()
+    t63d = "TamX Invaders\tstart /programs/invaders/main.tmxl\nGr\xC3\xBC\xC3\x9Fe Welt\techo 1\nVerylongname run\nA very long shortcut name\techo 2\n"
+    desk_shortcuts_set(9, &t63d.bytes[0], t63d.len)
+    if desk_shortcut_n != 4 or desk_shortcut_name_len[0] != 13 or desk_shortcut_cmd_len[0] != 34 or desk_shortcut_name_len[1] != 12 or desk_shortcut_name_len[2] != 12 then return 63 end
+    x63 = DESK_ICON_X + 6 * DESK_ICON_STEP
+    if not label_shows(x63, 0, "TamX") or not label_shows(x63, 1, "Invaders") then return 63 end
+    if not label_shows(x63 + DESK_ICON_STEP, 0, "Gr\xFC\xDFe") or not label_shows(x63 + DESK_ICON_STEP, 1, "Welt") then return 63 end
+    if not label_shows(x63 + 2 * DESK_ICON_STEP, 0, "Verylong") or not label_shows(x63 + 2 * DESK_ICON_STEP, 1, "name") then return 63 end
+    if not label_shows(x63 + 3 * DESK_ICON_STEP, 0, "A very") or not label_shows(x63 + 3 * DESK_ICON_STEP, 1, "long s..") then return 63 end
+    dleave()
+    -- 63e: a shortcut's picture (1.1.0): the third field names it, the first core hands its pixels, which take the letter's place in the middle of the box; for another user or a shortcut that is not there nothing changes; the reader takes P6 and P3 up to 30 a side and nothing else.
+    if desktop_join(9) != DESKTOP_JOIN_OK then return 63 end
+    t_fake()
+    dmouse(1000, 700, 0)
+    t63e = "Pic\techo pic\t/icons/a.ppm\nNone\techo none\n"
+    desk_shortcuts_set(9, &t63e.bytes[0], t63e.len)
+    var p63: [u8; 64]
+    if desk_shortcut_icon_path_at(0, &p63[0], 64) != 12 or p63[0] != '/' or p63[11] != 'm' or desk_shortcut_icon_path_at(1, &p63[0], 64) != 0 or desk_shortcut_cmd_len[0] != 8 then return 63 end
+    var px63: [u32; 4]
+    px63[0] <- 0xFF0000
+    px63[1] <- 0x00FF00
+    px63[2] <- 0x0000FF
+    px63[3] <- 0xFFFFFF
+    desk_shortcut_icon_set(8, 0, &px63[0], 2, 2)
+    desk_shortcut_icon_set(9, 5, &px63[0], 2, 2)
+    if desk_shortcut_pic_w[0] != 0 or desk_shortcut_pic_w[5] != 0 then return 63 end
+    desk_shortcut_icon_set(9, 0, &px63[0], 2, 2)
+    xp = DESK_ICON_X + (DESK_ICONS as u32) * DESK_ICON_STEP
+    ox = xp + 15
+    oy = DESK_ICON_Y + 15
+    if fb_read(ox, oy) != 0xFF0000 or fb_read(ox + 1, oy) != 0x00FF00 or fb_read(ox, oy + 1) != 0x0000FF or fb_read(ox + 1, oy + 1) != 0xFFFFFF then return 63 end
+    var letter = false
+    for yy in 0 .. 8 do
+        for xx in 0 .. 8 do
+            if fb_read(xp + 12 + xx as u32, DESK_ICON_Y + 12 + yy as u32) == DESKTOP_COLOR_ACCENT then letter <- true end
+        end
+    end
+    if letter then return 63 end
+    var pp: [u32; 900]
+    g6 = "P6\n# made by hand\n2 1\n255\n\x10\x20\x30\x40\x50\x60"
+    if ppm_parse(&g6.bytes[0], g6.len, &pp[0], 30, 30) != (2 << 32 | 1) or pp[0] != 0x102030 or pp[1] != 0x405060 then return 63 end
+    g3 = "P3 1 1 15 15 0 7\n"
+    if ppm_parse(&g3.bytes[0], g3.len, &pp[0], 30, 30) != (1 << 32 | 1) or pp[0] != 0xFF0077 then return 63 end
+    b1 = "P6\n31 1\n255\n"
+    b2 = "P6\n2 2\n255\n\x00\x00"
+    b3 = "P5\n1 1\n255\n\x00"
+    b4 = "P3\n1 1\n255\n255 0\n"
+    b5 = "P3\n1 1\n15\n16 0 0\n"
+    if ppm_parse(&b1.bytes[0], b1.len, &pp[0], 30, 30) != 0 or ppm_parse(&b2.bytes[0], b2.len, &pp[0], 30, 30) != 0 or ppm_parse(&b3.bytes[0], b3.len, &pp[0], 30, 30) != 0 then return 63 end
+    if ppm_parse(&b4.bytes[0], b4.len, &pp[0], 30, 30) != 0 or ppm_parse(&b5.bytes[0], b5.len, &pp[0], 30, 30) != 0 then return 63 end
+    dleave()
+
+    -- 64: phone mode (M66): the screen becomes a phone's in memory, a shell window and a resizable program window fill it, new shells open filled and stay so, the icons wrap, the task list switches and ends windows, and the device's screen comes back with the windows as they were.
+    fb_phone_lend(&t_shadow[0], 1024000)
+    if desktop_join(9) != DESKTOP_JOIN_OK then return 64 end
+    t_fake()
+    s64 = desk_open_shell()
+    t_fake()
+    if s64 == DESK_NONE or desk_wins[s64].max then return 64 end
+    pr.used <- true
+    pr.pid <- 82
+    pr.state <- PROC_READY
+    pr.win <- PROC_NONE
+    p64 = dopen(82, &t_px[0], 20, 10, &"pg".bytes[0], 2, 9, false)
+    if p64 == DESK_NONE then return 64 end
+    desktop_program_resizable(p64, 40, 20)
+    t_ev_n <- 0
+    t_log_len <- 0
+    if not desktop_view(270, 560) or fb_width != 270 or fb_height != 560 or not desk_phone then return 64 end
+    if not log_is("desktop: screen 270x560 phone") then return 64 end
+    if desktop_view(270, 560) then return 64 end
+    t_fake()
+    sw = &desk_wins[s64]
+    if not sw.max or not sw.phone_max or sw.x != 0 or sw.y != DESKTOP_STATUS_H or sw.cols != 33 or sw.rows != desk_full_rows() then return 64 end
+    pw64 = &desk_wins[p64]
+    if not pw64.max or not pw64.phone_max or t_ev_n != 1 or t_ev[0] != PROC_EV_RESIZE or t_ev[1] != 268 or t_ev[2] != 2 then return 64 end
+    if not desktop_program_resize(p64, 268, 2) or pw64.x != 0 or pw64.y != DESKTOP_STATUS_H or pw64.pw != 268 then return 64 end
+    if desktop_program_resize(p64, 268, 3) then return 64 end
+    if desk_icons_per_row() != 4 or desk_icon_x(4) != DESK_ICON_X or desk_icon_y(4) != DESK_ICON_Y + DESK_ICON_ROW then return 64 end
+    s2 = desk_open_shell()
+    t_fake()
+    if s2 == DESK_NONE or not desk_wins[s2].max or desk_wins[s2].cols != 33 or desk_wins[s2].x != 0 then return 64 end
+    dmax(s2)
+    if not desk_wins[s2].max then return 64 end
+    desk_close(s2)
+    t_fake()
+    d64 = desk_open_dialog(DESK_DLG_TASKS)
+    if d64 == DESK_NONE or desk_task_n != 2 or desk_wins[d64].x + desk_wins[d64].w > fb_width then return 64 end
+    var row64: u64 = 0
+    if desk_task_wins[0] != s64 then row64 <- 1 end
+    desk_dialog_choose(d64, row64)
+    d65 = desk_top()
+    if d65 == DESK_NONE or desk_wins[d65].kind != DESK_KIND_DIALOG or desk_wins[d65].dialog.purpose != DESK_DLG_TASK then return 64 end
+    desk_dialog_choose(d65, 2)
+    t_fake()
+    if desk_wins[s64].used then return 64 end
+    d66 = desk_open_dialog(DESK_DLG_TASKS)
+    if desk_task_n != 1 or desk_task_wins[0] != p64 then return 64 end
+    desk_dialog_choose(d66, 0)
+    desk_dialog_choose(desk_top(), 2)
+    t_fake()
+    if t_killed != 82 or desk_wins[p64].used then return 64 end
+    pr.pid <- 83
+    p65 = dopen(83, &t_px[0], 20, 10, &"pg".bytes[0], 2, 9, false)
+    if p65 == DESK_NONE or desk_wins[p65].x != 0 or desk_wins[p65].y != DESKTOP_STATUS_H then return 64 end
+    t_ev_n <- 0
+    desktop_program_resizable(p65, 40, 20)
+    t_fake()
+    if t_ev_n != 1 or not desk_wins[p65].phone_max then return 64 end
+    if not desktop_view(0, 0) or fb_width != 1024 or desk_phone or trust u64 fb_base != trust u64 &big[0] then return 64 end
+    t_fake()
+    if t_ev_n != 2 or t_ev[4] != PROC_EV_RESIZE or t_ev[5] != 20 or t_ev[6] != 10 or desk_wins[p65].max then return 64 end
+    dleave()
+    pr.used <- false
+
+    -- 65: a viewer takes the desktop (0.67.0): the console that was in is locked, the desktop moves into memory at the device's size with its picture, unchanged for the viewers, and the device shows the login screen: the bar, the logo and the login dialog laid out for the device, also while the desktop is a phone's; the local login takes the desktop back and logs the viewers out.
+    t_console_in_flag <- true
+    t_takeovers <- 0
+    desktop_console_in <- t_console_in
+    desktop_console_takeover <- t_takeover
+    g65 = fb_geom()
+    if desktop_join(9) != DESKTOP_JOIN_OK then return 65 end
+    t_log_len <- 0
+    desktop_viewer_in()
+    if t_takeovers != 1 or not fb_local_now() or desktop_viewers() != 1 or trust u64 fb_base != trust u64 &t_shadow[0] or fb_width != 1024 or fb_height != 768 or fb_geom() != g65 then return 65 end
+    if not log_is("desktop: the monitor shows the login screen for a viewer") then return 65 end
+    if big[0] != DESKTOP_COLOR_STATUS or big[16 * 1024] != DESKTOP_COLOR_BACKGROUND or fb_read(0, 0) != DESKTOP_COLOR_STATUS then return 65 end
+    fb_dev_begin()
+    lx65 = desk_logo_x()
+    ly65 = desk_logo_y()
+    fb_dev_end()
+    if big[ly65 as u64 * 1024 + lx65 as u64 + 96] != DESKTOP_COLOR_ACCENT then return 65 end
+    fb_pixel(5, 100, 0x123456)
+    if fb_read(5, 100) != 0x123456 or big[100 * 1024 + 5] == 0x123456 then return 65 end
+    t_console_in_flag <- false
+    desktop_login(DESK_LOGIN_NAME, &"ab".bytes[0], 2, 0, "us", "")
+    r65 = &desk_login_rect
+    if big[r65.y as u64 * 1024 + r65.x as u64] != DESKTOP_COLOR_BORDER or fb_read(r65.x, r65.y) == DESKTOP_COLOR_BORDER then return 65 end
+    desktop_viewer_in()
+    if desktop_viewers() != 2 or t_takeovers != 1 or not desktop_view(270, 560) or fb_width != 270 or not fb_phone_on_now() or big[0] != DESKTOP_COLOR_STATUS then return 65 end
+    desktop_login(DESK_LOGIN_PASSWORD, &"ab".bytes[0], 2, 3, "us", "")
+    if desk_login_rect.x <= 270 or big[desk_login_rect.y as u64 * 1024 + desk_login_rect.x as u64] != DESKTOP_COLOR_BORDER then return 65 end
+    desktop_viewer_out()
+    if desktop_viewers() != 1 or not fb_local_now() or fb_width != 270 then return 65 end
+    calls65 = t_remote_calls
+    t_log_len <- 0
+    desktop_take_local()
+    t_fake()
+    if desktop_viewers() != 0 or desktop_joins != 1 or t_remote_calls != calls65 + 1 or fb_local_now() or fb_phone_on_now() or trust u64 fb_base != trust u64 &big[0] or fb_width != 1024 then return 65 end
+    if big[0] != DESKTOP_COLOR_STATUS or not log_is("desktop: screen 1024x768") then return 65 end
+    desktop_login_off()
+    dleave()
+    if desktop_joins != 0 or fb_local_now() then return 65 end
+
+    -- 66: the last viewer leaving gives the device back with the phone's shape gone; a logout with viewers in does the same.
+    if desktop_join(9) != DESKTOP_JOIN_OK then return 66 end
+    desktop_viewer_in()
+    if not desktop_view(270, 560) or not fb_local_now() then return 66 end
+    desktop_viewer_out()
+    if fb_local_now() or fb_phone_on_now() or desktop_viewers() != 0 or fb_width != 1024 or trust u64 fb_base != trust u64 &big[0] or big[0] != DESKTOP_COLOR_STATUS then return 66 end
+    dleave()
+    if desktop_join(9) != DESKTOP_JOIN_OK then return 66 end
+    desktop_viewer_in()
+    if not desktop_view(270, 560) or not fb_local_now() then return 66 end
+    dend()
+    if fb_local_now() or fb_phone_on_now() or desktop_viewers() != 0 or fb_width != 1024 or trust u64 fb_base != trust u64 &big[0] then return 66 end
+    desktop_console_in <- desktop_console_in_unset
+    desktop_console_takeover <- desktop_ended_unset
+    fb_phone_lend(0, 0)
+    -- 67: shortcuts at work (1.1.0): the right button opens a menu at the pointer on free space and on an icon, a click beside it closes it; new shortcut... opens the form, typing fills its fields, a bad name shows a note, Enter on the picture hands the form to the first core, whose answer closes it or shows why; edit... fills the form with the shortcut; Delete on a chosen shortcut asks first, cancel chosen; a drag moves an icon to a cell, a second swaps it with the one there, the first core is asked to write the places, and their text lays them out again.
+    fb_init_raw(trust mmio@u32 &big[0], 1024 * 4, 1024, 768)
+    desktop_init_in(0, 0, 0)
+    if desktop_join(9) != DESKTOP_JOIN_OK then return 67 end
+    t_fake()
+    t67 = "A\techo a\nB\techo b\n"
+    desk_shortcuts_set(9, &t67.bytes[0], t67.len)
+    dmouse(1000, 700, 0)
+    dmouse(500, 500, 2)
+    dmouse(500, 500, 0)
+    m67 = desk_top()
+    if m67 == DESK_NONE or desk_wins[m67].dialog.purpose != DESK_DLG_MENU or desk_wins[m67].dialog.rows != 1 or desk_wins[m67].x != 500 or desk_wins[m67].y != 500 then return 67 end
+    click(900, 300)
+    if desk_top() != DESK_NONE then return 67 end
+    dmouse(500, 500, 2)
+    dmouse(500, 500, 0)
+    dkey(13)
+    f67 = desk_top()
+    if f67 == DESK_NONE or desk_wins[f67].dialog.purpose != DESK_DLG_FORM or desk_form_edit or desk_form_cell != desk_cell_at(500, 500) then return 67 end
+    keys("My Toool\x7f")
+    keys("\x09start x\x09")
+    t_sc_save <- 0
+    keys("\x0d")
+    var b67: [u8; 64]
+    if not desk_form_busy or t_sc_save != 1 or desk_form_field(0, &b67[0], 64) != 7 or b67[6] != 'o' or desk_form_field(1, &b67[0], 64) != 7 then return 67 end
+    keys("x")
+    if desk_form_field(1, &b67[0], 64) != 7 then return 67 end
+    desk_form_done(9, DESK_NOTE_TAKEN)
+    if desk_top() != f67 or desk_form_busy or desk_form_note != DESK_NOTE_TAKEN or desk_form_at != 0 then return 67 end
+    desk_form_done(9, DESK_NOTE_NONE)
+    if desk_top() != DESK_NONE then return 67 end
+    dmouse(500, 500, 2)
+    dmouse(500, 500, 0)
+    dkey(13)
+    keys(" x\x09cmd\x09\x0d")
+    if desk_form_busy or desk_form_note != DESK_NOTE_NAME or desk_form_at != 0 then return 67 end
+    keys("\x1b")
+    dtick(pit_ticks() + 30, 0, 0, 0)
+    if desk_top() != DESK_NONE then return 67 end
+    xa = DESK_ICON_X + (DESK_ICONS as u32) * DESK_ICON_STEP + 10
+    dmouse(xa, DESK_ICON_Y + 10, 2)
+    dmouse(xa, DESK_ICON_Y + 10, 0)
+    m2 = desk_top()
+    if m2 == DESK_NONE or desk_wins[m2].dialog.rows != 3 or desk_icon_selected != DESK_ICONS then return 67 end
+    keys("\x09\x0d")
+    if desk_top() == DESK_NONE or not desk_form_edit or desk_form_field(0, &b67[0], 64) != 1 or b67[0] != 'A' or desk_form_field(1, &b67[0], 64) != 6 or desk_form_field(3, &b67[0], 64) != 1 then return 67 end
+    keys("\x1b")
+    dtick(pit_ticks() + 30, 0, 0, 0)
+    dmouse(DESK_ICON_X + 10, DESK_ICON_Y + 10, 2)
+    dmouse(DESK_ICON_X + 10, DESK_ICON_Y + 10, 0)
+    if desk_top() == DESK_NONE or desk_wins[desk_top()].dialog.rows != 1 then return 67 end
+    click(900, 300)
+    atomic.store(&pit_tick_count, 5000)
+    click(xa, DESK_ICON_Y + 10)
+    keys("\x1b[3~")
+    d67 = desk_top()
+    if d67 == DESK_NONE or desk_wins[d67].dialog.purpose != DESK_DLG_DELETE or desk_wins[d67].dialog.selected != 2 then return 67 end
+    t_sc_delete <- 0
+    keys("\x0d")
+    if desk_top() != DESK_NONE or t_sc_delete != 0 then return 67 end
+    keys("\x1b[3~")
+    keys("\x1b[A\x0d")
+    if desk_top() != DESK_NONE or t_sc_delete != 1 or desk_form_field(3, &b67[0], 64) != 1 or b67[0] != 'A' then return 67 end
+    atomic.store(&pit_tick_count, 6000)
+    t_layout <- 0
+    dmouse(DESK_ICON_X + 10, DESK_ICON_Y + 10, 1)
+    dmouse(DESK_ICON_X + 60, DESK_ICON_Y + 60, 1)
+    dmouse(DESK_ICON_X + 3 * DESK_ICON_STEP + 10, DESK_ICON_Y + 2 * DESK_ICON_ROW + 10, 1)
+    dmouse(DESK_ICON_X + 3 * DESK_ICON_STEP + 10, DESK_ICON_Y + 2 * DESK_ICON_ROW + 10, 0)
+    if desk_icon_x(0) != DESK_ICON_X + 3 * DESK_ICON_STEP or desk_icon_y(0) != DESK_ICON_Y + 2 * DESK_ICON_ROW or t_layout != 1 then return 67 end
+    if fb_read(DESK_ICON_X, DESK_ICON_Y) != DESKTOP_COLOR_BACKGROUND or fb_read(DESK_ICON_X + 3 * DESK_ICON_STEP, DESK_ICON_Y + 2 * DESK_ICON_ROW) == DESKTOP_COLOR_BACKGROUND then return 67 end
+    atomic.store(&pit_tick_count, 7000)
+    dmouse(DESK_ICON_X + DESK_ICON_STEP + 10, DESK_ICON_Y + 10, 1)
+    dmouse(DESK_ICON_X + 3 * DESK_ICON_STEP + 12, DESK_ICON_Y + 2 * DESK_ICON_ROW + 14, 1)
+    dmouse(DESK_ICON_X + 3 * DESK_ICON_STEP + 12, DESK_ICON_Y + 2 * DESK_ICON_ROW + 14, 0)
+    if desk_icon_x(1) != DESK_ICON_X + 3 * DESK_ICON_STEP or desk_icon_x(0) != DESK_ICON_X + DESK_ICON_STEP or desk_icon_y(0) != DESK_ICON_Y or t_layout != 2 then return 67 end
+    var l67: [u8; 2048]
+    n67 = desk_layout_text(&l67[0], 2048)
+    if not t_has(&l67[0], n67, "3 2 f files\n") or not t_has(&l67[0], n67, "1 0 f shell\n") or not t_has(&l67[0], n67, "7 0 s B\n") then return 67 end
+    desk_pins_clear()
+    if desk_icon_x(1) != DESK_ICON_X + DESK_ICON_STEP then return 67 end
+    lay = "3 2 f files\n5 1 s B\nbad line\n9 9 s nobody\n"
+    desk_layout_set(9, &lay.bytes[0], lay.len)
+    if desk_icon_x(1) != DESK_ICON_X + 3 * DESK_ICON_STEP or desk_icon_y(1) != DESK_ICON_Y + 2 * DESK_ICON_ROW or desk_icon_x(DESK_ICONS + 1) != DESK_ICON_X + 5 * DESK_ICON_STEP or desk_icon_y(DESK_ICONS + 1) != DESK_ICON_Y + DESK_ICON_ROW then return 67 end
+    lay2 = "12 5 s B\n"
+    desk_layout_set(9, &lay2.bytes[0], lay2.len)
+    s67 = desk_open_shell()
+    t_fake()
+    if s67 == DESK_NONE or desk_top() != s67 or desk_kbd_desktop then return 67 end
+    atomic.store(&pit_tick_count, 8000)
+    click(DESK_ICON_X + 12 * DESK_ICON_STEP + 10, DESK_ICON_Y + 5 * DESK_ICON_ROW + 10)
+    if not desk_kbd_desktop or desk_icon_selected != DESK_ICONS + 1 then return 67 end
+    keys("\x1b[3~")
+    if desk_top() == s67 or desk_wins[desk_top()].dialog.purpose != DESK_DLG_DELETE then return 67 end
+    keys("\x0d")
+    if desk_top() != s67 or desk_kbd_desktop then return 67 end
+    atomic.store(&pit_tick_count, 9000)
+    click(DESK_ICON_X + 12 * DESK_ICON_STEP + 10, DESK_ICON_Y + 5 * DESK_ICON_ROW + 10)
+    if not desk_kbd_desktop then return 67 end
+    click(100, 100)
+    if desk_kbd_desktop or desk_top() != s67 then return 67 end
+    dleave()
+    desktop_console_in <- desktop_console_in_unset
+    desktop_console_takeover <- desktop_ended_unset
+    return 0
+end
+
+-- What the first core was asked for the shortcuts (M65b): the user whose file to read, and the shortcut to run with its user.
+static t_short_asked : u64 in desk
+-- How often the form, the question and a drag asked the first core to save, delete and write the places (1.1.0).
+static t_sc_save : u64 in desk
+static t_sc_delete : u64 in desk
+static t_layout : u64 in desk
+static t_short_run : u64 in desk
+-- The icon of the last start request (M76).
+static t_started : u64 in desk
+static t_short_run_uid : u64 in desk
+
+-- What the first core got to copy (M65): the window, and its selected text.
+static t_copy : [u8; 64] in desk
+static t_copy_len : u64 in desk
+static t_copy_win : u64 in desk
+
+static t_px : [u32; 800] in desk
+
+-- The stand-in first core: the shell of each window with its line, the events, the killed process, the power request, the clipboard.
+static t_sh_gen : [u64; 8] in desk
+static t_sh_uid : [u64; 8] in desk
+static t_sh_line : [u8; 512] in desk
+static t_sh_len : [u64; 8] in desk
+static t_ev : [u64; 64] in desk
+static t_ev_n : u64 in desk
+static t_killed : u64 in desk
+static t_power : u64 in desk
+static t_power_uid : u64 in desk
+static t_clip : [u8; 8] in desk
+static t_clip_len : u64 in desk
+
+proc t_sh_out(i: u64, s: str) in desk
+    desk_write(i, &s.bytes[0], s.len)
+end
+
+proc t_sh_line_is(i: u64, s: str) -> bool in desk
+    if t_sh_len[i] != s.len then return false end
+    for k in 0 .. s.len do
+        if t_sh_line[i * 64 + k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+-- One byte for the shell of window i as the shell would take it: echo, Backspace, Enter with exit, logout or a fresh prompt.
+proc t_sh_key(i: u64, gen: u64, c: u8) in desk
+    if t_sh_gen[i] != gen then return end
+    if c == 8 or c == 127 then
+        if t_sh_len[i] > 0 then
+            t_sh_len[i] <- t_sh_len[i] - 1
+            t_sh_out(i, "\x08 \x08")
+        end
+    elif c == 13 then
+        t_sh_out(i, "\r\n")
+        if t_sh_line_is(i, "exit") then
+            t_sh_gen[i] <- 0
+            desk_close_if(i, gen)
+        elif t_sh_line_is(i, "logout") then
+            t_sh_gen[i] <- 0
+            desktop_end_session()
+        else
+            t_sh_len[i] <- 0
+            t_sh_out(i, "tamxos:/$ ")
+        end
+    elif c >= 32 and c < 127 and t_sh_len[i] < 64 then
+        t_sh_line[i * 64 + t_sh_len[i]] <- c
+        t_sh_len[i] <- t_sh_len[i] + 1
+        var b: [u8; 1]
+        b[0] <- c
+        desk_write(i, &b[0], 1)
+    end
+end
+
+-- Carries out what the domain asked for, as deskcore.tmxl does with the real shells and processes.
+proc t_fake() in desk
+    var d: DeskDo
+    while desk_do_take(&d) do
+        k = d.kind
+        if k == DESK_DO_SHELL_OPEN then
+            t_sh_gen[d.win] <- d.gen
+            t_sh_uid[d.win] <- d.a
+            t_sh_len[d.win] <- 0
+            t_sh_out(d.win, "TamXOs shell. Type help.\r\ntamxos:/$ ")
+        elif k == DESK_DO_SHELL_KEY then
+            t_sh_key(d.win, d.gen, d.a as u8)
+        elif k == DESK_DO_SHELL_CLOSE then
+            if t_sh_gen[d.win] == d.gen then
+                t_sh_gen[d.win] <- 0
+                t_sh_uid[d.win] <- USERS_NONE as u64
+            end
+        elif k == DESK_DO_PASTE then
+            for j in 0 .. t_clip_len do
+                t_sh_key(d.win, d.gen, t_clip[j])
+            end
+        elif k == DESK_DO_EVENT then
+            if t_ev_n < 16 then
+                t_ev[t_ev_n * 4] <- d.gen
+                t_ev[t_ev_n * 4 + 1] <- d.a
+                t_ev[t_ev_n * 4 + 2] <- d.b
+                t_ev[t_ev_n * 4 + 3] <- d.c
+                t_ev_n <- t_ev_n + 1
+            end
+        elif k == DESK_DO_KILL then
+            t_killed <- d.win
+            for w in 0 .. DESK_WINDOWS_MAX do
+                if desk_wins[w].used and desk_wins[w].kind == DESK_KIND_PROGRAM and desk_wins[w].pid == d.win then desktop_program_close(w) end
+            end
+        elif k == DESK_DO_POWER then
+            t_power <- d.a
+            t_power_uid <- d.b
+        elif k == DESK_DO_ENDED then
+            t_remote_calls <- t_remote_calls + 1
+            t_joins_seen <- desktop_joins
+        elif k == DESK_DO_TAKEN then
+            t_remote_calls <- t_remote_calls + 1
+        elif k == DESK_DO_COPY then
+            t_copy_win <- d.win
+            t_copy_len <- desk_sel_take(d.win, d.gen, &t_copy[0], 64)
+        elif k == DESK_DO_SHORTCUTS then
+            t_short_asked <- d.a
+        elif k == DESK_DO_SHORTCUT then
+            t_short_run <- d.win
+            t_short_run_uid <- d.a
+        elif k == DESK_DO_SC_SAVE then
+            t_sc_save <- t_sc_save + 1
+        elif k == DESK_DO_SC_DELETE then
+            t_sc_delete <- t_sc_delete + 1
+        elif k == DESK_DO_LAYOUT then
+            t_layout <- t_layout + 1
+        elif k == DESK_DO_START then
+            t_started <- d.win
+        end
+    end
+end
+
+proc dkey(c: u8) in desk
+    desktop_key(c)
+    t_fake()
+end
+
+proc dmouse(x: u32, y: u32, b: u8) in desk
+    desktop_mouse(x, y, b)
+    t_fake()
+end
+
+proc dchord(k: u64) in desk
+    desktop_chord(k)
+    t_fake()
+end
+
+proc dleave() in desk
+    desktop_leave()
+    t_fake()
+end
+
+proc dend() in desk
+    desktop_end_session()
+    t_fake()
+end
+
+proc dtick(now: u64, ip: u32, host: u64, local: u64) in desk
+    desktop_tick(now, ip, host, local)
+    t_fake()
+end
+
+proc dwheel(n: i64) in desk
+    desktop_wheel(n)
+    t_fake()
+end
+
+proc dopen(pid: u64, pixels: @u32, pw: u32, ph: u32, title: @u8, len: u64, uid: u32, admin: bool) -> u64 in desk
+    r = desktop_program_open(pid, pixels, pw, ph, title, len, uid, admin)
+    t_fake()
+    return r
+end
+
+proc dmax(i: u64) in desk
+    desk_maximize_toggle(i)
+    t_fake()
+end
+
+static t_toggles : u64 in desk
+static t_row : u64 in desk
+
+proc t_click(row: u64) in desk
+    t_toggles <- t_toggles + 1
+    t_row <- row
+end
+
+-- Writes four bytes, a label and a line end, to the window on top.
+proc write_line(p: @u8) in desk
+    desk_write(desk_top(), p, 4)
+end
+
+-- The test runs inside the domain desk.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter desk do
+        r <- t_main(u)
+    end
+    return r
+end
+
+-- Whether n bytes at p hold the text s.
+proc t_has(p: @u8, n: u64, s: str) -> bool in any
+    if s.len > n then return false end
+    for i in 0 .. n - s.len + 1 do
+        var same = true
+        for k in 0 .. s.len do
+            if p[i + k] != s.bytes[k] then same <- false end
+        end
+        if same then return true end
+    end
+    return false
+end

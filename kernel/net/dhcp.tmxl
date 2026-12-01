@@ -1,0 +1,645 @@
+-- DHCP client for IPv4 (RFC 2131, 2132): acquires, renews and rebinds a lease, and keeps the fixed address while no server answers.
+
+use "config.tmxl"
+use "eth.tmxl"
+use "ip.tmxl"
+use "udp.tmxl"
+
+record DhcpPacket
+    op     : u8
+    htype  : u8
+    hlen   : u8
+    hops   : u8
+    xid    : u32be
+    secs   : u16be
+    flags  : u16be
+    ciaddr : u32be
+    yiaddr : u32be
+    siaddr : u32be
+    giaddr : u32be
+    chaddr : [u8; 16]
+    sname  : [u8; 64]
+    file   : [u8; 128]
+    cookie : u32be
+end
+
+const DHCP_SERVER_PORT: u16 = 67
+const DHCP_HEADER_LEN: u64 = 240
+-- Requests are padded to the 300 bytes of a BOOTP message, which some old servers insist on.
+const DHCP_MSG_MIN: u64 = 300
+const DHCP_TX_CAP: u64 = 320
+const DHCP_COOKIE: u32 = 0x63825363
+const DHCP_OP_REQUEST: u8 = 1
+const DHCP_OP_REPLY: u8 = 2
+const DHCP_FLAG_BROADCAST: u16 = 0x8000
+
+const DHCP_DISCOVER: u8 = 1
+const DHCP_OFFER: u8 = 2
+const DHCP_REQUEST: u8 = 3
+const DHCP_ACK: u8 = 5
+const DHCP_NAK: u8 = 6
+
+const DHCP_OPT_PAD: u8 = 0
+const DHCP_OPT_MASK: u8 = 1
+const DHCP_OPT_ROUTER: u8 = 3
+const DHCP_OPT_DNS: u8 = 6
+const DHCP_OPT_HOSTNAME: u8 = 12
+const DHCP_OPT_REQUESTED_IP: u8 = 50
+const DHCP_OPT_LEASE: u8 = 51
+const DHCP_OPT_MSG_TYPE: u8 = 53
+const DHCP_OPT_SERVER_ID: u8 = 54
+const DHCP_OPT_PARAMS: u8 = 55
+const DHCP_OPT_T1: u8 = 58
+const DHCP_OPT_T2: u8 = 59
+const DHCP_OPT_MAX_SIZE: u8 = 57
+const DHCP_OPT_CLIENT_ID: u8 = 61
+const DHCP_OPT_END: u8 = 255
+-- Largest DHCP message with its IP and UDP headers that we accept, one Ethernet MTU.
+const DHCP_MAX_SIZE: u64 = 1500
+
+const DHCP_OFF: u64 = 0
+const DHCP_WAIT_LINK: u64 = 1
+const DHCP_SELECTING: u64 = 2
+const DHCP_REQUESTING: u64 = 3
+const DHCP_BOUND: u64 = 4
+const DHCP_RENEWING: u64 = 5
+const DHCP_REBINDING: u64 = 6
+
+const DHCP_HZ: u64 = 100
+const DHCP_BOOT_WAIT: u64 = 400
+const DHCP_BOOT_SPINS: u64 = 100000
+-- Longest wait at boot for a link that is still down, 3 s.
+const DHCP_LINK_WAIT: u64 = 300
+-- A REQUEST goes out this often before the client starts over with a DISCOVER.
+const DHCP_REQUEST_TRIES: u64 = 3
+-- Interval between DISCOVERs once the 1, 2 and 4 s of the first attempts are over, and the shortest wait while renewing or rebinding.
+const DHCP_RETRY_SLOW: u64 = 6000
+const DHCP_NEVER: u64 = 0xFFFFFFFFFFFFFFFF
+const DHCP_LEASE_INFINITE: u64 = 0xFFFFFFFF
+-- Lease assumed when an ACK carries none, which RFC 2131 forbids.
+const DHCP_LEASE_DEFAULT: u64 = 3600
+const DHCP_LINE_CAP: u64 = 128
+
+-- Diagnostic log lines: each kind is logged this often per boot, then only counted.
+const DHCP_LOG_MAX: u8 = 3
+const DHCP_LOG_DISCOVER: u64 = 0
+const DHCP_LOG_OFFER: u64 = 1
+const DHCP_LOG_REQUEST: u64 = 2
+const DHCP_LOG_IGNORE: u64 = 3
+const DHCP_LOG_LINK: u64 = 13
+const DHCP_LOG_KINDS: u64 = 16
+
+-- Reasons for ignoring a datagram on port 68, added to DHCP_LOG_IGNORE for the log kind.
+const DHCP_IGN_MALFORMED: u64 = 0
+const DHCP_IGN_NOT_WAITING: u64 = 1
+const DHCP_IGN_NOT_REPLY: u64 = 2
+const DHCP_IGN_COOKIE: u64 = 3
+const DHCP_IGN_XID: u64 = 4
+const DHCP_IGN_CHADDR: u64 = 5
+const DHCP_IGN_OTHER_SERVER: u64 = 6
+const DHCP_IGN_UNEXPECTED: u64 = 7
+const DHCP_IGN_NO_SERVER_ID: u64 = 8
+const DHCP_IGN_BAD_ADDRESS: u64 = 9
+
+static dhcp_state : u64 in net
+static dhcp_xid : u32 in net
+-- Messages sent in the current exchange and the tick of the next retransmission.
+static dhcp_tries : u64 in net
+static dhcp_next_send : u64 in net
+static dhcp_offer_ip : u32 in net
+static dhcp_server : u32 in net
+static dhcp_lease : u64 in net
+static dhcp_t1_at : u64 in net
+static dhcp_t2_at : u64 in net
+static dhcp_expire_at : u64 in net
+-- The latest time handed to dhcp_poll or dhcp_start, used when a reply binds the lease.
+static dhcp_now : u64 in net
+static dhcp_tx : [u8; DHCP_TX_CAP] in net
+static dhcp_line : [u8; DHCP_LINE_CAP] in net
+static dhcp_stat_sent : u64 in net
+static dhcp_stat_offers : u64 in net
+static dhcp_stat_acks : u64 in net
+static dhcp_stat_naks : u64 in net
+static dhcp_stat_ignored : u64 in net
+-- Datagrams that reached port 68.
+static dhcp_stat_rx : u64 in net
+-- The link state seen by the last dhcp_poll, to start a DISCOVER as soon as the link comes up.
+static dhcp_link_was : bool in net
+static dhcp_log_seen : [u8; 16] in net
+
+-- Options of the last reply; 0 marks an address that was absent and DHCP_NEVER a time that was absent.
+static dhcp_rx_type : u8 in net
+static dhcp_rx_mask : u32 in net
+static dhcp_rx_router : u32 in net
+static dhcp_rx_dns : u32 in net
+static dhcp_rx_server : u32 in net
+static dhcp_rx_lease : u64 in net
+static dhcp_rx_t1 : u64 in net
+static dhcp_rx_t2 : u64 in net
+
+static dhcp_params : [u8; 6] in net = [1, 3, 6, 51, 58, 59]
+
+proc dhcp_random_unset() -> u32 in net
+    return 0x54580001
+end
+
+proc dhcp_true() -> bool in net
+    return true
+end
+
+proc dhcp_log_unset(p: @u8, n: u64) in net
+end
+
+proc dhcp_clock_unset() -> u64 in net
+    return dhcp_now
+end
+
+proc dhcp_pump_unset() in net
+end
+
+-- Transaction ids; net_init points it at the random pool.
+static dhcp_random : proc() -> u32 in net in net = dhcp_random_unset
+static dhcp_link_up : proc() -> bool in net in net = dhcp_true
+static dhcp_log : proc(@u8, u64) in net in net = dhcp_log_unset
+-- Time in ticks and one round of receiving for the wait at boot.
+static dhcp_clock : proc() -> u64 in net in net = dhcp_clock_unset
+static dhcp_pump : proc() in net in net = dhcp_pump_unset
+
+proc dhcp_init() in net
+    udp_dhcp_input <- dhcp_input
+    dhcp_state <- DHCP_OFF
+    ip_dhcp_open <- false
+    dhcp_link_was <- false
+    mem.set(&dhcp_log_seen[0], 0, DHCP_LOG_KINDS)
+end
+
+-- True while the log kind has been logged fewer than DHCP_LOG_MAX times, and counts this one.
+proc dhcp_log_once(kind: u64) -> bool in net
+    if dhcp_log_seen[kind] >= DHCP_LOG_MAX then return false end
+    dhcp_log_seen[kind] <- dhcp_log_seen[kind] + 1
+    return true
+end
+
+proc dhcp_reason_name(reason: u64) -> str in net
+    if reason == DHCP_IGN_MALFORMED then return "malformed" end
+    if reason == DHCP_IGN_NOT_WAITING then return "not waiting" end
+    if reason == DHCP_IGN_NOT_REPLY then return "not a bootreply" end
+    if reason == DHCP_IGN_COOKIE then return "bad cookie" end
+    if reason == DHCP_IGN_XID then return "wrong xid" end
+    if reason == DHCP_IGN_CHADDR then return "wrong chaddr" end
+    if reason == DHCP_IGN_OTHER_SERVER then return "other server" end
+    if reason == DHCP_IGN_UNEXPECTED then return "unexpected type" end
+    if reason == DHCP_IGN_NO_SERVER_ID then return "no server id" end
+    return "bad address"
+end
+
+proc dhcp_state_name(s: u64) -> str in net
+    if s == DHCP_WAIT_LINK then return "wait-link" end
+    if s == DHCP_SELECTING then return "selecting" end
+    if s == DHCP_REQUESTING then return "requesting" end
+    if s == DHCP_BOUND then return "bound" end
+    if s == DHCP_RENEWING then return "renewing" end
+    if s == DHCP_REBINDING then return "rebinding" end
+    return "off"
+end
+
+-- Counts an ignored datagram and logs the first few of each reason, with detail as a number in hex when it is not DHCP_NEVER.
+proc dhcp_ignore(reason: u64, detail: u64) in net
+    dhcp_stat_ignored <- dhcp_stat_ignored + 1
+    if not dhcp_log_once(DHCP_LOG_IGNORE + reason) then return end
+    var n = dhcp_put(dhcp_put(0, "net: dhcp reply ignored: "), dhcp_reason_name(reason))
+    if detail != DHCP_NEVER then n <- dhcp_put_hex(dhcp_put(n, " "), detail) end
+    dhcp_log(&dhcp_line[0], n)
+end
+
+proc dhcp_bound() -> bool in net
+    return dhcp_state == DHCP_BOUND or dhcp_state == DHCP_RENEWING or dhcp_state == DHCP_REBINDING
+end
+
+-- Starts a lease search, or waits for the link when it is down.
+proc dhcp_start(now: u64) in net
+    dhcp_now <- now
+    up = dhcp_link_up()
+    dhcp_link_was <- up
+    if not up then
+        dhcp_state <- DHCP_WAIT_LINK
+        n = dhcp_put(0, "net: link down, dhcp later")
+        dhcp_log(&dhcp_line[0], n)
+        return
+    end
+    dhcp_discover(now)
+end
+
+proc dhcp_discover(now: u64) in net
+    dhcp_state <- DHCP_SELECTING
+    dhcp_xid <- dhcp_random()
+    dhcp_tries <- 0
+    dhcp_offer_ip <- 0
+    ip_dhcp_open <- true
+    dhcp_send(now)
+end
+
+-- Starts a new exchange in state for renewing or rebinding.
+proc dhcp_extend(state: u64, now: u64) in net
+    dhcp_state <- state
+    dhcp_xid <- dhcp_random()
+    dhcp_tries <- 0
+    dhcp_send(now)
+end
+
+-- Seconds until the next retransmission: 1, 2 and 4 s, then DHCP_RETRY_SLOW for DISCOVERs.
+proc dhcp_backoff(tries: u64) -> u64 in net
+    if tries <= 1 then return DHCP_HZ end
+    if tries == 2 then return 2 * DHCP_HZ end
+    if tries == 3 or dhcp_state == DHCP_REQUESTING then return 4 * DHCP_HZ end
+    return DHCP_RETRY_SLOW
+end
+
+-- Half the time left until limit, at least DHCP_RETRY_SLOW and at most limit (RFC 2131 4.4.5).
+proc dhcp_half_way(now: u64, limit: u64) -> u64 in net
+    var at = now + DHCP_RETRY_SLOW
+    if limit > now and (limit - now) / 2 > DHCP_RETRY_SLOW then at <- now + (limit - now) / 2 end
+    if at > limit then at <- limit end
+    return at
+end
+
+proc dhcp_poll(now: u64) in net
+    dhcp_now <- now
+    s = dhcp_state
+    up = dhcp_link_up()
+    rose = up and not dhcp_link_was
+    dhcp_link_was <- up
+    if s == DHCP_WAIT_LINK then
+        if up then dhcp_discover(now) end
+    elif rose and (s == DHCP_SELECTING or s == DHCP_REQUESTING) then
+        -- Whatever went out while the link was down is lost, so the search starts over at once.
+        if dhcp_log_once(DHCP_LOG_LINK) then
+            n = dhcp_put(0, "net: link up, dhcp starts over")
+            dhcp_log(&dhcp_line[0], n)
+        end
+        dhcp_discover(now)
+    elif s == DHCP_SELECTING then
+        if now >= dhcp_next_send then dhcp_send(now) end
+    elif s == DHCP_REQUESTING then
+        if now >= dhcp_next_send then
+            if dhcp_tries >= DHCP_REQUEST_TRIES then dhcp_discover(now) else dhcp_send(now) end
+        end
+    elif dhcp_bound() then
+        if now >= dhcp_expire_at then
+            net_use_fixed()
+            n = dhcp_put_ip(dhcp_put(0, "net: dhcp lease expired, fixed address "), net_ip)
+            dhcp_log(&dhcp_line[0], n)
+            dhcp_discover(now)
+        elif s == DHCP_BOUND and now >= dhcp_t2_at then
+            dhcp_extend(DHCP_REBINDING, now)
+        elif s == DHCP_BOUND and now >= dhcp_t1_at then
+            dhcp_extend(DHCP_RENEWING, now)
+        elif s == DHCP_RENEWING and now >= dhcp_t2_at then
+            dhcp_extend(DHCP_REBINDING, now)
+        elif s != DHCP_BOUND and now >= dhcp_next_send then
+            dhcp_send(now)
+        end
+    end
+end
+
+-- Appends option code with the n bytes at v to dhcp_tx at pos and returns the new position.
+proc dhcp_opt(pos: u64, code: u8, v: @u8, n: u64) -> u64 in net
+    dhcp_tx[pos] <- code
+    dhcp_tx[pos + 1] <- n as u8
+    mem.copy(&dhcp_tx[pos + 2], v, n)
+    return pos + 2 + n
+end
+
+proc dhcp_opt_ip(pos: u64, code: u8, ip: u32) -> u64 in net
+    var b: [u8; 4]
+    for i in 0 .. 4 do
+        b[i] <- (ip >> (24 - i as u32 * 8)) as u8
+    end
+    return dhcp_opt(pos, code, &b[0], 4)
+end
+
+-- Sends the DISCOVER or REQUEST of the current state and schedules its retransmission.
+proc dhcp_send(now: u64) in net
+    s = dhcp_state
+    var ciaddr: u32 = 0
+    if s == DHCP_RENEWING or s == DHCP_REBINDING then ciaddr <- net_ip end
+    mem.set(&dhcp_tx[0], 0, DHCP_TX_CAP)
+    p = trust @DhcpPacket &dhcp_tx[0]
+    p.op <- DHCP_OP_REQUEST
+    p.htype <- 1
+    p.hlen <- 6
+    p.xid <- dhcp_xid
+    if ciaddr == 0 then p.flags <- DHCP_FLAG_BROADCAST end
+    p.ciaddr <- ciaddr
+    mac_copy(&p.chaddr[0], &net_mac[0])
+    p.cookie <- DHCP_COOKIE
+    var kind: [u8; 1]
+    kind[0] <- DHCP_REQUEST
+    if s == DHCP_SELECTING then kind[0] <- DHCP_DISCOVER end
+    var pos = dhcp_opt(DHCP_HEADER_LEN, DHCP_OPT_MSG_TYPE, &kind[0], 1)
+    var id: [u8; 7]
+    id[0] <- 1
+    mac_copy(&id[1], &net_mac[0])
+    pos <- dhcp_opt(pos, DHCP_OPT_CLIENT_ID, &id[0], 7)
+    if s == DHCP_REQUESTING then
+        pos <- dhcp_opt_ip(pos, DHCP_OPT_REQUESTED_IP, dhcp_offer_ip)
+        pos <- dhcp_opt_ip(pos, DHCP_OPT_SERVER_ID, dhcp_server)
+    end
+    pos <- dhcp_opt(pos, DHCP_OPT_HOSTNAME, host_name_bytes(), host_name_size())
+    pos <- dhcp_opt(pos, DHCP_OPT_PARAMS, &dhcp_params[0], 6)
+    var size: [u8; 2]
+    size[0] <- (DHCP_MAX_SIZE >> 8) as u8
+    size[1] <- DHCP_MAX_SIZE as u8
+    pos <- dhcp_opt(pos, DHCP_OPT_MAX_SIZE, &size[0], 2)
+    dhcp_tx[pos] <- DHCP_OPT_END
+    pos <- pos + 1
+    if pos < DHCP_MSG_MIN then pos <- DHCP_MSG_MIN end
+    var ok = false
+    if s == DHCP_RENEWING then
+        ok <- udp_send(dhcp_server, UDP_DHCP_CLIENT_PORT, DHCP_SERVER_PORT, &dhcp_tx[0], pos)
+    else
+        ok <- udp_send_broadcast(ciaddr, UDP_DHCP_CLIENT_PORT, DHCP_SERVER_PORT, &dhcp_tx[0], pos)
+    end
+    dhcp_tries <- dhcp_tries + 1
+    if ok then dhcp_stat_sent <- dhcp_stat_sent + 1 end
+    if s == DHCP_SELECTING and dhcp_log_once(DHCP_LOG_DISCOVER) then
+        var n = dhcp_put(0, "net: dhcp discover sent (link ")
+        if dhcp_link_up() then n <- dhcp_put(n, "up)") else n <- dhcp_put(n, "down)") end
+        if not ok then n <- dhcp_put(n, " failed") end
+        dhcp_log(&dhcp_line[0], n)
+    elif s == DHCP_REQUESTING and dhcp_log_once(DHCP_LOG_REQUEST) then
+        var n = dhcp_put_ip(dhcp_put(0, "net: dhcp request sent for "), dhcp_offer_ip)
+        n <- dhcp_put_ip(dhcp_put(n, " to "), dhcp_server)
+        if not ok then n <- dhcp_put(n, " failed") end
+        dhcp_log(&dhcp_line[0], n)
+    end
+    if s == DHCP_RENEWING then
+        dhcp_next_send <- dhcp_half_way(now, dhcp_t2_at)
+        -- A unicast that waits for ARP is retried after a second.
+        if not ok then dhcp_next_send <- now + DHCP_HZ end
+    elif s == DHCP_REBINDING then
+        dhcp_next_send <- dhcp_half_way(now, dhcp_expire_at)
+    else
+        dhcp_next_send <- now + dhcp_backoff(dhcp_tries)
+    end
+end
+
+proc dhcp_be32(v: @u8) -> u32 in net
+    return v[0] as u32 << 24 | v[1] as u32 << 16 | v[2] as u32 << 8 | v[3] as u32
+end
+
+-- Reads the options of a reply into the dhcp_rx statics; option overload, unknown options and those with a wrong length are skipped, and parsing stops at an option that runs past the end.
+proc dhcp_parse(opt: @u8, len: u64) in net
+    dhcp_rx_type <- 0
+    dhcp_rx_mask <- 0
+    dhcp_rx_router <- 0
+    dhcp_rx_dns <- 0
+    dhcp_rx_server <- 0
+    dhcp_rx_lease <- DHCP_NEVER
+    dhcp_rx_t1 <- DHCP_NEVER
+    dhcp_rx_t2 <- DHCP_NEVER
+    var i: u64 = 0
+    while i < len do
+        code = opt[i]
+        if code == DHCP_OPT_END then break end
+        if code == DHCP_OPT_PAD then
+            i <- i + 1
+        else
+            if i + 2 > len then break end
+            n = opt[i + 1] as u64
+            if i + 2 + n > len then break end
+            v = &opt[i + 2]
+            if code == DHCP_OPT_MSG_TYPE and n == 1 then
+                dhcp_rx_type <- v[0]
+            elif code == DHCP_OPT_MASK and n == 4 then
+                dhcp_rx_mask <- dhcp_be32(v)
+            elif code == DHCP_OPT_ROUTER and n >= 4 and n % 4 == 0 then
+                dhcp_rx_router <- dhcp_be32(v)
+            elif code == DHCP_OPT_DNS and n >= 4 and n % 4 == 0 then
+                dhcp_rx_dns <- dhcp_be32(v)
+            elif code == DHCP_OPT_SERVER_ID and n == 4 then
+                dhcp_rx_server <- dhcp_be32(v)
+            elif code == DHCP_OPT_LEASE and n == 4 then
+                dhcp_rx_lease <- dhcp_be32(v) as u64
+            elif code == DHCP_OPT_T1 and n == 4 then
+                dhcp_rx_t1 <- dhcp_be32(v) as u64
+            elif code == DHCP_OPT_T2 and n == 4 then
+                dhcp_rx_t2 <- dhcp_be32(v) as u64
+            end
+            i <- i + 2 + n
+        end
+    end
+end
+
+-- The netmask of the reply when it is a contiguous one, else the classful mask of ip.
+proc dhcp_mask_for(ip: u32) -> u32 in net
+    m = dhcp_rx_mask
+    inv = ~m
+    if m != 0 and inv & (inv + 1) == 0 then return m end
+    if ip >> 31 == 0 then return 0xFF000000 end
+    if ip >> 30 == 2 then return 0xFFFF0000 end
+    return 0xFFFFFF00
+end
+
+-- Handles a datagram for port 68: replies to our transaction and our MAC drive the state machine, everything else is ignored.
+proc dhcp_input(msg: @u8, len: u64) in net
+    dhcp_stat_rx <- dhcp_stat_rx + 1
+    if len < DHCP_HEADER_LEN then
+        dhcp_ignore(DHCP_IGN_MALFORMED, DHCP_NEVER)
+        return
+    end
+    p = trust @DhcpPacket msg
+    s = dhcp_state
+    waiting = s == DHCP_SELECTING or s == DHCP_REQUESTING or s == DHCP_RENEWING or s == DHCP_REBINDING
+    if not waiting then
+        dhcp_ignore(DHCP_IGN_NOT_WAITING, DHCP_NEVER)
+        return
+    end
+    if p.op != DHCP_OP_REPLY then
+        dhcp_ignore(DHCP_IGN_NOT_REPLY, p.op as u64)
+        return
+    end
+    if p.htype != 1 or p.hlen != 6 then
+        dhcp_ignore(DHCP_IGN_MALFORMED, DHCP_NEVER)
+        return
+    end
+    if p.cookie != DHCP_COOKIE then
+        dhcp_ignore(DHCP_IGN_COOKIE, p.cookie as u64)
+        return
+    end
+    if p.xid != dhcp_xid then
+        dhcp_ignore(DHCP_IGN_XID, p.xid as u64)
+        return
+    end
+    if not mac_equal(&p.chaddr[0], &net_mac[0]) then
+        dhcp_ignore(DHCP_IGN_CHADDR, DHCP_NEVER)
+        return
+    end
+    dhcp_parse(&msg[DHCP_HEADER_LEN], len - DHCP_HEADER_LEN)
+    kind = dhcp_rx_type
+    yiaddr = p.yiaddr
+    usable = yiaddr != 0 and yiaddr != IP_BROADCAST
+    -- While requesting, only the server whose offer was taken may answer.
+    other = s == DHCP_REQUESTING and dhcp_rx_server != 0 and dhcp_rx_server != dhcp_server
+    if s == DHCP_SELECTING and kind == DHCP_OFFER and usable and dhcp_rx_server != 0 then
+        dhcp_stat_offers <- dhcp_stat_offers + 1
+        dhcp_offer_ip <- yiaddr
+        dhcp_server <- dhcp_rx_server
+        if dhcp_log_once(DHCP_LOG_OFFER) then
+            n = dhcp_put_ip(dhcp_put(dhcp_put_ip(dhcp_put(0, "net: dhcp offer "), yiaddr), " from "), dhcp_rx_server)
+            dhcp_log(&dhcp_line[0], n)
+        end
+        dhcp_state <- DHCP_REQUESTING
+        dhcp_tries <- 0
+        dhcp_send(dhcp_now)
+    elif s != DHCP_SELECTING and kind == DHCP_ACK and usable and not other then
+        dhcp_stat_acks <- dhcp_stat_acks + 1
+        dhcp_bind(yiaddr)
+    elif s != DHCP_SELECTING and kind == DHCP_NAK and not other then
+        dhcp_stat_naks <- dhcp_stat_naks + 1
+        n = dhcp_put_ip(dhcp_put(0, "net: dhcp nak from "), dhcp_rx_server)
+        dhcp_log(&dhcp_line[0], n)
+        if net_source == NET_SOURCE_DHCP then net_use_fixed() end
+        dhcp_discover(dhcp_now)
+    elif other and (kind == DHCP_ACK or kind == DHCP_NAK) then
+        dhcp_ignore(DHCP_IGN_OTHER_SERVER, dhcp_rx_server as u64)
+    elif (kind == DHCP_OFFER or kind == DHCP_ACK) and not usable then
+        dhcp_ignore(DHCP_IGN_BAD_ADDRESS, yiaddr as u64)
+    elif s == DHCP_SELECTING and kind == DHCP_OFFER then
+        dhcp_ignore(DHCP_IGN_NO_SERVER_ID, DHCP_NEVER)
+    else
+        dhcp_ignore(DHCP_IGN_UNEXPECTED, kind as u64)
+    end
+end
+
+-- Installs the acknowledged address, sets the renewal, rebinding and expiry times and logs the lease.
+proc dhcp_bind(ip: u32) in net
+    now = dhcp_now
+    net_set_address(ip, dhcp_mask_for(ip), dhcp_rx_router, dhcp_rx_dns, NET_SOURCE_DHCP)
+    ip_dhcp_open <- false
+    if dhcp_rx_server != 0 then dhcp_server <- dhcp_rx_server end
+    var lease = dhcp_rx_lease
+    if lease == DHCP_NEVER then lease <- DHCP_LEASE_DEFAULT end
+    dhcp_lease <- lease
+    if lease == DHCP_LEASE_INFINITE then
+        dhcp_t1_at <- DHCP_NEVER
+        dhcp_t2_at <- DHCP_NEVER
+        dhcp_expire_at <- DHCP_NEVER
+    else
+        var t1 = dhcp_rx_t1
+        var t2 = dhcp_rx_t2
+        if t2 == DHCP_NEVER or t2 >= lease then t2 <- lease * 7 / 8 end
+        if t1 == DHCP_NEVER or t1 >= t2 then t1 <- lease / 2 end
+        if t1 > t2 then t1 <- t2 end
+        dhcp_t1_at <- now + t1 * DHCP_HZ
+        dhcp_t2_at <- now + t2 * DHCP_HZ
+        dhcp_expire_at <- now + lease * DHCP_HZ
+    end
+    dhcp_state <- DHCP_BOUND
+    var n = dhcp_put_ip(dhcp_put(0, "net: dhcp "), net_ip)
+    n <- dhcp_put_dec(dhcp_put(n, "/"), net_prefix_len(net_netmask))
+    n <- dhcp_put_ip(dhcp_put(n, " gateway "), net_gateway)
+    n <- dhcp_put_ip(dhcp_put(n, " dns "), net_dns)
+    if lease == DHCP_LEASE_INFINITE then
+        n <- dhcp_put(n, " lease infinite")
+    else
+        n <- dhcp_put(dhcp_put_dec(dhcp_put(n, " lease "), lease), " s")
+    end
+    n <- dhcp_put_ip(dhcp_put(n, " from "), dhcp_server)
+    dhcp_log(&dhcp_line[0], n)
+end
+
+-- Waits up to DHCP_LINK_WAIT for a link that is down, then starts DHCP and waits up to 4 s for a lease, polling through dhcp_pump; without one the fixed address stays and the search goes on from dhcp_poll.
+proc dhcp_boot() -> bool in net
+    first = dhcp_clock()
+    if not dhcp_link_up() then
+        var waited: u64 = 0
+        while waited < DHCP_BOOT_SPINS do
+            if dhcp_link_up() or dhcp_clock() - first >= DHCP_LINK_WAIT then break end
+            dhcp_pump()
+            waited <- waited + 1
+        end
+        if dhcp_link_up() then
+            n = dhcp_put(dhcp_put_dec(dhcp_put(0, "net: link up after "), (dhcp_clock() - first) * 1000 / DHCP_HZ), " ms")
+            dhcp_log(&dhcp_line[0], n)
+        end
+    end
+    start = dhcp_clock()
+    dhcp_start(start)
+    if dhcp_state == DHCP_WAIT_LINK then return false end
+    deadline = start + DHCP_BOOT_WAIT
+    var spins: u64 = 0
+    while dhcp_state != DHCP_BOUND and spins < DHCP_BOOT_SPINS do
+        now = dhcp_clock()
+        if now >= deadline then break end
+        dhcp_poll(now)
+        dhcp_pump()
+        spins <- spins + 1
+    end
+    if dhcp_state == DHCP_BOUND then return true end
+    n = dhcp_put_ip(dhcp_put(0, "net: dhcp no answer, fixed address "), net_ip)
+    dhcp_log(&dhcp_line[0], n)
+    return false
+end
+
+-- Appends the bytes of s to dhcp_line from n and returns the new length.
+proc dhcp_put(n: u64, s: str) -> u64 in net
+    var l = n
+    for i in 0 .. s.len do
+        if l < DHCP_LINE_CAP then
+            dhcp_line[l] <- s.bytes[i]
+            l <- l + 1
+        end
+    end
+    return l
+end
+
+proc dhcp_put_dec(n: u64, v: u64) -> u64 in net
+    var digits: [u8; 20]
+    var k: u64 = 0
+    var x = v
+    loop
+        digits[k] <- (x % 10) as u8 + '0'
+        k <- k + 1
+        x <- x / 10
+        if x == 0 then break end
+    end
+    var l = n
+    while k > 0 do
+        k <- k - 1
+        if l < DHCP_LINE_CAP then
+            dhcp_line[l] <- digits[k]
+            l <- l + 1
+        end
+    end
+    return l
+end
+
+proc dhcp_put_hex(n: u64, v: u64) -> u64 in net
+    digits = "0123456789abcdef"
+    var l = n
+    var shift: u64 = 60
+    var started = false
+    loop
+        d = (v >> shift) & 0xF
+        if d != 0 or started or shift == 0 then
+            started <- true
+            if l < DHCP_LINE_CAP then
+                dhcp_line[l] <- digits.bytes[d]
+                l <- l + 1
+            end
+        end
+        if shift == 0 then break end
+        shift <- shift - 4
+    end
+    return l
+end
+
+proc dhcp_put_ip(n: u64, ip: u32) -> u64 in net
+    var l = n
+    for i in 0 .. 4 do
+        if i > 0 then l <- dhcp_put(l, ".") end
+        l <- dhcp_put_dec(l, ((ip >> (24 - i as u32 * 8)) & 0xFF) as u64)
+    end
+    return l
+end

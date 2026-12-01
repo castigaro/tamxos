@@ -1,0 +1,334 @@
+-- Key exchange: KEXINIT, curve25519-sha256 ECDH, the exchange hash, host-key signature and key derivation.
+
+use "wire.tmxl"
+use "packet.tmxl"
+use "random.tmxl"
+use "../keys.tmxl"
+use "../fs.tmxl"
+use "../users.tmxl"
+use "../path.tmxl"
+use "../net/base64.tmxl"
+use "../crypto/sha2.tmxl"
+use "../crypto/x25519.tmxl"
+use "../crypto/ed25519.tmxl"
+
+const SSH_MSG_DISCONNECT: u8 = 1
+const SSH_MSG_IGNORE: u8 = 2
+const SSH_MSG_UNIMPLEMENTED: u8 = 3
+const SSH_MSG_DEBUG: u8 = 4
+const SSH_MSG_SERVICE_REQUEST: u8 = 5
+const SSH_MSG_SERVICE_ACCEPT: u8 = 6
+const SSH_MSG_EXT_INFO: u8 = 7
+const SSH_MSG_KEXINIT: u8 = 20
+const SSH_MSG_NEWKEYS: u8 = 21
+const SSH_MSG_KEX_ECDH_INIT: u8 = 30
+const SSH_MSG_KEX_ECDH_REPLY: u8 = 31
+const SSH_MSG_USERAUTH_REQUEST: u8 = 50
+const SSH_MSG_USERAUTH_FAILURE: u8 = 51
+const SSH_MSG_USERAUTH_SUCCESS: u8 = 52
+const SSH_MSG_USERAUTH_BANNER: u8 = 53
+const SSH_MSG_GLOBAL_REQUEST: u8 = 80
+const SSH_MSG_REQUEST_SUCCESS: u8 = 81
+const SSH_MSG_REQUEST_FAILURE: u8 = 82
+const SSH_MSG_CHANNEL_OPEN: u8 = 90
+const SSH_MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91
+const SSH_MSG_CHANNEL_OPEN_FAILURE: u8 = 92
+const SSH_MSG_CHANNEL_WINDOW_ADJUST: u8 = 93
+const SSH_MSG_CHANNEL_DATA: u8 = 94
+const SSH_MSG_CHANNEL_EXTENDED_DATA: u8 = 95
+const SSH_MSG_CHANNEL_EOF: u8 = 96
+const SSH_MSG_CHANNEL_CLOSE: u8 = 97
+const SSH_MSG_CHANNEL_REQUEST: u8 = 98
+const SSH_MSG_CHANNEL_SUCCESS: u8 = 99
+const SSH_MSG_CHANNEL_FAILURE: u8 = 100
+
+const KEX_VERSION: str = "SSH-2.0-TamXOs_0.0.3"
+const KEX_ALGS: str = "curve25519-sha256,curve25519-sha256@libssh.org"
+const KEX_HOSTKEY_ALGS: str = "ssh-ed25519"
+const KEX_CIPHER_ALGS: str = "chacha20-poly1305@openssh.com"
+const KEX_MAC_ALGS: str = "hmac-sha2-256"
+const KEX_COMP_ALGS: str = "none"
+const KEX_HOSTKEY_NAME: str = "ssh-ed25519"
+
+-- The key-exchange data of one session: identification and KEXINIT copies, ECDH keys, hash, session id, derived keys and scratch.
+record KexState
+    client_version_len : u64
+    client_init_len    : u64
+    server_init_len    : u64
+    has_session_id     : bool
+    client_version     : [u8; 256]
+    client_init        : [u8; 4096]
+    server_init        : [u8; 512]
+    ephemeral          : [secret u8; 32]
+    q_c                : [u8; 32]
+    q_s                : [u8; 32]
+    shared             : [secret u8; 32]
+    h                  : [u8; 32]
+    session_id         : [u8; 32]
+    key_c2s            : [secret u8; 64]
+    key_s2c            : [secret u8; 64]
+    signature          : [u8; 64]
+    hash_buf           : [u8; 8192]
+end
+
+-- The host key and its wire blob are the same for every session; the seed comes from keys.tmxl.
+static kex_host_pk : [u8; 32]
+static kex_hostkey_blob : [u8; 64]
+static kex_hostkey_blob_len : u64
+static kex_count : u64
+
+-- Derives the host key from the seed keys_load provided.
+proc kex_init_host_key() in boot
+    ed25519_public_key(&kex_host_pk[0], &keys_host_seed[0])
+    var w: WireWriter
+    wire_writer_init(&w, &kex_hostkey_blob[0], 64)
+    wire_write_str(&w, KEX_HOSTKEY_NAME)
+    wire_write_string(&w, &kex_host_pk[0], 32)
+    kex_hostkey_blob_len <- w.pos
+end
+
+proc kex_host_key_ready() -> bool in any
+    return kex_hostkey_blob_len == 4 + 11 + 4 + 32
+end
+
+-- Builds our KEXINIT payload and keeps a copy for the exchange hash.
+proc kex_build_kexinit(k: @KexState) -> u64 in any
+    var w: WireWriter
+    wire_writer_init(&w, &k.server_init[0], 512)
+    wire_write_u8(&w, SSH_MSG_KEXINIT)
+    var cookie: [u8; 16]
+    random_bytes(&cookie[0], 16)
+    wire_write_bytes(&w, &cookie[0], 16)
+    wire_write_str(&w, KEX_ALGS)
+    wire_write_str(&w, KEX_HOSTKEY_ALGS)
+    wire_write_str(&w, KEX_CIPHER_ALGS)
+    wire_write_str(&w, KEX_CIPHER_ALGS)
+    wire_write_str(&w, KEX_MAC_ALGS)
+    wire_write_str(&w, KEX_MAC_ALGS)
+    wire_write_str(&w, KEX_COMP_ALGS)
+    wire_write_str(&w, KEX_COMP_ALGS)
+    wire_write_u32(&w, 0)
+    wire_write_u32(&w, 0)
+    wire_write_bool(&w, false)
+    wire_write_u32(&w, 0)
+    k.server_init_len <- w.pos
+    return w.pos
+end
+
+-- Stores the client's KEXINIT and checks that it offers our algorithms.
+proc kex_accept_client_kexinit(k: @KexState, payload: @u8, len: u64) -> bool in any
+    if len > 4096 then return false end
+    mem.copy(&k.client_init[0], payload, len)
+    k.client_init_len <- len
+    var r: WireReader
+    wire_reader_init(&r, payload, len)
+    wire_skip(&r, 17)
+    var start: u64 = 0
+    var ok = true
+    n = wire_read_string(&r, &start)
+    if not (namelist_contains(&payload[start], n, "curve25519-sha256") or namelist_contains(&payload[start], n, "curve25519-sha256@libssh.org")) then ok <- false end
+    n2 = wire_read_string(&r, &start)
+    if not namelist_contains(&payload[start], n2, KEX_HOSTKEY_NAME) then ok <- false end
+    n3 = wire_read_string(&r, &start)
+    if not namelist_contains(&payload[start], n3, KEX_CIPHER_ALGS) then ok <- false end
+    n4 = wire_read_string(&r, &start)
+    if not namelist_contains(&payload[start], n4, KEX_CIPHER_ALGS) then ok <- false end
+    return ok and r.ok
+end
+
+proc kex_set_client_version(k: @KexState, line: @u8, len: u64) in any
+    var n = len
+    if n > 256 then n <- 256 end
+    mem.copy(&k.client_version[0], line, n)
+    k.client_version_len <- n
+end
+
+proc kex_hash_add_string(w: @WireWriter, data: @u8, len: u64) in any
+    wire_write_string(w, data, len)
+end
+
+-- Computes the exchange hash H over the concatenation RFC 5656 section 4 prescribes.
+proc kex_exchange_hash(k: @KexState) in any
+    var w: WireWriter
+    wire_writer_init(&w, &k.hash_buf[0], 8192)
+    wire_write_string(&w, &k.client_version[0], k.client_version_len)
+    wire_write_str(&w, KEX_VERSION)
+    wire_write_string(&w, &k.client_init[0], k.client_init_len)
+    wire_write_string(&w, &k.server_init[0], k.server_init_len)
+    wire_write_string(&w, &kex_hostkey_blob[0], kex_hostkey_blob_len)
+    wire_write_string(&w, &k.q_c[0], 32)
+    wire_write_string(&w, &k.q_s[0], 32)
+    wire_write_mpint(&w, &k.shared[0], 32)
+    sha256(&k.hash_buf[0], w.pos, &k.h[0])
+end
+
+-- Derives one 64-byte key (RFC 4253 section 7.2) for the given letter.
+proc kex_derive_key(k: @KexState, letter: u8, out: secret@u8) in any
+    var w: WireWriter
+    wire_writer_init(&w, &k.hash_buf[0], 8192)
+    wire_write_mpint(&w, &k.shared[0], 32)
+    wire_write_bytes(&w, &k.h[0], 32)
+    prefix = w.pos
+    wire_write_u8(&w, letter)
+    wire_write_bytes(&w, &k.session_id[0], 32)
+    sha256(&k.hash_buf[0], w.pos, out)
+    wire_writer_init(&w, &k.hash_buf[0], 8192)
+    wire_write_mpint(&w, &k.shared[0], 32)
+    wire_write_bytes(&w, &k.h[0], 32)
+    wire_write_bytes(&w, out, 32)
+    sha256(&k.hash_buf[0], w.pos, &out[32])
+end
+
+-- Handles KEX_ECDH_INIT: computes the shared secret, signs the hash and writes KEX_ECDH_REPLY into `out`.
+proc kex_ecdh_reply(k: @KexState, payload: @u8, len: u64, out: @u8, cap: u64) -> u64 in any
+    var r: WireReader
+    wire_reader_init(&r, payload, len)
+    wire_skip(&r, 1)
+    var start: u64 = 0
+    n = wire_read_string(&r, &start)
+    if not r.ok or n != 32 then return 0 end
+    mem.copy(&k.q_c[0], &payload[start], 32)
+    random_reseed()
+    random_bytes(&k.ephemeral[0], 32)
+    x25519_base(&k.q_s[0], &k.ephemeral[0])
+    x25519(&k.shared[0], &k.ephemeral[0], &k.q_c[0])
+    -- ORs every byte and declassifies only the all-zero verdict, which aborts the exchange in the open anyway.
+    var acc: secret u8 = 0
+    for i in 0 .. 32 do
+        acc <- acc | k.shared[i]
+    end
+    if (trust u8 acc) == 0 then return 0 end
+    kex_exchange_hash(k)
+    if not k.has_session_id then
+        mem.copy(&k.session_id[0], &k.h[0], 32)
+        k.has_session_id <- true
+    end
+    ed25519_sign(&k.signature[0], &k.h[0], 32, &keys_host_seed[0], &kex_host_pk[0])
+    kex_derive_key(k, 'C', &k.key_c2s[0])
+    kex_derive_key(k, 'D', &k.key_s2c[0])
+    kex_count <- kex_count + 1
+
+    var w: WireWriter
+    wire_writer_init(&w, out, cap)
+    wire_write_u8(&w, SSH_MSG_KEX_ECDH_REPLY)
+    wire_write_string(&w, &kex_hostkey_blob[0], kex_hostkey_blob_len)
+    wire_write_string(&w, &k.q_s[0], 32)
+    wire_write_u32(&w, (4 + 11 + 4 + 64) as u32)
+    wire_write_str(&w, KEX_HOSTKEY_NAME)
+    wire_write_string(&w, &k.signature[0], 64)
+    if not w.ok then return 0 end
+    return w.pos
+end
+
+const KEX_AK_NAME: str = ".ssh/authorized_keys"
+const KEX_AK_MAX: u64 = 16384
+const KEX_BLOB_LEN: u64 = 4 + 11 + 4 + 32
+
+static kex_ak_buf : [u8; KEX_AK_MAX] in fs
+static kex_ak_blob : [u8; 128] in fs
+static kex_ak_path : [u8; 256] in fs
+static kex_user : UserInfo in fs
+
+-- True when keys.tmxl holds at least one authorized key that is not an all-zero slot.
+proc kex_authorized_key_set() -> bool in any
+    return keys_authorized_active() > 0
+end
+
+-- True when pk equals one of the non-zero authorized keys from keys.tmxl.
+proc kex_env_key_allowed(pk: @u8) -> bool in any
+    for k in 0 .. keys_authorized_count() do
+        key = &keys_authorized[k * 32]
+        if not keys_all_zero(key, 32) and bytes_equal(pk, key, 32) then return true end
+    end
+    return false
+end
+
+proc kex_is_blank(c: u8) -> bool in any
+    return c == ' ' or c == 0x09
+end
+
+proc kex_be32(p: @u8) -> u32 in any
+    return p[0] as u32 << 24 | p[1] as u32 << 16 | p[2] as u32 << 8 | p[3] as u32
+end
+
+-- True when one authorized_keys line (not newline-terminated) is `ssh-ed25519 <base64>` and holds pk.
+proc kex_line_has_key(line: @u8, len: u64, pk: @u8) -> bool in any
+    var i: u64 = 0
+    while i < len and kex_is_blank(line[i]) do i <- i + 1 end
+    if i >= len or line[i] == '#' then return false end
+    if len - i < 12 or not str_equal_bytes(KEX_HOSTKEY_NAME, &line[i], 11) or not kex_is_blank(line[i + 11]) then return false end
+    i <- i + 11
+    while i < len and kex_is_blank(line[i]) do i <- i + 1 end
+    var j = i
+    while j < len and not kex_is_blank(line[j]) do j <- j + 1 end
+    n = base64_decode(&line[i], j - i, &kex_ak_blob[0], 128)
+    if n != KEX_BLOB_LEN then return false end
+    b = &kex_ak_blob[0]
+    if kex_be32(b) != 11 or not str_equal_bytes(KEX_HOSTKEY_NAME, &b[4], 11) then return false end
+    if kex_be32(&b[15]) != 32 then return false end
+    return bytes_equal(pk, &b[19], 32)
+end
+
+-- True when a file owner may grant logins to the user: the user, the system or an admin.
+proc kex_trusted_owner(owner: u32, uid: u32) -> bool in fs
+    if owner == uid or owner == FS_UID_SYSTEM then return true end
+    return users_is_admin(owner)
+end
+
+-- Reads <home>/.ssh/authorized_keys of the user on every call, so a new key works at once; the file counts only when a trusted owner wrote it.
+proc kex_file_key_allowed(uid: u32, pk: @u8) -> bool in fs
+    if not users_info(uid, &kex_user) then return false end
+    plen = path_resolve(&kex_user.home[0], kex_user.home_len, &KEX_AK_NAME.bytes[0], KEX_AK_NAME.len, &kex_ak_path[0], 256)
+    if plen == PATH_BAD then return false end
+    p = &kex_ak_path[0]
+    var st: FsStat
+    users_sys_begin()
+    found = fs_stat(p, plen, &st) and st.kind == FS_KIND_FILE and st.size > 0
+    users_sys_end()
+    if not found or not kex_trusted_owner(st.owner, uid) then return false end
+    var want = st.size
+    if want > KEX_AK_MAX then want <- KEX_AK_MAX end
+    users_sys_begin()
+    got = fs_read(p, plen, 0, &kex_ak_buf[0], want)
+    users_sys_end()
+    var start: u64 = 0
+    for pos in 0 .. got + 1 do
+        if pos == got or kex_ak_buf[pos] == 0x0A then
+            var end_pos = pos
+            if end_pos > start and kex_ak_buf[end_pos - 1] == 0x0D then end_pos <- end_pos - 1 end
+            if kex_line_has_key(&kex_ak_buf[start], end_pos - start, pk) then return true end
+            start <- pos + 1
+        end
+    end
+    return false
+end
+
+-- True when the user may log in with the public key pk: for tam a key from keys.tmxl, for every user an `ssh-ed25519` line of the own authorized_keys.
+proc kex_key_allowed(uid: u32, pk: @u8, len: u64) -> bool in any
+    if len != 32 or uid == USERS_NONE then return false end
+    if uid == USERS_TAM and kex_env_key_allowed(pk) then return true end
+    var ok = false
+    enter fs do
+        ok <- kex_file_key_allowed(uid, pk)
+    end
+    return ok
+end
+
+-- Verifies a user-authentication signature over the data RFC 4252 section 7 prescribes, made with the key pk.
+proc kex_verify_signature_for(pk: @u8, sig: @u8, data: @u8, len: u64) -> bool in any
+    return ed25519_verify(sig, data, len, pk)
+end
+
+-- Checks a password against the user's PBKDF2 hash; an unknown user (USERS_NONE) costs the same time and fails.
+proc kex_password_ok(uid: u32, p: @u8, len: u64) -> bool in any
+    var ok = false
+    enter fs do
+        ok <- users_check_password(uid, p, len)
+    end
+    return ok
+end
+
+-- The method list for SSH_MSG_USERAUTH_FAILURE; it is the same for every user name, so it tells nothing about the users.
+proc kex_auth_methods() -> str in any
+    return "publickey,password"
+end

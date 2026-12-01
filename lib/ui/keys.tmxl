@@ -1,0 +1,203 @@
+-- The key decoder of the toolkit: the bytes of key events become key codes with Shift and Ctrl, through the xterm sequences the console and the viewers send, and UTF-8 characters up to U+00FF become one character key with the Latin-1 byte.
+
+use "utf8.tmxl"
+
+const UI_KEY_NONE: u64 = 0
+const UI_KEY_CHAR: u64 = 1
+const UI_KEY_ENTER: u64 = 2
+const UI_KEY_TAB: u64 = 3
+const UI_KEY_BACKSPACE: u64 = 4
+const UI_KEY_ESC: u64 = 5
+const UI_KEY_UP: u64 = 6
+const UI_KEY_DOWN: u64 = 7
+const UI_KEY_LEFT: u64 = 8
+const UI_KEY_RIGHT: u64 = 9
+const UI_KEY_HOME: u64 = 10
+const UI_KEY_END: u64 = 11
+const UI_KEY_PGUP: u64 = 12
+const UI_KEY_PGDN: u64 = 13
+const UI_KEY_INSERT: u64 = 14
+const UI_KEY_DELETE: u64 = 15
+-- F1 is UI_KEY_F1, F12 is UI_KEY_F1 + 11.
+const UI_KEY_F1: u64 = 20
+
+-- One decoded key: the code, the byte of a character key (ASCII or Latin-1), and the modifiers.
+record UiKey
+    code  : u64
+    ch    : u8
+    shift : bool
+    ctrl  : bool
+end
+
+-- The decoder: nothing pending, an escape seen, inside ESC [, or inside ESC O.
+const UI_KS_NONE: u64 = 0
+const UI_KS_ESC: u64 = 1
+const UI_KS_CSI: u64 = 2
+const UI_KS_SS3: u64 = 3
+
+record UiKeys
+    state : u64
+    num   : u64
+    mod   : u64
+    semi  : bool
+    -- The UTF-8 character being gathered.
+    ubuf  : [u8; 4]
+    un    : u64
+end
+
+proc ui_keys_reset(d: @UiKeys) in any
+    d.state <- UI_KS_NONE
+    d.num <- 0
+    d.mod <- 1
+    d.semi <- false
+    d.un <- 0
+end
+
+proc ui_key_set(out: @UiKey, code: u64, ch: u8, mod: u64) in any
+    out.code <- code
+    out.ch <- ch
+    out.shift <- mod == 2 or mod == 4 or mod == 6 or mod == 8
+    out.ctrl <- mod >= 5
+end
+
+-- The code of ESC [ num ~.
+proc ui_key_tilde(num: u64) -> u64 in any
+    if num == 1 or num == 7 then return UI_KEY_HOME end
+    if num == 2 then return UI_KEY_INSERT end
+    if num == 3 then return UI_KEY_DELETE end
+    if num == 4 or num == 8 then return UI_KEY_END end
+    if num == 5 then return UI_KEY_PGUP end
+    if num == 6 then return UI_KEY_PGDN end
+    if num >= 11 and num <= 15 then return UI_KEY_F1 + num - 11 end
+    if num >= 17 and num <= 21 then return UI_KEY_F1 + 5 + num - 17 end
+    if num == 23 or num == 24 then return UI_KEY_F1 + 10 + num - 23 end
+    return UI_KEY_NONE
+end
+
+-- The code of a final letter of ESC [ or ESC O.
+proc ui_key_final(c: u8) -> u64 in any
+    if c == 'A' then return UI_KEY_UP end
+    if c == 'B' then return UI_KEY_DOWN end
+    if c == 'C' then return UI_KEY_RIGHT end
+    if c == 'D' then return UI_KEY_LEFT end
+    if c == 'H' then return UI_KEY_HOME end
+    if c == 'F' then return UI_KEY_END end
+    if c == 'P' then return UI_KEY_F1 end
+    if c == 'Q' then return UI_KEY_F1 + 1 end
+    if c == 'R' then return UI_KEY_F1 + 2 end
+    if c == 'S' then return UI_KEY_F1 + 3 end
+    return UI_KEY_NONE
+end
+
+-- Feeds one byte; true when a key is complete in out.
+proc ui_keys_feed(d: @UiKeys, b: u8, out: @UiKey) -> bool in any
+    if d.state == UI_KS_NONE then
+        if b >= 0x80 then
+            n = ui_utf8_feed(&d.ubuf[0], &d.un, b)
+            if n < 2 then return false end
+            c = ui_utf8_cell(&d.ubuf[0], n)
+            if c < 0xA0 then return false end
+            ui_key_set(out, UI_KEY_CHAR, c, 1)
+            return true
+        end
+        d.un <- 0
+        if b == 27 then
+            d.state <- UI_KS_ESC
+            return false
+        end
+        return ui_keys_plain(b, out)
+    end
+    if d.state == UI_KS_ESC then
+        if b == '[' then
+            d.state <- UI_KS_CSI
+            d.num <- 0
+            d.mod <- 1
+            d.semi <- false
+            return false
+        end
+        if b == 'O' then
+            d.state <- UI_KS_SS3
+            return false
+        end
+        -- A lone escape followed by anything else: the escape comes out, the byte starts afresh.
+        d.state <- UI_KS_NONE
+        ui_key_set(out, UI_KEY_ESC, 27, 1)
+        if b == 27 then d.state <- UI_KS_ESC end
+        return true
+    end
+    if d.state == UI_KS_SS3 then
+        d.state <- UI_KS_NONE
+        code = ui_key_final(b)
+        if code == UI_KEY_NONE then return false end
+        ui_key_set(out, code, 0, 1)
+        return true
+    end
+    -- Inside ESC [: digits, a semicolon, then the final byte.
+    if b >= '0' and b <= '9' then
+        if d.semi then d.mod <- d.mod * 10 + (b - '0') as u64 else d.num <- d.num * 10 + (b - '0') as u64 end
+        if d.semi and d.mod > 99 then d.mod <- 1 end
+        if d.num > 999 then d.num <- 0 end
+        return false
+    end
+    if b == ';' then
+        d.semi <- true
+        d.mod <- 0
+        return false
+    end
+    d.state <- UI_KS_NONE
+    var mod = d.mod
+    if not d.semi or mod == 0 then mod <- 1 end
+    -- ESC [ Z is Shift+Tab.
+    if b == 'Z' then
+        ui_key_set(out, UI_KEY_TAB, 9, 2)
+        return true
+    end
+    var code = UI_KEY_NONE
+    if b == '~' then
+        code <- ui_key_tilde(d.num)
+    else
+        code <- ui_key_final(b)
+    end
+    if code == UI_KEY_NONE then return false end
+    ui_key_set(out, code, 0, mod)
+    return true
+end
+
+-- A byte outside a sequence: Enter, Tab, Backspace, Ctrl+letter or a character.
+proc ui_keys_plain(b: u8, out: @UiKey) -> bool in any
+    if b == 13 or b == 10 then
+        ui_key_set(out, UI_KEY_ENTER, 13, 1)
+    elif b == 9 then
+        ui_key_set(out, UI_KEY_TAB, 9, 1)
+    elif b == 8 or b == 127 then
+        ui_key_set(out, UI_KEY_BACKSPACE, 8, 1)
+    elif b >= 1 and b <= 26 then
+        ui_key_set(out, UI_KEY_CHAR, b - 1 + 'a', 5)
+    elif b >= 32 and b <= 126 then
+        ui_key_set(out, UI_KEY_CHAR, b, 1)
+    else
+        return false
+    end
+    return true
+end
+
+-- Gives out a lone escape that no byte followed; the program calls it once its events are drained.
+proc ui_keys_flush(d: @UiKeys, out: @UiKey) -> bool in any
+    if d.state != UI_KS_ESC then return false end
+    d.state <- UI_KS_NONE
+    ui_key_set(out, UI_KEY_ESC, 27, 1)
+    return true
+end
+
+-- True when the key is the character c without Ctrl, in either case.
+proc ui_key_is(k: @UiKey, c: u8) -> bool in any
+    if k.code != UI_KEY_CHAR or k.ctrl then return false end
+    var x = k.ch
+    if x >= 'A' and x <= 'Z' then x <- x + 32 end
+    return x == c
+end
+
+-- True when the key is Ctrl with the letter c.
+proc ui_key_ctrl(k: @UiKey, c: u8) -> bool in any
+    return k.code == UI_KEY_CHAR and k.ctrl and k.ch == c
+end

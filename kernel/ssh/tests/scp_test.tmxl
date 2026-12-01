@@ -1,0 +1,742 @@
+-- Host test of scp.tmxl: command parsing with absolute and relative paths, sink and source sessions against a 2 MiB RAM disk with a capturing output hook.
+
+use "../scp.tmxl"
+
+const DISK_SIZE: u64 = 2097152
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+const CAP_MAX: u64 = 16384
+const BUF_SIZE: u64 = 16384
+const BIG: u64 = 10000
+const PUMP_BAD: u64 = 0xFFFFFFFFFFFFFFFF
+
+static disk : [u8; DISK_SIZE] in fs
+static disk_broken : bool in fs
+static cap_buf : [u8; CAP_MAX]
+static cap_len : u64
+static data : [u8; BUF_SIZE]
+static back : [u8; BUF_SIZE]
+static name_buf : [u8; 256]
+static long_buf : [u8; 512]
+static name_len : u64
+static sess : ScpSession
+
+
+-- The transfer as ssh.tmxl drives it: inside the domain fs, its output written out afterwards.
+proc t_scp_feed(s: @ScpSession, c: u8) in any
+    enter fs do
+        scp_feed(s, c)
+    end
+    scp_flush(s)
+end
+
+proc t_scp_pump(s: @ScpSession) in any
+    enter fs do
+        scp_pump(s)
+    end
+    scp_flush(s)
+end
+
+proc t_scp_begin_sink(s: @ScpSession, name: @u8, len: u64, into_dir: bool, write: proc(@u8, u64)) in any
+    scp_begin_sink(s, name, len, into_dir, write)
+    scp_flush(s)
+end
+
+proc t_scp_begin_source(s: @ScpSession, name: @u8, len: u64, write: proc(@u8, u64)) in any
+    scp_begin_source(s, name, len, write)
+    scp_flush(s)
+end
+
+proc t_scp_end_input(s: @ScpSession) in any
+    scp_end_input(s)
+    scp_flush(s)
+end
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+-- Write hook; disk_broken makes every write fail without touching the disk.
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if disk_broken then return false end
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+-- Output hook: appends to the capture buffer and drops what does not fit.
+proc cap_write(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if cap_len < CAP_MAX then
+            cap_buf[cap_len] <- p[i]
+            cap_len <- cap_len + 1
+        end
+    end
+end
+
+proc cap_clear() in any
+    cap_len <- 0
+end
+
+proc cap_at(pos: u64, s: str) -> bool in any
+    if pos + s.len > cap_len then return false end
+    for i in 0 .. s.len do
+        if cap_buf[pos + i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc cap_is(s: str) -> bool in any
+    return cap_len == s.len and cap_at(0, s)
+end
+
+-- True when cap_buf[at ..] holds the n bytes at p.
+proc cap_same(at: u64, p: @u8, n: u64) -> bool in any
+    if at + n > cap_len then return false end
+    for i in 0 .. n do
+        if cap_buf[at + i] != p[i] then return false end
+    end
+    return true
+end
+
+proc pattern(i: u64) -> u8 in any
+    return (i * 31 + (i >> 8) * 7 + 3) as u8
+end
+
+proc parse(cmd: str) -> u64 in any
+    mem.set(&name_buf[0], 0, 256)
+    name_len <- 99
+    return scp_parse_command(&cmd.bytes[0], cmd.len, &name_buf[0], &name_len)
+end
+
+-- Parses "scp -t " followed by n bytes 'a'.
+proc parse_long(n: u64) -> u64 in any
+    mem.copy(&long_buf[0], &"scp -t ".bytes[0], 7)
+    mem.set(&long_buf[7], 'a', n)
+    name_len <- 99
+    return scp_parse_command(&long_buf[0], 7 + n, &name_buf[0], &name_len)
+end
+
+-- Feeds a record line: the head such as "D0755 0 ", n bytes of c and a line end.
+proc feed_long(head: str, c: u8, n: u64) in any
+    feed(head)
+    for i in 0 .. n do
+        t_scp_feed(&sess, c)
+    end
+    t_scp_feed(&sess, '\n')
+end
+
+proc name_is(s: str) -> bool in any
+    if name_len != s.len then return false end
+    for i in 0 .. s.len do
+        if name_buf[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc feed(s: str) in any
+    for i in 0 .. s.len do
+        t_scp_feed(&sess, s.bytes[i])
+    end
+end
+
+proc feed_bytes(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        t_scp_feed(&sess, p[i])
+    end
+end
+
+proc begin_sink(name: str) in any
+    cap_clear()
+    t_scp_begin_sink(&sess, &name.bytes[0], name.len, false, cap_write)
+end
+
+proc begin_sink_r(name: str) in any
+    cap_clear()
+    t_scp_begin_sink(&sess, &name.bytes[0], name.len, true, cap_write)
+end
+
+-- Ends the client input and reports whether the session is done without failure.
+proc finish() -> bool in any
+    t_scp_end_input(&sess)
+    return scp_done(&sess) and not scp_failed(&sess)
+end
+
+proc begin_source(name: str) in any
+    cap_clear()
+    t_scp_begin_source(&sess, &name.bytes[0], name.len, cap_write)
+end
+
+proc nexists(name: str) -> bool in any
+    return t_fs_exists(&name.bytes[0], name.len)
+end
+
+proc nsize(name: str) -> u64 in any
+    return t_fs_size(&name.bytes[0], name.len)
+end
+
+-- Replaces the file with the n bytes at p.
+proc put_file(name: str, p: @u8, n: u64) -> bool in any
+    if nexists(name) and not t_fs_delete(&name.bytes[0], name.len) then return false end
+    return t_fs_write(&name.bytes[0], name.len, 0, p, n)
+end
+
+-- True when the file holds exactly the n bytes at p.
+proc file_is(name: str, p: @u8, n: u64) -> bool in any
+    if nsize(name) != n then return false end
+    mem.set(&back[0], 0xEE, BUF_SIZE)
+    if t_fs_read(&name.bytes[0], name.len, 0, &back[0], BUF_SIZE) != n then return false end
+    for i in 0 .. n do
+        if back[i] != p[i] then return false end
+    end
+    return true
+end
+
+-- Calls scp_pump until a call sends nothing and returns how many calls sent bytes, PUMP_BAD when one call sent more than 4 KiB plus one byte.
+proc pump_all(limit: u64) -> u64 in any
+    var calls: u64 = 0
+    for k in 0 .. limit do
+        before = cap_len
+        t_scp_pump(&sess)
+        sent = cap_len - before
+        if sent > SCP_PIECE + 1 then return PUMP_BAD end
+        if sent == 0 then return calls end
+        calls <- calls + 1
+    end
+    return calls
+end
+
+proc scp_fail_after_eof() -> bool in any
+    t_scp_end_input(&sess)
+    return scp_failed(&sess) and not scp_done(&sess)
+end
+
+-- The kernel procedures the test calls, each through the domain fs.
+proc t_fs_as(uid: u32, admin: bool) in any
+    enter fs do
+        fs_as(uid, admin)
+    end
+end
+
+proc t_fs_as_system() in any
+    enter fs do
+        fs_as_system()
+    end
+end
+
+proc t_fs_chmod(path: @u8, len: u64, mode: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_chmod(path, len, mode)
+    end
+    return r
+end
+
+proc t_fs_delete(name: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_delete(name, len)
+    end
+    return r
+end
+
+proc t_fs_exists(name: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_exists(name, len)
+    end
+    return r
+end
+
+proc t_fs_forget() in any
+    enter fs do
+        fs_forget()
+    end
+end
+
+proc t_fs_format(sectors: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_format(sectors)
+    end
+    return r
+end
+
+proc t_fs_mkdir(path: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_mkdir(path, len)
+    end
+    return r
+end
+
+proc t_fs_mount() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_mount()
+    end
+    return r
+end
+
+proc t_fs_read(name: @u8, len: u64, offset: u64, buf: @u8, max: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_read(name, len, offset, buf, max)
+    end
+    return r
+end
+
+proc t_fs_size(name: @u8, len: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_size(name, len)
+    end
+    return r
+end
+
+proc t_fs_truncate(name: @u8, len: u64, size: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_truncate(name, len, size)
+    end
+    return r
+end
+
+proc t_fs_write(name: @u8, len: u64, offset: u64, data: @u8, n: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_write(name, len, offset, data, n)
+    end
+    return r
+end
+
+proc kmain(u: u64) -> u64 in boot
+    enter fs do
+        blk_sectors <- DISK_SECTORS
+        blk_read <- ram_read
+        blk_write <- ram_write
+    end
+    for i in 0 .. BUF_SIZE do
+        data[i] <- pattern(i)
+    end
+    if not t_fs_format(DISK_SECTORS) then return 100 end
+    s = &sess
+
+    -- 1: a plain sink command.
+    if parse("scp -t foo.txt") != SCP_CMD_SINK or not name_is("foo.txt") then return 1 end
+
+    -- 2: option groups before the mode, alone and combined.
+    if parse("scp -p -t foo.txt") != SCP_CMD_SINK or not name_is("foo.txt") then return 2 end
+    if parse("scp -pt foo.txt") != SCP_CMD_SINK or not name_is("foo.txt") then return 2 end
+    if parse("scp -v -r -d -t  bar") != SCP_CMD_SINK or not name_is("bar") then return 2 end
+
+    -- 3: a source command; "~/" means the home, so the path is not absolute.
+    if parse("scp -f foo.txt") != SCP_CMD_SOURCE or not name_is("foo.txt") or scp_parse_absolute() then return 3 end
+    if parse("scp -p -f ~/notes") != SCP_CMD_SOURCE or not name_is("notes") or scp_parse_absolute() then return 3 end
+
+    -- 4: the full path stays, only a leading "./" or "/" is dropped; a leading "/" marks the path as absolute.
+    if parse("scp -t /tmp/dir/x") != SCP_CMD_SINK or not name_is("tmp/dir/x") or not scp_parse_absolute() then return 4 end
+    if parse("scp -t ./kernel/net/tcp.tmxl") != SCP_CMD_SINK or not name_is("kernel/net/tcp.tmxl") or scp_parse_absolute() then return 4 end
+    if parse("scp -f kernel/main.tmxl") != SCP_CMD_SOURCE or not name_is("kernel/main.tmxl") then return 4 end
+
+    -- 5: one pair of surrounding quotes is stripped, spaces inside quotes stay.
+    if parse("scp -t 'a b.txt'") != SCP_CMD_SINK or not name_is("a b.txt") then return 5 end
+    if parse("scp -f \"/x/q.txt\"") != SCP_CMD_SOURCE or not name_is("x/q.txt") then return 5 end
+
+    -- 6: paths without a usable name keep the mode with length 0.
+    if parse("scp -t .") != SCP_CMD_SINK or name_len != 0 then return 6 end
+    if parse("scp -t ~") != SCP_CMD_SINK or name_len != 0 then return 6 end
+    if parse("scp -f ..") != SCP_CMD_SOURCE or name_len != 0 then return 6 end
+    if parse("scp -t /") != SCP_CMD_SINK or name_len != 0 or not scp_parse_absolute() then return 6 end
+    if parse("scp -t ./") != SCP_CMD_SINK or name_len != 0 then return 6 end
+    if parse("scp -t /tmp/dir/") != SCP_CMD_SINK or not name_is("tmp/dir") then return 6 end
+    if parse("scp -t ''") != SCP_CMD_SINK or name_len != 0 then return 6 end
+    if parse("scp -t") != SCP_CMD_SINK or name_len != 0 then return 6 end
+    if parse_long(255) != SCP_CMD_SINK or name_len != 0 then return 6 end
+    if parse_long(254) != SCP_CMD_SINK or name_len != 254 then return 6 end
+
+    -- 7: other commands, a missing mode and both modes are not scp transfers.
+    if parse("ls -la") != SCP_CMD_NONE or name_len != 0 then return 7 end
+    if parse("scp") != SCP_CMD_NONE or parse("scpx -t a") != SCP_CMD_NONE or parse("") != SCP_CMD_NONE then return 7 end
+    if parse("scp foo") != SCP_CMD_NONE or parse("scp -tf foo") != SCP_CMD_NONE then return 7 end
+
+    -- 8: after "--" a token starting with a dash is the path.
+    if parse("scp -t -- -dash") != SCP_CMD_SINK or not name_is("-dash") then return 8 end
+
+    -- 9: a sink stores 20 bytes under the command-line name and answers three zero bytes at the right moments.
+    if not put_file("foo.txt", &data[100], 5000) then return 9 end
+    begin_sink("foo.txt")
+    if not cap_is("\0") or scp_done(s) or scp_failed(s) then return 9 end
+    feed("C0644 20 other.txt\n")
+    if not cap_is("\0\0") or not file_is("foo.txt", &data[0], 0) then return 9 end
+    feed_bytes(&data[0], 19)
+    if not cap_is("\0\0") or scp_done(s) or scp_failed(s) then return 9 end
+    feed_bytes(&data[19], 1)
+    if not cap_is("\0\0") or scp_done(s) then return 9 end
+    feed("\0")
+    if not cap_is("\0\0\0") or scp_done(s) or scp_failed(s) or not finish() then return 9 end
+    if not file_is("foo.txt", &data[0], 20) or nexists("other.txt") or s.bytes != 20 then return 9 end
+
+    -- 10: nothing happens after done.
+    feed("C0644 5 foo.txt\n\0")
+    t_scp_pump(s)
+    if not cap_is("\0\0\0") or not scp_done(s) or scp_failed(s) or not file_is("foo.txt", &data[0], 20) then return 10 end
+
+    -- 11: a time line before the file record is acknowledged and ignored.
+    begin_sink("t.txt")
+    feed("T1700000000 0 1700000000 0\n")
+    if not cap_is("\0\0") or scp_done(s) or scp_failed(s) then return 11 end
+    feed("C0600 7 t.txt\n")
+    if not cap_is("\0\0\0") then return 11 end
+    feed("tvalue!\0")
+    if not cap_is("\0\0\0\0") or scp_done(s) or not finish() or nsize("t.txt") != 7 then return 11 end
+
+    -- 12: a 10000-byte file fed byte by byte spans three pieces.
+    begin_sink("big.bin")
+    feed("C0644 10000 some name with spaces.bin\n")
+    if not cap_is("\0\0") then return 12 end
+    feed_bytes(&data[0], 4096)
+    if nsize("big.bin") != 4096 or s.bytes != 4096 then return 12 end
+    feed_bytes(&data[4096], BIG - 4096)
+    if not cap_is("\0\0") or scp_done(s) then return 12 end
+    feed("\0")
+    if not cap_is("\0\0\0") or scp_done(s) or not finish() or s.bytes != BIG then return 12 end
+    if not file_is("big.bin", &data[0], BIG) then return 12 end
+
+    -- 13: an empty file has no data phase and replaces old content.
+    if not put_file("empty.txt", &data[0], 300) then return 13 end
+    begin_sink("empty.txt")
+    feed("C0644 0 empty.txt\n")
+    if not cap_is("\0\0") or scp_done(s) then return 13 end
+    feed("\0")
+    if not cap_is("\0\0\0") or not finish() or not file_is("empty.txt", &data[0], 0) then return 13 end
+
+    -- 14: a directory record is refused and the session fails for good.
+    begin_sink("dir")
+    feed("D0755 0 dir\n")
+    if not cap_is("\0\x01scp: directories are not supported\n") or not scp_failed(s) or scp_done(s) then return 14 end
+    feed("C0644 1 dir\nx\0")
+    t_scp_pump(s)
+    if not cap_is("\0\x01scp: directories are not supported\n") or not scp_failed(s) or nexists("dir") then return 14 end
+
+    -- 15: an end-of-directory record is refused too.
+    begin_sink("dir")
+    feed("E\n")
+    if not cap_at(0, "\0\x01") or not scp_failed(s) then return 15 end
+
+    -- 16: file records without a size or with a malformed mode are refused.
+    begin_sink("nosize")
+    feed("C0644 nosize\n")
+    if cap_len < 3 or not cap_at(0, "\0\x01") or cap_buf[cap_len - 1] != '\n' or not scp_failed(s) then return 16 end
+    begin_sink("nosize")
+    feed("C0644\n")
+    if not cap_at(0, "\0\x01") or not scp_failed(s) then return 16 end
+    begin_sink("nosize")
+    feed("C0644 12\n")
+    if not cap_at(0, "\0\x01") or not scp_failed(s) then return 16 end
+    begin_sink("nosize")
+    feed("C0948 12 x\n")
+    if not cap_at(0, "\0\x01") or not scp_failed(s) or nexists("nosize") then return 16 end
+
+    -- 17: an empty line and an unknown record are protocol errors.
+    begin_sink("x")
+    feed("\n")
+    if not cap_at(0, "\0\x01") or not scp_failed(s) then return 17 end
+    begin_sink("x")
+    feed("Q\n")
+    if not cap_at(0, "\0\x01") or not scp_failed(s) or nexists("x") then return 17 end
+
+    -- 18: a file record beyond the maximum file size is refused before anything is created.
+    begin_sink("huge")
+    feed("C0644 99999999999 huge\n")
+    if not cap_is("\0\x01scp: file too large\n") or not scp_failed(s) or nexists("huge") then return 18 end
+
+    -- 19: an empty command-line target takes the name of the file record.
+    cap_clear()
+    t_scp_begin_sink(s, &name_buf[0], 0, false, cap_write)
+    if not cap_is("\0") then return 19 end
+    feed("C0644 3 abc\nxyz\0")
+    if not cap_is("\0\0\0") or scp_failed(s) or not finish() or not file_is("abc", &"xyz".bytes[0], 3) then return 19 end
+    if not t_fs_delete(&"abc".bytes[0], 3) then return 19 end
+
+    -- 20: a name the file system rejects fails at the truncate, one in a read-only directory with the file system's text.
+    begin_sink("aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffff")
+    feed("C0644 3 abc\n")
+    if not cap_is("\0\x01scp: aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffff: cannot create file\n") or not scp_failed(s) then return 20 end
+    if not t_fs_mkdir(&"ro".bytes[0], 2) or not t_fs_chmod(&"ro".bytes[0], 2, 5 * 8 + 5) then return 20 end
+    t_fs_as(1000, false)
+    begin_sink("ro/x")
+    feed("C0644 3 abc\n")
+    t_fs_as_system()
+    if not cap_is("\0\x01scp: ro/x: permission denied\n") or not scp_failed(s) then return 20 end
+
+    -- 21: an unmounted file system is refused.
+    t_fs_forget()
+    begin_sink("unmounted")
+    feed("C0644 3 abc\n")
+    if not cap_is("\0\x01scp: file system not mounted\n") or not scp_failed(s) then return 21 end
+    if not t_fs_mount() or not file_is("big.bin", &data[0], BIG) then return 21 end
+
+    -- 22: an error from the client in place of the trailing zero fails without a reply.
+    begin_sink("cut.txt")
+    feed("C0644 2 cut.txt\nab\x01scp: read error\n")
+    if not cap_is("\0\0") or not scp_failed(s) or scp_done(s) then return 22 end
+
+    -- 23: a client warning line in place of a record fails without a reply.
+    begin_sink("warn.txt")
+    feed("\x01scp: warn.txt: No such file or directory\n")
+    if not cap_is("\0") or not scp_failed(s) then return 23 end
+
+    -- 24: a failing device write consumes the rest of the data and the trailing zero, then reports the error.
+    begin_sink("wf.bin")
+    feed("C0644 10000 wf.bin\n")
+    if not cap_is("\0\0") then return 24 end
+    enter fs do
+        disk_broken <- true
+    end
+    feed_bytes(&data[0], BIG)
+    enter fs do
+        disk_broken <- false
+    end
+    if not cap_is("\0\0") or scp_done(s) or scp_failed(s) then return 24 end
+    feed("\0")
+    if not cap_is("\0\0\x01scp: write failed\n") or not scp_failed(s) or scp_done(s) then return 24 end
+    if not t_fs_mount() or not file_is("big.bin", &data[0], BIG) then return 24 end
+
+    -- 25: a source sends the header for a small file, the data with the trailing zero, then waits for the final zero.
+    if not put_file("src.txt", &data[50], 20) then return 25 end
+    begin_source("src.txt")
+    t_scp_pump(s)
+    if cap_len != 0 or scp_done(s) or scp_failed(s) then return 25 end
+    feed("\0")
+    if not cap_is("C0644 20 src.txt\n") then return 25 end
+    t_scp_pump(s)
+    if not cap_is("C0644 20 src.txt\n") then return 25 end
+    feed("\0")
+    cap_clear()
+    if pump_all(10) != 1 or cap_len != 21 or not cap_same(0, &data[50], 20) or cap_buf[20] != 0 then return 25 end
+    if scp_done(s) or scp_failed(s) or s.bytes != 20 then return 25 end
+    feed("\0")
+    if not scp_done(s) or scp_failed(s) or cap_len != 21 then return 25 end
+
+    -- 26: nothing happens after a finished source.
+    feed("\0\0")
+    t_scp_pump(s)
+    if cap_len != 21 or not scp_done(s) then return 26 end
+
+    -- 27: a 10000-byte source goes out in pieces of at most 4 KiB plus the trailing zero.
+    begin_source("big.bin")
+    feed("\0")
+    if not cap_is("C0644 10000 big.bin\n") then return 27 end
+    feed("\0")
+    cap_clear()
+    if pump_all(10) != 3 or cap_len != BIG + 1 then return 27 end
+    if not cap_same(0, &data[0], BIG) or cap_buf[BIG] != 0 or s.bytes != BIG then return 27 end
+    if scp_done(s) then return 27 end
+    feed("\0")
+    if not scp_done(s) or scp_failed(s) then return 27 end
+
+    -- 28: an empty source file sends only the trailing zero.
+    begin_source("empty.txt")
+    feed("\0")
+    if not cap_is("C0644 0 empty.txt\n") then return 28 end
+    feed("\0")
+    cap_clear()
+    if pump_all(10) != 1 or not cap_is("\0") then return 28 end
+    feed("\0")
+    if not scp_done(s) then return 28 end
+
+    -- 29: a missing file and an empty name answer an error and fail.
+    begin_source("missing.txt")
+    feed("\0")
+    if not cap_is("\x01scp: missing.txt: No such file\n") or not scp_failed(s) or scp_done(s) then return 29 end
+    feed("\0")
+    t_scp_pump(s)
+    if not cap_is("\x01scp: missing.txt: No such file\n") then return 29 end
+    cap_clear()
+    t_scp_begin_source(s, &name_buf[0], 0, cap_write)
+    feed("\0")
+    if not cap_at(0, "\x01") or not scp_failed(s) then return 29 end
+
+    -- 30: an error from the client in place of a zero fails the source without a reply.
+    begin_source("src.txt")
+    feed("\x01")
+    if cap_len != 0 or not scp_failed(s) then return 30 end
+    begin_source("src.txt")
+    feed("\0\x01scp: src.txt: Permission denied\n")
+    if not cap_is("C0644 20 src.txt\n") or not scp_failed(s) then return 30 end
+    t_scp_pump(s)
+    if not cap_is("C0644 20 src.txt\n") then return 30 end
+    begin_source("src.txt")
+    feed("\0\0")
+    cap_clear()
+    if pump_all(10) != 1 then return 30 end
+    feed("\x02")
+    if not scp_failed(s) or scp_done(s) then return 30 end
+
+    -- 31: a byte from the client during the data phase fails the source.
+    begin_source("big.bin")
+    feed("\0\0")
+    cap_clear()
+    t_scp_pump(s)
+    if cap_len != SCP_PIECE then return 31 end
+    feed("\0")
+    t_scp_pump(s)
+    if cap_len != SCP_PIECE or not scp_failed(s) then return 31 end
+
+    -- 32: a source on an unmounted file system finds no file.
+    t_fs_forget()
+    begin_source("big.bin")
+    feed("\0")
+    if not cap_is("\x01scp: big.bin: No such file\n") or not scp_failed(s) then return 32 end
+    if not t_fs_mount() then return 32 end
+
+    -- 33: a file that shrinks during the transfer is padded with zeros and reported as a read error after the data.
+    begin_source("big.bin")
+    feed("\0\0")
+    cap_clear()
+    t_scp_pump(s)
+    if cap_len != SCP_PIECE then return 33 end
+    if not t_fs_truncate(&"big.bin".bytes[0], 7, 5000) then return 33 end
+    if pump_all(10) != 3 or cap_len != BIG + 27 then return 33 end
+    if not cap_same(0, &data[0], 5000) or cap_buf[5000] != 0 or cap_buf[BIG - 1] != 0 then return 33 end
+    if not cap_at(BIG, "\x01scp: big.bin: read failed\n") or not scp_failed(s) then return 33 end
+
+    -- 35: flags: -r and -d are recorded, a plain command clears them.
+    if parse("scp -r -t kernel") != SCP_CMD_SINK or scp_parse_flags() != SCP_FLAG_RECURSIVE then return 35 end
+    if parse("scp -rpt .") != SCP_CMD_SINK or scp_parse_flags() != SCP_FLAG_RECURSIVE then return 35 end
+    if parse("scp -d -t dir") != SCP_CMD_SINK or scp_parse_flags() != SCP_FLAG_RECURSIVE then return 35 end
+    if parse("scp -t foo") != SCP_CMD_SINK or scp_parse_flags() != 0 then return 35 end
+    if parse("ls -r") != SCP_CMD_NONE or scp_parse_flags() != 0 then return 35 end
+
+    -- 36: a session carries two files and ends only when the client closes its input.
+    begin_sink("")
+    feed("C0644 3 a.txt\nabc\0")
+    if not cap_is("\0\0\0") or scp_done(s) or scp_failed(s) then return 36 end
+    feed("C0644 4 b.txt\nwxyz\0")
+    if not cap_is("\0\0\0\0\0") or scp_done(s) or scp_failed(s) then return 36 end
+    if not finish() or not file_is("a.txt", &"abc".bytes[0], 3) or not file_is("b.txt", &"wxyz".bytes[0], 4) then return 36 end
+    if scp_failed(s) or s.bytes != 7 then return 36 end
+
+    -- 37: a recursive session creates path names from D, C and E records.
+    begin_sink_r("")
+    feed("D0755 0 kernel\n")
+    feed("C0644 2 main.tmxl\nhi\0")
+    feed("D0755 0 net\n")
+    feed("C0644 3 tcp.tmxl\ntcp\0")
+    feed("E\n")
+    feed("C0644 1 shell.tmxl\ns\0")
+    feed("E\n")
+    feed("C0644 1 top.tmxl\nt\0")
+    if not cap_is("\0\0\0\0\0\0\0\0\0\0\0\0\0") or scp_failed(s) or scp_done(s) then return 37 end
+    if not finish() then return 37 end
+    if not file_is("kernel/main.tmxl", &"hi".bytes[0], 2) or not file_is("kernel/net/tcp.tmxl", &"tcp".bytes[0], 3) then return 37 end
+    if not file_is("kernel/shell.tmxl", &"s".bytes[0], 1) or not file_is("top.tmxl", &"t".bytes[0], 1) then return 37 end
+
+    -- 38: the command-line target is the first prefix; -p time lines may precede D and C records.
+    begin_sink_r("out")
+    feed("T1700000000 0 1700000000 0\nD0755 0 d\nT1700000000 0 1700000000 0\nC0644 1 f.txt\nq\0E\n")
+    if not cap_is("\0\0\0\0\0\0\0") or scp_failed(s) or not finish() then return 38 end
+    if not file_is("out/d/f.txt", &"q".bytes[0], 1) or nexists("f.txt") then return 38 end
+
+    -- 39: eight directory levels nest, a ninth fails; a directory name beyond 58 bytes and a prefix beyond 254 bytes fail.
+    begin_sink_r("")
+    feed("D0755 0 a\nD0755 0 b\nD0755 0 c\nD0755 0 d\nD0755 0 e\nD0755 0 f\nD0755 0 g\nD0755 0 h\n")
+    if scp_failed(s) then return 39 end
+    feed("C0644 1 x\nx\0")
+    if scp_failed(s) or not file_is("a/b/c/d/e/f/g/h/x", &"x".bytes[0], 1) then return 39 end
+    feed("D0755 0 i\n")
+    if not scp_failed(s) then return 39 end
+    begin_sink_r("")
+    feed_long("D0755 0 ", 'z', 59)
+    if not scp_failed(s) then return 39 end
+    begin_sink_r("")
+    for k in 0 .. 4 do
+        feed_long("D0755 0 ", 'z', 58)
+    end
+    if scp_failed(s) then return 39 end
+    feed_long("D0755 0 ", 'z', 17)
+    if scp_failed(s) then return 39 end
+    feed("D0755 0 a\n")
+    if not scp_failed(s) then return 39 end
+
+    -- 40: an E without a directory fails, also after a balanced pair.
+    begin_sink_r("")
+    feed("E\n")
+    if not cap_at(0, "\0\x01") or not scp_failed(s) then return 40 end
+    begin_sink_r("")
+    feed("D0755 0 q\nE\nE\n")
+    if not scp_failed(s) then return 40 end
+    begin_sink_r("")
+    feed("D0755 0 a/b\n")
+    if not scp_failed(s) then return 40 end
+    begin_sink_r("")
+    feed("D0755 0 ..\n")
+    if not scp_failed(s) then return 40 end
+
+    -- 41: an over-long or invalid name is refused for that file only, the session goes on.
+    begin_sink_r("")
+    feed("D0755 0 dir\n")
+    cap_clear()
+    feed_long("C0644 9 ", 'n', 59)
+    if not cap_at(0, "\x01scp: dir/nnnnn") or not cap_at(cap_len - 21, "n: invalid file name\n") then return 41 end
+    if scp_failed(s) or scp_done(s) then return 41 end
+    cap_clear()
+    feed("C0644 1 ..\n")
+    if not cap_is("\x01scp: dir/..: invalid file name\n") or scp_failed(s) then return 41 end
+    feed("E\n")
+    cap_clear()
+    feed("C0644 1 ok\nk\0")
+    if not cap_is("\0\0") or scp_failed(s) or not finish() or not file_is("ok", &"k".bytes[0], 1) then return 41 end
+
+    -- 42: client EOF in the middle of a record, of data or before the final zero fails the session.
+    begin_sink_r("")
+    feed("C0644 5 half.txt\nab")
+    if not scp_fail_after_eof() then return 42 end
+    begin_sink_r("")
+    feed("C0644 1 half.txt\nx")
+    t_scp_end_input(s)
+    if not scp_failed(s) or scp_done(s) then return 42 end
+    begin_sink_r("")
+    feed("C0644")
+    t_scp_end_input(s)
+    if not scp_failed(s) then return 42 end
+    t_scp_end_input(s)
+    if not scp_failed(s) then return 42 end
+
+    -- 43: end of input on an idle or a fresh sink and on a finished source.
+    begin_sink("")
+    if not finish() then return 43 end
+    begin_source("src.txt")
+    feed("\0\0")
+    cap_clear()
+    if pump_all(10) != 1 then return 43 end
+    feed("\0")
+    t_scp_end_input(s)
+    if not scp_done(s) or scp_failed(s) then return 43 end
+    begin_source("src.txt")
+    t_scp_end_input(s)
+    if not scp_failed(s) then return 43 end
+
+    -- 44: the source header carries only the base name of a path.
+    if not put_file("kernel/main.tmxl", &data[0], 10) then return 44 end
+    begin_source("kernel/main.tmxl")
+    feed("\0")
+    if not cap_is("C0644 10 main.tmxl\n") then return 44 end
+    feed("\0")
+    cap_clear()
+    if pump_all(10) != 1 or cap_len != 11 then return 44 end
+    feed("\0")
+    if not scp_done(s) then return 44 end
+
+    -- 45: a single-file sink with a path target keeps the full path as the name.
+    begin_sink("kernel/one.tmxl")
+    feed("C0644 1 one.tmxl\n1\0")
+    if not finish() or not file_is("kernel/one.tmxl", &"1".bytes[0], 1) then return 45 end
+
+    -- 34: a zeroed session ignores everything.
+    mem.set(trust @u8 s, 0, sizeof(ScpSession))
+    t_scp_feed(s, 0)
+    t_scp_pump(s)
+    if scp_done(s) or scp_failed(s) then return 34 end
+    return 0
+end

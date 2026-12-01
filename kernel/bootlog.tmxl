@@ -1,0 +1,383 @@
+-- Boot log: keeps what the kernel writes to the serial console, mirrors it onto the framebuffer during the boot and saves it as BOOTLOG.TXT on the ESP.
+
+use "serial.tmxl"
+use "fb.tmxl"
+use "vfs.tmxl"
+
+-- The first 32 KiB of a boot stay, after them the newest 32 KiB in a ring.
+const BOOTLOG_HEAD: u64 = 32768
+const BOOTLOG_RING: u64 = 32768
+const BOOTLOG_RING_MASK: u64 = 32767
+
+-- The screen text covers 2048x1536 pixels in 8x8 cells.
+const BOOTLOG_COLS_MAX: u64 = 256
+const BOOTLOG_ROWS_MAX: u64 = 192
+const BOOTLOG_CELLS: u64 = 49152
+const BOOTLOG_FG: u32 = 0x00FFFFFF
+const BOOTLOG_BG: u32 = 0
+
+-- Room for the whole log with every line end turned into CR LF and the gap line.
+const BOOTLOG_FILE_MAX: u64 = 131200
+const BOOTLOG_PATH: str = "/boot/BOOTLOG.TXT"
+-- A root partition on a shared disk has no ESP, so its log goes into TamFS.
+const BOOTLOG_TAMFS_PATH: str = "/var/log/BOOTLOG.TXT"
+-- The boot log on an ESP that TamXOs shares with another system.
+const BOOTLOG_SHARED_PATH: str = "/boot/EFI/TamXOs/BOOTLOG.TXT"
+const BOOTLOG_MSG_MAX: u64 = 96
+
+-- A save waits 10 s after the last change and comes at most once a minute, at the timer's 100 Hz.
+const BOOTLOG_QUIET_TICKS: u64 = 1000
+const BOOTLOG_GAP_TICKS: u64 = 6000
+
+static bootlog_head : [u8; 32768]
+static bootlog_ring : [u8; 32768]
+static bootlog_total : u64
+
+-- The text on the screen belongs to the domain desk; bootlog_mirroring says on the first core whether the tap feeds it.
+static bootlog_text : [u8; 49152] in desk
+static bootlog_on : bool in desk
+static bootlog_busy : bool in desk
+static bootlog_draw : bool in desk
+static bootlog_cols : u64 in desk
+static bootlog_rows : u64 in desk
+static bootlog_row : u64 in desk
+static bootlog_col : u64 in desk
+static bootlog_mirroring : bool
+
+static bootlog_file : [u8; 131200]
+static bootlog_msg : [u8; 96]
+static bootlog_saved_total : u64
+static bootlog_save_ok : bool
+static bootlog_said_ok : bool
+static bootlog_said_fail : bool
+static bootlog_save_mark : bool
+static bootlog_seen : u64
+static bootlog_changed_at : u64
+static bootlog_saved_at : u64
+static bootlog_have_saved : bool
+
+-- The ESP writer and the serial console as the boot log sees them; host tests replace these with stand-ins.
+static bootlog_write : proc(@u8, u64, @u8, u64) -> bool = bootlog_write_fs
+
+-- boot_write_file inside the domain fs.
+proc bootlog_write_fs(a0: @u8, a1: u64, a2: @u8, a3: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- boot_write_file(a0, a1, a2, a3)
+    end
+    return r
+end
+static bootlog_path : str = "/boot/BOOTLOG.TXT"
+static bootlog_log : proc(@u8, u64) = serial_line_bytes
+
+-- The log
+
+proc bootlog_put(c: u8) in any
+    t = bootlog_total
+    if t < BOOTLOG_HEAD then
+        bootlog_head[t] <- c
+    else
+        bootlog_ring[(t - BOOTLOG_HEAD) & BOOTLOG_RING_MASK] <- c
+    end
+    bootlog_total <- t + 1
+    if bootlog_mirroring then
+        enter desk do
+            if bootlog_on then bootlog_mirror(c) end
+        end
+    end
+end
+
+proc bootlog_head_len() -> u64 in any
+    if bootlog_total < BOOTLOG_HEAD then return bootlog_total end
+    return BOOTLOG_HEAD
+end
+
+proc bootlog_ring_len() -> u64 in any
+    if bootlog_total <= BOOTLOG_HEAD then return 0 end
+    n = bootlog_total - BOOTLOG_HEAD
+    if n > BOOTLOG_RING then return BOOTLOG_RING end
+    return n
+end
+
+-- The bytes that fell out of the ring between the head and the oldest kept byte.
+proc bootlog_dropped() -> u64 in any
+    if bootlog_total <= BOOTLOG_HEAD + BOOTLOG_RING then return 0 end
+    return bootlog_total - BOOTLOG_HEAD - BOOTLOG_RING
+end
+
+proc bootlog_size() -> u64 in any
+    return bootlog_head_len() + bootlog_ring_len()
+end
+
+-- The byte at index i of the kept log, oldest first; i must be below bootlog_size.
+proc bootlog_byte(i: u64) -> u8 in any
+    h = bootlog_head_len()
+    if i < h then return bootlog_head[i] end
+    oldest = bootlog_total - BOOTLOG_HEAD - bootlog_ring_len()
+    return bootlog_ring[(oldest + i - h) & BOOTLOG_RING_MASK]
+end
+
+proc bootlog_copy(out: @u8, cap: u64) -> u64 in any
+    var n = bootlog_size()
+    if n > cap then n <- cap end
+    for i in 0 .. n do
+        out[i] <- bootlog_byte(i)
+    end
+    return n
+end
+
+-- The screen
+
+-- Sets one text cell and draws it while drawing is on.
+proc bootlog_cell(row: u64, col: u64, c: u8) in any
+    if row >= bootlog_rows or col >= bootlog_cols then return end
+    bootlog_text[row * bootlog_cols + col] <- c
+    if bootlog_draw then
+        fb_char((col * 8) as u32, (row * 8) as u32, c, BOOTLOG_FG, BOOTLOG_BG)
+    end
+end
+
+-- Moves the text up by half the screen, drawing only the cells that change.
+proc bootlog_scroll() in any
+    var shift = bootlog_rows / 2
+    if shift == 0 then shift <- 1 end
+    for row in 0 .. bootlog_rows do
+        for col in 0 .. bootlog_cols do
+            var c: u8 = ' '
+            if row + shift < bootlog_rows then c <- bootlog_text[(row + shift) * bootlog_cols + col] end
+            if bootlog_text[row * bootlog_cols + col] != c then bootlog_cell(row, col, c) end
+        end
+    end
+    bootlog_row <- bootlog_rows - shift
+end
+
+proc bootlog_newline() in any
+    bootlog_col <- 0
+    bootlog_row <- bootlog_row + 1
+    if bootlog_row >= bootlog_rows then bootlog_scroll() end
+end
+
+-- Puts one byte of the log on the screen text: LF ends the line, CR is dropped, a tab is a space, other control bytes are dropped and long lines wrap.
+proc bootlog_text_put(c: u8) in any
+    if c == 10 then
+        bootlog_newline()
+        return
+    end
+    var ch = c
+    if ch == 9 then ch <- ' ' end
+    if ch < 32 or ch > 126 then return end
+    if bootlog_col >= bootlog_cols then bootlog_newline() end
+    bootlog_cell(bootlog_row, bootlog_col, ch)
+    bootlog_col <- bootlog_col + 1
+end
+
+-- Draws one byte unless another call is drawing already, as when an interrupt handler logs in the middle of a line.
+proc bootlog_mirror(c: u8) in any
+    if bootlog_busy then return end
+    bootlog_busy <- true
+    bootlog_text_put(c)
+    bootlog_busy <- false
+end
+
+-- Turning it on clears the screen and shows the end of the kept log; without a framebuffer it stays off.
+-- Clears the screen text for the size of the screen; false without a screen for it.
+proc bootlog_screen_begin() -> bool in desk
+    if not fb_ready() then return false end
+    var cols = fb_width as u64 / 8
+    if cols > BOOTLOG_COLS_MAX then cols <- BOOTLOG_COLS_MAX end
+    var rows = fb_height as u64 / 8
+    if rows > BOOTLOG_ROWS_MAX then rows <- BOOTLOG_ROWS_MAX end
+    if cols == 0 or rows == 0 then return false end
+    bootlog_busy <- true
+    bootlog_on <- false
+    bootlog_cols <- cols
+    bootlog_rows <- rows
+    bootlog_row <- 0
+    bootlog_col <- 0
+    mem.set(&bootlog_text[0], ' ', BOOTLOG_CELLS)
+    bootlog_draw <- false
+    return true
+end
+
+proc bootlog_screen_text(p: @u8, n: u64) in desk
+    for i in 0 .. n do
+        bootlog_text_put(p[i])
+    end
+end
+
+-- Draws the screen text over a black screen and lets the tap draw what follows.
+proc bootlog_screen_finish() in desk
+    fb_fill(BOOTLOG_BG)
+    bootlog_draw <- true
+    for row in 0 .. bootlog_rows do
+        for col in 0 .. bootlog_cols do
+            c = bootlog_text[row * bootlog_cols + col]
+            if c != ' ' then bootlog_cell(row, col, c) end
+        end
+    end
+    bootlog_on <- true
+    bootlog_busy <- false
+end
+
+-- Shows the log so far on the screen and mirrors what follows, or stops the mirror; the log is handed to the domain desk in pieces.
+proc bootlog_screen(on: bool) in any
+    if not on then
+        bootlog_mirroring <- false
+        enter desk do
+            bootlog_on <- false
+        end
+        return
+    end
+    var ok = false
+    enter desk do
+        ok <- bootlog_screen_begin()
+    end
+    if not ok then return end
+    var piece: [u8; 1024]
+    n = bootlog_size()
+    var at: u64 = 0
+    while at < n do
+        var k = n - at
+        if k > 1024 then k <- 1024 end
+        for i in 0 .. k do
+            piece[i] <- bootlog_byte(at + i)
+        end
+        enter desk do
+            bootlog_screen_text(&piece[0], k)
+        end
+        at <- at + k
+    end
+    enter desk do
+        bootlog_screen_finish()
+    end
+    bootlog_mirroring <- true
+end
+
+proc bootlog_screen_on() -> bool in any
+    return bootlog_mirroring
+end
+
+-- The file
+
+proc bootlog_file_put(at: u64, c: u8) -> u64 in any
+    if at >= BOOTLOG_FILE_MAX then return at end
+    bootlog_file[at] <- c
+    return at + 1
+end
+
+proc bootlog_file_text(at: u64, s: str) -> u64 in any
+    var n = at
+    for i in 0 .. s.len do
+        n <- bootlog_file_put(n, s.bytes[i])
+    end
+    return n
+end
+
+proc bootlog_file_dec(at: u64, v: u64) -> u64 in any
+    var digits: [u8; 20]
+    var x = v
+    var i: u64 = 20
+    loop
+        i <- i - 1
+        digits[i] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    var n = at
+    while i < 20 do
+        n <- bootlog_file_put(n, digits[i])
+        i <- i + 1
+    end
+    return n
+end
+
+-- Builds the file text in bootlog_file with CR LF line ends and a line for the bytes the ring lost; returns its length.
+proc bootlog_build() -> u64 in any
+    size = bootlog_size()
+    h = bootlog_head_len()
+    dropped = bootlog_dropped()
+    var at: u64 = 0
+    var last: u8 = 10
+    for i in 0 .. size do
+        if i == h and dropped > 0 then
+            if last != 10 then at <- bootlog_file_text(at, "\r\n") end
+            at <- bootlog_file_text(at, "[... ")
+            at <- bootlog_file_dec(at, dropped)
+            at <- bootlog_file_text(at, " bytes left out ...]\r\n")
+        end
+        c = bootlog_byte(i)
+        if c == 10 then
+            at <- bootlog_file_put(at, 13)
+            at <- bootlog_file_put(at, 10)
+        elif c != 13 then
+            at <- bootlog_file_put(at, c)
+        end
+        if c != 13 then last <- c end
+    end
+    return at
+end
+
+proc bootlog_report(s: str, tail: str) in any
+    var n: u64 = 0
+    for i in 0 .. s.len do
+        if n < BOOTLOG_MSG_MAX then
+            bootlog_msg[n] <- s.bytes[i]
+            n <- n + 1
+        end
+    end
+    for i in 0 .. tail.len do
+        if n < BOOTLOG_MSG_MAX then
+            bootlog_msg[n] <- tail.bytes[i]
+            n <- n + 1
+        end
+    end
+    bootlog_log(&bootlog_msg[0], n)
+end
+
+-- Reports the first success and the first failure only, so the report does not keep the log changing.
+proc bootlog_save() -> bool in any
+    total = bootlog_total
+    n = bootlog_build()
+    ok = bootlog_write(&bootlog_path.bytes[0], bootlog_path.len, &bootlog_file[0], n)
+    bootlog_save_mark <- true
+    bootlog_save_ok <- ok
+    if ok then
+        bootlog_saved_total <- total
+        if not bootlog_said_ok then
+            bootlog_said_ok <- true
+            bootlog_report("bootlog: saved to ", bootlog_path)
+        end
+    elif not bootlog_said_fail then
+        bootlog_said_fail <- true
+        if bootlog_path.len == BOOTLOG_PATH.len then
+            var why = ""
+            enter fs do
+                why <- fat_error_text(fat_error())
+            end
+            bootlog_report("bootlog: cannot write /boot/BOOTLOG.TXT: ", why)
+        else
+            bootlog_report("bootlog: cannot write ", bootlog_path)
+        end
+    end
+    return ok
+end
+
+proc bootlog_poll(now: u64) in any
+    if bootlog_save_mark then
+        bootlog_save_mark <- false
+        bootlog_saved_at <- now
+        bootlog_have_saved <- true
+    end
+    total = bootlog_total
+    if total != bootlog_seen then
+        bootlog_seen <- total
+        bootlog_changed_at <- now
+    end
+    if bootlog_have_saved and total == bootlog_saved_total and bootlog_save_ok then return end
+    if now - bootlog_changed_at < BOOTLOG_QUIET_TICKS then return end
+    if bootlog_have_saved and now - bootlog_saved_at < BOOTLOG_GAP_TICKS then return end
+    bootlog_save()
+    bootlog_save_mark <- false
+    bootlog_saved_at <- now
+    bootlog_have_saved <- true
+end

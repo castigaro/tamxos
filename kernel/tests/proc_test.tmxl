@@ -1,0 +1,1375 @@
+-- Host test of proc.tmxl: processes in eight windows of a static area, unpaged, compiled through a read hook, run through real yields and resumes, with simulated preemption and faults, the services, the window hooks, the clipboard, the file calls on a RAM volume and the shell's start, ps, kill, log and top.
+
+use "../proc.tmxl"
+use "../shell.tmxl"
+use "../pterm.tmxl"
+
+-- Eight windows of 256 KiB with stacks of 64 KiB and a ninth for run, so that the test fits beside the ESP in a window of TamXOs.
+const REGION: u64 = 262144
+const AREA: u64 = 3145728
+const STACK: u64 = 65536
+const DISK_SIZE: u64 = 2097152
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+const CAP_MAX: u64 = 8192
+
+static area : [u8; AREA]
+static t_procs : [Process; 8]
+-- FXSAVE areas for the eight entries, 16 bytes more so an aligned table fits.
+static t_fpu : [u8; 4112]
+static t_wins : [WinUse; 9]
+static disk : [u8; DISK_SIZE] in fs
+static frame : IrqFrame
+static test_shell : Shell
+static cap_buf : [u8; 8192]
+static cap_len : u64
+-- The library as the kernel embeds it, served under lib/sys.tmxl.
+static sys_lib : str = embed "../../lib/sys.tmxl"
+static thread_lib : str = embed "../../lib/thread.tmxl"
+
+const P_EXIT: str = "use \"/lib/sys.tmxl\"\nstatic args : [u8; 32]\nproc kmain(u: u64) -> u64 in boot\n    sys_print(\"hi\\n\")\n    n = sys_args(&args[0], 32)\n    if n > 0 then\n        sys_print(\"args: \")\n        sys.write(&args[0], n)\n        sys_print(\"\\n\")\n    end\n    return 7\nend\n"
+const P_EXIT2: str = "use \"/lib/sys.tmxl\"\nproc kmain(u: u64) -> u64 in boot\n    sys_exit(3)\n    return 9\nend\n"
+const P_PING: str = "use \"/lib/sys.tmxl\"\nstatic buf : [u8; 64]\nproc kmain(u: u64) -> u64 in boot\n    for i in 0 .. 3 do\n        n = sys_clip_get(&buf[0], 63)\n        buf[n] <- 'a'\n        sys_clip_put(&buf[0], n + 1)\n        sys_print(\"a\")\n        sys_yield()\n    end\n    return 1\nend\n"
+const P_PONG: str = "use \"/lib/sys.tmxl\"\nstatic buf : [u8; 64]\nproc kmain(u: u64) -> u64 in boot\n    for i in 0 .. 3 do\n        n = sys_clip_get(&buf[0], 63)\n        buf[n] <- 'b'\n        sys_clip_put(&buf[0], n + 1)\n        sys_print(\"b\")\n        sys_yield()\n    end\n    return 2\nend\n"
+const P_SLEEP: str = "use \"/lib/sys.tmxl\"\nproc kmain(u: u64) -> u64 in boot\n    sys_print(\"z\")\n    sys_sleep(1000)\n    sys_print(\"woke\\n\")\n    return 0\nend\n"
+-- Two programs that set different rounding modes and yield before they divide (ADR 0111).
+const P_ROUND_ZERO: str = "use \"/lib/sys.tmxl\"\nproc kmain(u: u64) -> u64 in boot\n    float.set_rounding(3)\n    sys_yield()\n    var one: f64 = 1.0\n    var ten: f64 = 10.0\n    q = one / ten\n    m = float.rounding()\n    sys_print_dec(m)\n    sys_print(\" \")\n    sys_print_dec(float.bits(q) & 0xFF)\n    return m\nend\n"
+const P_ROUND_NEAR: str = "use \"/lib/sys.tmxl\"\nproc kmain(u: u64) -> u64 in boot\n    float.set_rounding(0)\n    sys_yield()\n    var one: f64 = 1.0\n    var ten: f64 = 10.0\n    q = one / ten\n    m = float.rounding()\n    sys_print_dec(m)\n    sys_print(\" \")\n    sys_print_dec(float.bits(q) & 0xFF)\n    return m\nend\n"
+const P_LOOP: str = "use \"/lib/sys.tmxl\"\nproc kmain(u: u64) -> u64 in boot\n    loop\n        sys_yield()\n    end\n    return 0\nend\n"
+const P_EVENTS: str = "use \"/lib/sys.tmxl\"\nstatic px : [u32; 64]\nstatic req : WinReq\nstatic ev : Event\nproc kmain(u: u64) -> u64 in boot\n    t = \"t\"\n    req.pixels <- &px[0]\n    req.width <- 8\n    req.height <- 8\n    req.title <- &t.bytes[0]\n    req.title_len <- 1\n    if not sys_window(&req) then return 5 end\n    px[0] <- 0xFF8800\n    sys_flush(1, 2, 3, 4)\n    loop\n        if sys_event(&ev, true) then\n            if ev.kind == EV_KEY then\n                sys_print(\"k\")\n                sys_print_dec(ev.a)\n                sys_print(\" \")\n            elif ev.kind == EV_DOWN then\n                sys_print(\"d\")\n                sys_print_dec(ev.a)\n                sys_print(\",\")\n                sys_print_dec(ev.b)\n                sys_print(\" \")\n            elif ev.kind == EV_CLOSE then\n                sys_print(\"c\\n\")\n                return 0\n            end\n        end\n    end\n    return 0\nend\n"
+const P_FILES: str = "use \"/lib/sys.tmxl\"\nstatic data : [u8; 16]\nstatic back : [u8; 16]\nstatic st : Stat\nstatic ent : Entry\nproc kmain(u: u64) -> u64 in boot\n    name = \"out.txt\"\n    var r: FileReq\n    mem.copy(&data[0], &\"data\".bytes[0], 4)\n    r.path <- &name.bytes[0]\n    r.path_len <- name.len\n    r.offset <- 0\n    r.buf <- &data[0]\n    r.len <- 4\n    if not sys_write_file(&r, true) then\n        sys_print(\"w fail \")\n        sys_print_dec(sys_errno())\n        return 1\n    end\n    var sr: StatReq\n    sr.path <- &name.bytes[0]\n    sr.path_len <- name.len\n    sr.out <- &st\n    if not sys_stat(&sr) or st.size != 4 or st.kind != FILE_KIND_FILE then return 2 end\n    r.buf <- &back[0]\n    r.len <- 16\n    n = sys_read(&r)\n    if n != 4 or back[0] != 'd' or back[3] != 'a' then return 3 end\n    d = \"sub\"\n    if not sys_mkdir(&d.bytes[0], d.len) then return 4 end\n    root = \"/\"\n    var lr: ListReq\n    lr.path <- &root.bytes[0]\n    lr.path_len <- 1\n    lr.index <- 0\n    lr.out <- &ent\n    var count: u64 = 0\n    var dirs: u64 = 0\n    loop\n        k = sys_list(&lr)\n        if k != 1 then break end\n        count <- count + 1\n        if ent.kind == FILE_KIND_DIR then dirs <- dirs + 1 end\n        lr.index <- lr.index + 1\n    end\n    sys_print(\"entries \")\n    sys_print_dec(count)\n    sys_print(\" dirs \")\n    sys_print_dec(dirs)\n    sys_print(\"\\n\")\n    if not sys_remove(&d.bytes[0], d.len) then return 5 end\n    if not sys_remove(&name.bytes[0], name.len) then return 6 end\n    if sys_remove(&name.bytes[0], name.len) then return 7 end\n    if sys_errno() != SYS_E_NOT_FOUND then return 8 end\n    return 0\nend\n"
+const P_SPAWN: str = "use \"/lib/sys.tmxl\"\nproc kmain(u: u64) -> u64 in boot\n    p = \"t/exit.tmxl\"\n    pid = sys_spawn(&p.bytes[0], p.len)\n    sys_print(\"spawned \")\n    sys_print_dec(pid)\n    sys_print(\"\\n\")\n    return 0\nend\n"
+const P_DIR: str = "use \"/lib/sys.tmxl\"\nstatic buf : [u8; 4096]\nstatic args : [u8; 64]\nproc kmain(u: u64) -> u64 in boot\n    var r: DirReq\n    n = sys_args(&args[0], 64)\n    r.path <- &args[0]\n    r.path_len <- n\n    r.buf <- &buf[0]\n    r.cap <- 4096\n    got = sys_dir(&r)\n    if got == SYS_FAIL then\n        sys_print(\"fail \")\n        sys_print_dec(sys_errno())\n        return 1\n    end\n    sys.write(&buf[0], got)\n    return 0\nend\n"
+const P_STREAM: str = "use \"/lib/sys.tmxl\"\nstatic args : [u8; 64]\nstatic st : Stat\nproc kmain(u: u64) -> u64 in boot\n    n = sys_args(&args[0], 64)\n    if not sys_stream_begin(&args[0], n, 11) then\n        sys_print(\"begin \")\n        sys_print_dec(sys_errno())\n        return 1\n    end\n    if sys_stream_begin(&args[0], n, 1) then return 3 end\n    if sys_errno() != SYS_E_BUSY then return 4 end\n    if not sys_stream_put(&\"hello world\".bytes[0], 11) then return 5 end\n    if not sys_stream_end(true) then return 6 end\n    var sr: StatReq\n    sr.path <- &args[0]\n    sr.path_len <- n\n    sr.out <- &st\n    if not sys_stat(&sr) then return 7 end\n    sys_print(\"size \")\n    sys_print_dec(st.size)\n    sys_print(\"\\n\")\n    if not sys_stream_begin(&args[0], n, 0) then return 8 end\n    if not sys_stream_end(false) then return 9 end\n    if sys_stat(&sr) then\n        sys_print(\"kept \")\n        sys_print_dec(st.size)\n    else\n        sys_print(\"gone\")\n    end\n    sys_print(\"\\n\")\n    return 0\nend\n"
+const P_SPACE: str = "use \"/lib/sys.tmxl\"\nstatic args : [u8; 64]\nstatic sp : Space\nproc kmain(u: u64) -> u64 in boot\n    n = sys_args(&args[0], 64)\n    var r: SpaceReq\n    r.path <- &args[0]\n    r.path_len <- n\n    r.out <- &sp\n    if not sys_space(&r) then return 1 end\n    sys_print(\"total \")\n    sys_print_dec(sp.total)\n    sys_print(\" free \")\n    sys_print_dec(sp.free)\n    sys_print(\"\\n\")\n    return 0\nend\n"
+const P_OWNER: str = "use \"/lib/sys.tmxl\"\nstatic st : Stat\nproc kmain(u: u64) -> u64 in boot\n    p = \"own.txt\"\n    var w: FileReq\n    w.path <- &p.bytes[0]\n    w.path_len <- p.len\n    w.offset <- 0\n    w.buf <- &p.bytes[0]\n    w.len <- 3\n    if not sys_write_file(&w, true) then return 1 end\n    if not sys_chmod(&p.bytes[0], p.len, 52) then return 2 end\n    if not sys_chown(&p.bytes[0], p.len, 2) then return 3 end\n    var sr: StatReq\n    sr.path <- &p.bytes[0]\n    sr.path_len <- p.len\n    sr.out <- &st\n    if not sys_stat(&sr) then return 4 end\n    sys_print(\"mode \")\n    sys_print_dec(st.mode)\n    sys_print(\" owner \")\n    sys_print_dec(st.owner)\n    sys_print(\"\\n\")\n    if sys_chmod(&\"boot/x\".bytes[0], 6, 52) then return 5 end\n    if sys_errno() != SYS_E_DENIED then return 6 end\n    return 0\nend\n"
+const P_MISC: str = "use \"/lib/sys.tmxl\"\nstatic font : [u8; 768]\nstatic cwd : [u8; 256]\nproc kmain(u: u64) -> u64 in boot\n    if sys_font(&font[0], 768) != 768 then return 1 end\n    if font[0] != 0 or font[('A' - 32) as u64 * 8 + 2] == 0 then return 2 end\n    n = sys_cwd(&cwd[0], 256)\n    sys_print(\"cwd \")\n    sys.write(&cwd[0], n)\n    sys_print(\"\\n\")\n    if not sys_mkdir(&\"/boot/d1\".bytes[0], 8) then return 3 end\n    var rr: RenameReq\n    rr.old <- &\"/boot/d1\".bytes[0]\n    rr.old_len <- 8\n    rr.new <- &\"/boot/d2\".bytes[0]\n    rr.new_len <- 8\n    if not sys_rename(&rr) then return 4 end\n    rr.new <- &\"/d3\".bytes[0]\n    rr.new_len <- 3\n    rr.old <- &\"/boot/d2\".bytes[0]\n    if sys_rename(&rr) then return 5 end\n    if sys_errno() != SYS_E_CROSS then return 6 end\n    if not sys_remove(&\"/boot/d2\".bytes[0], 8) then return 7 end\n    if sys_remove(&\"/boot/d2\".bytes[0], 8) then return 8 end\n    if sys_errno() != SYS_E_NOT_FOUND then return 9 end\n    if not sys_open_shell(&\".\".bytes[0], 1) then return 10 end\n    return 0\nend\n"
+const P_MEM: str = "use \"/lib/sys.tmxl\"\nstatic g : Grant\nstatic h : Grant\nstatic m : MemInfo\nstatic ev : Event\nstatic a : @u8\nproc kmain(u: u64) -> u64 in boot\n    sys_reserve(&g, 5000)\n    match g\n    case granted(p) then\n        if p[0] != 0 or p[4999] != 0 then return 1 end\n        p[0] <- 9\n        a <- p\n    case refused then\n        return 2\n    end\n    sys_grow(&g, 12000)\n    match g\n    case granted(p) then\n        if p != a or p[0] != 9 or p[11999] != 0 then return 3 end\n    case refused then\n        return 4\n    end\n    sys_reserve(&h, 200000)\n    match h\n    case granted then\n        return 5\n    case refused(free) then\n        sys_print(\"free \")\n        sys_print_dec(free)\n    end\n    sys_meminfo(&m)\n    sys_print(\" heap \")\n    sys_print_dec(m.heap)\n    sys_print(\" count \")\n    sys_print_dec(m.count)\n    if m.mine < m.heap or m.top_pid[0] == 0 then return 6 end\n    if not sys_shrink(a) then return 7 end\n    sys_meminfo(&m)\n    sys_print(\" after \")\n    sys_print_dec(m.heap)\n    sys_reserve(&h, 0)\n    match h\n    case granted then\n        return 8\n    case refused(free) then\n        if free != 0 or sys_errno() != SYS_E_ARG then return 9 end\n    end\n    sys_reserve(&h, 4096)\n    match h\n    case granted(p) then\n        if p != a or p[0] != 0 then return 10 end\n    case refused then\n        return 11\n    end\n    loop\n        if sys_event(&ev, true) and ev.kind == EV_MEMORY then\n            sys_print(\" level \")\n            sys_print_dec(ev.a)\n            sys_print(\" may \")\n            sys_print_dec(ev.b)\n            sys_print(\"\\n\")\n            return 0\n        end\n    end\n    return 12\nend\n"
+const P_SAVE: str = "use \"/lib/sys.tmxl\"\nstatic st : Stat\nstatic back : [u8; 16]\nproc kmain(u: u64) -> u64 in boot\n    p = \"sv.txt\"\n    if not sys_save(&p.bytes[0], p.len, &\"first\".bytes[0], 5) then return 1 end\n    if not sys_chmod(&p.bytes[0], p.len, 52) then return 2 end\n    if not sys_save(&p.bytes[0], p.len, &\"second!\".bytes[0], 7) then return 3 end\n    var sr: StatReq\n    sr.path <- &p.bytes[0]\n    sr.path_len <- p.len\n    sr.out <- &st\n    if not sys_stat(&sr) then return 4 end\n    var r: FileReq\n    r.path <- &p.bytes[0]\n    r.path_len <- p.len\n    r.offset <- 0\n    r.buf <- &back[0]\n    r.len <- 16\n    n = sys_read(&r)\n    sys_print(\"size \")\n    sys_print_dec(st.size)\n    sys_print(\" mode \")\n    sys_print_dec(st.mode)\n    sys_print(\" \")\n    sys.write(&back[0], n)\n    sys_print(\"\\n\")\n    return 0\nend\n"
+const P_THREADS: str = "use \"/lib/sys.tmxl\"\nuse \"/lib/thread.tmxl\"\nstatic m : u64 shared\nstatic total : u64 guarded by m\nstatic ch : Chan shared\nstatic seen : u64 shared\nstatic ids : [u64; 3]\nproc adder(k: u64) -> u64 in worker\n    for i in 0 .. 50 do\n        locked m do total <- total + 1 end\n        sys_yield()\n    end\n    chan_send(&ch, k + 10)\n    return k * 2\nend\nproc mark(i: u64) in worker\n    atomic.add(&seen, i + 1)\nend\nproc crash(k: u64) -> u64 in worker\n    var p: @u64 = 0\n    return p^\nend\nproc kmain(u: u64) -> u64 in boot\n    for k in 0 .. 3 do\n        ids[k] <- thread_start(adder, k)\n        if ids[k] == 0 then return 1 end\n    end\n    var sum: u64 = 0\n    for k in 0 .. 3 do sum <- sum + chan_recv(&ch) end\n    var res: u64 = 0\n    for k in 0 .. 3 do res <- res + thread_join(ids[k]) end\n    var t: u64 = 0\n    locked m do t <- total end\n    if not par_for(10, mark) then return 2 end\n    sys_print(\"total \")\n    sys_print_dec(t)\n    sys_print(\" chan \")\n    sys_print_dec(sum)\n    sys_print(\" joined \")\n    sys_print_dec(res)\n    sys_print(\" par \")\n    sys_print_dec(atomic.load(&seen))\n    sys_print(\" again \")\n    sys_print_dec(thread_join(ids[1]))\n    sys_print(\"\\n\")\n    if thread_join(12345) != SYS_FAIL then return 3 end\n    thread_start(crash, 0)\n    loop sys_yield() end\n    return 0\nend\n"
+const P_BAD: str = "proc kmain(u: u64) -> u64 in boot\n    return missing(1)\nend\n"
+const P_TRUST: str = "proc kmain(u: u64) -> u64 in boot\n    var x: u64 = 9\n    a = trust u64 &x\n    return a\nend\n"
+const P_CHILD: str = "use \"/lib/sys.tmxl\"\nproc crash() -> u64 in any\n    var p: @u64 = 0\n    return p^\nend\nproc kmain(u: u64) -> u64 in boot\n    sys_print(\"c1\\n\")\n    return crash()\nend\n"
+const P_PARENT: str = "use \"/lib/sys.tmxl\"\nstatic d : Diag\nstatic sr : SpawnReq\nstatic cr : CheckReq\nstatic ir : InfoReq\nstatic info : ProcInfo\nstatic lr : LogReq\nstatic buf : [u8; 128]\nstatic ev : Event\nproc kmain(u: u64) -> u64 in boot\n    bad = \"t/bad.tmxl\"\n    cr.path <- &bad.bytes[0]\n    cr.path_len <- bad.len\n    cr.flags <- 0\n    cr.diag <- &d\n    if sys_check(&cr) then return 1 end\n    sys_print(\"check \")\n    sys.write(&d.file[0], d.file_len)\n    sys_print(\":\")\n    sys_print_dec(d.line)\n    sys_print(\"\\n\")\n    good = \"t/exit.tmxl\"\n    cr.path <- &good.bytes[0]\n    cr.path_len <- good.len\n    if not sys_check(&cr) or d.msg_len != 0 then return 2 end\n    tr = \"t/trust.tmxl\"\n    cr.path <- &tr.bytes[0]\n    cr.path_len <- tr.len\n    if sys_check(&cr) then return 3 end\n    cr.flags <- SPAWN_TEST\n    if not sys_check(&cr) then return 4 end\n    sr.path <- &bad.bytes[0]\n    sr.path_len <- bad.len\n    sr.args <- &buf[0]\n    sr.args_len <- 0\n    sr.flags <- SPAWN_DEBUG\n    sr.diag <- &d\n    if sys_spawn_with(&sr) != SYS_FAIL or sys_errno() != SYS_E_COMPILE or d.line != 2 then return 5 end\n    ch = \"t/child.tmxl\"\n    sr.path <- &ch.bytes[0]\n    sr.path_len <- ch.len\n    pid = sys_spawn_with(&sr)\n    if pid == SYS_FAIL then return 6 end\n    var from: u64 = 0\n    loop\n        if not sys_event(&ev, true) then return 7 end\n        if ev.kind == EV_CHILD and ev.a == pid then\n            lr.pid <- pid\n            lr.from <- from\n            lr.buf <- &buf[0]\n            lr.cap <- 128\n            n = sys_log(&lr)\n            if n == SYS_FAIL then return 8 end\n            sys.write(&buf[0], n)\n            from <- lr.next\n            ir.pid <- pid\n            ir.out <- &info\n            if not sys_info(&ir) then return 9 end\n            if info.state == PROC_STATE_ENDED then\n                sys_print(\"ended \")\n                sys_print_dec(info.outcome)\n                sys_print(\" \")\n                sys.write(&info.file[0], info.file_len)\n                sys_print(\":\")\n                sys_print_dec(info.line)\n                sys_print(\"\\n\")\n                return 0\n            end\n        end\n    end\n    return 10\nend\n"
+const P_TERM: str = "use \"/lib/sys.tmxl\"\nstatic px : [u32; 6000]\nstatic sh : ShellReq\nstatic ev : Event\nproc kmain(u: u64) -> u64 in boot\n    sh.op <- SHELL_OP_OPEN\n    sh.cols <- 10\n    sh.rows <- 3\n    id = sys_shell(&sh)\n    if id == SYS_FAIL then return 1 end\n    sh.id <- id\n    sh.op <- SHELL_OP_INPUT\n    sh.data <- &\"version\\r\".bytes[0]\n    sh.len <- 8\n    if sys_shell(&sh) != 8 then return 2 end\n    var draws: u64 = 0\n    loop\n        if not sys_event(&ev, true) then return 3 end\n        if ev.kind == EV_SHELL then\n            sh.op <- SHELL_OP_DRAW\n            sh.pixels <- &px[0]\n            sh.width <- 100\n            sh.height <- 60\n            sh.x <- 10\n            sh.y <- 10\n            sh.cols <- 0\n            if sys_shell(&sh) == 1 then\n                draws <- draws + 1\n                sys_print(\"rect \")\n                sys_print_dec(sh.rx)\n                sys_print(\",\")\n                sys_print_dec(sh.ry)\n                sys_print(\" \")\n                sys_print_dec(sh.rw)\n                sys_print(\"x\")\n                sys_print_dec(sh.rh)\n                sys_print(\"\\n\")\n            end\n            if draws >= 2 then\n                for i in 0 .. 6000 do px[i] <- 0 end\n                sh.cols <- 1\n                if sys_shell(&sh) != 1 then return 5 end\n                sys_print(\"force \")\n                sys_print_dec(sh.rw)\n                sys_print(\"x\")\n                sys_print_dec(sh.rh)\n                sys_print(\"\\n\")\n                    var lit: u64 = 0\n                    for i in 0 .. 6000 do\n                        if px[i] != 0 then lit <- lit + 1 end\n                    end\n                    sys_print(\"lit \")\n                    sys_print_dec(lit)\n                    sys_print(\"\\n\")\n                sh.op <- SHELL_OP_CLOSE\n                sys_shell(&sh)\n                return 0\n            end\n        end\n    end\n    return 4\nend\n"
+const P_TREAD: str = "use \"/lib/sys.tmxl\"\nstatic sh : ShellReq\nstatic ev : Event\nstatic buf : [u8; 4096]\nstatic got : u64\nproc has_line() -> bool in any\n    want = \"\\r\\ninstaller\\r\\n\"\n    if got < want.len then return false end\n    for i in 0 .. got - want.len + 1 do\n        var same = true\n        for k in 0 .. want.len do\n            if buf[i + k] != want.bytes[k] then same <- false end\n        end\n        if same then return true end\n    end\n    return false\nend\nproc kmain(u: u64) -> u64 in boot\n    sh.op <- SHELL_OP_OPEN\n    sh.cols <- 40\n    sh.rows <- 5\n    id = sys_shell(&sh)\n    if id == SYS_FAIL then return 1 end\n    sh.id <- id\n    sh.op <- SHELL_OP_INPUT\n    sh.data <- &\"echo installer\\r\".bytes[0]\n    sh.len <- 15\n    if sys_shell(&sh) != 15 then return 2 end\n    loop\n        if not sys_event(&ev, true) then return 3 end\n        if ev.kind == EV_SHELL then\n            sh.op <- SHELL_OP_READ\n            sh.data <- &buf[got]\n            sh.len <- 4096 - got\n            n = sys_shell(&sh)\n            if n == SYS_FAIL then return 5 end\n            got <- got + n\n            if has_line() then\n                sys_print(\"read \")\n                sys_print_dec(got)\n                sys_print(\"\\n\")\n                sh.op <- SHELL_OP_CLOSE\n                sys_shell(&sh)\n                return 0\n            end\n            if got >= 4096 then return 6 end\n        end\n    end\n    return 4\nend\n"
+
+-- The read hook: the test's programs by name, the library, and else the RAM volume.
+proc fake_read(name: @u8, len: u64, buf: @u8, cap: u64) -> u64 in compile
+    var src: str = ""
+    if str_bytes_equal(name, len, &"lib/sys.tmxl".bytes[0], 12) then
+        src <- sys_lib
+    elif str_bytes_equal(name, len, &"lib/thread.tmxl".bytes[0], 15) then
+        src <- thread_lib
+    elif str_bytes_equal(name, len, &"t/threads.tmxl".bytes[0], 14) then
+        src <- P_THREADS
+    elif str_bytes_equal(name, len, &"t/exit.tmxl".bytes[0], 11) then
+        src <- P_EXIT
+    elif str_bytes_equal(name, len, &"t/exit2.tmxl".bytes[0], 12) then
+        src <- P_EXIT2
+    elif str_bytes_equal(name, len, &"t/rz.tmxl".bytes[0], 9) then
+        src <- P_ROUND_ZERO
+    elif str_bytes_equal(name, len, &"t/rn.tmxl".bytes[0], 9) then
+        src <- P_ROUND_NEAR
+    elif str_bytes_equal(name, len, &"t/ping.tmxl".bytes[0], 11) then
+        src <- P_PING
+    elif str_bytes_equal(name, len, &"t/pong.tmxl".bytes[0], 11) then
+        src <- P_PONG
+    elif str_bytes_equal(name, len, &"t/sleep.tmxl".bytes[0], 12) then
+        src <- P_SLEEP
+    elif str_bytes_equal(name, len, &"t/loop.tmxl".bytes[0], 11) then
+        src <- P_LOOP
+    elif str_bytes_equal(name, len, &"t/events.tmxl".bytes[0], 13) then
+        src <- P_EVENTS
+    elif str_bytes_equal(name, len, &"t/files.tmxl".bytes[0], 12) then
+        src <- P_FILES
+    elif str_bytes_equal(name, len, &"t/spawn.tmxl".bytes[0], 12) then
+        src <- P_SPAWN
+    elif str_bytes_equal(name, len, &"t/dir.tmxl".bytes[0], 10) then
+        src <- P_DIR
+    elif str_bytes_equal(name, len, &"t/stream.tmxl".bytes[0], 13) then
+        src <- P_STREAM
+    elif str_bytes_equal(name, len, &"t/space.tmxl".bytes[0], 12) then
+        src <- P_SPACE
+    elif str_bytes_equal(name, len, &"t/owner.tmxl".bytes[0], 12) then
+        src <- P_OWNER
+    elif str_bytes_equal(name, len, &"t/misc.tmxl".bytes[0], 11) then
+        src <- P_MISC
+    elif str_bytes_equal(name, len, &"t/bad.tmxl".bytes[0], 10) then
+        src <- P_BAD
+    elif str_bytes_equal(name, len, &"t/trust.tmxl".bytes[0], 12) then
+        src <- P_TRUST
+    elif str_bytes_equal(name, len, &"t/child.tmxl".bytes[0], 12) then
+        src <- P_CHILD
+    elif str_bytes_equal(name, len, &"t/parent.tmxl".bytes[0], 13) then
+        src <- P_PARENT
+    elif str_bytes_equal(name, len, &"t/term.tmxl".bytes[0], 11) then
+        src <- P_TERM
+    elif str_bytes_equal(name, len, &"t/tread.tmxl".bytes[0], 12) then
+        src <- P_TREAD
+    elif str_bytes_equal(name, len, &"t/mem.tmxl".bytes[0], 10) then
+        src <- P_MEM
+    elif str_bytes_equal(name, len, &"t/save.tmxl".bytes[0], 11) then
+        src <- P_SAVE
+    elif t_fs_size(name, len) != FS_NONE then
+        return t_fs_read(name, len, 0, buf, cap)
+    else
+        return SRC_NONE
+    end
+    if src.len > cap then return cap end
+    mem.copy(buf, &src.bytes[0], src.len)
+    return src.len
+end
+
+-- The ESP of the tests: its own RAM disk behind the sectors from ESP_START on.
+const ESP_START: u64 = DISK_SECTORS
+const ESP_SECTORS: u64 = 73728
+static esp_disk : [u8; ESP_SECTORS * 512] in fs
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector >= ESP_START then
+        if sector + count > ESP_START + ESP_SECTORS then return false end
+        mem.copy(buf, &esp_disk[(sector - ESP_START) * BLK_SECTOR], count * BLK_SECTOR)
+        return true
+    end
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    if sector >= ESP_START then
+        if sector + count > ESP_START + ESP_SECTORS then return false end
+        mem.copy(&esp_disk[(sector - ESP_START) * BLK_SECTOR], buf, count * BLK_SECTOR)
+        return true
+    end
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+static t_shell_calls : u64
+static t_shell_path : [u8; 64]
+static t_shell_len : u64
+
+proc t_shell_open(uid: u32, admin: bool, path: @u8, len: u64) -> bool in any
+    t_shell_calls <- t_shell_calls + 1
+    t_shell_len <- len
+    if len <= 64 then mem.copy(&t_shell_path[0], path, len) end
+    return uid == USERS_TAM
+end
+
+proc recover_unset(f: @IrqFrame) -> bool in any
+    return false
+end
+
+proc watchdog_unset(f: @IrqFrame) in any
+end
+
+-- The hooks run in irq context; boot code reaches them through slots of context any that receive the same addresses.
+static recover_irq : proc(@IrqFrame) -> bool in irq = proc_recover
+static watchdog_irq : proc(@IrqFrame) in irq = proc_watchdog
+static recover_any : proc(@IrqFrame) -> bool = recover_unset
+static watchdog_any : proc(@IrqFrame) = watchdog_unset
+static page_irq : proc(@IrqFrame, u64) in irq = proc_page_fault
+static page_any : proc(@IrqFrame, u64) = page_unset
+
+proc page_unset(f: @IrqFrame, addr: u64) in any
+end
+
+proc hooks_as_any() in any
+    a = trust @u64 &recover_any
+    b = trust @u64 &recover_irq
+    a^ <- b^
+    c = trust @u64 &watchdog_any
+    d = trust @u64 &watchdog_irq
+    c^ <- d^
+    e = trust @u64 &page_any
+    g = trust @u64 &page_irq
+    e^ <- g^
+end
+
+-- The window hooks' stand-ins: they record what they were given.
+static t_open_calls : u64
+static t_open_pid : u64
+static t_open_w : u32
+static t_open_h : u32
+static t_open_title : [u8; 8]
+static t_open_title_len : u64
+static t_open_first : u32
+static t_flush_calls : u64
+static t_flush_win : u64
+static t_flush_rect : [u32; 4]
+static t_close_calls : u64
+static t_close_win : u64
+
+proc t_win_open(pid: u64, pixels: @u32, w: u32, h: u32, title: @u8, len: u64, uid: u32, admin: bool) -> u64 in any
+    t_open_calls <- t_open_calls + 1
+    t_open_pid <- pid
+    t_open_w <- w
+    t_open_h <- h
+    t_open_title_len <- len
+    if len <= 8 then mem.copy(&t_open_title[0], title, len) end
+    t_open_first <- pixels[0]
+    return 3
+end
+
+proc t_win_flush(win: u64, x: u32, y: u32, w: u32, h: u32) in any
+    t_flush_calls <- t_flush_calls + 1
+    t_flush_win <- win
+    t_flush_rect[0] <- x
+    t_flush_rect[1] <- y
+    t_flush_rect[2] <- w
+    t_flush_rect[3] <- h
+end
+
+proc t_win_close(win: u64) in any
+    t_close_calls <- t_close_calls + 1
+    t_close_win <- win
+end
+
+-- Starts a program as tam with the arguments; the id, or 0 after a failure.
+proc t_start_as(path: str, name: str, args: str, uid: u32, admin: bool) -> u64 in thread
+    var pid: u64 = 0
+    rc = proc_start(&path.bytes[0], path.len, &name.bytes[0], name.len, uid, admin, &"".bytes[0], 0, &args.bytes[0], args.len, &pid)
+    if rc != PROC_START_OK then return 0 end
+    return pid
+end
+
+proc t_start(path: str, name: str, args: str) -> u64 in thread
+    return t_start_as(path, name, args, USERS_TAM, true)
+end
+
+proc t_proc(pid: u64) -> @Process in any
+    return &procs[proc_find(pid)]
+end
+
+-- True when the process's log is exactly s.
+proc log_is(p: @Process, s: str) -> bool in any
+    if p.log_len != s.len then return false end
+    for k in 0 .. s.len do
+        if proc_log_at(p, k) != s.bytes[k] then return false end
+    end
+    return true
+end
+
+proc log_starts(p: @Process, s: str) -> bool in any
+    if p.log_len < s.len then return false end
+    for k in 0 .. s.len do
+        if proc_log_at(p, k) != s.bytes[k] then return false end
+    end
+    return true
+end
+
+proc clip_is(s: str) -> bool in any
+    var buf: [u8; 64]
+    n = proc_clip_get(&buf[0], 64)
+    return n == s.len and users_bytes_equal(&buf[0], &s.bytes[0], s.len)
+end
+
+-- Polls until the process has ended or n rounds passed.
+proc poll_until_done(pid: u64, n: u64) in thread
+    for k in 0 .. n do
+        if t_proc(pid).state == PROC_DONE then return end
+        proc_poll()
+    end
+end
+
+proc frame_at(addr: u64) in any
+    frame.rip <- addr
+    frame.rsp <- 0x5000
+    frame.rflags <- 0x2
+    frame.vector <- 13
+    frame.error <- 0x10
+    frame.rax <- 0x1234
+    frame.rbx <- 0x5678
+    frame.r15 <- 0x9ABC
+    frame.cs <- 0x08
+    frame.ss <- 0x10
+end
+
+-- Shell capture
+
+proc cap_write(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if cap_len < CAP_MAX then
+            cap_buf[cap_len] <- p[i]
+            cap_len <- cap_len + 1
+        end
+    end
+end
+
+proc cap_has(s: str) -> bool in any
+    if s.len > cap_len then return false end
+    for start in 0 .. cap_len - s.len + 1 do
+        if users_bytes_equal(&cap_buf[start], &s.bytes[0], s.len) then return true end
+    end
+    return false
+end
+
+proc cap_ends(s: str) -> bool in any
+    if s.len > cap_len then return false end
+    return users_bytes_equal(&cap_buf[cap_len - s.len], &s.bytes[0], s.len)
+end
+
+proc run_line(s: str) in thread
+    cap_len <- 0
+    for i in 0 .. s.len do
+        shell_feed(&test_shell, s.bytes[i])
+    end
+end
+
+-- Whether the compiler's last diagnostic holds s, asked from outside its domain.
+proc t_has(s: str) -> bool in thread
+    var r = false
+    enter compile do
+        r <- diag_has(s)
+    end
+    return r
+end
+
+-- The kernel procedures the test calls, each through the domain fs.
+proc t_boot_write_file(path: @u8, len: u64, data: @u8, n: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- boot_write_file(path, len, data, n)
+    end
+    return r
+end
+
+proc t_esp_init() in any
+    enter fs do
+        esp_init()
+    end
+end
+
+proc t_esp_mounted() -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- esp_mounted()
+    end
+    return r
+end
+
+proc t_fs_exists(name: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_exists(name, len)
+    end
+    return r
+end
+
+proc t_fs_format(sectors: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_format(sectors)
+    end
+    return r
+end
+
+proc t_fs_mkdir(path: @u8, len: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_mkdir(path, len)
+    end
+    return r
+end
+
+proc t_fs_read(name: @u8, len: u64, offset: u64, buf: @u8, max: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_read(name, len, offset, buf, max)
+    end
+    return r
+end
+
+proc t_fs_size(name: @u8, len: u64) -> u64 in any
+    var r: u64 = 0
+    enter fs do
+        r <- fs_size(name, len)
+    end
+    return r
+end
+
+proc t_fs_write(name: @u8, len: u64, offset: u64, data: @u8, n: u64) -> bool in any
+    var r: bool = false
+    enter fs do
+        r <- fs_write(name, len, offset, data, n)
+    end
+    return r
+end
+
+proc t_users_add(name: @u8, len: u64, hash: @u8, hash_len: u64) -> u32 in any
+    var r: u32 = 0
+    enter fs do
+        r <- users_add(name, len, hash, hash_len)
+    end
+    return r
+end
+
+proc kmain(u: u64) -> u64 in boot
+    hooks_as_any()
+    enter fs do
+        blk_sectors <- DISK_SECTORS
+        blk_read <- ram_read
+        blk_write <- ram_write
+    end
+    if not t_fs_format(DISK_SECTORS) then return 1 end
+    enter compile do
+        compile_reader <- fake_read
+        compile_embedder <- fake_read
+    end
+    -- 2: eight windows for processes, the ninth for run.
+    proc_stack_size <- STACK
+    proc_init(&t_procs[0], &t_wins[0], 8, trust u64 &area[0], REGION, false)
+    -- Thread stacks small enough for windows of 256 KiB.
+    proc_thread_stack <- 16384
+    proc_threads_max <- 4
+    if proc_win_size != REGION or run_buffer_cap() != REGION or proc_slots != 8 then return 2 end
+    if trust u64 run_buffer_base() != (trust u64 &area[0]) + 8 * REGION then return 2 end
+    if proc_ready() or proc_live_count() != 0 then return 2 end
+    proc_fpu_setup(((trust u64 &t_fpu[0]) + 15) & ~0xF)
+    -- 3: a program that writes, reads its arguments and returns ends with its code and its log.
+    pid = t_start("t/exit.tmxl", "exit", "x y")
+    if pid != 1 then return 3 end
+    p = t_proc(pid)
+    if p.state != PROC_READY or not proc_ready() or proc_live_count() != 1 then return 3 end
+    if p.blob == 0 or p.bss < 32 or p.base != proc_window_of(0) or p.cap != REGION then return 3 end
+    proc_poll()
+    if p.state != PROC_DONE or p.outcome != PROC_END_EXIT or p.exit_code != 7 then return 4 end
+    if not log_is(p, "hi\nargs: x y\n") or proc_ready() or proc_live_count() != 0 or proc_current != PROC_NONE then return 4 end
+    -- 5: sys_exit ends the program with its code before the return.
+    pid2 = t_start("t/exit2.tmxl", "exit2", "")
+    if pid2 != 2 then return 5 end
+    proc_poll()
+    p2 = t_proc(pid2)
+    if p2.state != PROC_DONE or p2.exit_code != 3 or p2.outcome != PROC_END_EXIT then return 5 end
+    -- 6: two programs yield to each other three times; the clipboard shows the order, the logs each side.
+    proc_clip_put(&"".bytes[0], 0)
+    ping = t_start("t/ping.tmxl", "ping", "")
+    pong = t_start("t/pong.tmxl", "pong", "")
+    if ping != 3 or pong != 4 or proc_live_count() != 2 then return 6 end
+    for k in 0 .. 12 do proc_poll() end
+    if t_proc(ping).state != PROC_DONE or t_proc(pong).state != PROC_DONE then return 7 end
+    if t_proc(ping).exit_code != 1 or t_proc(pong).exit_code != 2 then return 7 end
+    if not clip_is("ababab") or not log_is(t_proc(ping), "aaa") or not log_is(t_proc(pong), "bbb") then return 7 end
+    -- 8: a sleeping program waits for its tick and wakes afterwards.
+    sl = t_start("t/sleep.tmxl", "sleep", "")
+    proc_poll()
+    ps = t_proc(sl)
+    if ps.state != PROC_SLEEP or not log_is(ps, "z") or ps.wake_at != pit_ticks() + 100 or proc_ready() then return 8 end
+    proc_poll()
+    if ps.state != PROC_SLEEP or not log_is(ps, "z") then return 8 end
+    atomic.store(&pit_tick_count, pit_ticks() + 100)
+    if not proc_ready() then return 8 end
+    proc_poll()
+    if ps.state != PROC_DONE or not log_is(ps, "zwoke\n") or ps.exit_code != 0 then return 9 end
+    -- 10: a program that yields forever runs on until kill ends it.
+    lp = t_start("t/loop.tmxl", "loop", "")
+    for k in 0 .. 5 do proc_poll() end
+    pl = t_proc(lp)
+    if pl.state != PROC_READY or pl.ctx.rip == 0 then return 10 end
+    if not proc_kill(lp) or pl.state != PROC_DONE or pl.outcome != PROC_END_KILLED then return 10 end
+    if proc_kill(lp) or proc_kill(999) or proc_live_count() != 0 then return 10 end
+    -- 11: the timer hook ends the current process's slice at its second step of 1 ms, and only in its own code.
+    lp2 = t_start("t/loop.tmxl", "loop", "")
+    i2 = proc_find(lp2)
+    pl2 = &procs[i2]
+    proc_poll()
+    saved_rip = pl2.ctx.rip
+    proc_current <- i2
+    proc_slice_steps <- 0
+    frame_at(pl2.base + 100)
+    watchdog_any(&frame)
+    if frame.rip != pl2.base + 100 or proc_slice_steps != 1 or pl2.ctx.rip != saved_rip then return 11 end
+    frame_at(trust u64 &area[0])
+    watchdog_any(&frame)
+    if frame.rip != trust u64 &area[0] or proc_slice_steps != 2 or pl2.ctx.rip != saved_rip then return 11 end
+    frame_at(pl2.base + 100)
+    proc_why <- PROC_WHY_NONE
+    watchdog_any(&frame)
+    if frame.rip != proc_ctx.recover_rip or frame.rsp != proc_ctx.kernel_rsp or frame.rflags != 0x202 then return 12 end
+    if proc_why != PROC_WHY_PREEMPTED or pl2.ctx.rip != pl2.base + 100 or pl2.ctx.rax != 0x1234 or pl2.ctx.rbx != 0x5678 or pl2.ctx.r15 != 0x9ABC then return 12 end
+    if pl2.ctx.rsp != 0x5000 or pl2.ctx.cs != 0x08 or pl2.ctx.ss != 0x10 then return 12 end
+    proc_current <- PROC_NONE
+    proc_after(i2)
+    if pl2.state != PROC_READY then return 12 end
+    -- 13: a fault in the process's code ends it with the line in its log; outside its code the hook declines.
+    proc_current <- i2
+    frame_at(trust u64 &area[0])
+    if recover_any(&frame) or frame.rip != trust u64 &area[0] then return 13 end
+    frame_at(pl2.base + 200)
+    if not recover_any(&frame) or frame.rip != proc_ctx.recover_rip or proc_why != PROC_WHY_FAULT then return 13 end
+    if pl2.fault_vector != 13 or pl2.fault_rip != pl2.base + 200 then return 13 end
+    proc_current <- PROC_NONE
+    proc_after(i2)
+    if pl2.state != PROC_DONE or pl2.outcome != PROC_END_FAULT or not log_starts(pl2, "fault: #GP at 0x") or proc_log_at(pl2, pl2.log_len - 1) != 10 then return 14 end
+    -- 15: without a process the hooks hand on to run's, which decline while no run is active.
+    frame_at(pl2.base + 200)
+    if recover_any(&frame) or frame.rip != pl2.base + 200 then return 15 end
+    watchdog_any(&frame)
+    if frame.rip != pl2.base + 200 then return 15 end
+    -- 16: without a desktop the window call fails and the program sees it.
+    ev0 = t_start("t/events.tmxl", "events", "")
+    proc_poll()
+    if t_proc(ev0).state != PROC_DONE or t_proc(ev0).exit_code != 5 or t_proc(ev0).err != PROC_E_STATE then return 16 end
+    -- 17: with the desktop's hooks the window opens, the flush arrives, and events wake the waiting program.
+    proc_win_open <- t_win_open
+    proc_win_flush <- t_win_flush
+    proc_win_close <- t_win_close
+    ev1 = t_start("t/events.tmxl", "events", "")
+    proc_poll()
+    pe = t_proc(ev1)
+    if t_open_calls != 1 or t_open_pid != ev1 or t_open_w != 8 or t_open_h != 8 or t_open_title_len != 1 or t_open_title[0] != 't' then return 17 end
+    if t_flush_calls != 1 or t_flush_win != 3 or t_flush_rect[0] != 1 or t_flush_rect[1] != 2 or t_flush_rect[2] != 3 or t_flush_rect[3] != 4 then return 17 end
+    if pe.win != 3 or pe.state != PROC_WAIT or pe.log_len != 0 or proc_ready() then return 17 end
+    proc_poll()
+    if pe.state != PROC_WAIT then return 17 end
+    proc_event(ev1, PROC_EV_KEY, 120, 0, 0)
+    if pe.state != PROC_READY or not proc_ready() then return 18 end
+    proc_poll()
+    if pe.state != PROC_WAIT or not log_is(pe, "k120 ") then return 18 end
+    proc_event(ev1, PROC_EV_DOWN, 3, 4, 1)
+    proc_event(ev1, PROC_EV_CLOSE, 0, 0, 0)
+    proc_poll()
+    if pe.state != PROC_DONE or pe.exit_code != 0 or not log_is(pe, "k120 d3,4 c\n") then return 19 end
+    if t_close_calls != 1 or t_close_win != 3 or pe.win != PROC_NONE then return 19 end
+    -- The pixel the program wrote is visible through its pointer.
+    if t_open_first != 0 then return 19 end
+    -- 20: an event for an ended or unknown process is dropped.
+    proc_event(ev1, PROC_EV_KEY, 1, 0, 0)
+    proc_event(999, PROC_EV_KEY, 1, 0, 0)
+    if pe.ev_n != 0 then return 20 end
+    -- 21: the file calls work on the volume with the user's rights; a user without rights is refused.
+    fp = t_start("t/files.tmxl", "files", "")
+    poll_until_done(fp, 4)
+    pf = t_proc(fp)
+    if pf.state != PROC_DONE or pf.exit_code != 0 or not log_starts(pf, "entries ") then return 21 end
+    if t_fs_exists(&"out.txt".bytes[0], 7) or t_fs_exists(&"sub".bytes[0], 3) then return 21 end
+    fp2 = t_start_as("t/files.tmxl", "files", "", 4242, false)
+    poll_until_done(fp2, 4)
+    if t_proc(fp2).exit_code != 1 or not log_is(t_proc(fp2), "w fail 2") then return 22 end
+    -- 23: spawn starts another program of the same user, which then runs.
+    sp = t_start("t/spawn.tmxl", "spawn", "")
+    before = proc_next_pid
+    proc_poll()
+    if t_proc(sp).state != PROC_DONE or not log_starts(t_proc(sp), "spawned ") then return 23 end
+    child = before + 1
+    if proc_find(child) == PROC_NONE or proc_next_pid != child then return 23 end
+    proc_poll()
+    if t_proc(child).state != PROC_DONE or t_proc(child).exit_code != 7 or not log_is(t_proc(child), "hi\n") then return 23 end
+    if t_proc(child).uid != USERS_TAM then return 23 end
+    -- 24: a compile error, a restricted construct and a missing file are refused with the diagnostic kept.
+    var pidx: u64 = 0
+    if proc_start(&"t/bad.tmxl".bytes[0], 10, &"bad".bytes[0], 3, USERS_TAM, true, &"".bytes[0], 0, &"".bytes[0], 0, &pidx) != PROC_START_DIAG then return 24 end
+    if not t_has("unknown name 'missing'") then return 24 end
+    if proc_start(&"t/trust.tmxl".bytes[0], 12, &"trust".bytes[0], 5, USERS_TAM, true, &"".bytes[0], 0, &"".bytes[0], 0, &pidx) != PROC_START_DIAG then return 24 end
+    if not t_has("trust is not allowed in a run program") then return 24 end
+    if proc_start(&"t/none.tmxl".bytes[0], 11, &"none".bytes[0], 4, USERS_TAM, true, &"".bytes[0], 0, &"".bytes[0], 0, &pidx) != PROC_START_DIAG then return 24 end
+    if not t_has("cannot read t/none.tmxl") then return 24 end
+    -- 25: eight live processes fill the table; the ninth is refused, and ended ones give their slots to new starts.
+    var loops: [u64; 8]
+    for k in 0 .. 8 do
+        loops[k] <- t_start("t/loop.tmxl", "loop", "")
+        if loops[k] == 0 then return 25 end
+    end
+    if proc_live_count() != 8 then return 25 end
+    if proc_start(&"t/exit.tmxl".bytes[0], 11, &"exit".bytes[0], 4, USERS_TAM, true, &"".bytes[0], 0, &"".bytes[0], 0, &pidx) != PROC_START_FULL then return 25 end
+    for k in 0 .. 8 do proc_poll() end
+    for k in 0 .. 8 do
+        if not proc_kill(loops[k]) then return 25 end
+    end
+    if proc_live_count() != 0 or proc_ready() then return 25 end
+    -- 26: the shell's start reports the checker's line and the id; ps shows the process, log its output.
+    sh = &test_shell
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    next = proc_next_pid + 1
+    run_line("start t/exit.tmxl q\r")
+    if not cap_has("checked: ") or not cap_has(" trust casts\r\nstarted ") or not cap_ends(" exit\r\ntamxos:/# ") then return 26 end
+    px = t_proc(next)
+    if px.state != PROC_READY or px.args_len != 1 or px.args[0] != 'q' then return 26 end
+    run_line("ps\r")
+    if not cap_has("ps\r\n  ID USER     STATE    CPU    MEM  NAME\r\n") or not cap_has(" tam      ready      0%") or not cap_has("K exit\r\n") then return 27 end
+    proc_poll()
+    run_line("ps\r")
+    if not cap_has(" tam      done 7     0%") then return 27 end
+    run_line("log 999\r")
+    if not cap_has("log 999\r\nlog: no such process\r\n") then return 28 end
+    run_line("log\r")
+    if not cap_has("usage: log <id>\r\n") then return 28 end
+    run_line("log x\r")
+    if not cap_has("usage: log <id>\r\n") then return 28 end
+    run_line("kill 999\r")
+    if not cap_has("kill: no such process\r\n") then return 29 end
+    run_line("kill\r")
+    if not cap_has("usage: kill <id>\r\n") then return 29 end
+    -- 30: start of a directory takes its main.tmxl; a missing or wrong program is reported with its diagnostic.
+    if not t_fs_mkdir(&"prog".bytes[0], 4) or not t_fs_write(&"prog/main.tmxl".bytes[0], 14, 0, &P_EXIT.bytes[0], P_EXIT.len) then return 30 end
+    run_line("start prog\r")
+    if not cap_ends(" prog\r\ntamxos:/# ") then return 30 end
+    run_line("start t/bad.tmxl\r")
+    if not cap_has("t/bad.tmxl:2: unknown name 'missing'\r\n") then return 30 end
+    run_line("start nothere.tmxl\r")
+    if not cap_has("cannot read nothere.tmxl") then return 30 end
+    run_line("start\r")
+    if not cap_has("usage: start [-t] <path> [<args>]\r\n") then return 30 end
+    -- 31: kill from the shell needs the owner or an admin; an ended process is no process any more.
+    lp3 = t_start("t/loop.tmxl", "loop", "")
+    bob = t_users_add(&"bob".bytes[0], 3, &"*".bytes[0], 1)
+    if bob == USERS_NONE then return 31 end
+    shell_set_user(sh, bob)
+    if shell_user(sh) != bob then return 31 end
+    run_kill(lp3)
+    if not cap_has("kill: permission denied\r\n") or t_proc(lp3).state != PROC_READY then return 31 end
+    shell_set_user(sh, USERS_TAM)
+    run_kill(lp3)
+    if not cap_has("killed ") or t_proc(lp3).state != PROC_DONE then return 31 end
+    run_kill(lp3)
+    if not cap_has("kill: no such process\r\n") then return 31 end
+    run_line("ps\r")
+    if not cap_has(" tam      killed     0%") then return 31 end
+    -- 32: top in a one-shot shell prints one picture; interactive it refreshes until q.
+    lp4 = t_start("t/loop.tmxl", "loop", "")
+    shell_exit_after_line(sh)
+    run_line("top\r")
+    if not cap_has("\x1b[H\x1b[2Jload 0 %, 2 processes, memory ") or not cap_has(" tam      ready ") then return 32 end
+    shell_new(sh, cap_write)
+    shell_set_user(sh, USERS_TAM)
+    run_line("top\r")
+    if sh.input != SHELL_INPUT_TOP or not cap_has("load 0 %, 2 processes") or not cap_ends("q ends top\r\n") then return 33 end
+    cap_len <- 0
+    if not shell_pump(sh) or cap_len != 0 then return 33 end
+    atomic.store(&pit_tick_count, pit_ticks() + 100)
+    if not shell_pump(sh) or not cap_has("\x1b[H\x1b[2Jload ") then return 33 end
+    run_line("x")
+    if sh.input != SHELL_INPUT_TOP or cap_len != 0 then return 33 end
+    run_line("q")
+    if sh.input != SHELL_INPUT_LINE or not cap_ends("\x1b[H\x1b[2Jtamxos:/# ") then return 34 end
+    if not proc_kill(lp4) then return 34 end
+    -- 35: the listing of the root shows boot once the ESP is there, and a directory under /boot lists through the FAT lister, as lines of kind, size, stamp and name.
+    enter fs do
+        blk_device_sectors <- ESP_START + ESP_SECTORS
+    end
+    enter fs do
+        gpt_esp_start <- ESP_START
+        gpt_esp_sectors <- ESP_SECTORS
+        gpt_pending <- false
+    end
+    t_esp_init()
+    if not t_esp_mounted() then return 35 end
+    if not t_fs_mkdir(&"sub".bytes[0], 3) or not t_fs_write(&"sub/a.txt".bytes[0], 9, 0, &P_BAD.bytes[0], 7) then return 35 end
+    d1 = t_start("t/dir.tmxl", "dir", "/")
+    poll_until_done(d1, 4)
+    pd = t_proc(d1)
+    if pd.exit_code != 0 or not log_has(pd, "d 0 0 boot\n") or not log_has(pd, " sub\n") or not log_has(pd, "d 0 ") then return 35 end
+    d2 = t_start("t/dir.tmxl", "dir", "sub")
+    poll_until_done(d2, 4)
+    if t_proc(d2).exit_code != 0 or not log_has(t_proc(d2), "f 7 ") or not log_has(t_proc(d2), " a.txt\n") then return 35 end
+    if not t_boot_write_file(&"boot/hello.txt".bytes[0], 14, &"hello".bytes[0], 5) then return 36 end
+    d3 = t_start("t/dir.tmxl", "dir", "boot")
+    poll_until_done(d3, 4)
+    if t_proc(d3).exit_code != 0 or not log_has(t_proc(d3), "f 5 0 hello.txt\n") then return 36 end
+    d4 = t_start("t/dir.tmxl", "dir", "boot/none")
+    poll_until_done(d4, 4)
+    if t_proc(d4).exit_code != 1 or not log_has(t_proc(d4), "fail 1") then return 36 end
+    -- 37: a stream writes a file in pieces on TamFS and on the ESP, refuses a second stream meanwhile, and keeps the old file when the next one is dropped.
+    s1 = t_start("t/stream.tmxl", "stream", "s.txt")
+    poll_until_done(s1, 4)
+    if t_proc(s1).exit_code != 0 or not log_is(t_proc(s1), "size 11\nkept 11\n") or t_fs_exists(&"s.txt.saving".bytes[0], 12) then return 37 end
+    s2 = t_start("t/stream.tmxl", "stream", "boot/s.txt")
+    poll_until_done(s2, 4)
+    -- TamFS and the ESP both keep the old file when a stream over it is dropped.
+    if t_proc(s2).exit_code != 0 or not log_is(t_proc(s2), "size 11\nkept 11\n") then return 37 end
+    -- 38: the space of TamFS and of the ESP; mode and owner on TamFS, refused on the ESP.
+    sp1 = t_start("t/space.tmxl", "space", "/")
+    poll_until_done(sp1, 4)
+    if t_proc(sp1).exit_code != 0 or not log_starts(t_proc(sp1), "total ") or log_starts(t_proc(sp1), "total 0 ") then return 38 end
+    sp2 = t_start("t/space.tmxl", "space", "boot")
+    poll_until_done(sp2, 4)
+    if t_proc(sp2).exit_code != 0 or not log_starts(t_proc(sp2), "total ") or log_starts(t_proc(sp2), "total 0 ") then return 38 end
+    ow = t_start("t/owner.tmxl", "owner", "")
+    poll_until_done(ow, 4)
+    if t_proc(ow).exit_code != 0 or not log_is(t_proc(ow), "mode 52 owner 2\n") then return 38 end
+    -- 39: the font, the working directory, mkdir, rename and remove under /boot, a rename across volumes refused, and a shell opened at a path.
+    proc_shell_open <- t_shell_open
+    mi = t_start_in("t/misc.tmxl", "misc", "sub")
+    poll_until_done(mi, 4)
+    if t_proc(mi).exit_code != 0 or not log_is(t_proc(mi), "cwd sub\n") then return 39 end
+    if t_shell_calls != 1 or t_shell_len != 3 or not users_bytes_equal(&t_shell_path[0], &"sub".bytes[0], 3) then return 39 end
+    -- 40: check with and without the restriction, spawn_with refusing a compile error with its line, a debug child heard through EV_CHILD, its log and its fault's procedure.
+    pa = t_start("t/parent.tmxl", "parent", "")
+    poll_until_done(pa, 20)
+    pp = t_proc(pa)
+    if pp.state != PROC_DONE or pp.exit_code != 0 or not log_starts(pp, "check t/bad.tmxl:2\n") then return 40 end
+    if not log_has(pp, "c1\nfault: bounds at 0x0, in the procedure at t/child.tmxl:2\n") or not log_has(pp, "ended 2 t/child.tmxl:2\n") then return 40 end
+    -- 41: the line table of a debug start: an address inside a statement's code names its line, the procedure's first entry its declaration.
+    var cid: u64 = 0
+    if proc_start_as(&"t/child.tmxl".bytes[0], 12, &"child".bytes[0], 5, USERS_TAM, true, &"".bytes[0], 0, &"".bytes[0], 0, PROC_SPAWN_DEBUG, PROC_NONE, &cid) != PROC_START_OK then return 41 end
+    cp = t_proc(cid)
+    var k4 = PROC_NONE
+    for k in 0 .. proc_dbg.n do
+        if proc_dbg.no[k] as u64 == 4 then k4 <- k end
+    end
+    if k4 == PROC_NONE or proc_dbg.pid != cid then return 41 end
+    e4 = proc_dbg_entry(cp, cp.base + proc_dbg.pos[k4] as u64 + 1, false)
+    if e4 == PROC_NONE or proc_dbg_line(e4) != 4 then return 41 end
+    e2 = proc_dbg_entry(cp, cp.base + proc_dbg.pos[k4] as u64 + 1, true)
+    if e2 == PROC_NONE or proc_dbg_line(e2) != 2 then return 41 end
+    var nm: [u8; 32]
+    if proc_dbg_name(e4, &nm[0], 32) != 12 or not users_bytes_equal(&nm[0], &"t/child.tmxl".bytes[0], 12) then return 41 end
+    if proc_dbg_entry(cp, cp.base + cp.cap, false) != PROC_NONE then return 41 end
+    proc_kill(cid)
+    -- 42: a shell pane: opened by a program, fed from the main loop's poll, drawn into the program's pixels with the changed rectangle.
+    proc_pshell_open <- pterm_open
+    proc_pshell_input <- pterm_input
+    proc_pshell_draw <- pterm_draw
+    proc_pshell_close <- pterm_close
+    proc_pshell_end <- pterm_end
+    tm = t_start("t/term.tmxl", "term", "")
+    for k in 0 .. 20 do
+        if t_proc(tm).state != PROC_DONE then
+            proc_poll()
+            pterm_poll()
+        end
+    end
+    pt = t_proc(tm)
+    if pt.state != PROC_DONE or pt.exit_code != 0 then return 42 end
+    if not log_starts(pt, "rect 10,10 81x30\nrect ") or not log_has(pt, "force 81x30\nlit ") or log_has(pt, "lit 0\n") then return 42 end
+    if pterms[0].used or pterms[1].used then return 42 end
+    -- 42b: the pane's output read as text (M76): the program finds the echo's line among the bytes.
+    proc_pshell_read <- pterm_read
+    tr = t_start("t/tread.tmxl", "tread", "")
+    for k in 0 .. 20 do
+        if t_proc(tr).state != PROC_DONE then
+            proc_poll()
+            pterm_poll()
+        end
+    end
+    ptr = t_proc(tr)
+    if ptr.state != PROC_DONE or ptr.exit_code != 0 or not log_starts(ptr, "read ") then return 42 end
+    if pterms[0].used or pterms[1].used then return 42 end
+    -- 43: the run queues with one core played by the test (433 to 440): placement, take and give-back, a service, kills, a fault, the fair share.
+    r43 = test_cores()
+    if r43 != 0 then return r43 end
+    -- 58: a guest's entry with the same core (442 to 447): placement, the first core's steal, a halt, a fault, preemption and a kill.
+    r58 = test_guests()
+    if r58 != 0 then return r58 end
+    -- 44: reserve, grow, a refusal with what may be taken, meminfo, shrink, a bad size, and EV_MEMORY when the level changes.
+    proc_mem_avail <- t_avail
+    mp = t_start("t/mem.tmxl", "mem", "")
+    pm = t_proc(mp)
+    for k in 0 .. 4 do proc_poll() end
+    if pm.state == PROC_DONE or pm.low != pm.heap + 4096 then return 44 end
+    proc_memory_level(MEM_YELLOW)
+    poll_until_done(mp, 4)
+    if pm.exit_code != 0 or not log_is(pm, "free 65536 heap 12288 count 1 after 0 level 1 may 65536\n") then return 44 end
+    proc_mem_avail <- proc_mem_avail_frames
+    -- 45: a safe save replaces the file in one step and keeps its mode.
+    sv = t_start("t/save.tmxl", "save", "")
+    poll_until_done(sv, 4)
+    if t_proc(sv).exit_code != 0 or not log_is(t_proc(sv), "size 7 mode 52 second!\n") or t_fs_exists(&"sv.txt.saving".bytes[0], 13) then return 45 end
+    -- 46: threads.
+    r46 = test_threads()
+    if r46 != 0 then return r46 end
+    -- 53: pages on demand.
+    r53 = test_pages()
+    if r53 != 0 then return r53 end
+    -- 455: each entry keeps its own MXCSR across yields: rounding toward zero gives 0.1 ending in 0x99, to nearest in 0x9A.
+    rz = t_start("t/rz.tmxl", "rz", "")
+    rn = t_start("t/rn.tmxl", "rn", "")
+    for k in 0 .. 6 do proc_poll() end
+    if t_proc(rz).state != PROC_DONE or t_proc(rn).state != PROC_DONE then return 455 end
+    if t_proc(rz).exit_code != 3 or not log_is(t_proc(rz), "3 153") then return 456 end
+    if t_proc(rn).exit_code != 0 or not log_is(t_proc(rn), "0 154") then return 457 end
+    return 0
+end
+
+static t_arena : [u8; 1056768]
+static t_ptable : [u8; 65536]
+static t_info : BootInfo
+static t_heaps : [WinHeap; 9]
+
+-- Pages on demand (ADR 0074) over a pmm in a static arena and a tree of its frames: a charge maps nothing, a fault in the heap comes back with its registers and runs again with its page, a range check pins, a fault outside the heap ends the program, and the end takes the promise back.
+proc test_pages() -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_ptable[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- 65536
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- 256 * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    if not pmm_init(&t_info, KERNEL_LOAD) then return 53 end
+    root = pmm_alloc_table()
+    if root == 0 or not win_setup(root, &t_heaps[0], 9, proc_window_of(0), REGION, false) then return 53 end
+    lp = t_start("t/loop.tmxl", "loop", "")
+    i = proc_find(lp)
+    p = &procs[i]
+    heap = p.low
+    if heap != p.heap or not proc_heap_map(i, heap + 0x10000) or p.low != heap + 0x10000 then return 54 end
+    if win_heap_promised(i) != 18 or pmm_owned_frames(PMM_OWN_PROGRAM) != 0 then return 54 end
+    at = p.base + heap + 0x1234
+    proc_current <- i
+    frame_at(p.base + 100)
+    frame.vector <- 14
+    frame.error <- 2
+    proc_why <- PROC_WHY_NONE
+    page_any(&frame, at)
+    if frame.rip != proc_ctx.recover_rip or proc_why != PROC_WHY_PAGE or p.fault_addr != at then return 55 end
+    if p.ctx.rip != p.base + 100 or p.ctx.rax != 0x1234 or p.ctx.r15 != 0x9ABC or p.ctx.rsp != 0x5000 then return 55 end
+    proc_current <- PROC_NONE
+    proc_after(i)
+    -- The pages of the 64 KiB around the fault that lie in the heap, which the host's unaligned area cuts differently.
+    filled = proc_bsp_pages
+    if p.state != PROC_READY or filled == 0 or filled > 16 or not win_present(at) or win_heap_promised(i) != 18 - 2 - filled then return 56 end
+    if pmm_owned_frames(PMM_OWN_PROGRAM) != filled then return 56 end
+    -- A range check pins: the page it names is filled before a service touches it.
+    if not proc_heap_map(i, heap + 0x14000) or win_present(p.base + heap + 0x12000) then return 57 end
+    if not proc_range_ok(p, p.base + heap + 0x12FF8, 16) or not win_present(p.base + heap + 0x13000) or win_present(p.base + heap + 0x11000) then return 57 end
+    -- With swap on and no frame above the low mark, a fault waits for its page; the main loop's round lets it go on once frames are free.
+    sf = pmm_alloc()
+    win_swap_table(0, sf)
+    enter win do
+        win_low <- 100000
+    end
+    if not win_swap_start(4) or not swap_on() then return 60 end
+    at2 = p.base + heap + 0x11000
+    proc_current <- i
+    frame_at(p.base + 100)
+    frame.vector <- 14
+    frame.error <- 2
+    page_any(&frame, at2)
+    proc_current <- PROC_NONE
+    proc_after(i)
+    if p.state != PROC_PAGE or win_present(at2) or proc_ready() then return 60 end
+    proc_swap_poll()
+    if p.state != PROC_PAGE then return 60 end
+    enter win do
+        win_low <- 4
+    end
+    proc_swap_poll()
+    if p.state != PROC_READY or not win_present(at2) then return 60 end
+    -- Waiting more than a tenth of the time stalls swap: a charge that needs its slots is refused until a second below the mark.
+    atomic.store(&proc_swap_wait_us, 200000)
+    proc_swap_run_us <- 1000000
+    proc_swap_window()
+    if not proc_swap_stalls() or pmm_promise(pmm_free_frames()) then return 61 end
+    atomic.store(&proc_swap_wait_us, 50000)
+    proc_swap_run_us <- 1000000
+    proc_swap_window()
+    room = pmm_free_frames()
+    if proc_swap_stalls() or not pmm_promise(room) then return 61 end
+    pmm_unpromise(room)
+    if not win_swap_stop() or swap_on() then return 60 end
+    pmm_free(sf)
+    -- A fault beyond the heap ends the program as before.
+    proc_current <- i
+    frame_at(p.base + 100)
+    frame.vector <- 14
+    frame.error <- 2
+    page_any(&frame, p.base + p.low + 0x10000)
+    proc_current <- PROC_NONE
+    proc_after(i)
+    if p.state != PROC_DONE or p.outcome != PROC_END_FAULT or not log_starts(p, "fault: #PF at 0x") then return 58 end
+    if p.fault_addr != p.base + p.low + 0x10000 or atomic.load(&p.pins) != 0 then return 58 end
+    proc_reap()
+    if win_heap_promised(i) != 0 or pmm_promised_frames() != 0 or p.low != 0 then return 59 end
+    return 0
+end
+
+-- Threads: their stacks in the window below the program's, ids, results and the program's end.
+proc test_threads() -> u64 in thread
+    if sizeof(ShellReq) > PROC_REQ_CAP or sizeof(ProcMemInfo) > PROC_REQ_CAP or sizeof(SpawnReq) > PROC_REQ_CAP or sizeof(CheckReq) > PROC_REQ_CAP or sizeof(InfoReq) > PROC_REQ_CAP then return 46 end
+    tp = t_start("t/threads.tmxl", "threads", "")
+    if tp == 0 then return 47 end
+    pm = t_proc(tp)
+    mi = proc_find(tp)
+    for k in 0 .. 2000 do
+        if pm.state != PROC_DONE then proc_poll() end
+    end
+    if pm.state != PROC_DONE then return 48 end
+    -- The crash of a thread ends the program after everything else ran; the program's entry keeps the report.
+    if not log_starts(pm, "total 150 chan 33 joined 6 par 55 again 2\n") then return 49 end
+    if pm.outcome == PROC_END_EXIT or not log_has(pm, "fault: ") then return 50 end
+    if pm.threads != 0 or pm.tmask != 0 or proc_group_busy(mi) then return 51 end
+    for j in 0 .. proc_slots do
+        if procs[j].used and procs[j].owner == mi and procs[j].state != PROC_DONE then return 52 end
+    end
+    return 0
+end
+
+proc t_avail(admin: bool) -> u64 in any
+    return 65536
+end
+
+-- The local APIC of the host does not exist: the IPIs that wake the core the test plays go nowhere.
+proc t_lapic_write(offset: u64, value: u32) in any
+end
+
+proc t_lapic_read(offset: u64) -> u32 in any
+    return 0
+end
+
+-- The one mailbox and the queues the test plays, in place of the frames smp_init and proc_sched_cores take.
+static t_cores : [Core; 1]
+static t_queues : [RunQueue; 3]
+static t_items : [u32; 3072]
+
+-- The scheduler with one core beside the first (M52): placement, a core's take and give-back through the queues, services, kills and faults coming back, and the fair share by virtual time and weight.
+proc test_cores() -> u64 in thread
+    lapic_write <- t_lapic_write
+    lapic_read <- t_lapic_read
+    smp_on <- true
+    smp_count <- 1
+    core_slots <- &t_cores[0]
+    c = &core_slots[0]
+    c.state <- CORE_IDLE
+    c.held <- CORE_NONE
+    sched_setup(&t_queues[0], &t_items[0], 2, proc_slots, procs)
+    lp = t_start("t/loop.tmxl", "loop", "")
+    if lp == 0 then return 433 end
+    p = t_proc(lp)
+    i = proc_find(lp)
+    -- A fresh process starts in its own code, so it goes to the idle core's queue, not the first core's.
+    sched_first_runs <- false
+    proc_poll()
+    if p.own != SCHED_OWN_QUEUED or p.rq != 2 or sched_len(1) != 1 or sched_len(0) != 0 or p.state != PROC_READY then return 433 end
+    -- The core takes it; preempted while nothing else waits, it would run on, and pushed back it waits again.
+    if sched_take(1) != i or p.own != SCHED_OWN_CORE or p.core != 1 or p.last_core != 1 or p.state != PROC_RUN then return 434 end
+    if sched_waiting(1) or sched_take(1) != SCHED_NONE then return 434 end
+    sched_push(1, i, SCHED_OWN_QUEUED)
+    if p.state != PROC_READY or p.core != 0 or sched_len(1) != 1 then return 434 end
+    -- A service call leaves the process at the gate in kernel code: back on the first core it is ready and queued there.
+    if sched_take(1) != i then return 435 end
+    gate = trust @u64 &proc_call_gate_entry
+    p.ctx.rip <- gate^
+    p.back_why <- CORE_WHY_SERVICE
+    sched_push(sched_nq, i, SCHED_OWN_BACK)
+    proc_back()
+    if p.state != PROC_READY or p.own != SCHED_OWN_KERNEL then return 435 end
+    proc_queue(i)
+    if p.rq != 1 or sched_len(0) != 1 then return 435 end
+    -- The core does not take an entry in kernel code from the first core's queue.
+    if sched_take(1) != SCHED_NONE or not sched_remove(i) or p.own != SCHED_OWN_KERNEL or sched_len(0) != 0 then return 435 end
+    -- A file service the first core leaves to the cores waits at the gate in the core's queue, which the first core does not steal from.
+    proc_why <- PROC_WHY_AWAY
+    proc_after(i)
+    if p.state != PROC_READY or not p.away then return 435 end
+    proc_queue(i)
+    if p.rq != 2 or sched_len(1) != 1 or sched_take(0) != SCHED_NONE then return 435 end
+    if not sched_remove(i) or p.own != SCHED_OWN_KERNEL then return 435 end
+    p.away <- false
+    -- A kill of a queued entry ends it at once; a kill of one a core runs raises stop and ends it when it comes back.
+    p.ctx.rip <- p.base + 16
+    proc_queue(i)
+    if p.rq != 2 then return 436 end
+    if sched_take(1) != i then return 436 end
+    if not proc_kill(lp) or p.state == PROC_DONE or not p.kill_pending or c.stop != 1 then return 436 end
+    p.back_why <- PROC_WHY_KILLED
+    sched_push(sched_nq, i, SCHED_OWN_BACK)
+    proc_back()
+    if p.state != PROC_DONE or p.outcome != PROC_END_KILLED or p.kill_pending or p.own != SCHED_OWN_KERNEL then return 436 end
+    c.stop <- 0
+    lq = t_start("t/loop.tmxl", "loop", "")
+    pq = t_proc(lq)
+    proc_poll()
+    if pq.own != SCHED_OWN_QUEUED then return 437 end
+    if not proc_kill(lq) or pq.state != PROC_DONE or pq.own != SCHED_OWN_KERNEL or sched_len(1) != 0 then return 437 end
+    -- A fault on the core ends the process with the core's fault line.
+    lf = t_start("t/loop.tmxl", "loop", "")
+    pf = t_proc(lf)
+    fi = proc_find(lf)
+    proc_poll()
+    if sched_take(1) != fi then return 438 end
+    pf.fault_vector <- 13
+    pf.fault_rip <- pf.base + 4
+    pf.fault_addr <- 0
+    pf.back_why <- PROC_WHY_FAULT
+    sched_push(sched_nq, fi, SCHED_OWN_BACK)
+    proc_back()
+    if pf.state != PROC_DONE or pf.outcome != PROC_END_FAULT or not log_has(pf, "fault: #GP at ") then return 438 end
+    -- Fair share: of two programs waiting in one queue the one with less virtual time goes first, the oldest among equals; time is charged by weight, and the focus counts twice.
+    la = t_start("t/loop.tmxl", "loop", "")
+    lb = t_start("t/loop.tmxl", "loop", "")
+    ia = proc_find(la)
+    ib = proc_find(lb)
+    pa = &procs[ia]
+    pb = &procs[ib]
+    pa.vtime <- 100
+    pb.vtime <- 100
+    sched_push(1, ia, SCHED_OWN_QUEUED)
+    sched_push(1, ib, SCHED_OWN_QUEUED)
+    if sched_take(1) != ia then return 439 end
+    sched_charge(ia, 50)
+    if pa.vtime != 150 or pa.run_us != 50 or pa.window_us != 50 then return 439 end
+    sched_push(1, ia, SCHED_OWN_QUEUED)
+    if sched_take(1) != ib then return 439 end
+    proc_event(pb.pid, PROC_EV_FOCUS, 1, 0, 0)
+    sched_charge(ib, 100)
+    if pb.weight != SCHED_FOCUS_WEIGHT or pb.vtime != 150 then return 439 end
+    sched_push(1, ib, SCHED_OWN_QUEUED)
+    if sched_take(1) != ia then return 439 end
+    -- A program that waited is raised to the least virtual time less the lag.
+    sched_vmin <- 100000
+    sched_floor(ia)
+    if pa.vtime != 100000 - SCHED_LAG_US then return 440 end
+    sched_floor(ia)
+    if pa.vtime != 100000 - SCHED_LAG_US then return 440 end
+    sched_vmin <- 0
+    sched_push(1, ia, SCHED_OWN_QUEUED)
+    if not proc_kill(la) or not proc_kill(lb) or pa.state != PROC_DONE or pb.state != PROC_DONE or sched_len(1) != 0 then return 440 end
+    -- A reading of the counter from after now, as a virtual processor may give, counts as no time.
+    if timer_since(0xFFFFFFFFFFFF0000) != 0 then return 441 end
+    -- From eight cores on the first core takes no programs from others' queues; below it does.
+    sched_first_runs <- true
+    sched_setup_single(procs, proc_slots)
+    smp_on <- false
+    smp_count <- 0
+    return 0
+end
+
+-- A guest's entry (M58): placed in the core's queue and never the first core's, left there by the first core where it steals a program, taken by the core, ended by a halt, by a fault whose message the core already logged, and by a kill, with its memory from the guest's frames and its slot given back each time; a halted guest (M59b) waits until its devices hold an interrupt and is killed in the kernel's hands.
+proc test_guests() -> u64 in thread
+    lapic_write <- t_lapic_write
+    lapic_read <- t_lapic_read
+    smp_on <- true
+    smp_count <- 1
+    core_slots <- &t_cores[0]
+    c = &core_slots[0]
+    c.state <- CORE_IDLE
+    c.held <- CORE_NONE
+    c.stop <- 0
+    sched_setup(&t_queues[0], &t_items[0], 2, proc_slots, procs)
+    -- 442: the entry of a guest in slot 0, without code, window or context, and its memory from the guest's frames.
+    vm_reset(0)
+    vm_guests[0].used <- true
+    var gp: u64 = 0
+    if proc_start_guest(&"vm t".bytes[0], 4, USERS_TAM, true, 0, &gp) != PROC_START_OK or gp == 0 then return 442 end
+    gi = proc_find(gp)
+    g = &procs[gi]
+    if g.guest != 1 or vm_guests[0].entry != gi or g.state != PROC_READY or g.owner != PROC_NONE or g.win != PROC_NONE then return 442 end
+    if g.base != 0 or g.cap != 0 or g.low != 0 or g.high != 0 or g.ctx.rip != 0 or g.own != SCHED_OWN_KERNEL then return 442 end
+    if g.name_len != 4 or not users_bytes_equal(&g.name[0], &"vm t".bytes[0], 4) or g.log_len != 0 then return 442 end
+    vm_guests[0].frames <- 261
+    if proc_mem_of(gi) != 261 * 4096 then return 442 end
+    -- 443: even while programs run on the first core, a ready guest goes to the core's queue.
+    sched_first_runs <- true
+    proc_poll()
+    if g.own != SCHED_OWN_QUEUED or g.rq != 2 or sched_len(1) != 1 or sched_len(0) != 0 or g.state != PROC_READY then return 443 end
+    -- 444: the first core steals a program from the busy core's queue but leaves the guest there.
+    lp = t_start("t/loop.tmxl", "loop", "")
+    if lp == 0 then return 444 end
+    li = proc_find(lp)
+    pl = t_proc(lp)
+    c.held <- li
+    sched_push(1, li, SCHED_OWN_QUEUED)
+    if sched_len(1) != 2 then return 444 end
+    if sched_take(0) != li or pl.own != SCHED_OWN_CORE or sched_len(1) != 1 or g.own != SCHED_OWN_QUEUED or g.rq != 2 then return 444 end
+    if sched_take(0) != SCHED_NONE or g.own != SCHED_OWN_QUEUED then return 444 end
+    sched_push(1, li, SCHED_OWN_QUEUED)
+    if not proc_kill(lp) or pl.state != PROC_DONE or sched_len(1) != 1 then return 444 end
+    c.held <- CORE_NONE
+    -- 445: the core takes the guest, which is in no code of its own, and a halt ends it with its slot.
+    if sched_take(1) != gi or g.own != SCHED_OWN_CORE or g.core != 1 or g.last_core != 1 or g.state != PROC_RUN then return 445 end
+    g.back_why <- PROC_WHY_EXIT
+    sched_push(sched_nq, gi, SCHED_OWN_BACK)
+    proc_back()
+    if g.state != PROC_DONE or g.outcome != PROC_END_EXIT or g.guest != 0 or g.own != SCHED_OWN_KERNEL then return 445 end
+    if vm_guests[0].used or vm_guests[0].entry != VM_NONE or vm_guests[0].frames != 0 or proc_mem_of(gi) != 0 then return 445 end
+    -- 446: a fault on the core ends a guest with the message the core logged, without a fault line of the first core.
+    vm_reset(1)
+    vm_guests[1].used <- true
+    var gp2: u64 = 0
+    if proc_start_guest(&"vm t2".bytes[0], 5, USERS_TAM, true, 1, &gp2) != PROC_START_OK then return 446 end
+    gi2 = proc_find(gp2)
+    g2 = &procs[gi2]
+    if g2.guest != 2 or vm_guests[1].entry != gi2 then return 446 end
+    sched_first_runs <- false
+    proc_poll()
+    if g2.rq != 2 or sched_take(1) != gi2 then return 446 end
+    proc_log_str(g2, "fault: triple fault at 0x1004\n")
+    g2.fault_vector <- 13
+    g2.fault_rip <- 0x1004
+    g2.back_why <- PROC_WHY_FAULT
+    sched_push(sched_nq, gi2, SCHED_OWN_BACK)
+    proc_back()
+    if g2.state != PROC_DONE or g2.outcome != PROC_END_FAULT or g2.guest != 0 or vm_guests[1].used then return 446 end
+    if not log_is(g2, "fault: triple fault at 0x1004\n") or log_has(g2, "fault: #") then return 446 end
+    -- 447: a preempted guest waits again; one placed while the core is in a job, off or stopped still goes to its queue, never the first core's; a kill of a queued guest ends it with its slot.
+    vm_reset(0)
+    vm_guests[0].used <- true
+    var gp3: u64 = 0
+    if proc_start_guest(&"vm t3".bytes[0], 5, USERS_TAM, true, 0, &gp3) != PROC_START_OK then return 447 end
+    gi3 = proc_find(gp3)
+    g3 = &procs[gi3]
+    sched_first_runs <- true
+    c.jobbing <- true
+    proc_poll()
+    if g3.rq != 2 or sched_len(0) != 0 or sched_take(0) != SCHED_NONE then return 447 end
+    c.jobbing <- false
+    if sched_take(1) != gi3 then return 447 end
+    g3.back_why <- PROC_WHY_PREEMPTED
+    sched_push(sched_nq, gi3, SCHED_OWN_BACK)
+    proc_back()
+    if g3.state != PROC_READY or g3.own != SCHED_OWN_KERNEL or g3.guest != 1 or vm_guests[0].entry != gi3 then return 447 end
+    c.state <- CORE_OFF
+    proc_poll()
+    if g3.rq != 2 or sched_len(0) != 0 or not sched_remove(gi3) then return 447 end
+    c.state <- CORE_DEAD
+    c.told_dead <- true
+    proc_poll()
+    if g3.rq != 2 or sched_len(0) != 0 then return 447 end
+    c.state <- CORE_IDLE
+    c.told_dead <- false
+    if not proc_kill(gp3) or g3.state != PROC_DONE or g3.outcome != PROC_END_KILLED or g3.guest != 0 or vm_guests[0].used or sched_len(1) != 0 then return 447 end
+    -- 448: a guest that came back from hlt with interrupts enabled (M59b) is halted, in the kernel's hands, and stays so while its devices hold nothing.
+    vm_reset(0)
+    vm_guests[0].used <- true
+    var gp4: u64 = 0
+    if proc_start_guest(&"vm t4".bytes[0], 5, USERS_TAM, true, 0, &gp4) != PROC_START_OK then return 448 end
+    gi4 = proc_find(gp4)
+    g4 = &procs[gi4]
+    proc_poll()
+    if sched_take(1) != gi4 or g4.state != PROC_RUN then return 448 end
+    g4.back_why <- PROC_WHY_BLOCKED
+    sched_push(sched_nq, gi4, SCHED_OWN_BACK)
+    proc_back()
+    if g4.state != PROC_HALT or g4.own != SCHED_OWN_KERNEL or g4.guest != 1 or vm_guests[0].entry != gi4 then return 448 end
+    if proc_halt_wakes(g4) then return 448 end
+    proc_poll()
+    if g4.state != PROC_HALT or sched_len(1) != 0 or sched_len(0) != 0 then return 448 end
+    -- 449: its local APIC's timer in TSC-deadline mode with a deadline in the past, unmasked and software-enabled, wakes it and the first core places it on the core's queue (needs the model of vmint.tmxl).
+    ga = &vm_guests[0].apic
+    ga.spiv <- 0x1FF
+    ga.lvt_timer <- 0x400EC
+    ga.deadline <- 1
+    vm_guests[0].msrs.tsc_deadline <- 1
+    if not proc_halt_wakes(g4) then return 449 end
+    proc_poll()
+    if g4.state != PROC_READY or g4.own != SCHED_OWN_QUEUED or g4.rq != 2 or sched_len(1) != 1 or sched_len(0) != 0 then return 449 end
+    -- 450: a kill of a halted guest ends it at once with its slot through vm_end.
+    if sched_take(1) != gi4 then return 450 end
+    vm_guests[0].apic.irr[3] <- 0
+    vm_guests[0].apic.deadline <- 0
+    g4.back_why <- PROC_WHY_BLOCKED
+    sched_push(sched_nq, gi4, SCHED_OWN_BACK)
+    proc_back()
+    if g4.state != PROC_HALT then return 450 end
+    if not proc_kill(gp4) or g4.state != PROC_DONE or g4.outcome != PROC_END_KILLED or g4.guest != 0 or vm_guests[0].used or vm_guests[0].entry != VM_NONE then return 450 end
+    if sched_len(1) != 0 or proc_mem_of(gi4) != 0 then return 450 end
+    -- 451: a guest's disk (M60a): none without /vm/<name>/disk, else its sectors and its path; the extra frames hold the MSI-X pages and their tables.
+    vm_reset(0)
+    gd = &vm_guests[0]
+    enter fs do
+        vm_disk_attach(gd, &"t".bytes[0], 1)
+    end
+    if gd.blk.sectors != 0 or gd.blk.path_len != 0 then return 451 end
+    var zero: [u8; 1]
+    zero[0] <- 0
+    if not t_fs_write(&"vm/t/disk".bytes[0], 9, 65535, &zero[0], 1) then return 451 end
+    enter fs do
+        vm_disk_attach(gd, &"t".bytes[0], 1)
+    end
+    if gd.blk.sectors != 128 or gd.blk.path_len != 9 or not users_bytes_equal(&gd.blk.path[0], &"vm/t/disk".bytes[0], 9) then return 451 end
+    enter fs do
+        vm_disk_attach(gd, &"u".bytes[0], 1)
+    end
+    if gd.blk.sectors != 0 or gd.blk.path_len != 0 then return 451 end
+    if vm_linux_extra(256, VM_SHM_MIB) != 128 + 3 + VM_HELLO_EXTRA + 2 + VM_PCI_DEVS + VM_SHM_MIB * 256 + VM_SHM_MIB / 2 + 2 then return 451 end
+    if vm_linux_extra(256, 64) != 128 + 3 + VM_HELLO_EXTRA + 2 + VM_PCI_DEVS + 16384 + 32 + 2 then return 451 end
+    if t_guest_services() != 0 then return 452 end
+    if t_pass_refused() != 0 then return 453 end
+    if t_display_release() != 0 then return 454 end
+    vm_reset(0)
+    sched_setup_single(procs, proc_slots)
+    smp_on <- false
+    smp_count <- 0
+    return 0
+end
+
+-- 453 (M62): a hand-over refused before anything changes (no such function, one held by TamXOs' driver that is no NVMe controller or by another guest, no IOMMU on the host, also for TamXOs' NVMe controller, which is then not released), and vm_end giving a device back that a guest held.
+proc t_pass_refused() -> u64 in thread
+    vm_reset(0)
+    g = &vm_guests[0]
+    d = &pci_devices[0]
+    d.bus <- 0
+    d.dev <- 5
+    d.func <- 0
+    d.class <- 2
+    d.subclass <- 0
+    d.owner <- PCI_OWNER_TAMXOS
+    pci_device_count <- 1
+    if vm_pci_index(0x000500) != 0 or vm_pci_index(0x000600) != VM_NONE or vm_pci_index(0x010500) != VM_NONE then return 1 end
+    if vm_pass_give(g, 0, 0, 0x000600) != VM_START_NO_DEVICE then return 2 end
+    if vm_pass_give(g, 0, 0, 0x000500) != VM_START_DEVICE_BUSY then return 3 end
+    d.owner <- PCI_OWNER_GUEST + 1
+    if vm_pass_give(g, 0, 0, 0x000500) != VM_START_DEVICE_BUSY then return 4 end
+    d.owner <- PCI_OWNER_FREE
+    if vm_pass_give(g, 0, 0, 0x000500) != VM_START_NO_IOMMU then return 5 end
+    d.class <- 1
+    d.subclass <- 8
+    d.owner <- PCI_OWNER_TAMXOS
+    if vm_pass_give(g, 0, 0, 0x000500) != VM_START_NO_IOMMU or d.owner != PCI_OWNER_TAMXOS then return 6 end
+    if g.pass_host[0] != 0 or g.pass_host[1] != 0 then return 7 end
+    d.class <- 2
+    d.owner <- PCI_OWNER_GUEST
+    g.pass_host[1] <- 1
+    vm_end(0)
+    if d.owner != PCI_OWNER_FREE or g.pass_host[1] != 0 or g.used then return 8 end
+    pci_device_count <- 0
+    vm_reset(0)
+    return 0
+end
+
+-- How often the display release was asked for, and what it answers.
+static t_released : u64
+static t_release_ok : bool
+
+-- Stands in for vm_display_release.
+proc t_release_fake() -> bool in any
+    t_released <- t_released + 1
+    return t_release_ok
+end
+
+-- The display function's header: no capabilities and no interrupt pin.
+proc t_display_cfg(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
+    return 0
+end
+
+-- 454 (0.50.0): the display function the framebuffer claim took goes through the screen's release once, is free afterwards and goes over again without a second release; a refused release leaves it TamXOs' and busy; another function of TamXOs stays busy.
+proc t_display_release() -> u64 in thread
+    vm_reset(0)
+    g = &vm_guests[0]
+    d = &pci_devices[0]
+    d.bus <- 0
+    d.dev <- 1
+    d.func <- 0
+    d.class <- 3
+    d.subclass <- 0
+    d.owner <- PCI_OWNER_TAMXOS
+    pci_device_count <- 1
+    pci_display_index <- 1
+    was_read = pci_cfg_read
+    pci_cfg_read <- t_display_cfg
+    vm_display_release <- t_release_fake
+    virt_unit_n <- 1
+    virt_units[0].all <- true
+    virt_units[0].segment <- 0
+    iommu_units[0].built <- true
+    iommu_units[0].ctx[0] <- 0x1000
+    iommu_ready_n <- 1
+    t_released <- 0
+    t_release_ok <- false
+    if vm_pass_give(g, 0, 0, 0x000100) != VM_START_DEVICE_BUSY or t_released != 1 or d.owner != PCI_OWNER_TAMXOS then return 1 end
+    t_release_ok <- true
+    if vm_pass_give(g, 0, 0, 0x000100) != VM_START_DEVICE or t_released != 2 or d.owner != PCI_OWNER_FREE then return 2 end
+    if vm_pass_give(g, 0, 0, 0x000100) != VM_START_DEVICE or t_released != 2 or d.owner != PCI_OWNER_FREE then return 3 end
+    pci_display_index <- 0
+    d.owner <- PCI_OWNER_TAMXOS
+    if vm_pass_give(g, 0, 0, 0x000100) != VM_START_DEVICE_BUSY or t_released != 2 then return 4 end
+    iommu_ready_n <- 0
+    iommu_units[0].built <- false
+    iommu_units[0].ctx[0] <- 0
+    virt_unit_n <- 0
+    virt_units[0].all <- false
+    pci_cfg_read <- was_read
+    pci_device_count <- 0
+    vm_reset(0)
+    return 0
+end
+
+-- 452 (M61): the services 52 and 53 on a guest in slot 2 for a program: too big, no guest, another user's guest, no vsock, every connection taken, a buffer outside the program, and the share's id; the guest's answer itself is vmvsock_test's.
+proc t_guest_services() -> u64 in thread
+    vm_reset(2)
+    gg = &vm_guests[2]
+    gg.used <- true
+    var gp: u64 = 0
+    if proc_start_guest(&"vm t3".bytes[0], 5, USERS_TAM, true, 2, &gp) != PROC_START_OK then return 1 end
+    vm_note(2, USERS_TAM, &gp)
+    lp = t_start("t/loop.tmxl", "loop", "")
+    if lp == 0 then return 2 end
+    pr = t_proc(lp)
+    var r: ProcGuestAskReq
+    r.guest <- gp
+    r.req <- pr.base
+    r.n <- VM_ASK_MAX + 1
+    r.out <- pr.base
+    r.cap <- 0
+    if proc_sys_guest_ask(pr, pr, &r) != VM_ASK_TOO_BIG or r.code != VM_ASK_TOO_BIG or r.got != 0 then return 3 end
+    r.n <- 0
+    r.guest <- 99999
+    if proc_sys_guest_ask(pr, pr, &r) != VM_ASK_NO_GUEST or r.code != VM_ASK_NO_GUEST then return 4 end
+    r.guest <- gp
+    vm_uids[2] <- 1001
+    pr.admin <- false
+    if proc_sys_guest_ask(pr, pr, &r) != VM_ASK_NO_GUEST then return 5 end
+    if proc_sys_guest_shm(pr, gp) != 0 then return 5 end
+    pr.admin <- true
+    if proc_sys_guest_ask(pr, pr, &r) != VM_ASK_NO_DAEMON then return 6 end
+    gg.vsock.cid <- VM_VSOCK_HOST_CID + 3
+    for c in 0 .. VM_VSOCK_CONNS do gg.vsock.conns[c].state <- VM_VSOCK_OPEN end
+    if proc_sys_guest_ask(pr, pr, &r) != VM_ASK_BUSY or r.code != VM_ASK_BUSY then return 7 end
+    r.req <- 0
+    r.n <- 1
+    if proc_sys_guest_ask(pr, pr, &r) != PROC_SYS_FAIL then return 8 end
+    if proc_sys_guest_shm(pr, gp) != 0 or proc_sys_guest_shm(pr, 99999) != 0 then return 9 end
+    gg.shm.share <- 5
+    if proc_sys_guest_shm(pr, gp) != share_id_of(4) or share_id_of(4) == 0 then return 10 end
+    gg.shm.share <- 0
+    for c in 0 .. VM_VSOCK_CONNS do gg.vsock.conns[c].state <- VM_VSOCK_FREE end
+    if not proc_kill(gp) or gg.used then return 11 end
+    if not proc_kill(lp) then return 12 end
+    vm_reset(2)
+    return 0
+end
+
+-- Starts a program as tam in the directory.
+proc t_start_in(path: str, name: str, cwd: str) -> u64 in thread
+    var pid: u64 = 0
+    rc = proc_start(&path.bytes[0], path.len, &name.bytes[0], name.len, USERS_TAM, true, &cwd.bytes[0], cwd.len, &"".bytes[0], 0, &pid)
+    if rc != PROC_START_OK then return 0 end
+    return pid
+end
+
+-- True when the log holds s somewhere.
+proc log_has(p: @Process, s: str) -> bool in any
+    if s.len > p.log_len then return false end
+    for start in 0 .. p.log_len - s.len + 1 do
+        var same = true
+        for k in 0 .. s.len do
+            if proc_log_at(p, start + k) != s.bytes[k] then same <- false end
+        end
+        if same then return true end
+    end
+    return false
+end
+
+-- Types "kill <pid>" into the shell.
+proc run_kill(pid: u64) in thread
+    var line: [u8; 32]
+    mem.copy(&line[0], &"kill ".bytes[0], 5)
+    var digits: u64 = 1
+    var rest = pid / 10
+    while rest != 0 do
+        digits <- digits + 1
+        rest <- rest / 10
+    end
+    var n = pid
+    var i = digits
+    while i > 0 do
+        i <- i - 1
+        line[5 + i] <- (n % 10) as u8 + '0'
+        n <- n / 10
+    end
+    line[5 + digits] <- 13
+    cap_len <- 0
+    for k in 0 .. 6 + digits do
+        shell_feed(&test_shell, line[k])
+    end
+end

@@ -1,0 +1,298 @@
+-- What an exit of a guest means (M58, ADR 0083; M59a): vmexit_handle turns the last exit of a guest into its registers, its output and the action the core takes next, and vm_hello_code is the first guest, a real-mode program that prints a line through the serial port and halts.
+
+use "guest.tmxl"
+use "vmx.tmxl"
+use "vmcpuid.tmxl"
+use "vmmsr.tmxl"
+use "vmdev.tmxl"
+
+-- Bytes the loader copies from the address vm_hello_code answers; the code and its text fit in them.
+const VM_HELLO_SIZE: u64 = 256
+
+-- In an I/O exit's qualification bits 2:0 are the size less one, bit 3 says IN, bit 4 a string instruction and bits 31:16 the port.
+const VMEXIT_IO_IN: u64 = 0x8
+const VMEXIT_IO_STRING: u64 = 0x10
+
+-- Ends a fault line with the guest's rip and a newline.
+proc vmexit_at_rip(g: @Guest) in any
+    vm_out_str(g, " at ")
+    vm_out_hex(g, g.rip)
+    vm_out_byte(g, 10)
+end
+
+-- An I/O exit: the port map in vmdev.tmxl answers, a read's value goes into rax in the size asked (eax with the upper half cleared), and a string instruction ends the guest.
+proc vmexit_io(g: @Guest) -> u64 in any
+    qual = g.exit.qual
+    if (qual & VMEXIT_IO_STRING) != 0 then
+        vm_out_str(g, "fault: string i/o")
+        vmexit_at_rip(g)
+        return VM_ACT_FAULT
+    end
+    size = (qual & 7) + 1
+    port = (qual >> 16) & 0xFFFF
+    if (qual & VMEXIT_IO_IN) != 0 then
+        value = vmdev_in(g, port, size)
+        if size == 1 then
+            g.regs.rax <- (g.regs.rax & ~0xFF) | (value & 0xFF)
+        elif size == 2 then
+            g.regs.rax <- (g.regs.rax & ~0xFFFF) | (value & 0xFFFF)
+        else
+            g.regs.rax <- value & 0xFFFFFFFF
+        end
+    else
+        vmdev_out(g, port, size, g.regs.rax & 0xFFFFFFFF)
+    end
+    g.rip <- g.rip + g.exit.len
+    return VM_ACT_RUN
+end
+
+-- General register n of an exit qualification (0 rax, 1 rcx, 2 rdx, 3 rbx, 4 rsp, 5 rbp, 6 rsi, 7 rdi, 8 to 15 r8 to r15).
+proc vmexit_gpr(g: @Guest, n: u64) -> u64 in any
+    r = &g.regs
+    if n == 0 then return r.rax end
+    if n == 1 then return r.rcx end
+    if n == 2 then return r.rdx end
+    if n == 3 then return r.rbx end
+    if n == 4 then return g.rsp end
+    if n == 5 then return r.rbp end
+    if n == 6 then return r.rsi end
+    if n == 7 then return r.rdi end
+    if n == 8 then return r.r8 end
+    if n == 9 then return r.r9 end
+    if n == 10 then return r.r10 end
+    if n == 11 then return r.r11 end
+    if n == 12 then return r.r12 end
+    if n == 13 then return r.r13 end
+    if n == 14 then return r.r14 end
+    return r.r15
+end
+
+-- Sets general register n of an exit qualification to v.
+proc vmexit_gpr_set(g: @Guest, n: u64, v: u64) in any
+    r = &g.regs
+    if n == 0 then
+        r.rax <- v
+    elif n == 1 then
+        r.rcx <- v
+    elif n == 2 then
+        r.rdx <- v
+    elif n == 3 then
+        r.rbx <- v
+    elif n == 4 then
+        g.rsp <- v
+    elif n == 5 then
+        r.rbp <- v
+    elif n == 6 then
+        r.rsi <- v
+    elif n == 7 then
+        r.rdi <- v
+    elif n == 8 then
+        r.r8 <- v
+    elif n == 9 then
+        r.r9 <- v
+    elif n == 10 then
+        r.r10 <- v
+    elif n == 11 then
+        r.r11 <- v
+    elif n == 12 then
+        r.r12 <- v
+    elif n == 13 then
+        r.r13 <- v
+    elif n == 14 then
+        r.r14 <- v
+    else
+        r.r15 <- v
+    end
+end
+
+-- CR0 bits: PE, TS, NE and PG.
+const VMEXIT_CR0_PE: u64 = 0x1
+const VMEXIT_CR0_TS: u64 = 0x8
+const VMEXIT_CR0_PG: u64 = 0x80000000
+
+-- Sets the guest's CR0 to what it asked for in v: the shadow takes v, the VMCS value the fixed bits except PE and PG, which an unrestricted guest may clear; EFER.LMA follows LME and PG.
+proc vmexit_set_cr0(g: @Guest, v: u64) in any
+    s = &vmx_setup
+    g.cr0_shadow <- v
+    g.cr0 <- (v | s.cr0_fixed0 & ~(VMEXIT_CR0_PE | VMEXIT_CR0_PG)) & s.cr0_fixed1
+    g.cr_dirty <- true
+    if g.efer & VMMSR_EFER_LME != 0 then
+        var e = g.efer & ~VMMSR_EFER_LMA
+        if v & VMEXIT_CR0_PG != 0 then e <- e | VMMSR_EFER_LMA end
+        if e != g.efer then
+            g.efer <- e
+            g.efer_dirty <- true
+        end
+    end
+end
+
+-- A control register exit: mov to and from CR0 and CR4, CLTS and LMSW, with the register and the access from the qualification; CR3 and CR8 end the guest in M59a.
+proc vmexit_cr(g: @Guest) -> u64 in any
+    qual = g.exit.qual
+    cr = qual & 0xF
+    access = (qual >> 4) & 3
+    reg = (qual >> 8) & 0xF
+    if cr == 3 then
+        vm_out_str(g, "fault: cr3 access")
+        vmexit_at_rip(g)
+        return VM_ACT_FAULT
+    end
+    if cr == 8 then
+        vm_out_str(g, "fault: cr8 access")
+        vmexit_at_rip(g)
+        return VM_ACT_FAULT
+    end
+    if cr != 0 and cr != 4 then
+        vm_out_str(g, "fault: cr access")
+        vmexit_at_rip(g)
+        return VM_ACT_FAULT
+    end
+    if access == 0 then
+        v = vmexit_gpr(g, reg) & 0xFFFFFFFF
+        if cr == 0 then
+            vmexit_set_cr0(g, v)
+        else
+            g.cr4_shadow <- v
+            g.cr4 <- (v | vmx_setup.cr4_fixed0) & vmx_setup.cr4_fixed1
+            g.cr_dirty <- true
+        end
+    elif access == 1 then
+        if cr == 0 then vmexit_gpr_set(g, reg, g.cr0_shadow) else vmexit_gpr_set(g, reg, g.cr4_shadow) end
+    elif cr != 0 then
+        vm_out_str(g, "fault: cr access")
+        vmexit_at_rip(g)
+        return VM_ACT_FAULT
+    elif access == 2 then
+        g.cr0 <- g.cr0 & ~VMEXIT_CR0_TS
+        g.cr0_shadow <- g.cr0_shadow & ~VMEXIT_CR0_TS
+        g.cr_dirty <- true
+    else
+        src = (qual >> 16) & 0xF
+        g.cr0 <- (g.cr0 & ~0xE) | src
+        g.cr0_shadow <- (g.cr0_shadow & ~0xE) | src
+        g.cr_dirty <- true
+    end
+    g.rip <- g.rip + g.exit.len
+    return VM_ACT_RUN
+end
+
+-- Turns the guest's last exit into its registers, its output and what the core does next: go on, end the slice, halt (vmx_slice advances rip past the hlt and decides whether the guest waits or ends), or end with the fault line in out.
+proc vmexit_handle(g: @Guest) -> u64 in any
+    reason = g.exit.reason & 0xFFFF
+    if (g.exit.reason & VM_EXIT_FAILED) != 0 then
+        vm_out_str(g, "fault: entry failed, reason ")
+        vm_out_dec(g, reason)
+        vm_out_str(g, ", qualification ")
+        vm_out_hex(g, g.exit.qual)
+        vm_out_byte(g, 10)
+        return VM_ACT_FAULT
+    end
+    if reason == VM_EXIT_INTERRUPT then return VM_ACT_SLICE end
+    -- The guest can take an interrupt now (M59b): the next entry injects it, rip stays.
+    if reason == VM_EXIT_INTR_WINDOW then return VM_ACT_RUN end
+    if reason == VM_EXIT_HLT then return VM_ACT_HALT end
+    if reason == VM_EXIT_CPUID then
+        vmcpuid_answer(g)
+        g.rip <- g.rip + g.exit.len
+        return VM_ACT_RUN
+    end
+    if reason == VM_EXIT_IO then return vmexit_io(g) end
+    if reason == VM_EXIT_RDMSR then
+        var value: u64 = 0
+        if vmmsr_read(g, g.regs.rcx & 0xFFFFFFFF, &value) then
+            g.regs.rax <- value & 0xFFFFFFFF
+            g.regs.rdx <- value >> 32
+            g.rip <- g.rip + g.exit.len
+            return VM_ACT_RUN
+        end
+    end
+    if reason == VM_EXIT_WRMSR then
+        if vmmsr_write(g, g.regs.rcx & 0xFFFFFFFF, (g.regs.rdx << 32) | (g.regs.rax & 0xFFFFFFFF)) then
+            g.rip <- g.rip + g.exit.len
+            return VM_ACT_RUN
+        end
+    end
+    if reason == VM_EXIT_CR then return vmexit_cr(g) end
+    if reason == VM_EXIT_WBINVD or reason == VM_EXIT_INVD then
+        g.rip <- g.rip + g.exit.len
+        return VM_ACT_RUN
+    end
+    if reason == VM_EXIT_EXCEPTION then
+        if ((g.exit.intr >> 8) & 7) == 2 then return VM_ACT_SLICE end
+        vm_out_str(g, "fault: exception ")
+        vm_out_dec(g, g.exit.intr & 0xFF)
+    elif reason == VM_EXIT_TRIPLE then
+        vm_out_str(g, "fault: triple fault")
+    elif reason == VM_EXIT_EPT_VIOLATION then
+        vm_out_str(g, "fault: ept violation at ")
+        vm_out_hex(g, g.exit.gpa)
+        if (g.exit.qual & 4) != 0 then
+            vm_out_str(g, " (fetch) rip ")
+        elif (g.exit.qual & 2) != 0 then
+            vm_out_str(g, " (write) rip ")
+        else
+            vm_out_str(g, " (read) rip ")
+        end
+        vm_out_hex(g, g.rip)
+        vm_out_byte(g, 10)
+        return VM_ACT_FAULT
+    elif reason == VM_EXIT_EPT_MISCONFIG then
+        vm_out_str(g, "fault: ept misconfiguration at ")
+        vm_out_hex(g, g.exit.gpa)
+        vm_out_str(g, " rip ")
+        vm_out_hex(g, g.rip)
+        vm_out_byte(g, 10)
+        return VM_ACT_FAULT
+    elif reason == VM_EXIT_RDMSR then
+        vm_out_str(g, "fault: rdmsr ")
+        vm_out_hex(g, g.regs.rcx & 0xFFFFFFFF)
+    elif reason == VM_EXIT_WRMSR then
+        vm_out_str(g, "fault: wrmsr ")
+        vm_out_hex(g, g.regs.rcx & 0xFFFFFFFF)
+    elif reason == VM_EXIT_VMCALL then
+        vm_out_str(g, "fault: vmcall")
+    elif reason == VM_EXIT_CR then
+        vm_out_str(g, "fault: cr access")
+    elif reason == VM_EXIT_XSETBV then
+        vm_out_str(g, "fault: xsetbv")
+    elif reason == VM_EXIT_RDPMC then
+        vm_out_str(g, "fault: rdpmc")
+    elif reason == VM_EXIT_TASK_SWITCH then
+        vm_out_str(g, "fault: task switch")
+    elif reason == VM_EXIT_INVLPG then
+        vm_out_str(g, "fault: invlpg")
+    elif reason == VM_EXIT_DR then
+        vm_out_str(g, "fault: dr access")
+    else
+        vm_out_str(g, "fault: exit ")
+        vm_out_dec(g, reason)
+    end
+    vmexit_at_rip(g)
+    return VM_ACT_FAULT
+end
+
+-- The first guest: the 64-bit prologue answers the address of .start, and the bytes from there run at LOAD in real mode with CS, DS and SS 0, so every address is LOAD + .label - .start.
+asm proc vm_hello_code() -> u64
+LOAD equ 0x1000
+    lea rax, [rip + .start]
+    ret
+.start:
+bits 16
+    xor ax, ax
+    mov ds, ax
+    mov si, LOAD + .msg - .start
+    mov dx, 0x3F8
+.next:
+    lodsb
+    or al, al
+    jz .done
+    out dx, al
+    jmp .next
+.done:
+    mov eax, 1
+    cpuid
+.halt:
+    hlt
+    jmp .halt
+.msg: db "hello from the guest", 10, 0
+end

@@ -1,0 +1,488 @@
+-- Host test of ext4.tmxl and shrink.tmxl on a fixture made by mkfs.ext4 and debugfs (docker/dualboot/make-fixture.sh): the check, a shrink to half with its recheck and an unchanged content digest, refusals, and the undo after crashes at several points.
+
+use "../shrink.tmxl"
+
+-- sd0 holds the fixture as p1 from sector 2048, 32 MiB long, with a MiB to spare behind it.
+const P1_FIRST: u64 = 2048
+const P1_SECTORS: u64 = 65536
+const SD_SECTORS: u64 = 69632
+const NEW_SECTORS: u64 = 32768
+const SIGNATURE: u64 = 0x1A2B3C4D
+-- Set to the index of a byte to make a failing check return that byte of its reason instead.
+const WHY_AT: u64 = 0xFFFF
+const LOG_CAP: u64 = 4194304
+const WORK_FRAMES: u64 = 3072
+const MAX_INODES: u64 = 512
+
+static fx_idx : str in fs = embed "data/ext4.idx"
+static fx_dat : str in fs = embed "data/ext4.dat"
+
+static disk : [u8; 35651584] in fs
+static orig : [u8; 35651584] in fs
+static work : [u8; 12582912] in fs
+static work_used : u64 in fs
+static work_out : u64 in fs
+static ulog : [u8; 4194304] in fs
+static ulog_len : u64 in fs
+static writes_left : u64 in fs
+static writes_limited : bool in fs
+static hashes : [u64; 513] in fs
+static sec : [u8; 512] in fs
+-- How many batches the whole rewrite of the fixture takes.
+static batches : u64 in fs
+-- Device writes so far, and how many the whole shrink of the fixture takes.
+static writes : u64 in fs
+static total_writes : u64 in fs
+
+proc dev_read(sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(b, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc fa_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_read(sector, count, b)
+end
+
+-- Writes stop for good once writes_left runs out, as at a power loss.
+proc fa_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    if writes_limited then
+        if writes_left == 0 then return false end
+        writes_left <- writes_left - 1
+    end
+    mem.copy(&disk[sector * BLK_SECTOR], b, count * BLK_SECTOR)
+    writes <- writes + 1
+    return true
+end
+
+proc fa_flush(i: u64) -> bool in fs
+    return not writes_limited or writes_left != 0
+end
+
+proc fa_sectors(i: u64) -> u64 in fs
+    return SD_SECTORS
+end
+
+proc no_virtio() -> bool in fs
+    return false
+end
+
+proc no_count() -> u64 in fs
+    return 0
+end
+
+proc one() -> u64 in fs
+    return 1
+end
+
+proc no_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return 0
+end
+
+proc no_log(p: @u8, n: u64) in fs
+end
+
+-- A bump allocator that starts over once every frame it gave out is back.
+proc take_frames(n: u64) -> u64 in fs
+    if work_used + n > WORK_FRAMES then return 0 end
+    a = trust u64 &work[work_used * FRAME_SIZE]
+    work_used <- work_used + n
+    work_out <- work_out + n
+    return a
+end
+
+proc give_frame(a: u64) in fs
+    if work_out > 0 then work_out <- work_out - 1 end
+    if work_out == 0 then work_used <- 0 end
+end
+
+proc log_put(at: u64, p: @u8, n: u64) -> bool in fs
+    if at + n > LOG_CAP then return false end
+    if writes_limited and writes_left == 0 then return false end
+    mem.copy(&ulog[at], p, n)
+    if at + n > ulog_len then ulog_len <- at + n end
+    return true
+end
+
+proc log_reset() -> bool in fs
+    ulog_len <- 0
+    return true
+end
+
+proc log_get(at: u64, p: @u8, n: u64) -> u64 in fs
+    if at >= ulog_len then return 0 end
+    var m = n
+    if at + m > ulog_len then m <- ulog_len - at end
+    mem.copy(p, &ulog[at], m)
+    return m
+end
+
+-- Stands for the power loss the crash test makes after a batch: nothing more reaches the disk or the log.
+proc power_off() in fs
+    writes_limited <- true
+    writes_left <- 0
+end
+
+proc setup() in fs
+    blkdev_virtio_ready <- no_virtio
+    blkdev_nvme_count <- no_count
+    blkdev_usb_count <- no_count
+    blkdev_ahci_count <- one
+    blkdev_ahci_sectors <- fa_sectors
+    blkdev_ahci_read <- fa_read
+    blkdev_ahci_write <- fa_write
+    blkdev_ahci_flush <- fa_flush
+    blkdev_ahci_model <- no_model
+    blkdev_log <- no_log
+    e4_alloc <- take_frames
+    e4_free <- give_frame
+    shrink_log_put <- log_put
+    shrink_log_get <- log_get
+    shrink_log_reset <- log_reset
+    shrink_stop <- power_off
+end
+
+proc number(s: str, at: u64) -> u64 in fs
+    var v: u64 = 0
+    var i = at
+    while i < s.len and s.bytes[i] >= '0' and s.bytes[i] <= '9' do
+        v <- v * 10 + (s.bytes[i] - '0') as u64
+        i <- i + 1
+    end
+    return v
+end
+
+-- Lays out sd0: sector 0 with the table, then the fixture's nonzero sectors as the idx file lists them.
+proc load() in fs
+    mem.set(&disk[0], 0, SD_SECTORS * BLK_SECTOR)
+    p = &disk[0]
+    for i in 0 .. 0x1B8 do p[i] <- (i * 7 + 3) as u8 end
+    mbr_put32(p, MBR_SIGNATURE, SIGNATURE)
+    p[MBR_TABLE] <- 0x80
+    p[MBR_TABLE + 4] <- 0x83
+    mbr_put32(p, MBR_TABLE + 8, P1_FIRST)
+    mbr_put32(p, MBR_TABLE + 12, P1_SECTORS)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    var at: u64 = 0
+    var data: u64 = 0
+    while at < fx_idx.len do
+        start = number(fx_idx, at)
+        while fx_idx.bytes[at] != ' ' do at <- at + 1 end
+        at <- at + 1
+        count = number(fx_idx, at)
+        while at < fx_idx.len and fx_idx.bytes[at] != 10 do at <- at + 1 end
+        at <- at + 1
+        mem.copy(&disk[(P1_FIRST + start) * BLK_SECTOR], &fx_dat.bytes[data], count * BLK_SECTOR)
+        data <- data + count * BLK_SECTOR
+    end
+    ulog_len <- 0
+    writes_limited <- false
+    shrink_stop_after <- 0
+end
+
+proc fresh() in fs
+    work_used <- 0
+    work_out <- 0
+    e4_mems <- 0
+end
+
+-- The reason of the last failure as a result: WHY_AT picks a byte of it.
+proc why(code: u64) -> u64 in fs
+    if WHY_AT == 0xFFFF then return code end
+    if WHY_AT >= e4_why_len then return 0 end
+    return e4_why_text()[WHY_AT] as u64
+end
+
+proc check(sectors: u64) -> bool in fs
+    fresh()
+    return ext4_check(0, P1_FIRST, sectors, 0)
+end
+
+-- Content digest
+
+proc mix(h: u64, v: u64) -> u64 in fs
+    return (h xor v) * 0x100000001B3 + 0x9E3779B97F4A7C15
+end
+
+static dg_h : u64 in fs
+
+proc dg_ext(lblk: u64, start: u64, len: u64) -> bool in fs
+    dg_h <- mix(dg_h, lblk)
+    dg_h <- mix(dg_h, len)
+    for k in 0 .. len do
+        if not e4_read(start + k, 1, &e4_blk[0]) then return false end
+        dg_h <- mix(dg_h, crc32(&e4_blk[0], E4_BLOCK) as u64)
+    end
+    return true
+end
+
+-- What an inode holds, without the fields a shrink changes: the block pointers, the attribute block's place and the checksums.
+proc inode_hash(ino: u64) -> u64 in fs
+    if not e4_read_inode(ino) then return 0 end
+    p = &e4_ino_buf[0]
+    mem.copy(&sec[0], p, 256)
+    q = &sec[0]
+    flags = e4_r32(q, 0x20)
+    extents = flags & E4_F_EXTENTS != 0 and not e4_fast_link(q)
+    if extents then mem.set(&q[0x28], 0, 60) end
+    mem.set(&q[0x68], 0, 4)
+    mem.set(&q[0x76], 0, 2)
+    mem.set(&q[0x7C], 0, 2)
+    mem.set(&q[0x82], 0, 2)
+    dg_h <- crc32(q, 256) as u64
+    -- Directory blocks change with the numbers they hold; the entry pass of digest covers them.
+    kind = e4_r16(q, 0) & E4_S_TYPE
+    if extents and kind != E4_S_DIR and ino != E4_JOURNAL_INO and ino != e4_orphan_ino then
+        e4_walk_ino <- ino
+        e4_walk_gen <- e4_r32(p, 0x64)
+        e4_on_node <- e4_node_nop
+        e4_on_ext <- dg_ext
+        if not e4_walk(&p[0x28], true, 0, 0) then return 0 end
+    end
+    acl = e4_inode_acl(p)
+    if acl != 0 then
+        if not e4_read(acl, 1, &e4_blk[0]) then return 0 end
+        mem.set(&e4_blk[0x10], 0, 4)
+        dg_h <- mix(dg_h, crc32(&e4_blk[0], E4_BLOCK) as u64)
+    end
+    return dg_h
+end
+
+static dg_sum : u64 in fs
+
+proc dg_entries(lblk: u64, start: u64, len: u64) -> bool in fs
+    for k in 0 .. len do
+        if not e4_read(start + k, 1, &e4_blk[0]) then return false end
+        b = &e4_blk[0]
+        var lim = E4_BLOCK
+        if e4_dir_tail(b) then lim <- E4_BLOCK - 12 end
+        var o: u64 = 0
+        while o < lim do
+            ino = e4_r32(b, o)
+            rl = e4_r16(b, o + 4)
+            nl = b[o + 6] as u64
+            if ino != 0 and not (nl == 1 and b[o + 8] == '.') and not (nl == 2 and b[o + 8] == '.' and b[o + 9] == '.') then
+                if ino > MAX_INODES then return false end
+                dg_sum <- dg_sum + mix(crc32(&b[o + 8], nl) as u64, hashes[ino])
+            end
+            if rl < 8 then return false end
+            o <- o + rl
+        end
+    end
+    return true
+end
+
+-- A digest of every inode's contents and every directory entry with the contents it names, the same whatever the inode numbers.
+proc digest() -> u64 in fs
+    if not check(P1_SECTORS) then return 0 end
+    var sum: u64 = 0
+    for ino in 1 .. e4_inodes + 1 do
+        hashes[ino] <- 0
+        if e4_bit(e4_iused, ino - 1) and ino != E4_RESIZE_INO then
+            hashes[ino] <- inode_hash(ino)
+            sum <- sum + hashes[ino]
+        end
+    end
+    dg_sum <- sum
+    for ino in 1 .. e4_inodes + 1 do
+        if e4_bit(e4_iused, ino - 1) then
+            if not e4_read_inode(ino) then return 0 end
+            p = &e4_ino_buf[0]
+            if e4_r16(p, 0) & E4_S_TYPE == E4_S_DIR then
+                e4_walk_ino <- ino
+                e4_walk_gen <- e4_r32(p, 0x64)
+                e4_on_node <- e4_node_nop
+                e4_on_ext <- dg_entries
+                if not e4_walk(&p[0x28], true, 0, 0) then return 0 end
+            end
+        end
+    end
+    return dg_sum
+end
+
+-- Every block the file system uses must read as in orig.
+proc same_used_blocks() -> bool in fs
+    for b in 0 .. e4_blocks do
+        if e4_bit(e4_owner, b) then
+            at = (P1_FIRST + b * E4_SPB) * BLK_SECTOR
+            for k in 0 .. E4_BLOCK do
+                if disk[at + k] != orig[at + k] then return false end
+            end
+        end
+    end
+    for k in 0 .. BLK_SECTOR do
+        if disk[k] != orig[k] then return false end
+    end
+    return true
+end
+
+proc run_shrink() -> bool in fs
+    fresh()
+    if not shrink_begin(0, 1, P1_FIRST, P1_SECTORS, SIGNATURE, NEW_SECTORS) then return false end
+    if not shrink_log_planned() then return false end
+    while shrink_step() do end
+    return shrink_stage() == SH_DONE
+end
+
+-- Checks
+
+proc check_crc() -> u64 in fs
+    s = "123456789"
+    if crc32c_add(0xFFFFFFFF, &s.bytes[0], s.len) xor 0xFFFFFFFF != 0xE3069283 then return 1 end
+    return 0
+end
+
+proc check_fixture() -> u64 in fs
+    load()
+    if not check(P1_SECTORS) then return why(10) end
+    if e4_blocks != 8192 or e4_groups != 8 or e4_ipg != 64 or e4_flex != 2 or e4_rsv != 127 then return 11 end
+    if e4_orphan_ino != 12 or e4_jsb == 0 then return 12 end
+    if e4_min_groups == 0 or e4_min_groups > 4 then return 13 end
+    if e4_ndirs < 10 or e4_used_inodes < 150 then return 14 end
+    return 0
+end
+
+proc check_shrink() -> u64 in fs
+    load()
+    before = digest()
+    if before == 0 then return why(20) end
+    mem.copy(&orig[0], &disk[0], SD_SECTORS * BLK_SECTOR)
+    load()
+    writes <- 0
+    if not run_shrink() then return why(21) end
+    batches <- sh_batches
+    total_writes <- writes
+    if mbr_u32(&disk[0], MBR_TABLE + 12) != NEW_SECTORS or mbr_u32(&disk[0], MBR_TABLE + 8) != P1_FIRST then return 22 end
+    for k in 0 .. BLK_SECTOR do
+        if k < MBR_TABLE + 12 or k >= MBR_TABLE + 16 then
+            if disk[k] != orig[k] then return 23 end
+        end
+    end
+    if not shrink_log_read_header() or shrink_log_phase() != SH_LOG_COMPLETE then return 24 end
+    if not check(NEW_SECTORS) then return why(25) end
+    if e4_blocks != 4096 or e4_groups != 4 or e4_inodes != 256 then return 26 end
+    if digest() != before then return 27 end
+    -- Nothing behind the new end was written.
+    for k in (P1_FIRST + NEW_SECTORS) * BLK_SECTOR .. SD_SECTORS * BLK_SECTOR do
+        if disk[k] != orig[k] then return 28 end
+    end
+    return 0
+end
+
+-- A crash after stop batches, or in the middle of one when stop is 0 and writes run out after count writes; then the undo.
+proc crash_and_undo(stop: u64, count: u64) -> u64 in fs
+    load()
+    mem.copy(&orig[0], &disk[0], SD_SECTORS * BLK_SECTOR)
+    shrink_stop_after <- stop
+    if count != 0 then
+        writes_limited <- true
+        writes_left <- count
+    end
+    if run_shrink() then return 30 end
+    writes_limited <- false
+    shrink_stop_after <- 0
+    if not shrink_log_read_header() then return 31 end
+    -- A crash before the rewrite left the file system as it was.
+    if shrink_log_phase() == SH_LOG_PLANNED then
+        if not check(P1_SECTORS) then return why(39) end
+        if not same_used_blocks() then return 29 end
+        return 0
+    end
+    if shrink_log_phase() != SH_LOG_WRITING then return 31 end
+    fresh()
+    if not shrink_undo(0) then return why(32) end
+    if not shrink_log_read_header() or shrink_log_phase() != SH_LOG_UNDONE then return 33 end
+    if not check(P1_SECTORS) then return why(34) end
+    if not same_used_blocks() then return 35 end
+    -- The undone file system shrinks as if nothing had happened.
+    ulog_len <- 0
+    if not run_shrink() then return why(36) end
+    if not check(NEW_SECTORS) then return why(37) end
+    return 0
+end
+
+proc check_crashes() -> u64 in fs
+    if batches < 2 then return 38 end
+    for stop in 1 .. batches do
+        r = crash_and_undo(stop, 0)
+        if r != 0 then return r end
+    end
+    for k in 1 .. 9 do
+        r = crash_and_undo(0, total_writes * k / 9)
+        if r != 0 then return r end
+    end
+    return 0
+end
+
+proc check_refusals() -> u64 in fs
+    load()
+    -- A flipped byte in inode 2 is found.
+    fresh()
+    if not ext4_check(0, P1_FIRST, P1_SECTORS, 0) then return 40 end
+    b = e4_itable(0)
+    at = (P1_FIRST + b * E4_SPB) * BLK_SECTOR + 256 + 0x10
+    disk[at] <- disk[at] xor 1
+    if check(P1_SECTORS) then return 41 end
+    disk[at] <- disk[at] xor 1
+    -- A journal that needs recovery stops the shrink before anything else.
+    sb = (P1_FIRST + 2) * BLK_SECTOR
+    disk[sb + 0x60] <- disk[sb + 0x60] | 0x4
+    fresh()
+    if shrink_begin(0, 1, P1_FIRST, P1_SECTORS, SIGNATURE, NEW_SECTORS) then return 42 end
+    disk[sb + 0x60] <- disk[sb + 0x60] & ~0x4
+    -- Below the smallest size the plan refuses and writes nothing.
+    mem.copy(&orig[0], &disk[0], SD_SECTORS * BLK_SECTOR)
+    fresh()
+    if not shrink_begin(0, 1, P1_FIRST, P1_SECTORS, SIGNATURE, 16384) then return 43 end
+    while shrink_step() do end
+    if shrink_stage() != SH_FAILED or ulog_len != 0 then return 44 end
+    for k in 0 .. SD_SECTORS * BLK_SECTOR do
+        if disk[k] != orig[k] then return 45 end
+    end
+    return 0
+end
+
+proc run() -> u64 in fs
+    setup()
+    blkdev_scan()
+    if blkdev_count() != 1 then return 2 end
+    r0 = check_crc()
+    if r0 != 0 then return r0 end
+    r1 = check_fixture()
+    if r1 != 0 then return r1 end
+    r2 = check_shrink()
+    if r2 != 0 then return r2 end
+    r3 = check_crashes()
+    if r3 != 0 then return r3 end
+    return check_refusals()
+end
+
+proc t_main(u: u64) -> u64 in fs
+    r = run()
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_virtio_sectors <- virtio_blk_sectors
+    blkdev_virtio_read <- virtio_blk_read
+    blkdev_virtio_write <- virtio_blk_write
+    blkdev_virtio_flush <- virtio_blk_flush
+    blkdev_nvme_count <- nvme_count
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_usb_count <- msc_count
+    blkdev_log <- fs_klog
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

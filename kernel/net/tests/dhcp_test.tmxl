@@ -1,0 +1,575 @@
+-- Host test of dhcp.tmxl against a fake server: handshake, option parsing, NAK, retransmissions, fallback, renewal, rebinding, expiry, ignored replies, the link wait and the diagnostic log.
+
+use "../dhcp.tmxl"
+
+const SERVER: u32 = 0xC0A80101
+const OFFER_IP: u32 = 0xC0A80139
+const OFFER_A: u32 = 0x0A010203
+const MASK: u32 = 0xFFFFFF00
+const DAY: u64 = 86400
+const HZ: u64 = 100
+
+static our_mac : [u8; 6] in net = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+static server_mac : [u8; 6] in net = [0x02, 0x00, 0x00, 0xC0, 0xA8, 0x01]
+static other_mac : [u8; 6] in net = [0x52, 0x54, 0x00, 0x99, 0x99, 0x99]
+
+static rx : [u8; ETH_FRAME_MAX] in net
+static rpos : u64 in net
+static cap : [u8; ETH_FRAME_MAX] in net
+static cap_len : u64 in net
+static cap_count : u64 in net
+static first : [u8; ETH_FRAME_MAX] in net
+static request : [u8; ETH_FRAME_MAX] in net
+static log_buf : [u8; 8192] in net
+static log_len : u64 in net
+static log_lines : u64 in net
+
+static t : u64 in net
+static rand_k : u32 in net
+static link : bool in net = true
+-- Time from which the fake link is up while the boot waits, 0 for none.
+static link_at : u64 in net
+static server_on : bool in net
+static served : u64 in net
+
+proc capture(frame: @u8, len: u64) in net
+    mem.copy(&cap[0], frame, len)
+    cap_len <- len
+    cap_count <- cap_count + 1
+    if cap_count == 1 then mem.copy(&first[0], frame, len) end
+end
+
+proc fake_random() -> u32 in net
+    rand_k <- rand_k + 1
+    return 0x5EED0000 + rand_k
+end
+
+proc fake_link() -> bool in net
+    return link
+end
+
+proc fake_clock() -> u64 in net
+    return t
+end
+
+-- Appends a log line; log_len <- 0 clears the log.
+proc cap_log(p: @u8, n: u64) in net
+    log_lines <- log_lines + 1
+    if log_len + n + 1 > 8192 then return end
+    mem.copy(&log_buf[log_len], p, n)
+    log_buf[log_len + n] <- 10
+    log_len <- log_len + n + 1
+end
+
+-- True when the log holds s as a whole line since it was last cleared.
+proc log_is(s: str) -> bool in net
+    if s.len + 1 > log_len then return false end
+    for at in 0 .. log_len - s.len do
+        var same = true
+        for k in 0 .. s.len do
+            if log_buf[at + k] != s.bytes[k] then same <- false end
+        end
+        if same and log_buf[at + s.len] == 10 and (at == 0 or log_buf[at - 1] == 10) then return true end
+    end
+    return false
+end
+
+proc cap_msg() -> @DhcpPacket in net
+    return trust @DhcpPacket &cap[42]
+end
+
+-- Index in cap of the value of option code in the captured request, or 0 when it is absent.
+proc cap_opt(code: u8) -> u64 in net
+    var i: u64 = 42 + DHCP_HEADER_LEN
+    while i < cap_len do
+        c = cap[i]
+        if c == 255 then return 0 end
+        if c == 0 then
+            i <- i + 1
+        else
+            if c == code then return i + 2 end
+            i <- i + 2 + cap[i + 1] as u64
+        end
+    end
+    return 0
+end
+
+proc cap_type() -> u8 in net
+    i = cap_opt(53)
+    if i == 0 then return 0 end
+    return cap[i]
+end
+
+proc cap_ip_at(i: u64) -> u32 in net
+    return dhcp_be32(&cap[i])
+end
+
+-- True when the captured frame is a valid request from src to dst with Ethernet destination eth_dst and ciaddr.
+proc cap_valid(eth_dst: @u8, src: u32, dst: u32, ciaddr: u32) -> bool in net
+    e = trust @EthHeader &cap[0]
+    if not mac_equal(&e.dst[0], eth_dst) or not mac_equal(&e.src[0], &our_mac[0]) or e.ethertype != ETHERTYPE_IPV4 then return false end
+    h = trust @IpHeader &cap[14]
+    if checksum(&cap[14], IP_HEADER_LEN) != 0 or h.proto != IP_PROTO_UDP or h.src != src or h.dst != dst then return false end
+    u = trust @UdpHeader &cap[34]
+    n = u.len as u64
+    if u.src_port != 68 or u.dst_port != 67 or n < 8 + DHCP_MSG_MIN or udp_checksum(src, dst, &cap[34], n) != 0 then return false end
+    p = cap_msg()
+    if p.op != 1 or p.htype != 1 or p.hlen != 6 or p.cookie != DHCP_COOKIE or p.ciaddr != ciaddr then return false end
+    if not mac_equal(&p.chaddr[0], &our_mac[0]) then return false end
+    if ciaddr == 0 and p.flags != 0x8000 then return false end
+    if ciaddr != 0 and p.flags != 0 then return false end
+    id = cap_opt(61)
+    if id == 0 or cap[id - 1] != 7 or cap[id] != 1 or not mac_equal(&cap[id + 1], &our_mac[0]) then return false end
+    pr = cap_opt(55)
+    if pr == 0 or cap[pr] != 1 or cap[pr + 1] != 3 or cap[pr + 2] != 6 or cap[pr + 3] != 51 then return false end
+    ms = cap_opt(57)
+    if ms == 0 or cap[ms - 1] != 2 or cap[ms] != 0x05 or cap[ms + 1] != 0xDC then return false end
+    return true
+end
+
+-- Starts a reply of kind with yiaddr for transaction xid and chaddr mac.
+proc rbegin(kind: u8, yiaddr: u32, xid: u32, mac: @u8) in net
+    mem.set(&rx[0], 0, ETH_FRAME_MAX)
+    p = trust @DhcpPacket &rx[42]
+    p.op <- 2
+    p.htype <- 1
+    p.hlen <- 6
+    p.xid <- xid
+    p.yiaddr <- yiaddr
+    mac_copy(&p.chaddr[0], mac)
+    p.cookie <- DHCP_COOKIE
+    rpos <- 42 + DHCP_HEADER_LEN
+    if kind != 0 then
+        rput(53)
+        rput(1)
+        rput(kind)
+    end
+end
+
+proc rput(b: u8) in net
+    rx[rpos] <- b
+    rpos <- rpos + 1
+end
+
+proc radd_ip(code: u8, ip: u32) in net
+    rput(code)
+    rput(4)
+    for i in 0 .. 4 do
+        rput((ip >> (24 - i as u32 * 8)) as u8)
+    end
+end
+
+-- Wraps the reply into UDP from port 67, IPv4 from SERVER to dst and Ethernet, and feeds it to the stack.
+proc rsend(dst: u32, eth_dst: @u8) in net
+    n = rpos - 34
+    u = trust @UdpHeader &rx[34]
+    u.src_port <- 67
+    u.dst_port <- 68
+    u.len <- n as u16
+    u.checksum <- 0
+    u.checksum <- udp_checksum(SERVER, dst, &rx[34], n)
+    h = trust @IpHeader &rx[14]
+    h.ver_ihl <- 0x45
+    h.total_len <- (IP_HEADER_LEN + n) as u16
+    h.ttl <- 64
+    h.proto <- IP_PROTO_UDP
+    h.src <- SERVER
+    h.dst <- dst
+    h.checksum <- checksum(&rx[14], IP_HEADER_LEN)
+    e = trust @EthHeader &rx[0]
+    mac_copy(&e.dst[0], eth_dst)
+    mac_copy(&e.src[0], &server_mac[0])
+    e.ethertype <- ETHERTYPE_IPV4
+    eth_input(&rx[0], rpos)
+end
+
+-- An offer of OFFER_IP sent to that address, as some servers do despite the broadcast flag.
+proc offer(xid: u32) in net
+    rbegin(DHCP_OFFER, OFFER_IP, xid, &our_mac[0])
+    radd_ip(54, SERVER)
+    radd_ip(1, MASK)
+    radd_ip(3, SERVER)
+    radd_ip(6, SERVER)
+    radd_ip(51, DAY as u32)
+    rput(255)
+    rsend(OFFER_IP, &our_mac[0])
+end
+
+proc ack(xid: u32, lease: u32) in net
+    rbegin(DHCP_ACK, OFFER_IP, xid, &our_mac[0])
+    radd_ip(54, SERVER)
+    radd_ip(1, MASK)
+    radd_ip(3, SERVER)
+    radd_ip(6, SERVER)
+    radd_ip(51, lease)
+    rput(255)
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+end
+
+proc nak(xid: u32) in net
+    rbegin(DHCP_NAK, 0, xid, &our_mac[0])
+    radd_ip(54, SERVER)
+    rput(255)
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+end
+
+-- One round of the boot wait: time moves on 100 ms and the server answers a new request.
+proc fake_pump() in net
+    t <- t + 10
+    if link_at != 0 and t >= link_at then link <- true end
+    if not server_on or cap_count == served then return end
+    served <- cap_count
+    kind = cap_type()
+    if kind == DHCP_DISCOVER then
+        offer(cap_msg().xid)
+    elif kind == DHCP_REQUEST then
+        mem.copy(&request[0], &cap[0], cap_len)
+        ack(cap_msg().xid, DAY as u32)
+    end
+end
+
+-- Resets the client and the counters to a fresh start at time now.
+proc fresh(now: u64) in net
+    net_use_fixed()
+    dhcp_init()
+    t <- now
+    cap_count <- 0
+    served <- 0
+    log_len <- 0
+end
+
+proc t_main(u: u64) -> u64 in net
+    mac_copy(&net_mac[0], &our_mac[0])
+    link_send <- capture
+    dhcp_random <- fake_random
+    dhcp_link_up <- fake_link
+    dhcp_log <- cap_log
+    dhcp_clock <- fake_clock
+    dhcp_pump <- fake_pump
+    arp_learn(SERVER, &server_mac[0])
+
+    -- 1-9: the handshake at boot; the offer goes to the offered address, the ACK to everyone.
+    fresh(1000)
+    server_on <- true
+    if not dhcp_boot() or dhcp_state != DHCP_BOUND or not dhcp_bound() then return 1 end
+    if net_ip != OFFER_IP or net_netmask != MASK or net_gateway != SERVER or net_dns != SERVER or net_source != NET_SOURCE_DHCP then return 2 end
+    if not log_is("net: dhcp 192.168.1.57/24 gateway 192.168.1.1 dns 192.168.1.1 lease 86400 s from 192.168.1.1") then return 3 end
+    if not log_is("net: dhcp discover sent (link up)") or not log_is("net: dhcp offer 192.168.1.57 from 192.168.1.1") then return 3 end
+    if not log_is("net: dhcp request sent for 192.168.1.57 to 192.168.1.1") or dhcp_stat_rx != 2 then return 3 end
+    if cap_count != 2 or ip_dhcp_open then return 4 end
+    mem.copy(&cap[0], &first[0], ETH_FRAME_MAX)
+    cap_len <- 42 + DHCP_MSG_MIN
+    if not cap_valid(&mac_broadcast[0], 0, IP_BROADCAST, 0) or cap_type() != DHCP_DISCOVER or cap_opt(50) != 0 then return 5 end
+    xid = cap_msg().xid
+    if xid != 0x5EED0001 then return 6 end
+    mem.copy(&cap[0], &request[0], ETH_FRAME_MAX)
+    if not cap_valid(&mac_broadcast[0], 0, IP_BROADCAST, 0) or cap_type() != DHCP_REQUEST or cap_msg().xid != xid then return 7 end
+    if cap_opt(50) == 0 or cap_ip_at(cap_opt(50)) != OFFER_IP or cap_opt(54) == 0 or cap_ip_at(cap_opt(54)) != SERVER then return 8 end
+    b0 = dhcp_now
+    if b0 != 1010 or dhcp_t1_at != b0 + DAY / 2 * HZ or dhcp_t2_at != b0 + DAY * 7 / 8 * HZ or dhcp_expire_at != b0 + DAY * HZ then return 9 end
+    server_on <- false
+
+    -- 10-15: renewal at T1 with a unicast to the server, then a fresh lease.
+    t1 = dhcp_t1_at
+    n0 = cap_count
+    dhcp_poll(t1 - 1)
+    if cap_count != n0 or dhcp_state != DHCP_BOUND then return 10 end
+    dhcp_poll(t1)
+    if dhcp_state != DHCP_RENEWING or cap_count != n0 + 1 then return 11 end
+    if not cap_valid(&server_mac[0], OFFER_IP, SERVER, OFFER_IP) or cap_type() != DHCP_REQUEST then return 12 end
+    if cap_opt(50) != 0 or cap_opt(54) != 0 or cap_msg().xid == xid then return 13 end
+    -- The next REQUEST waits half the time to T2.
+    half = t1 + (dhcp_t2_at - t1) / 2
+    dhcp_poll(half - 1)
+    if cap_count != n0 + 1 then return 14 end
+    dhcp_poll(half)
+    if cap_count != n0 + 2 or dhcp_state != DHCP_RENEWING then return 15 end
+    log_len <- 0
+    ack(cap_msg().xid, DAY as u32)
+    if dhcp_state != DHCP_BOUND or dhcp_t1_at != half + DAY / 2 * HZ or not log_is("net: dhcp 192.168.1.57/24 gateway 192.168.1.1 dns 192.168.1.1 lease 86400 s from 192.168.1.1") then return 16 end
+
+    -- 17-20: rebinding at T2 with a broadcast that keeps ciaddr.
+    b = half
+    dhcp_poll(b + DAY / 2 * HZ)
+    if dhcp_state != DHCP_RENEWING then return 17 end
+    n1 = cap_count
+    dhcp_poll(b + DAY * 7 / 8 * HZ)
+    if dhcp_state != DHCP_REBINDING or cap_count != n1 + 1 then return 18 end
+    if not cap_valid(&mac_broadcast[0], OFFER_IP, IP_BROADCAST, OFFER_IP) or cap_type() != DHCP_REQUEST or cap_opt(54) != 0 then return 19 end
+    ack(cap_msg().xid, 100)
+    if dhcp_state != DHCP_BOUND or dhcp_lease != 100 then return 20 end
+
+    -- 21-25: a 100 s lease renews at 50 s, rebinds at 87 s and expires at 100 s, back to the fixed address and DISCOVER.
+    e = b + DAY * 7 / 8 * HZ
+    dhcp_poll(e + 50 * HZ)
+    if dhcp_state != DHCP_RENEWING then return 21 end
+    dhcp_poll(e + 87 * HZ)
+    if dhcp_state != DHCP_REBINDING then return 22 end
+    dhcp_poll(e + 100 * HZ - 1)
+    if dhcp_state != DHCP_REBINDING or net_ip != OFFER_IP then return 23 end
+    dhcp_poll(e + 100 * HZ)
+    if dhcp_state != DHCP_SELECTING or net_ip != NET_FIXED_IP or net_gateway != NET_FIXED_GATEWAY or net_source != NET_SOURCE_FIXED then return 24 end
+    if not log_is("net: dhcp lease expired, fixed address 10.0.2.15") then return 25 end
+    if not cap_valid(&mac_broadcast[0], 0, IP_BROADCAST, 0) or cap_type() != DHCP_DISCOVER or not ip_dhcp_open then return 26 end
+
+    -- 27-31: DISCOVERs are repeated after 1, 2 and 4 s, then every 60 s, with the same xid.
+    d = e + 100 * HZ
+    sxid = cap_msg().xid
+    n2 = cap_count
+    dhcp_poll(d + 99)
+    if cap_count != n2 then return 27 end
+    dhcp_poll(d + 100)
+    dhcp_poll(d + 299)
+    if cap_count != n2 + 1 then return 28 end
+    dhcp_poll(d + 300)
+    dhcp_poll(d + 699)
+    if cap_count != n2 + 2 then return 29 end
+    dhcp_poll(d + 700)
+    dhcp_poll(d + 700 + 6000 - 1)
+    if cap_count != n2 + 3 then return 30 end
+    dhcp_poll(d + 6700)
+    if cap_count != n2 + 4 or cap_msg().xid != sxid or cap_type() != DHCP_DISCOVER then return 31 end
+
+    -- 32-36: replies with the wrong xid, the wrong chaddr, as a request, or an offer without server id are ignored.
+    ig = dhcp_stat_ignored
+    offer(sxid + 1)
+    rbegin(DHCP_OFFER, OFFER_IP, sxid, &other_mac[0])
+    radd_ip(54, SERVER)
+    rput(255)
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+    if dhcp_state != DHCP_SELECTING or dhcp_stat_ignored != ig + 2 then return 32 end
+    if not log_is("net: dhcp reply ignored: wrong chaddr") then return 32 end
+    rbegin(DHCP_OFFER, OFFER_IP, sxid, &our_mac[0])
+    q = trust @DhcpPacket &rx[42]
+    q.op <- 1
+    radd_ip(54, SERVER)
+    rput(255)
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+    rbegin(DHCP_OFFER, OFFER_IP, sxid, &our_mac[0])
+    rput(255)
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+    if dhcp_state != DHCP_SELECTING or dhcp_stat_ignored != ig + 4 then return 33 end
+    if not log_is("net: dhcp reply ignored: not a bootreply 1") or not log_is("net: dhcp reply ignored: no server id") then return 33 end
+    -- A message type hidden behind an option that runs past the end is not seen.
+    rbegin(0, OFFER_IP, sxid, &our_mac[0])
+    rput(6)
+    rput(200)
+    rput(53)
+    rput(1)
+    rput(DHCP_OFFER)
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+    if dhcp_state != DHCP_SELECTING or dhcp_stat_ignored != ig + 5 then return 34 end
+    -- An ACK while selecting is ignored too.
+    ack(sxid, 100)
+    if dhcp_state != DHCP_SELECTING or net_source != NET_SOURCE_FIXED then return 35 end
+    if not log_is("net: dhcp reply ignored: unexpected type 0") or not log_is("net: dhcp reply ignored: unexpected type 5") then return 35 end
+
+    -- 36-39: a NAK while requesting starts over with a new xid.
+    offer(sxid)
+    if dhcp_state != DHCP_REQUESTING or cap_type() != DHCP_REQUEST then return 36 end
+    nak(sxid)
+    if dhcp_state != DHCP_SELECTING or cap_type() != DHCP_DISCOVER or cap_msg().xid == sxid then return 37 end
+    if not log_is("net: dhcp nak from 192.168.1.1") or dhcp_stat_naks != 1 then return 38 end
+    -- An ACK from another server than the chosen one is ignored while requesting.
+    nxid = cap_msg().xid
+    offer(nxid)
+    rbegin(DHCP_ACK, OFFER_IP, nxid, &our_mac[0])
+    radd_ip(54, 0xC0A80102)
+    rput(255)
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+    if dhcp_state != DHCP_REQUESTING or not log_is("net: dhcp reply ignored: other server c0a80102") then return 39 end
+
+    -- 40-44: options with pads, overload, a bad mask length, two routers, an unknown option and a cut-off last option.
+    rbegin(DHCP_ACK, OFFER_A, nxid, &our_mac[0])
+    rput(0)
+    rput(0)
+    rput(52)
+    rput(1)
+    rput(3)
+    rput(1)
+    rput(3)
+    rput(255)
+    rput(255)
+    rput(0)
+    radd_ip(54, SERVER)
+    rput(3)
+    rput(8)
+    rput(0x0A)
+    rput(0x01)
+    rput(0x02)
+    rput(0x01)
+    rput(0x0A)
+    rput(0x01)
+    rput(0x02)
+    rput(0x02)
+    radd_ip(6, 0x0A010235)
+    rput(99)
+    rput(2)
+    rput(7)
+    rput(7)
+    radd_ip(51, 7200)
+    radd_ip(58, 600)
+    radd_ip(59, 900)
+    rput(6)
+    rput(40)
+    rput(1)
+    rput(1)
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+    if dhcp_state != DHCP_BOUND or net_ip != OFFER_A then return 40 end
+    if net_netmask != 0xFF000000 or net_gateway != 0x0A010201 or net_dns != 0x0A010235 then return 41 end
+    bt = dhcp_now
+    if dhcp_lease != 7200 or dhcp_t1_at != bt + 600 * HZ or dhcp_t2_at != bt + 900 * HZ then return 42 end
+    if not log_is("net: dhcp 10.1.2.3/8 gateway 10.1.2.1 dns 10.1.2.53 lease 7200 s from 192.168.1.1") then return 43 end
+    if dhcp_parse_check() != 0 then return 44 end
+
+    -- 45-47: a NAK while renewing gives up the address.
+    dhcp_poll(bt + 600 * HZ)
+    if dhcp_state != DHCP_RENEWING then return 45 end
+    nak(dhcp_xid)
+    if dhcp_state != DHCP_SELECTING or net_ip != NET_FIXED_IP or net_source != NET_SOURCE_FIXED then return 46 end
+    if not cap_valid(&mac_broadcast[0], 0, IP_BROADCAST, 0) or cap_type() != DHCP_DISCOVER then return 47 end
+
+    -- 48-52: no answer at boot keeps the fixed address after DISCOVERs at 0, 1 and 3 s; the search goes on and a later lease is taken.
+    fresh(5000)
+    server_on <- false
+    if dhcp_boot() or dhcp_state != DHCP_SELECTING or net_ip != NET_FIXED_IP then return 48 end
+    if not log_is("net: dhcp no answer, fixed address 10.0.2.15") then return 49 end
+    if cap_count != 3 or t != 5400 then return 50 end
+    if not ip_dhcp_open then return 51 end
+    dhcp_poll(5700)
+    if cap_count != 4 or not ip_dhcp_open or dhcp_state != DHCP_SELECTING then return 51 end
+    bxid = cap_msg().xid
+    offer(bxid)
+    ack(bxid, DAY as u32)
+    if dhcp_state != DHCP_BOUND or net_ip != OFFER_IP or net_source != NET_SOURCE_DHCP then return 52 end
+
+    -- 53-56: a REQUEST without answer is sent three times, then the client starts over.
+    fresh(9000)
+    dhcp_start(9000)
+    rxid = cap_msg().xid
+    offer(rxid)
+    if dhcp_state != DHCP_REQUESTING or cap_count != 2 then return 53 end
+    dhcp_poll(9099)
+    dhcp_poll(9100)
+    dhcp_poll(9300)
+    if cap_count != 4 or cap_type() != DHCP_REQUEST or dhcp_state != DHCP_REQUESTING then return 54 end
+    dhcp_poll(9699)
+    if cap_count != 4 then return 55 end
+    dhcp_poll(9700)
+    if cap_count != 5 or cap_type() != DHCP_DISCOVER or cap_msg().xid == rxid or dhcp_state != DHCP_SELECTING then return 56 end
+
+    -- 57-60: with the link down the boot does not wait, and DHCP starts once the link is up.
+    fresh(20000)
+    link <- false
+    if dhcp_boot() or dhcp_state != DHCP_WAIT_LINK or cap_count != 0 or t != 20300 then return 57 end
+    if not log_is("net: link down, dhcp later") then return 58 end
+    dhcp_poll(20100)
+    if cap_count != 0 then return 59 end
+    link <- true
+    dhcp_poll(20200)
+    if cap_count != 1 or cap_type() != DHCP_DISCOVER or dhcp_state != DHCP_SELECTING then return 60 end
+
+    -- 61-62: an infinite lease never renews.
+    ixid = cap_msg().xid
+    offer(ixid)
+    ack(ixid, 0xFFFFFFFF)
+    if dhcp_state != DHCP_BOUND or dhcp_t1_at != DHCP_NEVER or dhcp_expire_at != DHCP_NEVER then return 61 end
+    if not log_is("net: dhcp 192.168.1.57/24 gateway 192.168.1.1 dns 192.168.1.1 lease infinite from 192.168.1.1") then return 62 end
+    n3 = cap_count
+    dhcp_poll(0xFFFFFFFFFFFFFF00)
+    if cap_count != n3 or dhcp_state != DHCP_BOUND then return 63 end
+
+    -- 64-66: a link that comes up 1.5 s into the boot wait is waited for, and the lease follows.
+    fresh(30000)
+    link <- false
+    link_at <- 30150
+    server_on <- true
+    if not dhcp_boot() or dhcp_state != DHCP_BOUND or net_ip != OFFER_IP then return 64 end
+    if not log_is("net: link up after 1500 ms") or not log_is("net: dhcp discover sent (link up)") then return 65 end
+    if cap_count != 2 or t < 30150 or t > 30200 then return 66 end
+    link_at <- 0
+    server_on <- false
+
+    -- 67-70: the link going down and up again while selecting sends a new DISCOVER at once, with the open flag set.
+    fresh(40000)
+    dhcp_start(40000)
+    oxid = cap_msg().xid
+    if cap_count != 1 or dhcp_state != DHCP_SELECTING then return 67 end
+    link <- false
+    dhcp_poll(40010)
+    if cap_count != 1 then return 68 end
+    link <- true
+    dhcp_poll(40020)
+    if cap_count != 2 or cap_type() != DHCP_DISCOVER or cap_msg().xid == oxid or not ip_dhcp_open then return 69 end
+    if not log_is("net: link up, dhcp starts over") or dhcp_next_send != 40120 then return 70 end
+    dhcp_poll(40030)
+    if cap_count != 2 then return 70 end
+
+    -- 71-77: ignore reasons are logged three times each, then only counted; datagrams on port 68 are counted.
+    dhcp_xid <- 0x11223344
+    l0 = log_lines
+    r0 = dhcp_stat_rx
+    for k in 0 .. 4 do offer(0x11223345) end
+    if log_lines != l0 + 3 or not log_is("net: dhcp reply ignored: wrong xid 11223345") then return 71 end
+    if dhcp_stat_rx != r0 + 4 or dhcp_state != DHCP_SELECTING then return 72 end
+    rbegin(DHCP_OFFER, OFFER_IP, 0x11223344, &our_mac[0])
+    q2 = trust @DhcpPacket &rx[42]
+    q2.cookie <- 0x63825364
+    rput(255)
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+    if not log_is("net: dhcp reply ignored: bad cookie 63825364") then return 73 end
+    rbegin(DHCP_OFFER, 0, 0x11223344, &our_mac[0])
+    radd_ip(54, SERVER)
+    rput(255)
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+    if not log_is("net: dhcp reply ignored: bad address 0") then return 74 end
+    -- A datagram shorter than the BOOTP header.
+    rbegin(DHCP_OFFER, OFFER_IP, 0x11223344, &our_mac[0])
+    rpos <- 42 + 100
+    rsend(IP_BROADCAST, &mac_broadcast[0])
+    if dhcp_stat_rx != r0 + 7 then return 75 end
+    if not log_is("net: dhcp reply ignored: malformed") then return 76 end
+    -- Replies while bound are not awaited.
+    offer(0x11223344)
+    ack(0x11223344, DAY as u32)
+    if dhcp_state != DHCP_BOUND then return 77 end
+    offer(0x11223344)
+    if not log_is("net: dhcp reply ignored: not waiting") then return 77 end
+    return 0
+end
+
+-- Parses option lists directly: a too-long first option yields nothing, a bad mask length is skipped, END stops.
+proc dhcp_parse_check() -> u64 in net
+    var o: [u8; 16]
+    o[0] <- 53
+    o[1] <- 9
+    o[2] <- 5
+    dhcp_parse(&o[0], 3)
+    if dhcp_rx_type != 0 then return 1 end
+    o[0] <- 1
+    o[1] <- 3
+    o[2] <- 255
+    o[3] <- 255
+    o[4] <- 255
+    o[5] <- 53
+    o[6] <- 1
+    o[7] <- 6
+    o[8] <- 255
+    o[9] <- 53
+    o[10] <- 1
+    o[11] <- 5
+    dhcp_parse(&o[0], 12)
+    if dhcp_rx_mask != 0 or dhcp_rx_type != 6 or dhcp_rx_lease != DHCP_NEVER then return 2 end
+    dhcp_parse(&o[0], 0)
+    if dhcp_rx_type != 0 then return 3 end
+    return 0
+end
+
+-- The test runs inside the domain net.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter net do
+        r <- t_main(u)
+    end
+    return r
+end

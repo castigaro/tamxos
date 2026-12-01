@@ -1,0 +1,329 @@
+-- Host test of ntfs.tmxl through /mnt in vfs.tmxl on the NTFS fixture of docker/dualboot/make-ntfs-fixture.sh: the scan with label and serial, the mount, names without case and with umlauts, a resident file, files of many clusters, holes and pieces, a directory with index blocks, a symbolic link, the system files left out, compressed and CompactOS files, hibernation noticed, and changes refused.
+
+use "../vfs.tmxl"
+use "../parts.tmxl"
+
+-- sd0 holds the fixture as p1 from sector 2048, 32 MiB long; sector 0 holds the MBR.
+const P1_FIRST: u64 = 2048
+const P1_SECTORS: u64 = 65536
+const SD_SECTORS: u64 = 69632
+
+static fx_idx : str in fs = embed "data/ntfs.idx"
+static fx_dat : str in fs = embed "data/ntfs.dat"
+static mixed_raw : str in fs = embed "data/ntfs-mixed.raw"
+static xpress_raw : str in fs = embed "data/ntfs-xpress.raw"
+static lzx_raw : str in fs = embed "data/ntfs-lzx.raw"
+static xpress16_raw : str in fs = embed "data/ntfs-xpress16.raw"
+
+static disk : [u8; 35651584] in fs
+static buf : [u8; 65536] in fs
+static path : [u8; 256] in fs
+static path_len : u64 in fs
+
+proc fa_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(b, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc fa_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    return false
+end
+
+proc fa_flush(i: u64) -> bool in fs
+    return true
+end
+
+proc fa_sectors(i: u64) -> u64 in fs
+    return SD_SECTORS
+end
+
+proc no_virtio() -> bool in fs
+    return false
+end
+
+proc no_count() -> u64 in fs
+    return 0
+end
+
+proc one() -> u64 in fs
+    return 1
+end
+
+proc no_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return 0
+end
+
+proc no_log(p: @u8, n: u64) in fs
+end
+
+proc number(s: str, at: u64) -> u64 in fs
+    var v: u64 = 0
+    var i = at
+    while i < s.len and s.bytes[i] >= '0' and s.bytes[i] <= '9' do
+        v <- v * 10 + (s.bytes[i] - '0') as u64
+        i <- i + 1
+    end
+    return v
+end
+
+-- Lays out sd0: an MBR with p1 of type 7, then the fixture's nonzero sectors as the idx file lists them.
+proc load() in fs
+    mem.set(&disk[0], 0, SD_SECTORS * BLK_SECTOR)
+    p = &disk[0]
+    mbr_put32(p, MBR_SIGNATURE, 0x1A2B3C4D)
+    p[MBR_TABLE + 4] <- 0x07
+    mbr_put32(p, MBR_TABLE + 8, P1_FIRST)
+    mbr_put32(p, MBR_TABLE + 12, P1_SECTORS)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    var at: u64 = 0
+    var data: u64 = 0
+    while at < fx_idx.len do
+        start = number(fx_idx, at)
+        while fx_idx.bytes[at] != ' ' do at <- at + 1 end
+        at <- at + 1
+        count = number(fx_idx, at)
+        while at < fx_idx.len and fx_idx.bytes[at] != 10 do at <- at + 1 end
+        at <- at + 1
+        mem.copy(&disk[(P1_FIRST + start) * BLK_SECTOR], &fx_dat.bytes[data], count * BLK_SECTOR)
+        data <- data + count * BLK_SECTOR
+    end
+end
+
+proc set_path(s: str) in fs
+    mem.copy(&path[0], &s.bytes[0], s.len)
+    path_len <- s.len
+end
+
+proc add_path(s: str) in fs
+    mem.copy(&path[path_len], &s.bytes[0], s.len)
+    path_len <- path_len + s.len
+end
+
+proc add_dec(v: u64) in fs
+    path_len <- blkdev_put_dec(&path[0], 256, path_len, v)
+end
+
+proc same(p: @u8, s: str) -> bool in fs
+    for k in 0 .. s.len do
+        if p[k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+proc kind_of(s: str) -> u64 in fs
+    return boot_kind(&s.bytes[0], s.len)
+end
+
+-- True when the file at s holds exactly the text t.
+proc holds(s: str, t: str) -> bool in fs
+    if boot_size(&s.bytes[0], s.len) != t.len then return false end
+    if boot_read(&s.bytes[0], s.len, 0, &buf[0], 65536) != t.len then return false end
+    return same(&buf[0], t)
+end
+
+-- True when every cluster of the file at s starts with "<name> block <k>\n", n clusters, the last one holding only that line.
+proc blocks_ok(s: str, name: str, n: u64) -> bool in fs
+    var line: [u8; 64]
+    var total: u64 = 0
+    for k in 0 .. n do
+        var l = blkdev_put_str(&line[0], 64, 0, name)
+        l <- blkdev_put_str(&line[0], 64, l, " block ")
+        l <- blkdev_put_dec(&line[0], 64, l, k)
+        l <- blkdev_put_str(&line[0], 64, l, "\n")
+        if boot_read(&s.bytes[0], s.len, k * 4096, &buf[0], l) != l then return false end
+        for j in 0 .. l do
+            if buf[j] != line[j] then return false end
+        end
+        total <- k * 4096 + l
+    end
+    return boot_size(&s.bytes[0], s.len) == total
+end
+
+-- True when the listing in buf of got bytes holds the line t.
+proc listed(got: u64, t: str) -> bool in fs
+    var at: u64 = 0
+    while at < got do
+        var e = at
+        while e < got and buf[e] != 10 do e <- e + 1 end
+        if e - at == t.len and same(&buf[at], t) then return true end
+        at <- e + 1
+    end
+    return false
+end
+
+proc lines(got: u64) -> u64 in fs
+    var n: u64 = 0
+    for k in 0 .. got do
+        if buf[k] == 10 then n <- n + 1 end
+    end
+    return n
+end
+
+-- True when the file at s reads as raw, in pieces of 10007 bytes and once from the middle.
+proc packed_ok(s: str, raw: str) -> bool in fs
+    if boot_size(&s.bytes[0], s.len) != raw.len then return false end
+    var at: u64 = 0
+    while at < raw.len do
+        got = boot_read(&s.bytes[0], s.len, at, &buf[0], 10007)
+        if got == FAT_NONE or got == 0 then return false end
+        for k in 0 .. got do
+            if buf[k] != raw.bytes[at + k] then return false end
+        end
+        at <- at + got
+    end
+    mid = raw.len / 2 + 3
+    got = boot_read(&s.bytes[0], s.len, mid, &buf[0], 5000)
+    if got == FAT_NONE then return false end
+    for k in 0 .. got do
+        if buf[k] != raw.bytes[mid + k] then return false end
+    end
+    return true
+end
+
+proc check_scan() -> u64 in fs
+    load()
+    blkdev_scan()
+    if blkdev_count() != 1 then return 100 end
+    if mounts_scan() != 1 then return 101 end
+    c = mounts_cand_find(&"sd0p1".bytes[0], 5)
+    if c == MOUNTS_NONE then return 102 end
+    cand = mounts_cand_at(c)
+    if cand.kind != MOUNTS_KIND_NTFS or cand.id_len != 8 then return 103 end
+    if cand.label_len != 7 or not same(&cand.label[0], "FIXTURE") then return 104 end
+    fs = mounts_cand_fs(cand)
+    if fs.len != 4 or not same(&fs.bytes[0], "ntfs") then return 105 end
+    if mounts_attach(cand, &"win".bytes[0], 3) != MOUNTS_OK then return 106 end
+    k = mounts_find(&"win".bytes[0], 3)
+    if mounts_slot(k).ro_code != NTW_RO_HIBER then return 107 end
+    if not ntfs_was_hibernated() then return 108 end
+    mnt_allowed <- true
+    return 0
+end
+
+proc check_files() -> u64 in fs
+    if not holds("/mnt/win/Users/testuser/Documents/small.txt", "hello ntfs\n") then return 110 end
+    -- Windows names match without case.
+    if not holds("/mnt/win/users/TESTUSER/documents/Small.TXT", "hello ntfs\n") then return 111 end
+    if not holds("/mnt/win/hardlink.txt", "hello ntfs\n") then return 112 end
+    if not holds("/mnt/win/Grüße.txt", "umlauts\n") then return 113 end
+    if not blocks_ok("/mnt/win/Users/testuser/big.bin", "big.bin", 300) then return 114 end
+    if not blocks_ok("/mnt/win/frag.bin", "frag", 320) then return 115 end
+    -- A hole reads as zeros between its two written clusters.
+    s = "/mnt/win/sparse.bin"
+    if boot_size(&s.bytes[0], s.len) != 40 * 4096 then return 116 end
+    if boot_read(&s.bytes[0], s.len, 0, &buf[0], 13) != 13 or not same(&buf[0], "sparse start\n") then return 117 end
+    if boot_read(&s.bytes[0], s.len, 20 * 4096, &buf[0], 4096) != 4096 then return 118 end
+    for j in 0 .. 4096 do
+        if buf[j] != 0 then return 118 end
+    end
+    if boot_read(&s.bytes[0], s.len, 39 * 4096, &buf[0], 11) != 11 or not same(&buf[0], "sparse end\n") then return 119 end
+    if kind_of("/mnt/win/Users") != FAT_KIND_DIR or kind_of("/mnt/win/nothing") != FAT_KIND_NONE or fat_error() != FAT_E_NOT_FOUND then return 120 end
+    -- Compressed files, and files that CompactOS packed with XPRESS and LZX, read as they were written.
+    z = "/mnt/win/packed/zeds.txt"
+    if boot_read(&z.bytes[0], z.len, 65530, &buf[0], 100) != 6 then return 121 end
+    for j in 0 .. 6 do
+        if buf[j] != 'z' then return 121 end
+    end
+    if not packed_ok("/mnt/win/packed/mixed.bin", mixed_raw) then return 122 end
+    if not packed_ok("/mnt/win/compact/xpress.txt", xpress_raw) then return 123 end
+    if not packed_ok("/mnt/win/compact/lzx.bin", lzx_raw) then return 124 end
+    if not packed_ok("/mnt/win/compact/xpress16.txt", xpress16_raw) then return 125 end
+    return 0
+end
+
+proc check_dirs() -> u64 in fs
+    got = boot_list(&"/mnt/win".bytes[0], 8, &buf[0], 65536)
+    if got == FAT_NONE then return 130 end
+    if not listed(got, "Users/") or not listed(got, "many/") or not listed(got, "packed/") then return 131 end
+    if not listed(got, "Grüße.txt 8") or not listed(got, "hardlink.txt 11") or not listed(got, "hiberfil.sys 4096") then return 132 end
+    if not listed(got, "link-to-testuser -> Users\\testuser") then return 133 end
+    -- The system files, $MFT and the like, are left out.
+    for k in 0 .. got do
+        if buf[k] == '$' then return 134 end
+    end
+    if kind_of("/mnt/win/link-to-testuser") != MNT_KIND_LINK then return 135 end
+    many = boot_list(&"/mnt/win/many".bytes[0], 13, &buf[0], 65536)
+    if many == FAT_NONE then return 2000 + fat_error() end
+    if lines(many) != 300 then return 1000 + lines(many) end
+    if not listed(many, "a-rather-long-name-for-the-index-299.txt 9") then return 137 end
+    -- Every name of the directory with index blocks is found by a lookup.
+    for i in 0 .. 300 do
+        set_path("/mnt/win/many/a-rather-long-name-for-the-index-")
+        add_dec(i)
+        add_path(".txt")
+        if boot_read(&path[0], path_len, 0, &buf[0], 64) == FAT_NONE then return 138 end
+        var want: [u8; 16]
+        var l = blkdev_put_str(&want[0], 16, 0, "file ")
+        l <- blkdev_put_dec(&want[0], 16, l, i)
+        l <- blkdev_put_str(&want[0], 16, l, "\n")
+        for j in 0 .. l do
+            if buf[j] != want[j] then return 139 end
+        end
+    end
+    return 0
+end
+
+proc check_refusals() -> u64 in fs
+    if boot_mkdir(&"/mnt/win/new".bytes[0], 12) or fat_error() != FAT_E_READ_ONLY then return 150 end
+    t = fat_error_text(FAT_E_READ_ONLY)
+    if t.len < 20 or not same(&t.bytes[0], "read-only, Windows is hibernated") then return 151 end
+    if boot_write_file(&"/mnt/win/x.txt".bytes[0], 14, &buf[0], 1) or boot_remove(&"/mnt/win/hardlink.txt".bytes[0], 21) then return 152 end
+    mnt_allowed <- false
+    if kind_of("/mnt/win/Users") != FAT_KIND_NONE or fat_error() != FAT_E_DENIED then return 153 end
+    mnt_allowed <- true
+    k = mounts_find(&"win".bytes[0], 3)
+    if not mounts_detach(k) or ntfs_mounted() then return 154 end
+    return 0
+end
+
+proc run() -> u64 in fs
+    blkdev_virtio_ready <- no_virtio
+    blkdev_nvme_count <- no_count
+    blkdev_usb_count <- no_count
+    blkdev_ahci_count <- one
+    blkdev_ahci_sectors <- fa_sectors
+    blkdev_ahci_read <- fa_read
+    blkdev_ahci_write <- fa_write
+    blkdev_ahci_flush <- fa_flush
+    blkdev_ahci_model <- no_model
+    blkdev_log <- no_log
+    mounts_log <- no_log
+    r1 = check_scan()
+    if r1 != 0 then return r1 end
+    r2 = check_files()
+    if r2 != 0 then return r2 end
+    r3 = check_dirs()
+    if r3 != 0 then return r3 end
+    return check_refusals()
+end
+
+proc t_main(u: u64) -> u64 in fs
+    r = run()
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_virtio_sectors <- virtio_blk_sectors
+    blkdev_virtio_read <- virtio_blk_read
+    blkdev_virtio_write <- virtio_blk_write
+    blkdev_virtio_flush <- virtio_blk_flush
+    blkdev_nvme_count <- nvme_count
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_usb_count <- msc_count
+    blkdev_log <- fs_klog
+    mounts_log <- fs_klog
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

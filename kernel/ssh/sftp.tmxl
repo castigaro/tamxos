@@ -1,0 +1,919 @@
+-- SFTP version 3 server (draft-ietf-secsh-filexfer-02) over the directory view of TamFS: assembles request packets byte by byte and answers each through an output hook.
+
+use "wire.tmxl"
+use "../fsdir.tmxl"
+use "../path.tmxl"
+
+const SFTP_BUF_CAP: u64 = 65536
+const SFTP_OUT_CAP: u64 = 32832
+const SFTP_DATA_MAX: u64 = 32768
+const SFTP_NAME_MAX: u64 = 32768
+const SFTP_HANDLES: u64 = 8
+const SFTP_SNAPS: u64 = 2
+const SFTP_PATH_CAP: u64 = 256
+const SFTP_NO_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+const SFTP_VERSION: u32 = 3
+-- Upper bound of a directory entry in a NAME reply without its two names: lengths, the long name's fixed part with a 20-digit size, and the attributes.
+const SFTP_ENTRY_FIXED: u64 = 100
+const SFTP_SIZE_WIDTH: u64 = 8
+
+-- Message types.
+const SFTP_FXP_INIT: u8 = 1
+const SFTP_FXP_VERSION: u8 = 2
+const SFTP_FXP_OPEN: u8 = 3
+const SFTP_FXP_CLOSE: u8 = 4
+const SFTP_FXP_READ: u8 = 5
+const SFTP_FXP_WRITE: u8 = 6
+const SFTP_FXP_LSTAT: u8 = 7
+const SFTP_FXP_FSTAT: u8 = 8
+const SFTP_FXP_SETSTAT: u8 = 9
+const SFTP_FXP_FSETSTAT: u8 = 10
+const SFTP_FXP_OPENDIR: u8 = 11
+const SFTP_FXP_READDIR: u8 = 12
+const SFTP_FXP_REMOVE: u8 = 13
+const SFTP_FXP_MKDIR: u8 = 14
+const SFTP_FXP_RMDIR: u8 = 15
+const SFTP_FXP_REALPATH: u8 = 16
+const SFTP_FXP_STAT: u8 = 17
+const SFTP_FXP_RENAME: u8 = 18
+const SFTP_FXP_READLINK: u8 = 19
+const SFTP_FXP_SYMLINK: u8 = 20
+const SFTP_FXP_STATUS: u8 = 101
+const SFTP_FXP_HANDLE: u8 = 102
+const SFTP_FXP_DATA: u8 = 103
+const SFTP_FXP_NAME: u8 = 104
+const SFTP_FXP_ATTRS: u8 = 105
+const SFTP_FXP_EXTENDED: u8 = 200
+
+-- Open flags.
+const SFTP_FXF_READ: u32 = 1
+const SFTP_FXF_WRITE: u32 = 2
+const SFTP_FXF_APPEND: u32 = 4
+const SFTP_FXF_CREAT: u32 = 8
+const SFTP_FXF_TRUNC: u32 = 16
+const SFTP_FXF_EXCL: u32 = 32
+
+-- Attribute flags.
+const SFTP_ATTR_SIZE: u32 = 1
+const SFTP_ATTR_UIDGID: u32 = 2
+const SFTP_ATTR_PERMISSIONS: u32 = 4
+const SFTP_ATTR_ACMODTIME: u32 = 8
+const SFTP_ATTR_EXTENDED: u32 = 0x80000000
+
+-- Status codes.
+const SFTP_FX_OK: u32 = 0
+const SFTP_FX_EOF: u32 = 1
+const SFTP_FX_NO_SUCH_FILE: u32 = 2
+const SFTP_FX_PERMISSION_DENIED: u32 = 3
+const SFTP_FX_FAILURE: u32 = 4
+const SFTP_FX_BAD_MESSAGE: u32 = 5
+const SFTP_FX_OP_UNSUPPORTED: u32 = 8
+
+-- Permission words: a regular file 0100644 and a directory 040755.
+const SFTP_MODE_FILE: u32 = 0x81A4
+const SFTP_MODE_DIR: u32 = 0x41ED
+
+const SFTP_LONG_DIR: str = "drwxr-xr-x    1 tam      tam      "
+const SFTP_LONG_FILE: str = "-rw-r--r--    1 tam      tam      "
+const SFTP_LONG_DATE: str = " Jan  1  1970 "
+
+-- Kind of a handle slot; a directory handle carries the index of its snapshot.
+union SftpKind
+    Free
+    File
+    Dir : u64
+end
+
+-- One handle: kind, the serial in its handle string, the open flags of a file, the next entry of a directory snapshot and the normalized path.
+record SftpHandle
+    kind     : SftpKind
+    serial   : u64
+    flags    : u32
+    pos      : u64
+    path_len : u64
+    path     : [u8; 256]
+end
+
+-- One SFTP session: output hook, the packet being assembled, the handle table, the home that relative paths start at, scratch paths, the reply buffer and the directory snapshots the directory handles share.
+record SftpSession
+    write     : proc(@u8, u64)
+    -- The length of the reply in out waiting for sftp_flush, so a request may run inside the domain fs (ADR 0070).
+    pending   : u64
+    home_len  : u64
+    home      : [u8; 256]
+    len       : u64
+    need      : u64
+    serial    : u64
+    started   : bool
+    failed    : bool
+    snap_used : [bool; 2]
+    handles   : [SftpHandle; 8]
+    path_a    : [u8; 256]
+    path_b    : [u8; 256]
+    buf       : [u8; 65536]
+    out       : [u8; 32832]
+    snaps     : [FsDirList; 2]
+end
+
+-- Starts a session whose relative paths begin at home, a normalized path from the root without the leading slash.
+proc sftp_begin(s: @SftpSession, write: proc(@u8, u64), home: @u8, home_len: u64) in any
+    s.write <- write
+    s.pending <- 0
+    var n = home_len
+    if n > SFTP_PATH_CAP then n <- 0 end
+    mem.copy(&s.home[0], home, n)
+    s.home_len <- n
+    s.len <- 0
+    s.need <- 0
+    s.serial <- 0
+    s.started <- false
+    s.failed <- false
+    for k in 0 .. SFTP_SNAPS do
+        s.snap_used[k] <- false
+    end
+    for i in 0 .. SFTP_HANDLES do
+        s.handles[i].kind <- SftpKind.Free
+    end
+end
+
+proc sftp_failed(s: @SftpSession) -> bool in any
+    return s.failed
+end
+
+proc sftp_put_u32(p: @u8, v: u64) in any
+    p[0] <- (v >> 24) as u8
+    p[1] <- (v >> 16) as u8
+    p[2] <- (v >> 8) as u8
+    p[3] <- v as u8
+end
+
+proc sftp_read_u64(r: @WireReader) -> u64 in any
+    hi = wire_read_u32(r) as u64
+    lo = wire_read_u32(r) as u64
+    return hi << 32 | lo
+end
+
+-- Starts a reply of the given type in the reply buffer, leaving room for the length that sftp_send fills in.
+proc sftp_reply(s: @SftpSession, w: @WireWriter, kind: u8, id: u32) in any
+    wire_writer_init(w, &s.out[0], SFTP_OUT_CAP)
+    wire_write_u32(w, 0)
+    wire_write_u8(w, kind)
+    wire_write_u32(w, id)
+end
+
+-- Fills in the length of the composed reply and hands the packet to the output hook in one call.
+proc sftp_send(s: @SftpSession, w: @WireWriter) in any
+    if not w.ok or w.pos < 4 then return end
+    sftp_put_u32(&s.out[0], w.pos - 4)
+    s.pending <- w.pos
+end
+
+-- Hands the waiting reply to the output hook in one call.
+proc sftp_flush(s: @SftpSession) in any
+    if s.pending == 0 then return end
+    n = s.pending
+    s.pending <- 0
+    s.write(&s.out[0], n)
+end
+
+proc sftp_status(s: @SftpSession, id: u32, code: u32, text: str) in any
+    var w: WireWriter
+    sftp_reply(s, &w, SFTP_FXP_STATUS, id)
+    wire_write_u32(&w, code)
+    wire_write_str(&w, text)
+    wire_write_u32(&w, 0)
+    sftp_send(s, &w)
+end
+
+proc sftp_ok(s: @SftpSession, id: u32) in any
+    sftp_status(s, id, SFTP_FX_OK, "Success")
+end
+
+proc sftp_no_file(s: @SftpSession, id: u32) in any
+    sftp_status(s, id, SFTP_FX_NO_SUCH_FILE, "No such file")
+end
+
+proc sftp_fail(s: @SftpSession, id: u32, text: str) in any
+    sftp_status(s, id, SFTP_FX_FAILURE, text)
+end
+
+-- Answers a failed file-system call with its error code: PERMISSION_DENIED or NO_SUCH_FILE when the code says so, else FAILURE with the text.
+proc sftp_code_fail(s: @SftpSession, id: u32, code: u64, text: str) in any
+    if code == FS_E_DENIED then
+        sftp_status(s, id, SFTP_FX_PERMISSION_DENIED, "Permission denied")
+    elif code == FS_E_NOT_FOUND then
+        sftp_no_file(s, id)
+    else
+        sftp_fail(s, id, text)
+    end
+end
+
+-- Answers the failure of the file-system call made last.
+proc sftp_fs_fail(s: @SftpSession, id: u32, text: str) in fs
+    sftp_code_fail(s, id, fs_error(), text)
+end
+
+-- Answers BAD_MESSAGE for a request whose fields overrun its packet and ends the session.
+proc sftp_bad(s: @SftpSession, id: u32) in any
+    sftp_status(s, id, SFTP_FX_BAD_MESSAGE, "Bad message")
+    s.failed <- true
+end
+
+-- Writes the attributes TamXOs reports: size, permissions and zero times.
+proc sftp_write_attrs(w: @WireWriter, is_dir: bool, size: u64) in any
+    wire_write_u32(w, SFTP_ATTR_SIZE | SFTP_ATTR_PERMISSIONS | SFTP_ATTR_ACMODTIME)
+    if is_dir then
+        wire_write_u64(w, 0)
+        wire_write_u32(w, SFTP_MODE_DIR)
+    else
+        wire_write_u64(w, size)
+        wire_write_u32(w, SFTP_MODE_FILE)
+    end
+    wire_write_u32(w, 0)
+    wire_write_u32(w, 0)
+end
+
+-- Parses incoming attributes of any flag combination; returns true and sets size when they carry a size.
+proc sftp_read_attrs(r: @WireReader, size: @u64) -> bool in any
+    flags = wire_read_u32(r)
+    var has_size = false
+    if flags & SFTP_ATTR_SIZE != 0 then
+        size^ <- sftp_read_u64(r)
+        has_size <- true
+    end
+    if flags & SFTP_ATTR_UIDGID != 0 then wire_skip(r, 8) end
+    if flags & SFTP_ATTR_PERMISSIONS != 0 then wire_skip(r, 4) end
+    if flags & SFTP_ATTR_ACMODTIME != 0 then wire_skip(r, 8) end
+    if flags & SFTP_ATTR_EXTENDED != 0 then
+        count = wire_read_u32(r)
+        var i: u32 = 0
+        while r.ok and i < count do
+            var start: u64 = 0
+            wire_read_string(r, &start)
+            wire_read_string(r, &start)
+            i <- i + 1
+        end
+    end
+    return has_size and r.ok
+end
+
+-- Writes the ls -l style long name of a directory entry as a string, the size right-aligned in eight places.
+proc sftp_write_longname(w: @WireWriter, name: @u8, n: u64, is_dir: bool, size: u64) in any
+    var digits: [u8; 20]
+    var v = size
+    var d: u64 = 20
+    loop
+        d <- d - 1
+        digits[d] <- (v % 10) as u8 + '0'
+        v <- v / 10
+        if v == 0 then break end
+    end
+    used = 20 - d
+    var width = used
+    if width < SFTP_SIZE_WIDTH then width <- SFTP_SIZE_WIDTH end
+    wire_write_u32(w, (SFTP_LONG_DIR.len + width + SFTP_LONG_DATE.len + n) as u32)
+    if is_dir then
+        wire_write_bytes(w, &SFTP_LONG_DIR.bytes[0], SFTP_LONG_DIR.len)
+    else
+        wire_write_bytes(w, &SFTP_LONG_FILE.bytes[0], SFTP_LONG_FILE.len)
+    end
+    for k in used .. width do
+        wire_write_u8(w, ' ')
+    end
+    wire_write_bytes(w, &digits[d], used)
+    wire_write_bytes(w, &SFTP_LONG_DATE.bytes[0], SFTP_LONG_DATE.len)
+    wire_write_bytes(w, name, n)
+end
+
+-- Reads a path string and resolves it against the home into out; FSDIR_BAD when the field is missing or the path is invalid.
+proc sftp_read_path(s: @SftpSession, r: @WireReader, out: @u8) -> u64 in any
+    var start: u64 = 0
+    n = wire_read_string(r, &start)
+    if not r.ok then return FSDIR_BAD end
+    plen = path_resolve(&s.home[0], s.home_len, &r.data[start], n, out, SFTP_PATH_CAP)
+    if plen == PATH_BAD then return FSDIR_BAD end
+    return plen
+end
+
+-- Reads a handle string and returns the index of the open slot it names, SFTP_NO_HANDLE when it names none.
+proc sftp_read_handle(s: @SftpSession, r: @WireReader) -> u64 in any
+    var start: u64 = 0
+    n = wire_read_string(r, &start)
+    if not r.ok or n != 4 then return SFTP_NO_HANDLE end
+    p = &r.data[start]
+    i = p[0] as u64
+    if i >= SFTP_HANDLES then return SFTP_NO_HANDLE end
+    h = &s.handles[i]
+    if h.kind is Free then return SFTP_NO_HANDLE end
+    serial = p[1] as u64 << 16 | p[2] as u64 << 8 | p[3] as u64
+    if serial != h.serial & 0xFFFFFF then return SFTP_NO_HANDLE end
+    return i
+end
+
+-- The first free handle slot, SFTP_NO_HANDLE when all are open.
+proc sftp_free_slot(s: @SftpSession) -> u64 in any
+    for i in 0 .. SFTP_HANDLES do
+        if s.handles[i].kind is Free then return i end
+    end
+    return SFTP_NO_HANDLE
+end
+
+-- Fills a free slot with a new serial, the flags and the path; the caller sets the kind.
+proc sftp_take(s: @SftpSession, i: u64, flags: u32, path: @u8, plen: u64) in any
+    h = &s.handles[i]
+    s.serial <- s.serial + 1
+    h.serial <- s.serial
+    h.flags <- flags
+    h.pos <- 0
+    mem.copy(&h.path[0], path, plen)
+    h.path_len <- plen
+end
+
+-- Answers HANDLE with the 4-byte handle string of slot i: its index and the low 24 bits of its serial.
+proc sftp_send_handle(s: @SftpSession, id: u32, i: u64) in any
+    h = &s.handles[i]
+    var w: WireWriter
+    sftp_reply(s, &w, SFTP_FXP_HANDLE, id)
+    wire_write_u32(&w, 4)
+    wire_write_u8(&w, i as u8)
+    wire_write_u8(&w, (h.serial >> 16) as u8)
+    wire_write_u8(&w, (h.serial >> 8) as u8)
+    wire_write_u8(&w, h.serial as u8)
+    sftp_send(s, &w)
+end
+
+proc sftp_release(s: @SftpSession, i: u64) in any
+    h = &s.handles[i]
+    if h.kind is Dir(k) then
+        s.snap_used[k] <- false
+    end
+    h.kind <- SftpKind.Free
+end
+
+proc sftp_send_attrs(s: @SftpSession, id: u32, is_dir: bool, size: u64) in any
+    var w: WireWriter
+    sftp_reply(s, &w, SFTP_FXP_ATTRS, id)
+    sftp_write_attrs(&w, is_dir, size)
+    sftp_send(s, &w)
+end
+
+-- True when a proper prefix of the normalized path, cut at a slash, is a file, so the path cannot be created.
+proc sftp_under_file(p: @u8, plen: u64) -> bool in fs
+    for i in 1 .. plen do
+        if p[i] == '/' and fsdir_is_file(p, i) then return true end
+    end
+    return false
+end
+
+proc sftp_do_open(s: @SftpSession, r: @WireReader, id: u32) in fs
+    plen = sftp_read_path(s, r, &s.path_a[0])
+    flags = wire_read_u32(r)
+    var size: u64 = 0
+    sftp_read_attrs(r, &size)
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    p = &s.path_a[0]
+    create = flags & SFTP_FXF_CREAT != 0
+    if plen == FSDIR_BAD or plen == 0 then
+        if plen == 0 then
+            sftp_fail(s, id, "Is a directory")
+        elif create then
+            sftp_fail(s, id, "Invalid file name")
+        else
+            sftp_no_file(s, id)
+        end
+        return
+    end
+    exists = fsdir_is_file(p, plen)
+    if not exists and fsdir_is_dir(p, plen) then
+        sftp_fail(s, id, "Is a directory")
+        return
+    end
+    if exists and create and flags & SFTP_FXF_EXCL != 0 then
+        sftp_fail(s, id, "File exists")
+        return
+    end
+    if not exists and not create then
+        sftp_no_file(s, id)
+        return
+    end
+    i = sftp_free_slot(s)
+    if i == SFTP_NO_HANDLE then
+        sftp_fail(s, id, "Too many open handles")
+        return
+    end
+    if not exists and sftp_under_file(p, plen) then
+        sftp_fail(s, id, "Not a directory")
+        return
+    end
+    if not exists or flags & SFTP_FXF_TRUNC != 0 then
+        if not fs_truncate(p, plen, 0) then
+            sftp_fs_fail(s, id, "Cannot create file")
+            return
+        end
+    end
+    sftp_take(s, i, flags, p, plen)
+    s.handles[i].kind <- SftpKind.File
+    sftp_send_handle(s, id, i)
+end
+
+proc sftp_do_close(s: @SftpSession, r: @WireReader, id: u32) in any
+    i = sftp_read_handle(s, r)
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    if i == SFTP_NO_HANDLE then
+        sftp_fail(s, id, "Invalid handle")
+        return
+    end
+    sftp_release(s, i)
+    sftp_ok(s, id)
+end
+
+-- Answers DATA with at most 32 KiB read straight into the reply buffer, or EOF at the end of the file.
+proc sftp_do_read(s: @SftpSession, r: @WireReader, id: u32) in fs
+    i = sftp_read_handle(s, r)
+    offset = sftp_read_u64(r)
+    want = wire_read_u32(r) as u64
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    if i == SFTP_NO_HANDLE or not (s.handles[i].kind is File) then
+        sftp_fail(s, id, "Invalid handle")
+        return
+    end
+    h = &s.handles[i]
+    if h.flags & SFTP_FXF_READ == 0 and h.flags & SFTP_FXF_WRITE != 0 then
+        sftp_status(s, id, SFTP_FX_PERMISSION_DENIED, "File not opened for reading")
+        return
+    end
+    size = fs_size(&h.path[0], h.path_len)
+    if size == FS_NONE then
+        sftp_no_file(s, id)
+        return
+    end
+    var n: u64 = 0
+    if offset < size then n <- size - offset end
+    if n > want then n <- want end
+    if n > SFTP_DATA_MAX then n <- SFTP_DATA_MAX end
+    if n == 0 then
+        sftp_status(s, id, SFTP_FX_EOF, "End of file")
+        return
+    end
+    got = fs_read(&h.path[0], h.path_len, offset, &s.out[13], n)
+    if got == 0 then
+        sftp_fs_fail(s, id, "Read failed")
+        return
+    end
+    var w: WireWriter
+    sftp_reply(s, &w, SFTP_FXP_DATA, id)
+    wire_write_u32(&w, got as u32)
+    w.pos <- w.pos + got
+    sftp_send(s, &w)
+end
+
+-- Stores the data at the offset, at the end of the file for a handle opened with APPEND.
+proc sftp_do_write(s: @SftpSession, r: @WireReader, id: u32) in fs
+    i = sftp_read_handle(s, r)
+    offset = sftp_read_u64(r)
+    var start: u64 = 0
+    n = wire_read_string(r, &start)
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    if i == SFTP_NO_HANDLE or not (s.handles[i].kind is File) then
+        sftp_fail(s, id, "Invalid handle")
+        return
+    end
+    h = &s.handles[i]
+    if h.flags & SFTP_FXF_WRITE == 0 then
+        sftp_status(s, id, SFTP_FX_PERMISSION_DENIED, "File not opened for writing")
+        return
+    end
+    var at = offset
+    if h.flags & SFTP_FXF_APPEND != 0 then
+        size = fs_size(&h.path[0], h.path_len)
+        if size == FS_NONE then
+            sftp_no_file(s, id)
+            return
+        end
+        at <- size
+    end
+    if n > 0 and not fs_write(&h.path[0], h.path_len, at, &r.data[start], n) then
+        sftp_fs_fail(s, id, "Write failed")
+        return
+    end
+    sftp_ok(s, id)
+end
+
+-- Answers ATTRS for a normalized path, NO_SUCH_FILE when it names nothing; a name that is a file and a directory counts as the file.
+proc sftp_stat_path(s: @SftpSession, id: u32, p: @u8, plen: u64) in fs
+    if plen != FSDIR_BAD then
+        if fsdir_is_file(p, plen) then
+            sftp_send_attrs(s, id, false, fs_size(p, plen))
+            return
+        end
+        if fsdir_is_dir(p, plen) then
+            sftp_send_attrs(s, id, true, 0)
+            return
+        end
+    end
+    sftp_no_file(s, id)
+end
+
+proc sftp_do_stat(s: @SftpSession, r: @WireReader, id: u32) in fs
+    plen = sftp_read_path(s, r, &s.path_a[0])
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    sftp_stat_path(s, id, &s.path_a[0], plen)
+end
+
+proc sftp_do_fstat(s: @SftpSession, r: @WireReader, id: u32) in fs
+    i = sftp_read_handle(s, r)
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    if i == SFTP_NO_HANDLE then
+        sftp_fail(s, id, "Invalid handle")
+        return
+    end
+    h = &s.handles[i]
+    if h.kind is File then
+        size = fs_size(&h.path[0], h.path_len)
+        if size == FS_NONE then
+            sftp_no_file(s, id)
+        else
+            sftp_send_attrs(s, id, false, size)
+        end
+        return
+    end
+    sftp_send_attrs(s, id, true, 0)
+end
+
+-- Succeeds without changes when the target exists, except that a size truncates or extends a file.
+proc sftp_setstat_path(s: @SftpSession, id: u32, p: @u8, plen: u64, has_size: bool, size: u64) in fs
+    if plen != FSDIR_BAD then
+        if fsdir_is_file(p, plen) then
+            if has_size and not fs_truncate(p, plen, size) then
+                sftp_fs_fail(s, id, "Cannot set the size")
+                return
+            end
+            sftp_ok(s, id)
+            return
+        end
+        if fsdir_is_dir(p, plen) then
+            sftp_ok(s, id)
+            return
+        end
+    end
+    sftp_no_file(s, id)
+end
+
+proc sftp_do_setstat(s: @SftpSession, r: @WireReader, id: u32) in fs
+    plen = sftp_read_path(s, r, &s.path_a[0])
+    var size: u64 = 0
+    has_size = sftp_read_attrs(r, &size)
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    sftp_setstat_path(s, id, &s.path_a[0], plen, has_size, size)
+end
+
+proc sftp_do_fsetstat(s: @SftpSession, r: @WireReader, id: u32) in fs
+    i = sftp_read_handle(s, r)
+    var size: u64 = 0
+    has_size = sftp_read_attrs(r, &size)
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    if i == SFTP_NO_HANDLE then
+        sftp_fail(s, id, "Invalid handle")
+        return
+    end
+    h = &s.handles[i]
+    -- A handle opened for reading cannot truncate the file.
+    if h.kind is File and has_size and h.flags & SFTP_FXF_WRITE == 0 then
+        sftp_fail(s, id, "Permission denied")
+        return
+    end
+    if h.kind is File then
+        sftp_setstat_path(s, id, &h.path[0], h.path_len, has_size, size)
+        return
+    end
+    sftp_ok(s, id)
+end
+
+-- Opens a directory handle on a fresh snapshot of the listing; two directory handles can be open at a time.
+proc sftp_do_opendir(s: @SftpSession, r: @WireReader, id: u32) in fs
+    plen = sftp_read_path(s, r, &s.path_a[0])
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    p = &s.path_a[0]
+    if plen == FSDIR_BAD then
+        sftp_no_file(s, id)
+        return
+    end
+    if not fsdir_is_dir(p, plen) then
+        if fsdir_is_file(p, plen) then
+            sftp_fail(s, id, "Not a directory")
+        else
+            sftp_no_file(s, id)
+        end
+        return
+    end
+    var k = SFTP_SNAPS
+    for j in 0 .. SFTP_SNAPS do
+        if k == SFTP_SNAPS and not s.snap_used[j] then k <- j end
+    end
+    i = sftp_free_slot(s)
+    if k == SFTP_SNAPS or i == SFTP_NO_HANDLE then
+        sftp_fail(s, id, "Too many open directories")
+        return
+    end
+    if not fsdir_list(p, plen, &s.snaps[k]) then
+        sftp_no_file(s, id)
+        return
+    end
+    sftp_take(s, i, 0, p, plen)
+    s.snap_used[k] <- true
+    s.handles[i].kind <- SftpKind.Dir(k)
+    sftp_send_handle(s, id, i)
+end
+
+-- Answers NAME with the remaining snapshot entries that fit 32 KiB, or EOF when none remain.
+proc sftp_do_readdir(s: @SftpSession, r: @WireReader, id: u32) in any
+    i = sftp_read_handle(s, r)
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    if i == SFTP_NO_HANDLE then
+        sftp_fail(s, id, "Invalid handle")
+        return
+    end
+    h = &s.handles[i]
+    if h.kind is Dir(k) then
+        list = &s.snaps[k]
+        if h.pos >= list.count then
+            sftp_status(s, id, SFTP_FX_EOF, "End of file")
+            return
+        end
+        var w: WireWriter
+        sftp_reply(s, &w, SFTP_FXP_NAME, id)
+        count_at = w.pos
+        wire_write_u32(&w, 0)
+        var count: u64 = 0
+        while h.pos < list.count do
+            e = &list.entries[h.pos]
+            n = e.name_len as u64
+            if w.pos + SFTP_ENTRY_FIXED + 2 * n > SFTP_NAME_MAX then break end
+            name = &list.names[e.name_start as u64]
+            var size: u64 = 0
+            if not e.is_dir then size <- e.size end
+            wire_write_string(&w, name, n)
+            sftp_write_longname(&w, name, n, e.is_dir, size)
+            sftp_write_attrs(&w, e.is_dir, size)
+            count <- count + 1
+            h.pos <- h.pos + 1
+        end
+        sftp_put_u32(&s.out[count_at], count)
+        sftp_send(s, &w)
+        return
+    end
+    sftp_fail(s, id, "Not a directory handle")
+end
+
+proc sftp_do_remove(s: @SftpSession, r: @WireReader, id: u32) in fs
+    plen = sftp_read_path(s, r, &s.path_a[0])
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    p = &s.path_a[0]
+    if plen != FSDIR_BAD then
+        if fsdir_is_file(p, plen) then
+            if fs_delete(p, plen) then
+                sftp_ok(s, id)
+            else
+                sftp_fs_fail(s, id, "Cannot remove file")
+            end
+            return
+        end
+        if fsdir_is_dir(p, plen) then
+            sftp_fail(s, id, "Is a directory")
+            return
+        end
+    end
+    sftp_no_file(s, id)
+end
+
+proc sftp_do_mkdir(s: @SftpSession, r: @WireReader, id: u32) in fs
+    plen = sftp_read_path(s, r, &s.path_a[0])
+    var size: u64 = 0
+    sftp_read_attrs(r, &size)
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    p = &s.path_a[0]
+    if plen == FSDIR_BAD then
+        sftp_fail(s, id, "Invalid directory name")
+        return
+    end
+    if fsdir_mkdir(p, plen) then
+        sftp_ok(s, id)
+        return
+    end
+    code = fs_error()
+    if plen == 0 or fsdir_is_dir(p, plen) or fsdir_is_file(p, plen) then
+        sftp_fail(s, id, "File exists")
+        return
+    end
+    var parent = plen
+    while parent > 0 and p[parent - 1] != '/' do parent <- parent - 1 end
+    if parent > 0 and not fsdir_is_dir(p, parent - 1) then
+        sftp_no_file(s, id)
+        return
+    end
+    sftp_code_fail(s, id, code, "Cannot create directory")
+end
+
+proc sftp_do_rmdir(s: @SftpSession, r: @WireReader, id: u32) in fs
+    plen = sftp_read_path(s, r, &s.path_a[0])
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    p = &s.path_a[0]
+    if plen == FSDIR_BAD then
+        sftp_no_file(s, id)
+        return
+    end
+    if plen == 0 then
+        sftp_fail(s, id, "Cannot remove the root directory")
+        return
+    end
+    if fsdir_rmdir(p, plen) then
+        sftp_ok(s, id)
+        return
+    end
+    code = fs_error()
+    if code == FS_E_DENIED then
+        sftp_code_fail(s, id, code, "Cannot remove directory")
+    elif fsdir_is_dir(p, plen) then
+        sftp_fail(s, id, "Directory not empty")
+    elif fsdir_is_file(p, plen) then
+        sftp_fail(s, id, "Not a directory")
+    else
+        sftp_no_file(s, id)
+    end
+end
+
+-- Answers one name: "/" and the normalized path, with the attributes of what it names or empty attributes.
+proc sftp_do_realpath(s: @SftpSession, r: @WireReader, id: u32) in fs
+    plen = sftp_read_path(s, r, &s.path_a[0])
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    if plen == FSDIR_BAD then
+        sftp_no_file(s, id)
+        return
+    end
+    p = &s.path_a[0]
+    var w: WireWriter
+    sftp_reply(s, &w, SFTP_FXP_NAME, id)
+    wire_write_u32(&w, 1)
+    for k in 0 .. 2 do
+        wire_write_u32(&w, (plen + 1) as u32)
+        wire_write_u8(&w, '/')
+        wire_write_bytes(&w, p, plen)
+    end
+    if plen > 0 and fsdir_is_file(p, plen) then
+        sftp_write_attrs(&w, false, fs_size(p, plen))
+    elif fsdir_is_dir(p, plen) then
+        sftp_write_attrs(&w, true, 0)
+    else
+        wire_write_u32(&w, 0)
+    end
+    sftp_send(s, &w)
+end
+
+proc sftp_do_rename(s: @SftpSession, r: @WireReader, id: u32) in fs
+    olen = sftp_read_path(s, r, &s.path_a[0])
+    nlen = sftp_read_path(s, r, &s.path_b[0])
+    if not r.ok then
+        sftp_bad(s, id)
+        return
+    end
+    a = &s.path_a[0]
+    b = &s.path_b[0]
+    if olen == FSDIR_BAD or (olen > 0 and not fsdir_is_file(a, olen) and not fsdir_is_dir(a, olen)) then
+        sftp_no_file(s, id)
+        return
+    end
+    if olen == 0 then
+        sftp_fail(s, id, "Cannot rename the root directory")
+        return
+    end
+    if nlen == FSDIR_BAD or nlen == 0 then
+        sftp_fail(s, id, "Invalid target name")
+        return
+    end
+    if fsdir_rename(a, olen, b, nlen) then
+        sftp_ok(s, id)
+    else
+        sftp_fs_fail(s, id, "Cannot rename")
+    end
+end
+
+-- Answers INIT with VERSION 3 and no extensions; a second INIT or a request before INIT ends the session.
+proc sftp_dispatch(s: @SftpSession) in fs
+    var r: WireReader
+    wire_reader_init(&r, &s.buf[4], s.need - 4)
+    kind = wire_read_u8(&r)
+    if kind == SFTP_FXP_INIT then
+        wire_read_u32(&r)
+        if not r.ok or s.started then
+            s.failed <- true
+            return
+        end
+        s.started <- true
+        var w: WireWriter
+        wire_writer_init(&w, &s.out[0], SFTP_OUT_CAP)
+        wire_write_u32(&w, 0)
+        wire_write_u8(&w, SFTP_FXP_VERSION)
+        wire_write_u32(&w, SFTP_VERSION)
+        sftp_send(s, &w)
+        return
+    end
+    id = wire_read_u32(&r)
+    if not r.ok or not s.started then
+        s.failed <- true
+        return
+    end
+    if kind == SFTP_FXP_OPEN then
+        sftp_do_open(s, &r, id)
+    elif kind == SFTP_FXP_CLOSE then
+        sftp_do_close(s, &r, id)
+    elif kind == SFTP_FXP_READ then
+        sftp_do_read(s, &r, id)
+    elif kind == SFTP_FXP_WRITE then
+        sftp_do_write(s, &r, id)
+    elif kind == SFTP_FXP_LSTAT or kind == SFTP_FXP_STAT then
+        sftp_do_stat(s, &r, id)
+    elif kind == SFTP_FXP_FSTAT then
+        sftp_do_fstat(s, &r, id)
+    elif kind == SFTP_FXP_SETSTAT then
+        sftp_do_setstat(s, &r, id)
+    elif kind == SFTP_FXP_FSETSTAT then
+        sftp_do_fsetstat(s, &r, id)
+    elif kind == SFTP_FXP_OPENDIR then
+        sftp_do_opendir(s, &r, id)
+    elif kind == SFTP_FXP_READDIR then
+        sftp_do_readdir(s, &r, id)
+    elif kind == SFTP_FXP_REMOVE then
+        sftp_do_remove(s, &r, id)
+    elif kind == SFTP_FXP_MKDIR then
+        sftp_do_mkdir(s, &r, id)
+    elif kind == SFTP_FXP_RMDIR then
+        sftp_do_rmdir(s, &r, id)
+    elif kind == SFTP_FXP_REALPATH then
+        sftp_do_realpath(s, &r, id)
+    elif kind == SFTP_FXP_RENAME then
+        sftp_do_rename(s, &r, id)
+    else
+        -- READLINK, SYMLINK, EXTENDED and unknown types.
+        sftp_status(s, id, SFTP_FX_OP_UNSUPPORTED, "Operation unsupported")
+    end
+end
+
+proc sftp_feed(s: @SftpSession, c: u8) in fs
+    if s.failed or s.len >= SFTP_BUF_CAP then return end
+    s.buf[s.len] <- c
+    s.len <- s.len + 1
+    if s.len == 4 then
+        n = s.buf[0] as u64 << 24 | s.buf[1] as u64 << 16 | s.buf[2] as u64 << 8 | s.buf[3] as u64
+        if n == 0 or n > SFTP_BUF_CAP - 4 then
+            s.failed <- true
+            return
+        end
+        s.need <- n + 4
+    elif s.len == s.need then
+        sftp_dispatch(s)
+        s.len <- 0
+        s.need <- 0
+    end
+end

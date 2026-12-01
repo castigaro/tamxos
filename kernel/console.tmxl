@@ -1,0 +1,791 @@
+-- Local console: a login line in the desktop's status bar field while locked, then the PS/2 and USB keyboards and pointers for the desktop session, and F12 for the boot log over the desktop.
+
+use "fb.tmxl"
+use "ps2.tmxl"
+use "input.tmxl"
+use "keymap.tmxl"
+use "desktop.tmxl"
+use "users.tmxl"
+use "pit.tmxl"
+use "klog.tmxl"
+use "bootlog.tmxl"
+use "access.tmxl"
+
+-- States: no controller, waiting for a login, logged in.
+const CONSOLE_OFF: u64 = 0
+const CONSOLE_LOCKED: u64 = 1
+const CONSOLE_IN: u64 = 2
+
+-- Steps of the login line while locked: the hint, the name with echo, the password without, a message until its time is up, tam's new password and its repetition at the first start, the keyboard layout asked before them, and the remote access asked after them.
+const CONSOLE_LINE_IDLE: u64 = 0
+const CONSOLE_LINE_NAME: u64 = 1
+const CONSOLE_LINE_PASSWORD: u64 = 2
+const CONSOLE_LINE_MESSAGE: u64 = 3
+const CONSOLE_LINE_NEW: u64 = 4
+const CONSOLE_LINE_RETYPE: u64 = 5
+const CONSOLE_LINE_LAYOUT: u64 = 6
+const CONSOLE_LINE_ACCESS: u64 = 7
+
+-- A message stays two seconds at the timer's 100 Hz.
+const CONSOLE_MESSAGE_TICKS: u64 = 200
+const CONSOLE_FIELD_MAX: u64 = 40
+const CONSOLE_NAME_MAX: u64 = 16
+const CONSOLE_PASSWORD_MAX: u64 = 128
+-- Bytes taken from each ring per poll, so a flood of input cannot hold the main loop.
+const CONSOLE_POLL_MAX: u64 = 96
+const CONSOLE_LOG_MAX: u64 = 96
+
+const CONSOLE_HINT: str = "press Enter to log in"
+const CONSOLE_LOGIN: str = "login: "
+const CONSOLE_PASSWORD: str = "password: "
+const CONSOLE_INCORRECT: str = "login incorrect"
+const CONSOLE_BUSY: str = "desktop in use"
+const CONSOLE_FIRST_HINT: str = "set a password for tam"
+const CONSOLE_NEW: str = "new password for tam: "
+const CONSOLE_RETYPE: str = "retype new password: "
+const CONSOLE_SHORT: str = "too short, at least 8 bytes"
+const CONSOLE_MISMATCH: str = "the passwords do not match"
+const CONSOLE_SET: str = "password set for tam"
+const CONSOLE_NOT_SET: str = "password not set"
+const CONSOLE_LAYOUT: str = "keyboard us or de ["
+const CONSOLE_LAYOUT_END: str = "]: "
+const CONSOLE_LAYOUT_BAD: str = "type us or de"
+const CONSOLE_ACCESS: str = "remote access s w v: "
+const CONSOLE_ACCESS_NOT_SET: str = "remote access not set"
+
+static console_state : u64 in desk
+static console_line : u64 in desk
+static console_name : [u8; 16] in desk
+static console_name_len : u64 in desk
+static console_password : [u8; 128] in desk
+static console_password_len : u64 in desk
+static console_message : str in desk = ""
+static console_message_until : u64 in desk
+static console_text : [u8; 40] in desk
+static console_log_buf : [u8; 96] in desk
+static console_logins : u64 in desk
+static console_failures : u64 in desk
+-- True while tam has no password, so the idle line offers to set one.
+static console_first : bool in desk
+static console_first_pw : [u8; 128] in desk
+static console_first_len : u64 in desk
+-- True once the first start has asked for the keyboard layout in this boot, so the password is typed on the right one.
+static console_layout_asked : bool in desk
+static console_hash : [u8; 128] in desk
+-- True while F12 has put the boot log over the desktop; held suppresses the key's repeats.
+static console_overlay : bool in desk
+static console_f12_held : bool in desk
+
+-- The user database, the desktop, the clock and the serial console as the console sees them; host tests replace these with stand-ins.
+static console_find_user : proc(@u8, u64) -> u32 in desk in desk = console_find_user_fs
+
+-- users_find inside the domain fs.
+proc console_find_user_fs(a0: @u8, a1: u64) -> u32 in desk
+    var r: u32 = 0
+    enter fs do
+        r <- users_find(a0, a1)
+    end
+    return r
+end
+static console_check_password : proc(u32, @u8, u64) -> bool in desk in desk = console_check_password_fs
+
+-- users_check_password inside the domain fs.
+proc console_check_password_fs(a0: u32, a1: @u8, a2: u64) -> bool in desk
+    var r: bool = false
+    enter fs do
+        r <- users_check_password(a0, a1, a2)
+    end
+    return r
+end
+static console_join : proc(u32) -> u64 in desk in desk = desktop_join
+static console_key_out : proc(u8) in desk in desk = desktop_key
+static console_mouse_out : proc(i64, i64, u8) in desk in desk = desktop_mouse_move
+static console_point_out : proc(u32, u32, u8) in desk in desk = desktop_mouse
+static console_wheel_out : proc(i64) in desk in desk = desktop_wheel
+static console_chord_out : proc(u64) in desk in desk = desktop_chord
+static console_field : proc(@u8, u64) in desk in desk = desktop_status_field
+static console_field_cols : proc() -> u64 in desk in desk = desktop_status_field_cols
+static console_login_show : proc(u64, @u8, u64, u64, str, str) in desk in desk = desktop_login
+static console_login_off : proc() in desk in desk = desktop_login_off
+static console_clock : proc() -> u64 in desk in desk = console_ticks
+static console_log : proc(@u8, u64) in desk in desk = console_klog
+static console_needs_password : proc() -> bool in desk in desk = console_tam_open
+static console_free : proc() -> bool in desk in desk = console_never
+-- The log line of a session that console_free opened.
+static console_free_line : str in desk = "console: session without a password on the stick"
+-- True while the start screen shows a dialog of the desktop, such as the power menu, which then takes the keys.
+static console_dialog_open : proc() -> bool in desk in desk = console_desk_dialog
+static console_make_hash : proc(@u8, u64, @u8) -> u64 in desk in desk = console_make_hash_fs
+
+-- users_make_hash inside the domain fs.
+proc console_make_hash_fs(a0: @u8, a1: u64, a2: @u8) -> u64 in desk
+    var r: u64 = 0
+    enter fs do
+        r <- users_make_hash(a0, a1, a2)
+    end
+    return r
+end
+static console_set_hash : proc(u32, @u8, u64) -> bool in desk in desk = console_set_hash_fs
+
+-- users_set_hash inside the domain fs.
+proc console_set_hash_fs(a0: u32, a1: @u8, a2: u64) -> bool in desk
+    var r: bool = false
+    enter fs do
+        r <- users_set_hash(a0, a1, a2)
+    end
+    return r
+end
+static console_access_set : proc(u64) -> bool in desk in desk = console_access_queue
+static console_overlay_open : proc() -> bool in desk in desk = console_bootlog_open
+static console_overlay_close : proc() in desk in desk = console_bootlog_close
+static console_layout_choose : proc(@u8, u64) -> bool in desk in desk = console_keymap_choose
+static console_layout_name : proc() -> str in desk in desk = console_keymap_name
+
+-- Has the first core stop the desktop drawing and show the boot log; it answers through console_overlay_failed when there is no screen for it.
+proc console_bootlog_open() -> bool in desk
+    desk_do(DESK_DO_OVERLAY, 0, 0, 1, 0, 0)
+    return true
+end
+
+-- Has the first core take the boot log off the screen and repaint the desktop.
+proc console_bootlog_close() in desk
+    desk_do(DESK_DO_OVERLAY, 0, 0, 0, 0, 0)
+end
+
+-- The boot log could not be shown; the keys go to the desktop again.
+proc console_overlay_failed() in desk
+    console_overlay <- false
+end
+
+proc console_ticks() -> u64 in desk
+    return pit_ticks()
+end
+
+proc console_klog(p: @u8, n: u64) in desk
+    klog_bytes(p, n)
+end
+
+proc console_desk_dialog() -> bool in desk
+    return desktop_dialog_open()
+end
+
+proc console_keymap_name() -> str in desk
+    return keymap_current()
+end
+
+-- Has the first core store and apply the ways of remote access; the domain does not wait for the answer.
+proc console_access_queue(mask: u64) -> bool in desk
+    desk_do(DESK_DO_ACCESS, 0, 0, mask, 0, 0)
+    return true
+end
+
+-- Switches to the named layout and stores it in /etc/keymap; without a file system the layout holds until the restart; false for a name other than us or de.
+proc console_keymap_choose(name: @u8, len: u64) -> bool in desk
+    layout = keymap_parse(name, len)
+    if layout == KEYMAP_NONE then return false end
+    if not keymap_set(name, len) then keymap_layout <- layout end
+    return true
+end
+
+proc console_never() -> bool in desk
+    return false
+end
+
+-- True while tam has no password.
+proc console_tam_open() -> bool in desk
+    var has = false
+    enter fs do
+        has <- users_has_password(USERS_TAM)
+    end
+    return not has
+end
+
+-- Login line
+
+-- Appends the bytes of s to the field text at pos and returns the new length.
+proc console_text_put(pos: u64, p: @u8, n: u64) -> u64 in desk
+    var at = pos
+    for i in 0 .. n do
+        if at < CONSOLE_FIELD_MAX then
+            console_text[at] <- p[i]
+            at <- at + 1
+        end
+    end
+    return at
+end
+
+-- Draws the login line of the current step and keeps its end visible in a narrow field; a stick without a password shows none, since its session starts by itself.
+proc console_show() in desk
+    if console_state == CONSOLE_LOCKED and console_line == CONSOLE_LINE_IDLE and console_free() then
+        console_field(&console_text[0], 0)
+        console_login_off()
+        return
+    end
+    var len: u64 = 0
+    if console_state == CONSOLE_LOCKED then
+        if console_line == CONSOLE_LINE_IDLE and console_first then
+            len <- console_text_put(0, &CONSOLE_FIRST_HINT.bytes[0], CONSOLE_FIRST_HINT.len)
+        elif console_line == CONSOLE_LINE_IDLE then
+            len <- console_text_put(0, &CONSOLE_HINT.bytes[0], CONSOLE_HINT.len)
+        elif console_line == CONSOLE_LINE_NAME then
+            len <- console_text_put(0, &CONSOLE_LOGIN.bytes[0], CONSOLE_LOGIN.len)
+            len <- console_text_put(len, &console_name[0], console_name_len)
+        elif console_line == CONSOLE_LINE_PASSWORD then
+            len <- console_text_put(0, &CONSOLE_PASSWORD.bytes[0], CONSOLE_PASSWORD.len)
+        elif console_line == CONSOLE_LINE_NEW then
+            len <- console_text_put(0, &CONSOLE_NEW.bytes[0], CONSOLE_NEW.len)
+        elif console_line == CONSOLE_LINE_RETYPE then
+            len <- console_text_put(0, &CONSOLE_RETYPE.bytes[0], CONSOLE_RETYPE.len)
+        elif console_line == CONSOLE_LINE_ACCESS then
+            len <- console_text_put(0, &CONSOLE_ACCESS.bytes[0], CONSOLE_ACCESS.len)
+            len <- console_text_put(len, &console_name[0], console_name_len)
+        elif console_line == CONSOLE_LINE_LAYOUT then
+            cur = console_layout_name()
+            len <- console_text_put(0, &CONSOLE_LAYOUT.bytes[0], CONSOLE_LAYOUT.len)
+            len <- console_text_put(len, &cur.bytes[0], cur.len)
+            len <- console_text_put(len, &CONSOLE_LAYOUT_END.bytes[0], CONSOLE_LAYOUT_END.len)
+            len <- console_text_put(len, &console_name[0], console_name_len)
+        else
+            len <- console_text_put(0, &console_message.bytes[0], console_message.len)
+        end
+    end
+    var start: u64 = 0
+    cols = console_field_cols()
+    if cols > 0 and len > cols then start <- len - cols end
+    console_field(&console_text[start], len - start)
+    if console_state != CONSOLE_LOCKED then
+        console_login_off()
+        return
+    end
+    var message: str = ""
+    if console_line == CONSOLE_LINE_IDLE and console_first then
+        message <- CONSOLE_FIRST_HINT
+    elif console_line == CONSOLE_LINE_IDLE then
+        message <- CONSOLE_HINT
+    elif console_line == CONSOLE_LINE_MESSAGE then
+        message <- console_message
+    end
+    console_login_show(console_line, &console_name[0], console_name_len, console_password_len, console_layout_name(), message)
+end
+
+-- A click on the login dialog: row 0 is the name, row 1 the password, row 2 the button that logs in, as Enter does; the first click wakes an idle login like Enter.
+proc console_login_click(row: u64) in desk
+    if console_state != CONSOLE_LOCKED then return end
+    line = console_line
+    if line != CONSOLE_LINE_IDLE and line != CONSOLE_LINE_NAME and line != CONSOLE_LINE_PASSWORD then return end
+    if line == CONSOLE_LINE_IDLE then
+        console_login_key(13)
+        if console_line != CONSOLE_LINE_NAME then return end
+        if row != 1 then return end
+    end
+    if row == 0 then
+        console_line <- CONSOLE_LINE_NAME
+        console_show()
+    elif row == 1 then
+        if console_name_len > 0 then console_line <- CONSOLE_LINE_PASSWORD end
+        console_show()
+    elif row == 2 then
+        console_login_key(13)
+    end
+end
+
+-- Writes prefix, name and suffix as one serial line.
+proc console_report(prefix: str, name: @u8, n: u64, suffix: str) in desk
+    var len: u64 = 0
+    for i in 0 .. prefix.len do
+        if len < CONSOLE_LOG_MAX then
+            console_log_buf[len] <- prefix.bytes[i]
+            len <- len + 1
+        end
+    end
+    for i in 0 .. n do
+        if len < CONSOLE_LOG_MAX then
+            console_log_buf[len] <- name[i]
+            len <- len + 1
+        end
+    end
+    for i in 0 .. suffix.len do
+        if len < CONSOLE_LOG_MAX then
+            console_log_buf[len] <- suffix.bytes[i]
+            len <- len + 1
+        end
+    end
+    console_log(&console_log_buf[0], len)
+end
+
+-- Forgets the name and wipes the passwords.
+proc console_clear_entry() in desk
+    console_name_len <- 0
+    mem.set(&console_password[0], 0, CONSOLE_PASSWORD_MAX)
+    console_password_len <- 0
+    mem.set(&console_first_pw[0], 0, CONSOLE_PASSWORD_MAX)
+    console_first_len <- 0
+end
+
+-- Shows the idle line, which offers to set tam's password while tam has none.
+proc console_go_idle() in desk
+    console_clear_entry()
+    console_line <- CONSOLE_LINE_IDLE
+    console_first <- console_needs_password()
+    console_show()
+end
+
+-- Locks the console with an idle login line.
+proc console_lock() in desk
+    console_state <- CONSOLE_LOCKED
+    console_go_idle()
+end
+
+-- Shows a message in place of the login line until two seconds have passed.
+proc console_show_message(s: str) in desk
+    console_clear_entry()
+    console_line <- CONSOLE_LINE_MESSAGE
+    console_message <- s
+    console_message_until <- console_clock() + CONSOLE_MESSAGE_TICKS
+    console_show()
+end
+
+-- Checks the name and the password; an unknown name goes to the check as USERS_NONE, which costs the same PBKDF2 run and fails.
+proc console_submit() in desk
+    uid = console_find_user(&console_name[0], console_name_len)
+    ok = console_check_password(uid, &console_password[0], console_password_len)
+    mem.set(&console_password[0], 0, CONSOLE_PASSWORD_MAX)
+    console_password_len <- 0
+    if not ok then
+        console_failures <- console_failures + 1
+        console_report("console: local login failed", &console_name[0], 0, "")
+        console_show_message(CONSOLE_INCORRECT)
+        return
+    end
+    if console_join(uid) != DESKTOP_JOIN_OK then
+        console_report("console: local login ", &console_name[0], console_name_len, " refused, desktop in use")
+        console_show_message(CONSOLE_BUSY)
+        return
+    end
+    console_logins <- console_logins + 1
+    console_state <- CONSOLE_IN
+    console_line <- CONSOLE_LINE_IDLE
+    console_report("console: local login ", &console_name[0], console_name_len, "")
+    console_clear_entry()
+    console_field(&console_text[0], 0)
+    -- Viewers that had the desktop are logged out: the desktop is at one place at a time (0.67.0).
+    desktop_take_local()
+end
+
+-- Stores the repeated password as tam's, wiping every copy, and shows the outcome for two seconds.
+proc console_set_tam() in desk
+    n = console_make_hash(&console_first_pw[0], console_first_len, &console_hash[0])
+    console_clear_entry()
+    ok = console_set_hash(USERS_TAM, &console_hash[0], n)
+    mem.set(&console_hash[0], 0, CONSOLE_PASSWORD_MAX)
+    if ok then
+        console_report("console: password set for tam", &console_name[0], 0, "")
+        -- The first start goes on with the remote access, recommending SSH.
+        console_line <- CONSOLE_LINE_ACCESS
+        console_show()
+    else
+        var e: u64 = 0
+        enter fs do
+            e <- users_error()
+        end
+        console_report("console: cannot set the password for tam: ", &console_name[0], 0, users_error_text(e))
+        console_show_message(CONSOLE_NOT_SET)
+    end
+end
+
+-- Takes Enter on tam's new password: the first entry needs 8 bytes and is kept, the second must match it.
+proc console_first_enter() in desk
+    if console_line == CONSOLE_LINE_NEW then
+        if console_password_len < USERS_PASSWORD_MIN then
+            console_show_message(CONSOLE_SHORT)
+            return
+        end
+        mem.copy(&console_first_pw[0], &console_password[0], console_password_len)
+        console_first_len <- console_password_len
+        mem.set(&console_password[0], 0, CONSOLE_PASSWORD_MAX)
+        console_password_len <- 0
+        console_line <- CONSOLE_LINE_RETYPE
+        console_show()
+        return
+    end
+    var same = console_password_len == console_first_len
+    if same then
+        for i in 0 .. console_first_len do
+            if console_password[i] != console_first_pw[i] then same <- false end
+        end
+    end
+    if not same then
+        console_show_message(CONSOLE_MISMATCH)
+        return
+    end
+    console_set_tam()
+end
+
+-- Takes Enter on the layout: empty keeps the current one, us or de switches and stores it, then tam's new password follows.
+proc console_layout_enter() in desk
+    if console_name_len > 0 and not console_layout_choose(&console_name[0], console_name_len) then
+        console_show_message(CONSOLE_LAYOUT_BAD)
+        return
+    end
+    console_layout_asked <- true
+    console_report("console: keyboard ", &console_name[0], 0, console_layout_name())
+    console_clear_entry()
+    console_line <- CONSOLE_LINE_NEW
+    console_show()
+end
+
+-- Opens the session of the admin without a password, which only a stick whose admin has none allows.
+proc console_start_free() in desk
+    -- A desktop that is not ready or in use is tried again at the next poll.
+    if console_join(USERS_TAM) != DESKTOP_JOIN_OK then return end
+    console_clear_entry()
+    console_logins <- console_logins + 1
+    console_state <- CONSOLE_IN
+    console_line <- CONSOLE_LINE_IDLE
+    console_report(console_free_line, &console_name[0], 0, "")
+    console_field(&console_text[0], 0)
+end
+
+-- The ways of the letters s, w and v typed at the access step.
+proc console_access_mask(p: @u8, n: u64) -> u64 in desk
+    var mask: u64 = 0
+    for i in 0 .. n do
+        c = p[i] | 0x20
+        if c == 's' then mask <- mask | ACCESS_SSH end
+        if c == 'w' then mask <- mask | ACCESS_WEB end
+        if c == 'v' then mask <- mask | ACCESS_VIEWER end
+    end
+    return mask
+end
+
+-- The message after the access step: the ways opened.
+proc console_access_text(mask: u64) -> str in desk
+    if mask == ACCESS_SSH then return "remote access ssh" end
+    if mask == ACCESS_WEB then return "remote access web" end
+    if mask == ACCESS_VIEWER then return "remote access viewer" end
+    if mask == ACCESS_SSH | ACCESS_WEB then return "remote access ssh web" end
+    if mask == ACCESS_SSH | ACCESS_VIEWER then return "remote access ssh viewer" end
+    if mask == ACCESS_WEB | ACCESS_VIEWER then return "remote access web viewer" end
+    if mask == ACCESS_SSH | ACCESS_WEB | ACCESS_VIEWER then return "remote access ssh web viewer" end
+    return "remote access none"
+end
+
+-- Takes Enter at the access step: the letters typed open those ways for good, nothing keeps every way closed.
+proc console_access_enter() in desk
+    mask = console_access_mask(&console_name[0], console_name_len)
+    console_clear_entry()
+    message = console_access_text(mask)
+    if console_access_set(mask) then
+        console_report("console: ", &console_name[0], 0, message)
+        console_show_message(message)
+    else
+        console_report("console: cannot write /etc/access", &console_name[0], 0, "")
+        console_show_message(CONSOLE_ACCESS_NOT_SET)
+    end
+end
+
+-- Takes one byte of the login line: Enter confirms, Backspace edits, Esc cancels, printable bytes are typed.
+proc console_login_key(c: u8) in desk
+    line = console_line
+    printable = c >= 32 and c <= 126
+    if line == CONSOLE_LINE_MESSAGE then return end
+    if line == CONSOLE_LINE_IDLE then
+        if c == 13 or c == 9 or printable then
+            console_clear_entry()
+            console_first <- console_needs_password()
+            -- On a stick without a password Enter starts the session at once; keymap in the shell changes the layout.
+            if console_free() then
+                console_start_free()
+                return
+            end
+            if console_first and not console_layout_asked then
+                console_line <- CONSOLE_LINE_LAYOUT
+                if printable then
+                    console_name[0] <- c
+                    console_name_len <- 1
+                end
+            elif console_first then
+                console_line <- CONSOLE_LINE_NEW
+                if printable then
+                    console_password[0] <- c
+                    console_password_len <- 1
+                end
+            else
+                console_line <- CONSOLE_LINE_NAME
+                if printable then
+                    console_name[0] <- c
+                    console_name_len <- 1
+                end
+            end
+            console_show()
+        end
+        return
+    end
+    if c == 27 then
+        console_go_idle()
+        return
+    end
+    -- Tab moves between the name and the password, as login screens do; the layout stays the one of /etc/keymap.
+    if c == 9 and line == CONSOLE_LINE_NAME then
+        if console_name_len > 0 then
+            console_line <- CONSOLE_LINE_PASSWORD
+            console_show()
+        end
+        return
+    end
+    if c == 9 and line == CONSOLE_LINE_PASSWORD then
+        console_line <- CONSOLE_LINE_NAME
+        console_show()
+        return
+    end
+    if line == CONSOLE_LINE_LAYOUT and c == 13 then
+        console_layout_enter()
+        return
+    end
+    if line == CONSOLE_LINE_ACCESS then
+        if c == 13 then
+            console_access_enter()
+        elif c == 127 or c == 8 then
+            if console_name_len > 0 then
+                console_name_len <- console_name_len - 1
+                console_show()
+            end
+        elif (c | 0x20 == 's' or c | 0x20 == 'w' or c | 0x20 == 'v' or c == ' ') and console_name_len < CONSOLE_NAME_MAX then
+            console_name[console_name_len] <- c
+            console_name_len <- console_name_len + 1
+            console_show()
+        end
+        return
+    end
+    if line == CONSOLE_LINE_NAME or line == CONSOLE_LINE_LAYOUT then
+        if c == 13 then
+            if console_name_len > 0 then
+                console_line <- CONSOLE_LINE_PASSWORD
+                console_show()
+            end
+        elif c == 127 or c == 8 then
+            if console_name_len > 0 then
+                console_name_len <- console_name_len - 1
+                console_show()
+            end
+        elif printable and console_name_len < CONSOLE_NAME_MAX then
+            console_name[console_name_len] <- c
+            console_name_len <- console_name_len + 1
+            console_show()
+        end
+        return
+    end
+    if c == 13 and line == CONSOLE_LINE_PASSWORD then
+        console_submit()
+    elif c == 13 then
+        console_first_enter()
+    elif c == 127 or c == 8 then
+        if console_password_len > 0 then
+            console_password_len <- console_password_len - 1
+            console_show()
+        end
+    elif printable and console_password_len < CONSOLE_PASSWORD_MAX then
+        console_password[console_password_len] <- c
+        console_password_len <- console_password_len + 1
+        console_show()
+    end
+end
+
+-- Acts on one decoded byte: the desktop gets it while logged in or while the start screen shows its power menu, the login line while locked.
+proc console_key(c: u8) in desk
+    if console_state == CONSOLE_IN or (console_state == CONSOLE_LOCKED and console_dialog_open()) then
+        console_key_out(c)
+    elif console_state == CONSOLE_LOCKED then
+        console_login_key(c)
+    end
+end
+
+-- Hands on the bytes of one key; while locked, a key that yields an escape sequence (an arrow, Home, End, Delete) is ignored as a whole.
+proc console_input(p: @u8, n: u64) in desk
+    if n == 0 then return end
+    if console_state == CONSOLE_LOCKED and n > 1 and p[0] == 27 then return end
+    for i in 0 .. n do
+        console_key(p[i])
+    end
+end
+
+-- Boot log overlay
+
+proc console_overlay_off() in desk
+    if not console_overlay then return end
+    console_overlay <- false
+    console_overlay_close()
+end
+
+-- F12 toggles the overlay on its first make; its repeats wait for the break.
+proc console_f12(code: u8) in desk
+    if code == KEYMAP_SC_F12 | KEYMAP_BREAK then
+        console_f12_held <- false
+        return
+    end
+    if console_f12_held then return end
+    console_f12_held <- true
+    if console_overlay then
+        console_overlay_off()
+    else
+        console_overlay <- console_overlay_open()
+    end
+end
+
+-- Takes one byte from the keyboard: F12 and, while the overlay is up, every other key stay here, Esc closing it; the rest goes on as console_input.
+-- The chord a pressed plain key makes with the held Alt and Ctrl: Alt+Tab, Alt+F4, Ctrl+Alt+F9; 0 for none.
+proc console_chord_of(code: u8) -> u64 in desk
+    if not keymap_alt or keymap_altgr then return 0 end
+    ctrl = keymap_lctrl or keymap_rctrl
+    if ctrl then
+        if code == KEYMAP_SC_F9 then return DESK_CHORD_EMERGENCY end
+        return 0
+    end
+    if code == KEYMAP_SC_TAB then return DESK_CHORD_NEXT end
+    if code == KEYMAP_SC_F4 then return DESK_CHORD_CLOSE end
+    return 0
+end
+
+proc console_scan(code: u8) in desk
+    var bytes: [u8; 8]
+    k = keymap_feed(code, &bytes[0], 8)
+    plain = keymap_last_plain()
+    if plain & KEYMAP_CODE_MASK == KEYMAP_SC_F12 then
+        console_f12(plain)
+        return
+    end
+    -- Ctrl+Alt+Delete opens the power menu, on the start screen too, so a machine without a mouse can still be shut down cleanly.
+    if keymap_take_cad() then
+        if console_state != CONSOLE_OFF and not console_overlay then console_chord_out(DESK_CHORD_POWER) end
+        return
+    end
+    if plain != 0 and plain & KEYMAP_BREAK == 0 and console_state == CONSOLE_IN and not console_overlay then
+        chord = console_chord_of(plain)
+        if chord != 0 then
+            console_chord_out(chord)
+            return
+        end
+    end
+    if console_overlay then
+        if k == 1 and bytes[0] == 27 then console_overlay_off() end
+        return
+    end
+    raw = keymap_last_raw()
+    if raw != 0 and console_state == CONSOLE_IN then desktop_key_raw(raw & 0x17F, raw & 0x80 == 0) end
+    console_input(&bytes[0], k)
+end
+
+proc console_overlay_shown() -> bool in desk
+    return console_overlay
+end
+
+-- Ends a message whose two seconds are up.
+proc console_tick() in desk
+    if console_state != CONSOLE_LOCKED or console_line != CONSOLE_LINE_MESSAGE then return end
+    if console_clock() < console_message_until then return end
+    console_go_idle()
+end
+
+-- Decodes the mouse ring; while logged in, or at the login of the start screen, consecutive packets with the same buttons reach the desktop as one move; while a remote session shows or under the overlay they are dropped.
+proc console_mice() in desk
+    route = not console_overlay and (console_state == CONSOLE_IN or (console_state == CONSOLE_LOCKED and desktop_user == USERS_NONE))
+    var b: u8 = 0
+    var ev: MouseEvent
+    var dx: i64 = 0
+    var dy: i64 = 0
+    var buttons: u8 = 0
+    var pending = false
+    var n: u64 = 0
+    while n < CONSOLE_POLL_MAX and ps2_mouse_byte(&b) do
+        n <- n + 1
+        if mouse_feed(b, &ev) and route then
+            if pending and ev.buttons != buttons then
+                console_mouse_out(dx, dy, buttons)
+                dx <- 0
+                dy <- 0
+            end
+            dx <- dx + ev.dx
+            dy <- dy + ev.dy
+            buttons <- ev.buttons
+            pending <- true
+            -- A wheel notch goes out at once, after the travel so far.
+            if ev.wheel != 0 then
+                console_mouse_out(dx, dy, buttons)
+                dx <- 0
+                dy <- 0
+                console_wheel_out(ev.wheel)
+            end
+        end
+    end
+    if pending and route then console_mouse_out(dx, dy, buttons) end
+    var p: InputPointer
+    n <- 0
+    while n < CONSOLE_POLL_MAX and input_pointer(&p) do
+        n <- n + 1
+        if route then
+            if p.absolute then
+                console_point_out(p.x, p.y, p.buttons)
+            else
+                console_mouse_out(p.dx, p.dy, p.buttons)
+                if p.wheel != 0 then console_wheel_out(p.wheel) end
+            end
+        end
+    end
+end
+
+-- Entry points
+
+-- Runs after ps2_init, input_init and desktop_init; without a PS/2 or xHCI controller the console stays off.
+proc console_init() in desk
+    desktop_ended_console <- console_session_ended
+    desktop_login_click <- console_login_click
+    desktop_console_in <- console_logged_in
+    desktop_console_takeover <- console_taken_over
+    keymap_reset()
+    mouse_reset()
+    mouse_set_wheel(ps2_wheel_ok())
+    console_clear_entry()
+    console_overlay <- false
+    console_f12_held <- false
+    console_layout_asked <- false
+    if not input_present() then
+        console_state <- CONSOLE_OFF
+        return
+    end
+    console_report("console: F12 shows the boot log", &console_name[0], 0, "")
+    console_lock()
+end
+
+-- Main loop: decodes what the rings hold and acts on it.
+proc console_poll() in desk
+    if console_state == CONSOLE_OFF then return end
+    var b: u8 = 0
+    var n: u64 = 0
+    while n < CONSOLE_POLL_MAX and input_key_byte(&b) do
+        n <- n + 1
+        console_scan(b)
+    end
+    console_mice()
+    console_tick()
+    -- A stick whose admin has no password starts the session by itself, at boot and after a logout, as soon as the desktop takes it.
+    if console_state == CONSOLE_LOCKED and console_line == CONSOLE_LINE_IDLE and console_free() then console_start_free() end
+end
+
+-- The desktop calls this through desktop_ended_console when the session ends; the console locks without a desktop_leave.
+proc console_session_ended() in desk
+    if console_state != CONSOLE_IN then return end
+    console_lock()
+    console_report("console: local logout", &console_name[0], 0, "")
+end
+
+proc console_logged_in() -> bool in desk
+    return console_state == CONSOLE_IN
+end
+
+-- A viewer logged in while the console was (0.67.0): the console locks and gives its join up; the session goes on in the viewer.
+proc console_taken_over() in desk
+    if console_state != CONSOLE_IN then return end
+    console_lock()
+    desktop_leave()
+    console_report("console: local logout, a viewer took the desktop", &console_name[0], 0, "")
+end

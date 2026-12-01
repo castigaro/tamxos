@@ -1,0 +1,360 @@
+-- The user's desktop shortcuts in ~/.shortcuts (M65b), for the shell and the desktop alike: one line each as <name>, a tab and <command>, with another tab and a picture's path for one with a picture (1.1.0), the name up to SC_NAME_MAX characters the desktop's font draws; a line without a tab has a one-word name and a space.
+
+use "fs.tmxl"
+use "utf8.tmxl"
+use "ppm.tmxl"
+use "path.tmxl"
+
+const SC_FILE_NAME: str = ".shortcuts"
+const SC_MAX: u64 = 32
+const SC_NAME_MAX: u64 = 32
+const SC_FILE: u64 = 32768
+-- A shortcut's picture: a PPM file of up to SC_ICON_SIDE pixels a side and SC_ICON_FILE bytes; what sc_icon_check finds wrong, and a shortcut that is not there.
+const SC_ICON_SIDE: u64 = 30
+const SC_ICON_FILE: u64 = 16384
+const SC_ICON_NONE: u64 = 1
+const SC_ICON_BAD: u64 = 2
+const SC_NO_SHORTCUT: u64 = 3
+
+-- The file as read and as written anew, the second with room for the old text and one new line, and a picture as read and as checked.
+static sc_buf : [u8; 32768] in fs
+static sc_out : [u8; 33600] in fs
+static sc_icon_buf : [u8; 16384] in fs
+static sc_icon_px : [u32; 900] in fs
+
+-- The path of the shortcuts file of a home, a path from the root, into out; its length.
+proc sc_home_path(home: @u8, home_len: u64, out: @u8) -> u64 in any
+    var n = home_len
+    mem.copy(out, home, n)
+    if n > 0 then
+        out[n] <- '/'
+        n <- n + 1
+    end
+    mem.copy(&out[n], &SC_FILE_NAME.bytes[0], SC_FILE_NAME.len)
+    return n + SC_FILE_NAME.len
+end
+
+-- True for a shortcut's name: 1 to SC_NAME_MAX characters, each printable ASCII or Latin-1 as the desktop's font draws it.
+proc sc_name_ok(p: @u8, n: u64) -> bool in any
+    if n == 0 then return false end
+    var i: u64 = 0
+    var chars: u64 = 0
+    while i < n do
+        k = utf8_len_at(p, n, i)
+        c = utf8_cell(&p[i], k)
+        ok = (k == 1 and c >= ' ' and c < 0x7F) or (k == 2 and c >= 0xA0)
+        if not ok then return false end
+        i <- i + k
+        chars <- chars + 1
+    end
+    return chars <= SC_NAME_MAX
+end
+
+-- The end of the name in the line p[a .. e) of the file, a at its first byte: the first tab when the line has one, else the first space.
+proc sc_sep(p: @u8, a: u64, e: u64) -> u64 in any
+    var t = a
+    while t < e and p[t] != 9 do t <- t + 1 end
+    if t < e then return t end
+    t <- a
+    while t < e and p[t] != ' ' do t <- t + 1 end
+    return t
+end
+
+-- Reads the user's shortcuts file into sc_buf; the bytes, 0 for none.
+proc sc_read(path: @u8, plen: u64) -> u64 in fs
+    size = fs_size(path, plen)
+    if size == FS_NONE or size == 0 then return 0 end
+    var take = size
+    if take > SC_FILE then take <- SC_FILE end
+    return fs_read(path, plen, 0, &sc_buf[0], take)
+end
+
+-- Where a line of the file has its parts, each from its start to its end: the name, the command and the picture's path, which is empty when the line has none.
+record ScLine
+    ns : u64
+    ne : u64
+    cs : u64
+    ce : u64
+    ps : u64
+    pe : u64
+end
+
+-- The end of the line p[a .. e) without the spaces, tabs and carriage return at its end.
+proc sc_end(p: @u8, a: u64, e: u64) -> u64 in any
+    var d = e
+    while d > a and (p[d - 1] == ' ' or p[d - 1] == 13 or p[d - 1] == 9) do d <- d - 1 end
+    return d
+end
+
+-- Splits the line p[a .. e), its end already trimmed: the name up to the first tab, the command up to the next and the picture's path after it; a line without a tab is the name's word and the command.
+proc sc_split(p: @u8, a: u64, e: u64, f: @ScLine) in any
+    var i = a
+    while i < e and (p[i] == ' ' or p[i] == 9) do i <- i + 1 end
+    f.ns <- i
+    t = sc_sep(p, i, e)
+    var b = t
+    while b > i and p[b - 1] == ' ' do b <- b - 1 end
+    f.ne <- b
+    var c = t
+    while c < e and (p[c] == ' ' or p[c] == 9) do c <- c + 1 end
+    f.cs <- c
+    f.ce <- e
+    f.ps <- e
+    f.pe <- e
+    if t < e and p[t] == 9 then
+        var d = c
+        while d < e and p[d] != 9 do d <- d + 1 end
+        var ce = d
+        while ce > c and p[ce - 1] == ' ' do ce <- ce - 1 end
+        f.ce <- ce
+        if d < e then
+            var q = d + 1
+            while q < e and (p[q] == ' ' or p[q] == 9) do q <- q + 1 end
+            f.ps <- q
+        end
+    end
+end
+
+-- Whether the line p[a .. e) of the file names the shortcut.
+proc sc_line_is(p: @u8, a: u64, e: u64, name: @u8, n: u64) -> bool in any
+    var f: ScLine
+    sc_split(p, a, e, &f)
+    if f.ne - f.ns != n then return false end
+    for k in 0 .. n do
+        if p[f.ns + k] != name[k] then return false end
+    end
+    return true
+end
+
+-- Writes the file anew from the old text in sc_buf (got bytes): the line of the name goes, and line, when it has bytes, takes its place with keep or comes last without; the number of shortcuts afterwards, SC_MAX + 1 when one more would be too many, FS_NONE when the name was not there and nothing was added.
+proc sc_rewrite(path: @u8, plen: u64, got: u64, name: @u8, n: u64, line: @u8, llen: u64, keep: bool) -> u64 in fs
+    var out: u64 = 0
+    var count: u64 = 0
+    var found = false
+    var at: u64 = 0
+    while at < got do
+        var e = at
+        while e < got and sc_buf[e] != 10 do e <- e + 1 end
+        d = sc_end(&sc_buf[0], at, e)
+        if d > at then
+            if sc_line_is(&sc_buf[0], at, d, name, n) then
+                found <- true
+                if keep and llen > 0 then
+                    mem.copy(&sc_out[out], line, llen)
+                    out <- out + llen
+                    sc_out[out] <- 10
+                    out <- out + 1
+                    count <- count + 1
+                end
+            elif out + (d - at) + 1 <= SC_FILE + 1 then
+                mem.copy(&sc_out[out], &sc_buf[at], d - at)
+                out <- out + (d - at)
+                sc_out[out] <- 10
+                out <- out + 1
+                count <- count + 1
+            end
+        end
+        at <- e + 1
+    end
+    if llen > 0 and not (keep and found) then
+        if count >= SC_MAX then return SC_MAX + 1 end
+        mem.copy(&sc_out[out], line, llen)
+        out <- out + llen
+        sc_out[out] <- 10
+        out <- out + 1
+        count <- count + 1
+    elif not found then
+        return FS_NONE
+    end
+    if not fs_truncate(path, plen, 0) then return FS_NONE - 1 end
+    if out > 0 and not fs_write(path, plen, 0, &sc_out[0], out) then return FS_NONE - 1 end
+    return count
+end
+
+-- Whether the file, a path from the root, is a picture the desktop shows on a shortcut: 0, SC_ICON_NONE when there is no such file, SC_ICON_BAD when it is something else.
+proc sc_icon_check(p: @u8, n: u64) -> u64 in fs
+    size = fs_size(p, n)
+    if size == FS_NONE then return SC_ICON_NONE end
+    if size == 0 or size > SC_ICON_FILE then return SC_ICON_BAD end
+    got = fs_read(p, n, 0, &sc_icon_buf[0], size)
+    if ppm_parse(&sc_icon_buf[0], got, &sc_icon_px[0], SC_ICON_SIDE, SC_ICON_SIDE) == 0 then return SC_ICON_BAD end
+    return 0
+end
+
+-- The file that keeps the places of a user's icons on the desktop (1.1.0): a line per icon of its column, its row, f and a fixed icon's word or s and a shortcut's name.
+const SC_LAYOUT_NAME: str = ".desktop"
+const SC_LAYOUT_FILE: u64 = 8192
+-- A cell of the desktop's grid is row << 16 | column; SC_NO_CELL is none.
+const SC_NO_CELL: u64 = 0xFFFFFFFFFFFFFFFF
+-- What sc_store found: saved, the name taken, no such picture, no picture the desktop shows, 32 shortcuts already, the file not written.
+const SC_STORE_OK: u64 = 0
+const SC_STORE_NO_PICTURE: u64 = 3
+const SC_STORE_BAD_PICTURE: u64 = 4
+const SC_STORE_FULL: u64 = 5
+const SC_STORE_TAKEN: u64 = 6
+const SC_STORE_WRITE: u64 = 7
+
+-- The layout file as read and as written anew.
+static sc_lay_in : [u8; 8192] in fs
+static sc_lay_out : [u8; 8400] in fs
+
+proc sc_same(a: @u8, b: @u8, n: u64) -> bool in any
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+-- Writes v in decimal at out; the digits written.
+proc sc_num_put(out: @u8, v: u64) -> u64 in any
+    var d: [u8; 20]
+    var n: u64 = 0
+    var left = v
+    loop
+        d[n] <- '0' + (left % 10) as u8
+        n <- n + 1
+        left <- left / 10
+        if left == 0 or n >= 20 then break end
+    end
+    for i in 0 .. n do out[i] <- d[n - 1 - i] end
+    return n
+end
+
+-- Reads a decimal number at p[at^ .. e) after spaces; SC_NO_CELL for none or one beyond 0xFFFF.
+proc sc_num(p: @u8, e: u64, at: @u64) -> u64 in any
+    var i = at^
+    while i < e and p[i] == ' ' do i <- i + 1 end
+    var v: u64 = 0
+    var digits: u64 = 0
+    while i < e and p[i] >= '0' and p[i] <= '9' and digits < 6 do
+        v <- v * 10 + (p[i] - '0') as u64
+        i <- i + 1
+        digits <- digits + 1
+    end
+    at^ <- i
+    if digits == 0 or v > 0xFFFF then return SC_NO_CELL end
+    return v
+end
+
+-- Reads a whole file of up to cap bytes into buf; the bytes read, 0 for none.
+proc sc_file_read(path: @u8, plen: u64, buf: @u8, cap: u64) -> u64 in fs
+    size = fs_size(path, plen)
+    if size == FS_NONE or size == 0 then return 0 end
+    var take = size
+    if take > cap then take <- cap end
+    return fs_read(path, plen, 0, buf, take)
+end
+
+-- Whether the shortcuts file read into sc_buf (got bytes) has a shortcut of the name.
+proc sc_has(got: u64, name: @u8, n: u64) -> bool in fs
+    var at: u64 = 0
+    while at < got do
+        var e = at
+        while e < got and sc_buf[e] != 10 do e <- e + 1 end
+        d = sc_end(&sc_buf[0], at, e)
+        if d > at and sc_line_is(&sc_buf[0], at, d, name, n) then return true end
+        at <- e + 1
+    end
+    return false
+end
+
+-- Rewrites the layout file at path for a shortcut: the lines of the old name and of the new one go; the new name takes the cell, or without one the place the old name had, and without a new name nothing comes back.
+proc sc_layout_edit(path: @u8, plen: u64, old: @u8, oln: u64, new: @u8, nn: u64, cell: u64) in fs
+    got = sc_file_read(path, plen, &sc_lay_in[0], SC_LAYOUT_FILE)
+    var out: u64 = 0
+    var kept = SC_NO_CELL
+    var at: u64 = 0
+    while at < got do
+        var e = at
+        while e < got and sc_lay_in[e] != 10 do e <- e + 1 end
+        var d = e
+        while d > at and (sc_lay_in[d - 1] == 13 or sc_lay_in[d - 1] == ' ') do d <- d - 1 end
+        var i = at
+        c = sc_num(&sc_lay_in[0], d, &i)
+        r = sc_num(&sc_lay_in[0], d, &i)
+        var drop = false
+        if c != SC_NO_CELL and r != SC_NO_CELL and i + 3 <= d and sc_lay_in[i] == ' ' and sc_lay_in[i + 1] == 's' and sc_lay_in[i + 2] == ' ' then
+            ks = i + 3
+            kl = d - ks
+            if oln > 0 and kl == oln and sc_same(&sc_lay_in[ks], old, oln) then
+                drop <- true
+                kept <- r << 16 | c
+            elif nn > 0 and kl == nn and sc_same(&sc_lay_in[ks], new, nn) then
+                drop <- true
+            end
+        end
+        if not drop and d > at and out + (d - at) + 1 <= SC_LAYOUT_FILE then
+            mem.copy(&sc_lay_out[out], &sc_lay_in[at], d - at)
+            out <- out + (d - at)
+            sc_lay_out[out] <- 10
+            out <- out + 1
+        end
+        at <- e + 1
+    end
+    var place = cell
+    if place == SC_NO_CELL then place <- kept end
+    if nn > 0 and place != SC_NO_CELL then
+        out <- out + sc_num_put(&sc_lay_out[out], place & 0xFFFF)
+        sc_lay_out[out] <- ' '
+        out <- out + 1
+        out <- out + sc_num_put(&sc_lay_out[out], place >> 16)
+        sc_lay_out[out] <- ' '
+        sc_lay_out[out + 1] <- 's'
+        sc_lay_out[out + 2] <- ' '
+        out <- out + 3
+        mem.copy(&sc_lay_out[out], new, nn)
+        out <- out + nn
+        sc_lay_out[out] <- 10
+        out <- out + 1
+    end
+    if got == 0 and out == 0 then return end
+    if not fs_truncate(path, plen, 0) then return end
+    if out > 0 then fs_write(path, plen, 0, &sc_lay_out[0], out) end
+end
+
+-- Saves a shortcut made or changed on the desktop: path and lpath are the shortcuts and the layout file, home the home a relative picture starts at, all from the root. A new name must be free; a picture must be one the desktop shows and is kept as a path from the root; a new shortcut comes last and takes the cell, a changed one keeps its line under the old name and its place. One of SC_STORE_*.
+proc sc_store(path: @u8, plen: u64, lpath: @u8, llen: u64, home: @u8, hl: u64, name: @u8, nl: u64, cmd: @u8, cl: u64, pic: @u8, pl: u64, old: @u8, ol: u64, edit: bool, cell: u64) -> u64 in fs
+    var line: [u8; 600]
+    mem.copy(&line[0], name, nl)
+    line[nl] <- 9
+    mem.copy(&line[nl + 1], cmd, cl)
+    var ll = nl + 1 + cl
+    got = sc_read(path, plen)
+    renamed = not edit or ol != nl or not sc_same(old, name, nl)
+    if renamed and sc_has(got, name, nl) then return SC_STORE_TAKEN end
+    if pl > 0 then
+        var pr: [u8; 256]
+        prl = path_resolve(home, hl, pic, pl, &pr[0], 256)
+        var st = SC_ICON_NONE
+        if prl != PATH_BAD and prl > 0 then st <- sc_icon_check(&pr[0], prl) end
+        if st == SC_ICON_NONE then return SC_STORE_NO_PICTURE end
+        if st == SC_ICON_BAD then return SC_STORE_BAD_PICTURE end
+        line[ll] <- 9
+        line[ll + 1] <- '/'
+        mem.copy(&line[ll + 2], &pr[0], prl)
+        ll <- ll + 2 + prl
+    end
+    var count: u64 = 0
+    if edit then
+        count <- sc_rewrite(path, plen, got, old, ol, &line[0], ll, true)
+    else
+        count <- sc_rewrite(path, plen, got, name, nl, &line[0], ll, false)
+    end
+    if count == SC_MAX + 1 then return SC_STORE_FULL end
+    if count == FS_NONE - 1 then return SC_STORE_WRITE end
+    if edit and renamed then
+        sc_layout_edit(lpath, llen, old, ol, name, nl, SC_NO_CELL)
+    elif not edit and cell != SC_NO_CELL then
+        sc_layout_edit(lpath, llen, name, 0, name, nl, cell)
+    end
+    return SC_STORE_OK
+end
+
+-- Deletes the shortcut of the name and its place; false when there was none.
+proc sc_delete(path: @u8, plen: u64, lpath: @u8, llen: u64, name: @u8, nl: u64) -> bool in fs
+    got = sc_read(path, plen)
+    count = sc_rewrite(path, plen, got, name, nl, name, 0, false)
+    if count == FS_NONE then return false end
+    sc_layout_edit(lpath, llen, name, nl, name, 0, SC_NO_CELL)
+    return true
+end

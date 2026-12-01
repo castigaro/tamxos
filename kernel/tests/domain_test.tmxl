@@ -1,0 +1,81 @@
+-- Host test of M53 and M53b (ADR 0069, ADR 0070): the lock of a domain, freeing what a stopped core held, a kernel job a core runs, the refusal while a build is away, and the compiler reading and writing the disk itself through fs.
+
+use "../proc.tmxl"
+use "fs_outside.tmxl"
+
+static t_word : u64 shared
+static t_runs : u64 shared
+static t_apic : [u32; 1024]
+static t_core : Core
+static t_job : CoreJob
+-- An output larger than one piece of the compiler's writer, and room to read it back.
+static t_big : [u8; 70000]
+static t_back : [u8; 70000]
+static t_src : [u8; 64]
+
+proc t_job_run(j: @CoreJob) in core
+    atomic.add(&t_runs, 1)
+end
+
+proc kmain(u: u64) -> u64 in boot
+    -- 1: enter and leave; a try fails while someone is inside; on the host the owner is 1.
+    domain_enter(&t_word)
+    if atomic.load(&t_word) != 1 then return 1 end
+    if domain_try(&t_word) then return 1 end
+    domain_leave(&t_word)
+    if not domain_try(&t_word) then return 1 end
+    domain_leave(&t_word)
+    -- 2: the words a stopped core held are freed for that core alone.
+    atomic.store(&t_word, 0x5000)
+    if domain_free_owner(0x6000) != 0 or atomic.load(&t_word) != 0x5000 then return 2 end
+    if domain_free_owner(0x5000) != 1 or atomic.load(&t_word) != 0 then return 2 end
+    -- 3: a core runs a kernel job to its end, outside its run queue, and tells the first core.
+    core_apic <- trust mmio@u32 &t_apic[0]
+    t_core.held <- CORE_NONE
+    t_job.run <- t_job_run
+    atomic.store(&t_job.state, CORE_JOB_ASKED)
+    run = trust proc(@Core, @CoreJob) in boot core_job
+    run(&t_core, &t_job)
+    if atomic.load(&t_runs) != 1 or atomic.load(&t_job.state) != CORE_JOB_DONE then return 3 end
+    if t_core.jobbing or t_core.job_at != 0 then return 3 end
+    -- 4: without the cores no build goes away, and the compiler is not busy.
+    if compile_build_away(&"tamxos.toml".bytes[0], 11, 0, true, &"".bytes[0], 0) or compile_away then return 4 end
+    if compile_busy() then return 4 end
+    -- 5: while a build runs away the first core refuses to compile, with the reason as the diagnostic.
+    compile_away <- true
+    atomic.store(&compile_job.job.state, CORE_JOB_RUNNING)
+    if not compile_busy() or compile_parse(&"a.tmxl".bytes[0], 6, 0, true) then return 5 end
+    st = &compile_last
+    if not users_bytes_equal(&st.diag_msg[0], &"the compiler is busy".bytes[0], 20) or st.diag_file_len != 0 then return 5 end
+    -- 6: the compiler reads a source and writes an output larger than a piece through fs itself, with its user's rights.
+    if not ram_format() or not ram_write_file("/lib.tmxl", "proc f() in any\nend\n") then return 6 end
+    for i in 0 .. 70000 do
+        t_big[i] <- (i * 7 + i / 300) as u8
+    end
+    src = &t_src[0]
+    big = &t_big[0]
+    var got: u64 = 0
+    var wrote = false
+    enter compile do
+        arena.reset(compile)
+        compile_setup(USERS_TAM, true, &"".bytes[0], 0)
+        got <- compile_disk_read(&"lib.tmxl".bytes[0], 8, src, 64)
+        wrote <- compile_disk_write(&"out.img".bytes[0], 7, big, 70000)
+    end
+    if got != 20 or t_src[0] != 'p' or not wrote then return 6 end
+    if ram_read_file("/out.img", &t_back[0], 70000) != 70000 then return 6 end
+    for i in 0 .. 70000 do
+        if t_back[i] != t_big[i] then return 6 end
+    end
+    -- 7: a build done hands its figures to compile_last; one whose core stopped fails with that reason.
+    compile_job.ok <- true
+    compile_job.stats.procedures <- 4321
+    atomic.store(&compile_job.job.state, CORE_JOB_DONE)
+    compile_away_poll()
+    if compile_away or not compile_away_ok or compile_last.procedures != 4321 then return 7 end
+    compile_away <- true
+    atomic.store(&compile_job.job.state, CORE_JOB_FAILED)
+    compile_away_poll()
+    if compile_away or compile_away_ok or not users_bytes_equal(&st.diag_msg[0], &"the build's core stopped".bytes[0], 24) then return 7 end
+    return 0
+end

@@ -1,0 +1,190 @@
+-- virtio-blk driver over the legacy PCI I/O interface: one virtqueue, every request polled to completion; blkdev.tmxl points the blk hooks at it.
+
+use "virtio.tmxl"
+use "pci.tmxl"
+use "blk.tmxl"
+
+const VIRTIO_BLK_DEVICE: u16 = 0x1001
+-- The capacity in sectors sits at byte offset 0x14 of the device-specific configuration.
+const VIO32_BLK_CAPACITY_LO: u64 = 5
+const VIO32_BLK_CAPACITY_HI: u64 = 6
+const VIRTIO_BLK_T_IN: u32 = 0
+const VIRTIO_BLK_T_OUT: u32 = 1
+const VIRTIO_BLK_S_OK: u8 = 0
+const VIRTIO_BLK_MAX_SECTORS: u64 = 1024
+const VIRTIO_BLK_SPIN_LIMIT: u64 = 200000000
+
+record VirtioBlkReq
+    kind     : u32
+    reserved : u32
+    sector   : u64
+end
+
+static blk8 : port@u8 in fs
+static blk16 : port@u16 in fs
+static blk32 : port@u32 in fs
+
+static virtio_blk_present : bool in fs
+static virtio_blk_queue_arena : [u8; 36864] in fs
+static virtio_blk_queue : Virtq in fs
+static virtio_blk_req : VirtioBlkReq in fs
+static virtio_blk_status : [u8; 16] in fs
+static virtio_blk_capacity : u64 in fs
+static virtio_blk_requests : u64 in fs
+static virtio_blk_errors : u64 in fs
+static virtio_blk_fail_reason : u64 in fs
+static virtio_blk_probe : [u8; 512] in fs
+
+proc virtio_blk_ready() -> bool in fs
+    return virtio_blk_present
+end
+
+proc virtio_blk_sectors() -> u64 in fs
+    return virtio_blk_capacity
+end
+
+-- The PCI part stays the first core's at boot; the device is then set up inside the domain.
+proc virtio_blk_init() -> bool in boot
+    dev = pci_find(VIRTIO_VENDOR, VIRTIO_BLK_DEVICE)
+    var reason: u64 = 0
+    if dev == 0 then
+        reason <- 1
+    elif dev.bar[0] & 1 == 0 then
+        reason <- 2
+    end
+    var ok = false
+    if reason != 0 then
+        enter fs do
+            virtio_blk_fail_reason <- reason
+        end
+        return false
+    end
+    base = (dev.bar[0] & 0xFFFFFFFC) as u64
+    command = pci_read32(dev.bus, dev.dev, dev.func, 4)
+    pci_write32(dev.bus, dev.dev, dev.func, 4, command | 0x5)
+    enter fs do
+        ok <- virtio_blk_start(base)
+    end
+    if ok then pci_claim(dev) end
+    return ok
+end
+
+proc virtio_blk_start(base: u64) -> bool in fs
+    blk8 <- trust port@u8 base
+    blk16 <- trust port@u16 base
+    blk32 <- trust port@u32 base
+
+    blk8[VIO8_STATUS] <- 0
+    blk8[VIO8_STATUS] <- VIRTIO_STATUS_ACK
+    blk8[VIO8_STATUS] <- VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER
+    features = blk32[VIO32_DEVICE_FEATURES]
+    blk32[VIO32_GUEST_FEATURES] <- 0
+
+    blk16[VIO16_QUEUE_SELECT] <- 0
+    size = blk16[VIO16_QUEUE_SIZE] as u64
+    if size == 0 or size > VIRTIO_QUEUE_MAX then
+        virtio_blk_fail_reason <- 3
+        return false
+    end
+    virtq_setup(&virtio_blk_queue, &virtio_blk_queue_arena[0], size)
+    virtio_blk_queue.avail_flags^ <- VIRTQ_AVAIL_F_NO_INTERRUPT
+    blk32[VIO32_QUEUE_ADDRESS] <- (virtq_physical(&virtio_blk_queue) >> 12) as u32
+
+    lo = blk32[VIO32_BLK_CAPACITY_LO] as u64
+    hi = blk32[VIO32_BLK_CAPACITY_HI] as u64
+    virtio_blk_capacity <- lo | (hi << 32)
+
+    blk8[VIO8_STATUS] <- VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK
+    virtio_blk_present <- true
+    return true
+end
+
+-- Runs one request with three chained descriptors (header, data, status) and waits for the device.
+proc virtio_blk_transfer(kind: u32, sector: u64, count: u64, buf: @u8) -> bool in fs
+    if not virtio_blk_present or count == 0 or count > VIRTIO_BLK_MAX_SECTORS then
+        return false
+    end
+    if sector + count > virtio_blk_capacity then
+        return false
+    end
+    q = &virtio_blk_queue
+    virtio_blk_req.kind <- kind
+    virtio_blk_req.reserved <- 0
+    virtio_blk_req.sector <- sector
+    virtio_blk_status[0] <- 0xFF
+
+    d0 = &q.desc[0]
+    d0.addr <- trust u64 &virtio_blk_req
+    d0.len <- 16
+    d0.flags <- VIRTQ_DESC_F_NEXT
+    d0.next <- 1
+    d1 = &q.desc[1]
+    d1.addr <- trust u64 buf
+    d1.len <- (count * BLK_SECTOR) as u32
+    var flags: u16 = VIRTQ_DESC_F_NEXT
+    if kind == VIRTIO_BLK_T_IN then
+        flags <- flags | VIRTQ_DESC_F_WRITE
+    end
+    d1.flags <- flags
+    d1.next <- 2
+    d2 = &q.desc[2]
+    d2.addr <- trust u64 &virtio_blk_status[0]
+    d2.len <- 1
+    d2.flags <- VIRTQ_DESC_F_WRITE
+    d2.next <- 0
+
+    virtq_push(q, 0)
+    blk16[VIO16_QUEUE_NOTIFY] <- 0
+    var spins: u64 = 0
+    while not virtq_has_used(q) do
+        isr = blk8[VIO8_ISR]
+        spins <- spins + 1
+        if spins > VIRTIO_BLK_SPIN_LIMIT then
+            virtio_blk_errors <- virtio_blk_errors + 1
+            virtio_blk_present <- false
+            return false
+        end
+        cpu.pause()
+    end
+    q.last_used <- q.last_used + 1
+    virtio_blk_requests <- virtio_blk_requests + 1
+    if virtio_blk_status[0] != VIRTIO_BLK_S_OK then
+        virtio_blk_errors <- virtio_blk_errors + 1
+        return false
+    end
+    return true
+end
+
+-- Splits a request into transfers of at most VIRTIO_BLK_MAX_SECTORS sectors.
+proc virtio_blk_split(kind: u32, sector: u64, count: u64, buf: @u8) -> bool in fs
+    if count == 0 then return false end
+    var done: u64 = 0
+    while done < count do
+        var n = count - done
+        if n > VIRTIO_BLK_MAX_SECTORS then n <- VIRTIO_BLK_MAX_SECTORS end
+        if not virtio_blk_transfer(kind, sector + done, n, &buf[done * BLK_SECTOR]) then return false end
+        done <- done + n
+    end
+    return true
+end
+
+proc virtio_blk_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    return virtio_blk_split(VIRTIO_BLK_T_IN, sector, count, buf)
+end
+
+proc virtio_blk_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    return virtio_blk_split(VIRTIO_BLK_T_OUT, sector, count, buf)
+end
+
+-- Without the negotiated flush feature the legacy device writes through, so a flush only needs a working device.
+proc virtio_blk_flush() -> bool in fs
+    return virtio_blk_present
+end
+
+-- Passes when the device answered with a capacity and sector 0 can be read.
+proc virtio_blk_selftest() -> bool in fs
+    if not virtio_blk_present or virtio_blk_capacity == 0 then
+        return false
+    end
+    return virtio_blk_read(0, 1, &virtio_blk_probe[0])
+end

@@ -1,0 +1,537 @@
+-- Path layer that puts the ESP at /boot and the mounts of mounts.tmxl at /mnt/<name>: paths under them go to a FAT32 volume, the ext reader and writer or the NTFS reader, everything else stays on TamFS.
+
+use "fs.tmxl"
+use "gpt.tmxl"
+use "fat.tmxl"
+use "mnt.tmxl"
+use "mounts.tmxl"
+use "ext4w.tmxl"
+use "exfat.tmxl"
+
+static vfs_msg : [u8; 64] in fs
+-- On a disk shared with another system the ESP takes writes only below /boot/EFI/TamXOs, from every user.
+static vfs_boot_jail : bool in fs
+
+const VFS_JAIL: str = "efi/tamxos"
+-- A file on TamFS that makes the next change to an ext mount stop after its commit, for the crash test.
+const VFS_CRASH: str = "/var/ext4/crash-next"
+
+-- True when the FAT path is EFI/TamXOs or lies below it, compared without case.
+proc vfs_in_jail(p: @u8, n: u64) -> bool in fs
+    var i: u64 = 0
+    while i < n and p[i] == '/' do i <- i + 1 end
+    j = VFS_JAIL
+    if n - i < j.len then return false end
+    for k in 0 .. j.len do
+        var c = p[i + k]
+        if c >= 'A' and c <= 'Z' then c <- c + 32 end
+        if c != j.bytes[k] then return false end
+    end
+    return n - i == j.len or p[i + j.len] == '/'
+end
+
+-- Fails with FAT_E_DENIED when the jail is on and the FAT path lies outside it.
+proc vfs_jail_ok(p: @u8, n: u64) -> bool in fs
+    if vfs_boot_jail and not vfs_in_jail(p, n) then return fat_fail(FAT_E_DENIED) end
+    return true
+end
+
+-- The offset where the part of path below /boot starts (len for /boot itself), FAT_NONE when the path does not lie under /boot; the leading slash is optional.
+proc vfs_boot_rest(path: @u8, len: u64) -> u64 in fs
+    var i: u64 = 0
+    while i < len and path[i] == '/' do i <- i + 1 end
+    if len - i < 4 then return FAT_NONE end
+    if path[i] != 'b' or path[i + 1] != 'o' or path[i + 2] != 'o' or path[i + 3] != 't' then return FAT_NONE end
+    if i + 4 == len then return len end
+    if path[i + 4] != '/' then return FAT_NONE end
+    return i + 5
+end
+
+-- What vfs_mnt_rest found: the mount the path lies in, MOUNTS_NONE for /mnt itself or a name no mount has, and whether the path was /mnt itself.
+static vfs_mnt_slot : u64 in fs
+static vfs_mnt_top : bool in fs
+
+-- The offset where the part of path below /mnt/<name> starts (len for the mount itself or /mnt), FAT_NONE when the path does not lie under /mnt or nothing is mounted.
+proc vfs_mnt_rest(path: @u8, len: u64) -> u64 in fs
+    vfs_mnt_slot <- MOUNTS_NONE
+    vfs_mnt_top <- false
+    if not mounts_any() then return FAT_NONE end
+    var i: u64 = 0
+    while i < len and path[i] == '/' do i <- i + 1 end
+    if len - i < 3 then return FAT_NONE end
+    if path[i] != 'm' or path[i + 1] != 'n' or path[i + 2] != 't' then return FAT_NONE end
+    var j = i + 3
+    if j < len and path[j] != '/' then return FAT_NONE end
+    while j < len and path[j] == '/' do j <- j + 1 end
+    if j == len then
+        vfs_mnt_top <- true
+        return len
+    end
+    var e = j
+    while e < len and path[e] != '/' do e <- e + 1 end
+    vfs_mnt_slot <- mounts_find(&path[j], e - j)
+    return e
+end
+
+proc vfs_mnt(path: @u8, len: u64) -> bool in fs
+    return vfs_mnt_rest(path, len) != FAT_NONE
+end
+
+-- True when the mount vfs_mnt_rest found shows an ext file system.
+proc vfs_mnt_ext() -> bool in fs
+    return vfs_mnt_slot != MOUNTS_NONE and mounts_slot(vfs_mnt_slot).kind == MOUNTS_KIND_EXT
+end
+
+proc vfs_mnt_ntfs() -> bool in fs
+    return vfs_mnt_slot != MOUNTS_NONE and mounts_slot(vfs_mnt_slot).kind == MOUNTS_KIND_NTFS
+end
+
+proc vfs_mnt_exfat() -> bool in fs
+    return vfs_mnt_slot != MOUNTS_NONE and mounts_slot(vfs_mnt_slot).kind == MOUNTS_KIND_EXFAT
+end
+
+-- True when the mount vfs_mnt_rest found is read through a reader of its own, ext, NTFS or exFAT, rather than the FAT code.
+proc vfs_mnt_reader() -> bool in fs
+    return vfs_mnt_ext() or vfs_mnt_ntfs() or vfs_mnt_exfat()
+end
+
+-- The calls of the reader of the mount vfs_mnt_part made the one in use, for a path below it.
+proc vfs_rd_kind(p: @u8, n: u64) -> u64 in fs
+    if vfs_mnt_exfat() then return exfat_kind(p, n) end
+    if vfs_mnt_ntfs() then return ntfs_kind(p, n) end
+    return mnt_kind(p, n)
+end
+
+proc vfs_rd_size(p: @u8, n: u64) -> u64 in fs
+    if vfs_mnt_exfat() then return exfat_size(p, n) end
+    if vfs_mnt_ntfs() then return ntfs_size(p, n) end
+    return mnt_size(p, n)
+end
+
+proc vfs_rd_list_open(p: @u8, n: u64) -> bool in fs
+    if vfs_mnt_exfat() then return exfat_list_open(p, n) end
+    if vfs_mnt_ntfs() then return ntfs_list_open(p, n) end
+    return mnt_list_open(p, n)
+end
+
+proc vfs_rd_list_next(out: @u8, cap: u64) -> u64 in fs
+    if vfs_mnt_exfat() then return exfat_list_next(out, cap) end
+    if vfs_mnt_ntfs() then return ntfs_list_next(out, cap) end
+    return mnt_list_next(out, cap)
+end
+
+proc vfs_rd_list_count() -> u64 in fs
+    if vfs_mnt_exfat() then return ex_list_count end
+    if vfs_mnt_ntfs() then return ntfs_list_count end
+    return mnt_list_count
+end
+
+-- Set by vfs_boot when the path it took lay under /mnt, for the message of a command that works on TamFS only.
+static vfs_last_mnt : bool in fs
+
+-- True for a path outside TamFS: under /boot, or under /mnt while something is mounted there.
+proc vfs_boot(path: @u8, len: u64) -> bool in fs
+    vfs_last_mnt <- vfs_mnt(path, len)
+    return vfs_last_mnt or vfs_boot_rest(path, len) != FAT_NONE
+end
+
+proc esp_mounted() -> bool in fs
+    return mounts_esp_mounted()
+end
+
+-- Checks that path lies under /boot and the ESP is mounted, and makes it the FAT volume in use; returns the offset of the FAT part or FAT_NONE.
+proc vfs_boot_part(path: @u8, len: u64) -> u64 in fs
+    rest = vfs_boot_rest(path, len)
+    if rest == FAT_NONE then
+        fat_fail(FAT_E_NOT_FOUND)
+        return FAT_NONE
+    end
+    if not mounts_fat_select(MOUNTS_ESP) then
+        fat_fail(FAT_E_NOT_MOUNTED)
+        return FAT_NONE
+    end
+    return rest
+end
+
+-- Checks a path under a mount: the admin right, the mount named, and its volume in use; returns the offset of the part below the mount or FAT_NONE.
+proc vfs_mnt_part(path: @u8, len: u64) -> u64 in fs
+    m = vfs_mnt_rest(path, len)
+    if not mnt_allowed then
+        fat_fail(FAT_E_DENIED)
+        return FAT_NONE
+    end
+    if vfs_mnt_slot == MOUNTS_NONE then
+        if vfs_mnt_top then fat_fail(FAT_E_IS_DIR) else fat_fail(FAT_E_NOT_FOUND) end
+        return FAT_NONE
+    end
+    if not mounts_use(vfs_mnt_slot) then return FAT_NONE end
+    return m
+end
+
+-- Lists /mnt itself: one line "name/" per mount.
+proc vfs_mnt_top_list(out: @u8, cap: u64) -> u64 in fs
+    var at: u64 = 0
+    fat_list_count <- 0
+    for k in 0 .. MOUNTS_MAX do
+        s = mounts_slot(k)
+        if s.used and at + s.name_len + 2 <= cap then
+            mem.copy(&out[at], &s.name[0], s.name_len)
+            at <- at + s.name_len
+            out[at] <- '/'
+            out[at + 1] <- 10
+            at <- at + 2
+            fat_list_count <- fat_list_count + 1
+        end
+    end
+    return at
+end
+
+-- Lists a directory of an ext or NTFS mount into out as lines of mnt_list_next, until the buffer is full; the bytes written, FAT_NONE on an error.
+proc vfs_mnt_list(path: @u8, n: u64, out: @u8, cap: u64) -> u64 in fs
+    if not vfs_rd_list_open(path, n) then return FAT_NONE end
+    var at: u64 = 0
+    loop
+        got = vfs_rd_list_next(&out[at], cap - at)
+        if got == FAT_NONE then return FAT_NONE end
+        if got == 0 or at + got >= cap then break end
+        at <- at + got
+    end
+    return at
+end
+
+-- FAT_KIND_FILE, FAT_KIND_DIR, MNT_KIND_LINK, MNT_KIND_OTHER or FAT_KIND_NONE for a path under /boot or /mnt.
+proc boot_kind(path: @u8, len: u64) -> u64 in fs
+    if vfs_mnt(path, len) then
+        if vfs_mnt_top then
+            if not mnt_allowed then
+                fat_fail(FAT_E_DENIED)
+                return FAT_KIND_NONE
+            end
+            return FAT_KIND_DIR
+        end
+        m = vfs_mnt_part(path, len)
+        if m == FAT_NONE then return FAT_KIND_NONE end
+        if vfs_mnt_reader() then return vfs_rd_kind(&path[m], len - m) end
+        return fat_kind(&path[m], len - m)
+    end
+    rest = vfs_boot_part(path, len)
+    if rest == FAT_NONE then return FAT_KIND_NONE end
+    return fat_kind(&path[rest], len - rest)
+end
+
+proc boot_size(path: @u8, len: u64) -> u64 in fs
+    if vfs_mnt(path, len) then
+        m = vfs_mnt_part(path, len)
+        if m == FAT_NONE then return FAT_NONE end
+        if vfs_mnt_reader() then return vfs_rd_size(&path[m], len - m) end
+        return fat_size(&path[m], len - m)
+    end
+    rest = vfs_boot_part(path, len)
+    if rest == FAT_NONE then return FAT_NONE end
+    return fat_size(&path[rest], len - rest)
+end
+
+proc boot_read(path: @u8, len: u64, offset: u64, buf: @u8, cap: u64) -> u64 in fs
+    if vfs_mnt(path, len) then
+        m = vfs_mnt_part(path, len)
+        if m == FAT_NONE then return FAT_NONE end
+        if vfs_mnt_ntfs() then return ntfs_read(&path[m], len - m, offset, buf, cap) end
+        if vfs_mnt_exfat() then return exfat_read(&path[m], len - m, offset, buf, cap) end
+        if vfs_mnt_ext() then return mnt_read(&path[m], len - m, offset, buf, cap) end
+        return fat_read(&path[m], len - m, offset, buf, cap)
+    end
+    rest = vfs_boot_part(path, len)
+    if rest == FAT_NONE then return FAT_NONE end
+    return fat_read(&path[rest], len - rest, offset, buf, cap)
+end
+
+proc boot_list(path: @u8, len: u64, out: @u8, cap: u64) -> u64 in fs
+    if vfs_mnt(path, len) then
+        if vfs_mnt_top then
+            if not mnt_allowed then
+                fat_fail(FAT_E_DENIED)
+                return FAT_NONE
+            end
+            return vfs_mnt_top_list(out, cap)
+        end
+        m = vfs_mnt_part(path, len)
+        if m == FAT_NONE then return FAT_NONE end
+        if vfs_mnt_reader() then return vfs_mnt_list(&path[m], len - m, out, cap) end
+        return fat_list(&path[m], len - m, out, cap)
+    end
+    rest = vfs_boot_part(path, len)
+    if rest == FAT_NONE then return FAT_NONE end
+    return fat_list(&path[rest], len - rest, out, cap)
+end
+
+-- Set by vfs_change_part when the change goes to an ext mount, which the ext4 writer takes.
+static vfs_ext_change : bool in fs
+-- Set by vfs_change_part when the change goes to an exFAT mount.
+static vfs_ex_change : bool in fs
+static vfs_nt_change : bool in fs
+
+-- Arms the crash test when its file is on TamFS, and removes the file, so that it counts for one change.
+proc vfs_crash_file() in fs
+    if not fs_is_mounted then return end
+    p = VFS_CRASH
+    var one: [u8; 4]
+    if fs_read(&p.bytes[0], p.len, 0, &one[0], 1) == 0 then return end
+    fs_delete(&p.bytes[0], p.len)
+    e4w_crash_next <- true
+end
+
+-- Checks a path for a change and makes its volume the one in use: under /boot within the jail, under /mnt on a FAT mount or, for the ext4 writer, an ext mount; the offset of the part below the mount or /boot, or FAT_NONE.
+proc vfs_change_part(path: @u8, len: u64) -> u64 in fs
+    vfs_ext_change <- false
+    vfs_ex_change <- false
+    vfs_nt_change <- false
+    fat_name_text <- FAT_NAME_TEXT
+    if vfs_mnt(path, len) then
+        if vfs_mnt_top then
+            fat_ro_text <- FAT_RO_TEXT
+            fat_fail(FAT_E_READ_ONLY)
+            return FAT_NONE
+        end
+        m = vfs_mnt_part(path, len)
+        if m == FAT_NONE then return FAT_NONE end
+        if vfs_mnt_ntfs() then
+            code = mounts_slot(vfs_mnt_slot).ro_code
+            if code != E4W_OK then
+                fat_ro_text <- mounts_ro_text(code)
+                fat_fail(FAT_E_READ_ONLY)
+                return FAT_NONE
+            end
+            vfs_nt_change <- true
+            fat_name_text <- "invalid name for Windows"
+            return m
+        end
+        if vfs_mnt_ext() then
+            vfs_ext_change <- true
+            vfs_crash_file()
+        end
+        vfs_ex_change <- vfs_mnt_exfat()
+        return m
+    end
+    rest = vfs_boot_part(path, len)
+    if rest == FAT_NONE then return FAT_NONE end
+    if not vfs_jail_ok(&path[rest], len - rest) then return FAT_NONE end
+    return rest
+end
+
+-- Flushes the disk of the FAT mount the last change went to; a change under /boot needs none.
+proc vfs_change_flush() in fs
+    if vfs_mnt_slot != MOUNTS_NONE then blkdev_flush(mounts_slot(vfs_mnt_slot).dev) end
+end
+
+proc boot_mkdir(path: @u8, len: u64) -> bool in fs
+    rest = vfs_change_part(path, len)
+    if rest == FAT_NONE then return false end
+    if rest == len then return fat_fail(FAT_E_EXISTS) end
+    if vfs_ext_change then return e4w_mkdir(&path[rest], len - rest) end
+    if vfs_ex_change then return exfat_mkdir(&path[rest], len - rest) end
+    if vfs_nt_change then return ntfsw_mkdir(&path[rest], len - rest) end
+    ok = fat_mkdir(&path[rest], len - rest)
+    vfs_change_flush()
+    return ok
+end
+
+proc boot_remove(path: @u8, len: u64) -> bool in fs
+    rest = vfs_change_part(path, len)
+    if rest == FAT_NONE then return false end
+    if rest == len then return fat_fail(FAT_E_DENIED) end
+    if vfs_ext_change then return e4w_remove(&path[rest], len - rest) end
+    if vfs_ex_change then return exfat_remove(&path[rest], len - rest) end
+    if vfs_nt_change then return ntfsw_remove(&path[rest], len - rest) end
+    ok = fat_remove(&path[rest], len - rest)
+    vfs_change_flush()
+    return ok
+end
+
+-- Writes a whole file on the FAT volume in use, creating the directories on its way that do not exist yet.
+proc vfs_fat_write_tree(p: @u8, m: u64, data: @u8, n: u64) -> bool in fs
+    for i in 1 .. m do
+        if p[i] == '/' and p[i - 1] != '/' then
+            kind = fat_kind(p, i)
+            if kind == FAT_KIND_FILE then return fat_fail(FAT_E_NOT_DIR) end
+            if kind == FAT_KIND_NONE then
+                if fat_error() != FAT_E_NOT_FOUND then return false end
+                if not fat_mkdir(p, i) then return false end
+            end
+        end
+    end
+    return fat_write_file(p, m, data, n)
+end
+
+-- Writes a whole file on the ext mount the reader uses, creating the directories on its way that do not exist yet.
+proc vfs_ext_write_tree(p: @u8, m: u64, data: @u8, n: u64) -> bool in fs
+    for i in 1 .. m do
+        if p[i] == '/' and p[i - 1] != '/' then
+            kind = mnt_kind(p, i)
+            if kind == FAT_KIND_FILE then return fat_fail(FAT_E_NOT_DIR) end
+            if kind == FAT_KIND_NONE then
+                if fat_error() != FAT_E_NOT_FOUND then return false end
+                if not e4w_mkdir(p, i) then return false end
+            end
+        end
+    end
+    return e4w_write_file(p, m, data, n)
+end
+
+-- Writes a whole file on the exFAT mount in use, creating the directories on its way that do not exist yet.
+proc vfs_exfat_write_tree(p: @u8, m: u64, data: @u8, n: u64) -> bool in fs
+    for i in 1 .. m do
+        if p[i] == '/' and p[i - 1] != '/' then
+            kind = exfat_kind(p, i)
+            if kind == FAT_KIND_FILE then return fat_fail(FAT_E_NOT_DIR) end
+            if kind == FAT_KIND_NONE then
+                if fat_error() != FAT_E_NOT_FOUND then return false end
+                if not exfat_mkdir(p, i) then return false end
+            end
+        end
+    end
+    return exfat_write_file(p, m, data, n)
+end
+
+-- Writes a whole file on the NTFS mount in use, creating the directories on its way that do not exist yet.
+proc vfs_ntfs_write_tree(p: @u8, m: u64, data: @u8, n: u64) -> bool in fs
+    for i in 1 .. m do
+        if p[i] == '/' and p[i - 1] != '/' then
+            kind = ntfs_kind(p, i)
+            if kind == FAT_KIND_FILE then return fat_fail(FAT_E_NOT_DIR) end
+            if kind == FAT_KIND_NONE then
+                if fat_error() != FAT_E_NOT_FOUND then return false end
+                if not ntfsw_mkdir(p, i) then return false end
+            end
+        end
+    end
+    return ntfsw_write_file(p, m, data, n)
+end
+
+-- Writes a whole file under /boot or on a mount, creating the directories on its way that do not exist yet.
+proc boot_write_file(path: @u8, len: u64, data: @u8, n: u64) -> bool in fs
+    rest = vfs_change_part(path, len)
+    if rest == FAT_NONE then return false end
+    if rest == len then return fat_fail(FAT_E_IS_DIR) end
+    if vfs_ext_change then return vfs_ext_write_tree(&path[rest], len - rest, data, n) end
+    if vfs_ex_change then return vfs_exfat_write_tree(&path[rest], len - rest, data, n) end
+    if vfs_nt_change then return vfs_ntfs_write_tree(&path[rest], len - rest, data, n) end
+    ok = vfs_fat_write_tree(&path[rest], len - rest, data, n)
+    vfs_change_flush()
+    return ok
+end
+
+-- A file written in pieces under /boot or on a FAT mount: the FAT volume it goes to and the disk to flush at its end.
+static vfs_st_ctx : u64 in fs
+static vfs_st_dev : u64 in fs
+static vfs_st_ext : bool in fs
+static vfs_st_exfat : bool in fs
+static vfs_st_ntfs : bool in fs
+
+-- Starts a file of size bytes under /boot or on a FAT mount, for boot_stream_put and boot_stream_end.
+proc boot_stream_begin(path: @u8, len: u64, size: u64) -> bool in fs
+    rest = vfs_change_part(path, len)
+    if rest == FAT_NONE then return false end
+    if rest == len then return fat_fail(FAT_E_IS_DIR) end
+    -- One file is written in pieces at a time, on whichever volume.
+    if fat_stream_active() or e4w_stream_active() or exfat_stream_active() or ntfsw_stream_active() then return fat_fail(FAT_E_BUSY) end
+    vfs_st_ext <- vfs_ext_change
+    vfs_st_exfat <- vfs_ex_change
+    vfs_st_ntfs <- vfs_nt_change
+    if vfs_st_ext then return e4w_stream_begin(&path[rest], len - rest, size) end
+    if vfs_st_exfat then return exfat_stream_begin(&path[rest], len - rest, size) end
+    if vfs_st_ntfs then return ntfsw_stream_begin(&path[rest], len - rest, size) end
+    vfs_st_ctx <- MOUNTS_ESP
+    vfs_st_dev <- BLKDEV_NONE
+    if vfs_mnt_slot != MOUNTS_NONE then
+        vfs_st_ctx <- vfs_mnt_slot
+        vfs_st_dev <- mounts_slot(vfs_mnt_slot).dev
+    end
+    return fat_stream_begin(&path[rest], len - rest, size)
+end
+
+proc boot_stream_put(data: @u8, n: u64) -> bool in fs
+    if vfs_st_ext then return e4w_stream_put(data, n) end
+    if vfs_st_exfat then return exfat_stream_put(data, n) end
+    if vfs_st_ntfs then return ntfsw_stream_put(data, n) end
+    if not mounts_fat_select(vfs_st_ctx) then return fat_fail(FAT_E_NOT_MOUNTED) end
+    return fat_stream_put(data, n)
+end
+
+proc boot_stream_end(ok: bool) -> bool in fs
+    if vfs_st_ext then
+        vfs_st_ext <- false
+        return e4w_stream_end(ok)
+    end
+    if vfs_st_exfat then
+        vfs_st_exfat <- false
+        return exfat_stream_end(ok)
+    end
+    if vfs_st_ntfs then
+        vfs_st_ntfs <- false
+        return ntfsw_stream_end(ok)
+    end
+    if not mounts_fat_select(vfs_st_ctx) then
+        fat_stream_end(false)
+        return fat_fail(FAT_E_NOT_MOUNTED)
+    end
+    r = fat_stream_end(ok)
+    if vfs_st_dev != BLKDEV_NONE then blkdev_flush(vfs_st_dev) end
+    return r
+end
+
+proc vfs_log_text(text: str, at: u64) -> u64 in fs
+    mem.copy(&vfs_msg[at], &text.bytes[0], text.len)
+    return at + text.len
+end
+
+-- Formats a blank ESP, then mounts it, and logs the outcome through fs_log; a pending GPT or a disk without an ESP is left alone.
+proc esp_init() in fs
+    if gpt_esp_sectors == 0 or gpt_pending then return end
+    start = gpt_esp_start
+    sectors = gpt_esp_sectors
+    vfs_boot_jail <- gpt_shared
+    mounts_fat_select(MOUNTS_ESP)
+    -- Another system's ESP is never formatted, even when it looks blank.
+    if not fat_mounted() and not gpt_shared and fat_area_blank(start, sectors) then
+        if not fat_format(start, sectors) then
+            n = vfs_log_text("esp: format failed", 0)
+            fs_log(&vfs_msg[0], n)
+            return
+        end
+        n = vfs_log_text("esp: formatted", 0)
+        fs_log(&vfs_msg[0], n)
+    elif not fat_mount(start, sectors) then
+        n = vfs_log_text("esp: unknown file system, left alone", 0)
+        fs_log(&vfs_msg[0], n)
+        return
+    end
+    var at = vfs_log_text("esp: mounted, ", 0)
+    at <- fat_put_dec(&vfs_msg[0], at, 64, fat_free_kib())
+    at <- vfs_log_text(" KiB free", at)
+    fs_log(&vfs_msg[0], at)
+    if gpt_shared then
+        n = vfs_log_text("esp: shared, TamXOs writes only below /boot/EFI/TamXOs", 0)
+        fs_log(&vfs_msg[0], n)
+    end
+end
+
+-- Moves or renames a path under /boot or a mount to another place on the same volume; FAT_E_CROSS when they lie on different ones.
+proc boot_rename(old: @u8, on: u64, new: @u8, nn: u64) -> bool in fs
+    a = vfs_change_part(old, on)
+    if a == FAT_NONE then return false end
+    if a == on then return fat_fail(FAT_E_DENIED) end
+    slot = vfs_mnt_slot
+    ext = vfs_ext_change
+    exf = vfs_ex_change
+    ntf = vfs_nt_change
+    b = vfs_change_part(new, nn)
+    if b == FAT_NONE then return false end
+    if vfs_mnt_slot != slot or vfs_ext_change != ext or vfs_ex_change != exf or vfs_nt_change != ntf then return fat_fail(FAT_E_CROSS) end
+    if b == nn then return fat_fail(FAT_E_EXISTS) end
+    if ext then return e4w_rename(&old[a], on - a, &new[b], nn - b) end
+    if exf then return exfat_rename(&old[a], on - a, &new[b], nn - b) end
+    if ntf then return ntfsw_rename(&old[a], on - a, &new[b], nn - b) end
+    ok = fat_rename(&old[a], on - a, &new[b], nn - b)
+    vfs_change_flush()
+    return ok
+end

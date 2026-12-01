@@ -1,0 +1,887 @@
+-- The SSH server: up to SSH_MAX_SESSIONS sessions at a time on port 22, driven from the network poll loop.
+
+use "wire.tmxl"
+use "packet.tmxl"
+use "kex.tmxl"
+use "random.tmxl"
+use "scp.tmxl"
+use "sftp.tmxl"
+use "../shell.tmxl"
+use "../net/sock.tmxl"
+use "../pit.tmxl"
+use "../users.tmxl"
+use "../path.tmxl"
+
+const SSH_PORT: u16 = 22
+const SSH_MAX_SESSIONS: u64 = 4
+const SSH_STATE_IDLE: u64 = 0
+const SSH_STATE_VERSION: u64 = 1
+const SSH_STATE_KEXINIT: u64 = 2
+const SSH_STATE_ECDH: u64 = 3
+const SSH_STATE_NEWKEYS: u64 = 4
+const SSH_STATE_AUTH: u64 = 5
+const SSH_STATE_CONNECTED: u64 = 6
+const SSH_STATE_CLOSING: u64 = 7
+
+const SSH_LOCAL_WINDOW: u64 = 65536
+const SSH_LOCAL_MAX_PACKET: u64 = 32768
+const SSH_CHUNK: u64 = 16384
+const SSH_CLOSE_GRACE: u64 = 200
+const SSH_MAX_AUTH_FAILURES: u64 = 5
+-- Key probes without a signature, and the ticks a client has to log in, before its slot is freed for others.
+const SSH_MAX_PROBES: u64 = 20
+const SSH_LOGIN_TICKS: u64 = 6000
+-- Research mode: the method "none" logs the user in without a password; the host key is public anyway.
+const SSH_ALLOW_NONE_AUTH: bool = false
+const SSH_MSG_USERAUTH_PK_OK: u8 = 60
+-- An exec request runs its command as one shell line, then the shell exits.
+const ssh_exec_tail: str = "\r"
+const SSH_SHELL_OUT_CAP: u64 = 81920
+const SSH_INPUT_CAP: u64 = 65536
+
+-- One client: packet layer, key exchange, state machine, the logged-in user with admin flag and home, channel and windows, the output buffer and input queue, and the shell, scp transfer or SFTP session behind the channel.
+-- The output buffer holds the largest single answer (cat stops at 64 KiB); terminal input waits in the input queue until it has room.
+-- An exec request "scp -t name" or "scp -f name" runs the scp session on the channel instead of the shell; a "subsystem sftp" request runs the SFTP session.
+record SshSession
+    state           : u64
+    conn            : u64
+    peer_window     : u64
+    peer_max_packet : u64
+    local_window    : u64
+    close_deadline  : u64
+    out_len         : u64
+    input_len       : u64
+    window_credit   : u64
+    auth_failures   : u64
+    probes          : u64
+    login_deadline  : u64
+    rekey_return    : u64
+    home_len        : u64
+    peer_channel    : u32
+    uid             : u32
+    admin           : bool
+    channel_open    : bool
+    shell_started   : bool
+    close_sent      : bool
+    peer_eof        : bool
+    scp_active      : bool
+    sftp_active     : bool
+    pkt             : SshPacketState
+    kex             : KexState
+    shell           : Shell
+    scp             : ScpSession
+    sftp            : SftpSession
+    msg             : [u8; SSH_PAYLOAD_CAP]
+    signed          : [u8; 1024]
+    scp_name        : [u8; 256]
+    home            : [u8; 256]
+    out             : [u8; SSH_SHELL_OUT_CAP]
+    input           : [u8; SSH_INPUT_CAP]
+end
+
+static ssh_sessions : [SshSession; SSH_MAX_SESSIONS]
+-- The session being polled; the shell, scp and SFTP output hooks have no session argument and append to its buffer.
+static ssh_current : u64 = SSH_MAX_SESSIONS
+static ssh_sessions_total : u64
+static ssh_rejected : u64
+static ssh_logins : u64
+static ssh_disconnects : u64
+static ssh_last_error : u64
+static ssh_rekeys : u64
+static ssh_scp_sessions : u64
+static ssh_sftp_sessions : u64
+
+proc ssh_shell_write(data: @u8, len: u64) in any
+    if ssh_current >= SSH_MAX_SESSIONS then return end
+    s = &ssh_sessions[ssh_current]
+    var n = len
+    if s.out_len + n > SSH_SHELL_OUT_CAP then
+        n <- SSH_SHELL_OUT_CAP - s.out_len
+    end
+    mem.copy(&s.out[s.out_len], data, n)
+    s.out_len <- s.out_len + n
+end
+
+proc ssh_init() in boot
+    kex_init_host_key()
+    for i in 0 .. SSH_MAX_SESSIONS do
+        ssh_sessions[i].state <- SSH_STATE_IDLE
+    end
+    ssh_current <- SSH_MAX_SESSIONS
+end
+
+proc ssh_host_key_ready() -> bool in any
+    return kex_host_key_ready()
+end
+
+proc ssh_send(s: @SshSession, len: u64) in any
+    if not ssh_packet_send(&s.pkt, &s.msg[0], len) then
+        ssh_fail(s, 1)
+    end
+end
+
+proc ssh_fail(s: @SshSession, code: u64) in any
+    ssh_last_error <- code
+    s.state <- SSH_STATE_CLOSING
+    s.close_deadline <- pit_ticks() + 10
+end
+
+proc ssh_end_session(s: @SshSession) in any
+    sock_close(s.conn)
+    shell_vm_ask_abort(&s.shell)
+    s.shell_started <- false
+    s.state <- SSH_STATE_IDLE
+    ssh_disconnects <- ssh_disconnects + 1
+end
+
+proc ssh_start_session(s: @SshSession, conn: u64) in any
+    s.conn <- conn
+    ssh_packet_reset(&s.pkt, conn)
+    s.channel_open <- false
+    s.shell_started <- false
+    s.close_sent <- false
+    s.out_len <- 0
+    s.input_len <- 0
+    s.window_credit <- 0
+    s.peer_eof <- false
+    s.scp_active <- false
+    s.sftp_active <- false
+    s.auth_failures <- 0
+    s.probes <- 0
+    s.login_deadline <- pit_ticks() + SSH_LOGIN_TICKS
+    s.rekey_return <- SSH_STATE_IDLE
+    s.uid <- USERS_NONE
+    s.admin <- false
+    s.home_len <- 0
+    ssh_sessions_total <- ssh_sessions_total + 1
+    s.kex.has_session_id <- false
+    var line: [u8; 32]
+    mem.copy(&line[0], &KEX_VERSION.bytes[0], KEX_VERSION.len)
+    line[KEX_VERSION.len] <- 13
+    line[KEX_VERSION.len + 1] <- 10
+    ssh_packet_queue_raw(&s.pkt, &line[0], KEX_VERSION.len + 2)
+    s.state <- SSH_STATE_VERSION
+end
+
+-- The first idle slot, SSH_MAX_SESSIONS when all are busy.
+proc ssh_free_slot() -> u64 in any
+    for i in 0 .. SSH_MAX_SESSIONS do
+        if ssh_sessions[i].state == SSH_STATE_IDLE then return i end
+    end
+    return SSH_MAX_SESSIONS
+end
+
+-- Takes every waiting client into a free slot; with all slots busy a client is closed at once instead of waiting for a session to end.
+proc ssh_accept() in any
+    var guard: u64 = 0
+    while guard < TCP_MAX_CONNS do
+        conn = sock_accept(SSH_PORT)
+        if conn == TCP_NONE then return end
+        slot = ssh_free_slot()
+        if slot < SSH_MAX_SESSIONS then
+            ssh_start_session(&ssh_sessions[slot], conn)
+        else
+            sock_close(conn)
+            ssh_rejected <- ssh_rejected + 1
+        end
+        guard <- guard + 1
+    end
+end
+
+-- Waits for the client's identification line and answers with KEXINIT.
+proc ssh_handle_version(s: @SshSession) in any
+    p = &s.pkt
+    var nl: u64 = 0
+    var found = false
+    for i in 0 .. p.in_len do
+        if not found and p.in_buf[i] == 10 then
+            nl <- i
+            found <- true
+        end
+    end
+    if not found then
+        if p.in_len > 1024 then ssh_fail(s, 2) end
+        return
+    end
+    var line_len = nl
+    if line_len > 0 and p.in_buf[line_len - 1] == 13 then line_len <- line_len - 1 end
+    if line_len >= 4 and p.in_buf[0] == 'S' and p.in_buf[1] == 'S' and p.in_buf[2] == 'H' and p.in_buf[3] == '-' then
+        kex_set_client_version(&s.kex, &p.in_buf[0], line_len)
+        ssh_packet_consume(p, nl + 1)
+        n = kex_build_kexinit(&s.kex)
+        mem.copy(&s.msg[0], &s.kex.server_init[0], n)
+        ssh_send(s, n)
+        s.state <- SSH_STATE_KEXINIT
+    else
+        ssh_packet_consume(p, nl + 1)
+    end
+end
+
+proc ssh_send_newkeys(s: @SshSession) in any
+    s.msg[0] <- SSH_MSG_NEWKEYS
+    ssh_send(s, 1)
+end
+
+proc ssh_send_disconnect(s: @SshSession, reason: u32, text: str) in any
+    var w: WireWriter
+    wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+    wire_write_u8(&w, SSH_MSG_DISCONNECT)
+    wire_write_u32(&w, reason)
+    wire_write_str(&w, text)
+    wire_write_u32(&w, 0)
+    ssh_send(s, w.pos)
+    ssh_fail(s, 3)
+end
+
+proc ssh_handle_service_request(s: @SshSession, payload: @u8, len: u64) in any
+    var r: WireReader
+    wire_reader_init(&r, payload, len)
+    wire_skip(&r, 1)
+    var start: u64 = 0
+    n = wire_read_string(&r, &start)
+    if not r.ok or not str_equal_bytes("ssh-userauth", &payload[start], n) then
+        ssh_send_disconnect(s, 7, "service not available")
+        return
+    end
+    var w: WireWriter
+    wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+    wire_write_u8(&w, SSH_MSG_SERVICE_ACCEPT)
+    wire_write_str(&w, "ssh-userauth")
+    ssh_send(s, w.pos)
+end
+
+proc ssh_send_auth_failure(s: @SshSession) in any
+    var w: WireWriter
+    wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+    wire_write_u8(&w, SSH_MSG_USERAUTH_FAILURE)
+    wire_write_str(&w, kex_auth_methods())
+    wire_write_bool(&w, false)
+    ssh_send(s, w.pos)
+    s.auth_failures <- s.auth_failures + 1
+    if s.auth_failures >= SSH_MAX_AUTH_FAILURES then
+        ssh_send_disconnect(s, 14, "too many authentication failures")
+    end
+end
+
+-- Takes the user of a successful request: number, admin flag and home, so the session acts with that user's rights.
+proc ssh_login(s: @SshSession, uid: u32) in any
+    s.uid <- uid
+    var admin = false
+    var known = false
+    var info: UserInfo
+    enter fs do
+        admin <- users_is_admin(uid)
+        known <- users_info(uid, &info)
+    end
+    s.admin <- admin
+    s.home_len <- 0
+    if known then
+        n = path_resolve(&"".bytes[0], 0, &info.home[0], info.home_len, &s.home[0], 256)
+        if n != PATH_BAD then s.home_len <- n end
+    end
+    s.msg[0] <- SSH_MSG_USERAUTH_SUCCESS
+    ssh_send(s, 1)
+    ssh_logins <- ssh_logins + 1
+    s.state <- SSH_STATE_CONNECTED
+end
+
+-- Checks a USERAUTH_REQUEST for the named user; an unknown name takes the same paths as a wrong key or password and gets the same failure.
+proc ssh_handle_userauth(s: @SshSession, payload: @u8, len: u64) in any
+    var r: WireReader
+    wire_reader_init(&r, payload, len)
+    wire_skip(&r, 1)
+    var user_start: u64 = 0
+    user_len = wire_read_string(&r, &user_start)
+    var service_start: u64 = 0
+    service_len = wire_read_string(&r, &service_start)
+    var method_start: u64 = 0
+    method_len = wire_read_string(&r, &method_start)
+    if not r.ok then
+        ssh_fail(s, 4)
+        return
+    end
+    var uid = USERS_NONE
+    name = &payload[user_start]
+    enter fs do
+        uid <- users_find(name, user_len)
+    end
+    var ok = false
+    if SSH_ALLOW_NONE_AUTH and str_equal_bytes("none", &payload[method_start], method_len) and uid != USERS_NONE then
+        ok <- true
+    end
+    if str_equal_bytes("publickey", &payload[method_start], method_len) then
+        has_sig = wire_read_bool(&r)
+        var alg_start: u64 = 0
+        alg_len = wire_read_string(&r, &alg_start)
+        var blob_start: u64 = 0
+        blob_len = wire_read_string(&r, &blob_start)
+        alg_ok = r.ok and str_equal_bytes("ssh-ed25519", &payload[alg_start], alg_len) and blob_len == 51
+        if alg_ok and kex_key_allowed(uid, &payload[blob_start + 19], 32) then
+            if not has_sig then
+                s.probes <- s.probes + 1
+                if s.probes > SSH_MAX_PROBES then
+                    ssh_send_disconnect(s, 14, "too many authentication failures")
+                    return
+                end
+                var w: WireWriter
+                wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+                wire_write_u8(&w, SSH_MSG_USERAUTH_PK_OK)
+                wire_write_string(&w, &payload[alg_start], alg_len)
+                wire_write_string(&w, &payload[blob_start], blob_len)
+                ssh_send(s, w.pos)
+                return
+            end
+            var sig_start: u64 = 0
+            sig_len = wire_read_string(&r, &sig_start)
+            if r.ok and sig_len == 83 then
+                var signed: WireWriter
+                wire_writer_init(&signed, &s.signed[0], 1024)
+                wire_write_string(&signed, &s.kex.session_id[0], 32)
+                wire_write_u8(&signed, SSH_MSG_USERAUTH_REQUEST)
+                wire_write_string(&signed, &payload[user_start], user_len)
+                wire_write_string(&signed, &payload[service_start], service_len)
+                wire_write_str(&signed, "publickey")
+                wire_write_bool(&signed, true)
+                wire_write_string(&signed, &payload[alg_start], alg_len)
+                wire_write_string(&signed, &payload[blob_start], blob_len)
+                if signed.ok and kex_verify_signature_for(&payload[blob_start + 19], &payload[sig_start + 19], &s.signed[0], signed.pos) then
+                    ok <- true
+                end
+            end
+        end
+    end
+    if str_equal_bytes("password", &payload[method_start], method_len) then
+        wire_read_bool(&r)
+        var pw_start: u64 = 0
+        pw_len = wire_read_string(&r, &pw_start)
+        if r.ok and kex_password_ok(uid, &payload[pw_start], pw_len) then
+            ok <- true
+        end
+    end
+    if ok then
+        ssh_login(s, uid)
+    else
+        ssh_send_auth_failure(s)
+    end
+end
+
+proc ssh_handle_global_request(s: @SshSession, payload: @u8, len: u64) in any
+    var r: WireReader
+    wire_reader_init(&r, payload, len)
+    wire_skip(&r, 1)
+    var start: u64 = 0
+    wire_read_string(&r, &start)
+    want_reply = wire_read_bool(&r)
+    if r.ok and want_reply then
+        s.msg[0] <- SSH_MSG_REQUEST_FAILURE
+        ssh_send(s, 1)
+    end
+end
+
+proc ssh_handle_channel_open(s: @SshSession, payload: @u8, len: u64) in any
+    var r: WireReader
+    wire_reader_init(&r, payload, len)
+    wire_skip(&r, 1)
+    var start: u64 = 0
+    n = wire_read_string(&r, &start)
+    sender = wire_read_u32(&r)
+    window = wire_read_u32(&r)
+    max_packet = wire_read_u32(&r)
+    if not r.ok then
+        ssh_fail(s, 5)
+        return
+    end
+    var w: WireWriter
+    wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+    if s.channel_open or not str_equal_bytes("session", &payload[start], n) then
+        wire_write_u8(&w, SSH_MSG_CHANNEL_OPEN_FAILURE)
+        wire_write_u32(&w, sender)
+        wire_write_u32(&w, 1)
+        wire_write_str(&w, "only one session channel")
+        wire_write_u32(&w, 0)
+        ssh_send(s, w.pos)
+        return
+    end
+    s.channel_open <- true
+    s.peer_channel <- sender
+    s.peer_window <- window as u64
+    s.peer_max_packet <- max_packet as u64
+    s.local_window <- SSH_LOCAL_WINDOW
+    wire_write_u8(&w, SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+    wire_write_u32(&w, sender)
+    wire_write_u32(&w, 0)
+    wire_write_u32(&w, SSH_LOCAL_WINDOW as u32)
+    wire_write_u32(&w, SSH_LOCAL_MAX_PACKET as u32)
+    ssh_send(s, w.pos)
+end
+
+proc ssh_send_channel_reply(s: @SshSession, success: bool) in any
+    var w: WireWriter
+    wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+    if success then
+        wire_write_u8(&w, SSH_MSG_CHANNEL_SUCCESS)
+    else
+        wire_write_u8(&w, SSH_MSG_CHANNEL_FAILURE)
+    end
+    wire_write_u32(&w, s.peer_channel)
+    ssh_send(s, w.pos)
+end
+
+-- Starts the shell of the channel as the session's user in its home, with conversions stepped from ssh_step.
+proc ssh_start_shell(s: @SshSession) in any
+    shell_new(&s.shell, ssh_shell_write)
+    shell_set_pumped(&s.shell, true)
+    s.shell.over_ssh <- true
+    shell_set_user(&s.shell, s.uid)
+    shell_start(&s.shell)
+    s.shell_started <- true
+end
+
+-- A failed scp transfer or SFTP session reports exit status 1, everything else 0.
+proc ssh_exit_status(s: @SshSession) -> u32 in any
+    if s.scp_active and scp_failed(&s.scp) then
+        return 1
+    end
+    if s.sftp_active and sftp_failed(&s.sftp) then
+        return 1
+    end
+    return 0
+end
+
+-- True when the channel already runs a shell, an scp transfer or an SFTP session.
+proc ssh_channel_busy(s: @SshSession) -> bool in any
+    return s.shell_started or s.scp_active or s.sftp_active
+end
+
+-- Ends the session channel the way a finished shell does: exit status, EOF and CLOSE.
+proc ssh_finish_channel(s: @SshSession) in any
+    if s.close_sent then return end
+    var w: WireWriter
+    wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+    wire_write_u8(&w, SSH_MSG_CHANNEL_REQUEST)
+    wire_write_u32(&w, s.peer_channel)
+    wire_write_str(&w, "exit-status")
+    wire_write_bool(&w, false)
+    wire_write_u32(&w, ssh_exit_status(s))
+    ssh_send(s, w.pos)
+    wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+    wire_write_u8(&w, SSH_MSG_CHANNEL_EOF)
+    wire_write_u32(&w, s.peer_channel)
+    ssh_send(s, w.pos)
+    wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+    wire_write_u8(&w, SSH_MSG_CHANNEL_CLOSE)
+    wire_write_u32(&w, s.peer_channel)
+    ssh_send(s, w.pos)
+    s.close_sent <- true
+    s.close_deadline <- pit_ticks() + SSH_CLOSE_GRACE
+end
+
+-- Starts an scp transfer for an exec command "scp -t" or "scp -f" with the path resolved against the home; a sink into a directory, or without a usable path into the home, names the files by their records.
+proc ssh_start_scp(s: @SshSession, cmd: @u8, len: u64) -> u64 in any
+    var raw: [u8; 256]
+    var raw_len: u64 = 0
+    mode = scp_parse_command(cmd, len, &raw[0], &raw_len)
+    if mode == SCP_CMD_NONE then return mode end
+    base = &s.home[0]
+    var base_len = s.home_len
+    if scp_parse_absolute() then base_len <- 0 end
+    var n = path_resolve(base, base_len, &raw[0], raw_len, &s.scp_name[0], 256)
+    usable = raw_len > 0 and n != PATH_BAD
+    if n == PATH_BAD then
+        mem.copy(&s.scp_name[0], &s.home[0], s.home_len)
+        n <- s.home_len
+    end
+    if mode == SCP_CMD_SINK then
+        var st: FsStat
+        var into_dir = (scp_parse_flags() & SCP_FLAG_RECURSIVE) != 0 or not usable or n == 0
+        if not into_dir then
+            enter fs do
+                users_enter(s.uid, s.admin)
+                if fs_stat(&s.scp_name[0], n, &st) and st.kind == FS_KIND_DIR then into_dir <- true end
+                users_leave()
+            end
+        end
+        scp_begin_sink(&s.scp, &s.scp_name[0], n, into_dir, ssh_shell_write)
+    else
+        scp_begin_source(&s.scp, &s.scp_name[0], n, ssh_shell_write)
+    end
+    scp_flush(&s.scp)
+    return mode
+end
+
+proc ssh_handle_channel_request(s: @SshSession, payload: @u8, len: u64) in thread
+    var r: WireReader
+    wire_reader_init(&r, payload, len)
+    wire_skip(&r, 5)
+    var start: u64 = 0
+    n = wire_read_string(&r, &start)
+    want_reply = wire_read_bool(&r)
+    if not r.ok or not s.channel_open then
+        ssh_fail(s, 6)
+        return
+    end
+    var ok = false
+    if str_equal_bytes("pty-req", &payload[start], n) then
+        ok <- true
+    elif str_equal_bytes("shell", &payload[start], n) then
+        if not s.scp_active and not s.sftp_active then
+            if not s.shell_started then
+                ssh_start_shell(s)
+            end
+            ok <- true
+        end
+    elif str_equal_bytes("exec", &payload[start], n) then
+        var cmd_start: u64 = 0
+        cmd_len = wire_read_string(&r, &cmd_start)
+        if r.ok and not ssh_channel_busy(s) then
+            mode = ssh_start_scp(s, &payload[cmd_start], cmd_len)
+            if mode != SCP_CMD_NONE then
+                s.scp_active <- true
+                ssh_scp_sessions <- ssh_scp_sessions + 1
+            else
+                ssh_start_shell(s)
+                shell_exit_after_line(&s.shell)
+                ssh_queue_input(s, &payload[cmd_start], cmd_len)
+                ssh_queue_input(s, &ssh_exec_tail.bytes[0], ssh_exec_tail.len)
+            end
+            ssh_feed_shell(s)
+            ok <- true
+        end
+    elif str_equal_bytes("subsystem", &payload[start], n) then
+        var sub_start: u64 = 0
+        sub_len = wire_read_string(&r, &sub_start)
+        if r.ok and not ssh_channel_busy(s) and str_equal_bytes("sftp", &payload[sub_start], sub_len) then
+            sftp_begin(&s.sftp, ssh_shell_write, &s.home[0], s.home_len)
+            s.sftp_active <- true
+            ssh_sftp_sessions <- ssh_sftp_sessions + 1
+            ssh_feed_shell(s)
+            ok <- true
+        end
+    elif str_equal_bytes("env", &payload[start], n) or str_equal_bytes("window-change", &payload[start], n) or str_equal_bytes("signal", &payload[start], n) then
+        ok <- true
+    end
+    if want_reply then
+        ssh_send_channel_reply(s, ok)
+    end
+end
+
+-- Gives the client back exactly the bytes the shell consumed, so the input queue can never overflow.
+proc ssh_send_window_adjust(s: @SshSession, credit: u64) in any
+    var w: WireWriter
+    wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+    wire_write_u8(&w, SSH_MSG_CHANNEL_WINDOW_ADJUST)
+    wire_write_u32(&w, s.peer_channel)
+    wire_write_u32(&w, credit as u32)
+    ssh_send(s, w.pos)
+    s.local_window <- s.local_window + credit
+end
+
+proc ssh_queue_input(s: @SshSession, data: @u8, len: u64) in any
+    var n = len
+    if s.input_len + n > SSH_INPUT_CAP then
+        n <- SSH_INPUT_CAP - s.input_len
+    end
+    mem.copy(&s.input[s.input_len], data, n)
+    s.input_len <- s.input_len + n
+end
+
+-- Feeds queued input to the shell, scp or SFTP session while the output buffer has room for the answers; half of it holds the largest SFTP reply; scp and SFTP act with the user's credential, the shell sets it per line.
+proc ssh_feed_shell(s: @SshSession) in thread
+    if not ssh_channel_busy(s) then return end
+    var used: u64 = 0
+    if s.scp_active then
+        -- Input goes in inside the domain until the transfer has something to say, which goes out before more input.
+        while used < s.input_len and s.out_len < SSH_SHELL_OUT_CAP / 2 and not ssh_scp_finished(s) do
+            enter fs do
+                users_enter(s.uid, s.admin)
+                while used < s.input_len and s.scp.q_len == 0 and not ssh_scp_finished(s) do
+                    scp_feed(&s.scp, s.input[used])
+                    used <- used + 1
+                end
+                users_leave()
+            end
+            scp_flush(&s.scp)
+        end
+    elif s.sftp_active then
+        while used < s.input_len and s.out_len < SSH_SHELL_OUT_CAP / 2 and not sftp_failed(&s.sftp) do
+            enter fs do
+                users_enter(s.uid, s.admin)
+                while used < s.input_len and s.sftp.pending == 0 and not sftp_failed(&s.sftp) do
+                    sftp_feed(&s.sftp, s.input[used])
+                    used <- used + 1
+                end
+                users_leave()
+            end
+            sftp_flush(&s.sftp)
+        end
+    else
+        while used < s.input_len and s.out_len < SSH_SHELL_OUT_CAP / 2 and not shell_exited(&s.shell) do
+            shell_feed(&s.shell, s.input[used])
+            used <- used + 1
+        end
+    end
+    if used > 0 then
+        mem.copy(&s.input[0], &s.input[used], s.input_len - used)
+        s.input_len <- s.input_len - used
+        s.window_credit <- s.window_credit + used
+    end
+    if s.scp_active and s.peer_eof and s.input_len == 0 and not ssh_scp_finished(s) then
+        scp_end_input(&s.scp)
+    end
+    if s.window_credit >= 4096 and s.channel_open and not s.close_sent then
+        ssh_send_window_adjust(s, s.window_credit)
+        s.window_credit <- 0
+    end
+end
+
+proc ssh_handle_channel_data(s: @SshSession, payload: @u8, len: u64) in thread
+    var r: WireReader
+    wire_reader_init(&r, payload, len)
+    wire_skip(&r, 5)
+    var start: u64 = 0
+    n = wire_read_string(&r, &start)
+    if not r.ok or not s.channel_open then
+        ssh_fail(s, 7)
+        return
+    end
+    -- More than the window allows would be cut off and break the stream of scp or SFTP.
+    if n > s.local_window then
+        ssh_fail(s, 10)
+        return
+    end
+    s.local_window <- s.local_window - n
+    ssh_queue_input(s, &payload[start], n)
+    ssh_feed_shell(s)
+end
+
+proc ssh_handle_window_adjust(s: @SshSession, payload: @u8, len: u64) in any
+    var r: WireReader
+    wire_reader_init(&r, payload, len)
+    wire_skip(&r, 5)
+    add = wire_read_u32(&r)
+    if r.ok then
+        s.peer_window <- s.peer_window + add as u64
+    end
+end
+
+proc ssh_scp_finished(s: @SshSession) -> bool in any
+    return scp_done(&s.scp) or scp_failed(&s.scp)
+end
+
+-- Lets an scp source add file pieces while the output buffer has room for one piece and its trailer.
+proc ssh_pump_scp(s: @SshSession) in any
+    if not s.scp_active then return end
+    while not ssh_scp_finished(s) and s.out_len + 4097 <= SSH_SHELL_OUT_CAP do
+        before = s.out_len
+        enter fs do
+            users_enter(s.uid, s.admin)
+            scp_pump(&s.scp)
+            users_leave()
+        end
+        scp_flush(&s.scp)
+        if s.out_len == before then
+            break
+        end
+    end
+end
+
+-- Moves pending shell, scp or SFTP output into CHANNEL_DATA packets within the peer's window; a failed SFTP session ends the channel once its last answer is out.
+proc ssh_pump_shell_output(s: @SshSession) in any
+    ssh_pump_scp(s)
+    while s.out_len > 0 and s.channel_open and s.peer_window > 0 and not s.close_sent do
+        var chunk = s.out_len
+        if chunk > SSH_CHUNK then chunk <- SSH_CHUNK end
+        if chunk > s.peer_window then chunk <- s.peer_window end
+        if s.peer_max_packet != 0 and chunk > s.peer_max_packet then chunk <- s.peer_max_packet end
+        var w: WireWriter
+        wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+        wire_write_u8(&w, SSH_MSG_CHANNEL_DATA)
+        wire_write_u32(&w, s.peer_channel)
+        wire_write_string(&w, &s.out[0], chunk)
+        if not ssh_packet_send(&s.pkt, &s.msg[0], w.pos) then
+            return
+        end
+        s.peer_window <- s.peer_window - chunk
+        mem.copy(&s.out[0], &s.out[chunk], s.out_len - chunk)
+        s.out_len <- s.out_len - chunk
+    end
+    if s.shell_started and shell_exited(&s.shell) and s.out_len == 0 then
+        ssh_finish_channel(s)
+    elif s.scp_active and ssh_scp_finished(s) and s.out_len == 0 then
+        ssh_finish_channel(s)
+    elif s.sftp_active and sftp_failed(&s.sftp) and s.out_len == 0 then
+        ssh_finish_channel(s)
+    elif s.peer_eof and s.input_len == 0 and s.out_len == 0 and not shell_busy(&s.shell) and not shell_in_console(&s.shell) then
+        ssh_finish_channel(s)
+    end
+end
+
+proc ssh_dispatch(s: @SshSession) in thread
+    p = &s.pkt
+    payload = &p.payload[0]
+    len = p.payload_len
+    if len == 0 then
+        ssh_fail(s, 8)
+        return
+    end
+    msg = payload[0]
+    if msg == SSH_MSG_DISCONNECT then
+        ssh_fail(s, 0)
+        return
+    end
+    if msg == SSH_MSG_IGNORE or msg == SSH_MSG_DEBUG or msg == SSH_MSG_UNIMPLEMENTED or msg == SSH_MSG_EXT_INFO then
+        return
+    end
+    if s.state == SSH_STATE_KEXINIT then
+        if msg == SSH_MSG_KEXINIT and kex_accept_client_kexinit(&s.kex, payload, len) then
+            s.state <- SSH_STATE_ECDH
+        else
+            ssh_send_disconnect(s, 3, "no common algorithms")
+        end
+        return
+    end
+    if s.state == SSH_STATE_ECDH then
+        if msg == SSH_MSG_KEX_ECDH_INIT then
+            n = kex_ecdh_reply(&s.kex, payload, len, &s.msg[0], SSH_PAYLOAD_CAP)
+            if n == 0 then
+                ssh_send_disconnect(s, 3, "key exchange failed")
+                return
+            end
+            ssh_send(s, n)
+            ssh_send_newkeys(s)
+            mem.copy(&p.send_key[0], &s.kex.key_s2c[0], 64)
+            p.send_crypt <- true
+            s.state <- SSH_STATE_NEWKEYS
+        else
+            ssh_send_disconnect(s, 3, "expected ECDH init")
+        end
+        return
+    end
+    if s.state == SSH_STATE_NEWKEYS then
+        if msg == SSH_MSG_NEWKEYS then
+            mem.copy(&p.recv_key[0], &s.kex.key_c2s[0], 64)
+            p.recv_crypt <- true
+            if s.rekey_return != SSH_STATE_IDLE then
+                s.state <- s.rekey_return
+                s.rekey_return <- SSH_STATE_IDLE
+            else
+                s.state <- SSH_STATE_AUTH
+            end
+        else
+            ssh_send_disconnect(s, 3, "expected NEWKEYS")
+        end
+        return
+    end
+    if msg == SSH_MSG_KEXINIT then
+        if (s.state == SSH_STATE_AUTH or s.state == SSH_STATE_CONNECTED) and kex_accept_client_kexinit(&s.kex, payload, len) then
+            n = kex_build_kexinit(&s.kex)
+            mem.copy(&s.msg[0], &s.kex.server_init[0], n)
+            ssh_send(s, n)
+            s.rekey_return <- s.state
+            s.state <- SSH_STATE_ECDH
+            ssh_rekeys <- ssh_rekeys + 1
+        else
+            ssh_send_disconnect(s, 3, "rekeying failed")
+        end
+        return
+    end
+    if s.state == SSH_STATE_AUTH then
+        if msg == SSH_MSG_SERVICE_REQUEST then
+            ssh_handle_service_request(s, payload, len)
+        elif msg == SSH_MSG_USERAUTH_REQUEST then
+            ssh_handle_userauth(s, payload, len)
+        else
+            ssh_send_disconnect(s, 2, "unexpected message before authentication")
+        end
+        return
+    end
+    if s.state == SSH_STATE_CONNECTED then
+        if msg == SSH_MSG_GLOBAL_REQUEST then
+            ssh_handle_global_request(s, payload, len)
+        elif msg == SSH_MSG_CHANNEL_OPEN then
+            ssh_handle_channel_open(s, payload, len)
+        elif msg == SSH_MSG_CHANNEL_REQUEST then
+            ssh_handle_channel_request(s, payload, len)
+        elif msg == SSH_MSG_CHANNEL_DATA then
+            ssh_handle_channel_data(s, payload, len)
+        elif msg == SSH_MSG_CHANNEL_WINDOW_ADJUST then
+            ssh_handle_window_adjust(s, payload, len)
+        elif msg == SSH_MSG_CHANNEL_EOF then
+            s.peer_eof <- true
+            ssh_feed_shell(s)
+        elif msg == SSH_MSG_CHANNEL_CLOSE then
+            ssh_finish_channel(s)
+            ssh_fail(s, 0)
+        elif msg == SSH_MSG_USERAUTH_REQUEST or msg == SSH_MSG_SERVICE_REQUEST then
+            return
+        else
+            var w: WireWriter
+            wire_writer_init(&w, &s.msg[0], SSH_PAYLOAD_CAP)
+            wire_write_u8(&w, SSH_MSG_UNIMPLEMENTED)
+            wire_write_u32(&w, p.recv_seq - 1)
+            ssh_send(s, w.pos)
+        end
+    end
+end
+
+-- One step of an active session: read, dispatch, step a running conversion of the shell, pump output, flush, close.
+proc ssh_step(s: @SshSession) in thread
+    if sock_state(s.conn) == TCP_CLOSED then
+        s.state <- SSH_STATE_IDLE
+        ssh_disconnects <- ssh_disconnects + 1
+        return
+    end
+    -- A client that has not logged in within a minute frees its slot for others.
+    if s.uid == USERS_NONE and s.state != SSH_STATE_CLOSING and pit_ticks() >= s.login_deadline then
+        ssh_fail(s, 11)
+    end
+    ssh_packet_fill(&s.pkt)
+    if s.state == SSH_STATE_VERSION then
+        ssh_handle_version(s)
+    end
+    if s.state != SSH_STATE_VERSION and s.state != SSH_STATE_CLOSING then
+        var guard: u64 = 0
+        while s.state != SSH_STATE_CLOSING and guard < 16 and ssh_packet_recv(&s.pkt) do
+            ssh_dispatch(s)
+            guard <- guard + 1
+        end
+        if s.pkt.failed then
+            ssh_fail(s, 9)
+        end
+    end
+    if s.state == SSH_STATE_CONNECTED then
+        ssh_feed_shell(s)
+        if s.shell_started and s.out_len < SSH_SHELL_OUT_CAP / 2 then
+            shell_pump(&s.shell)
+        end
+        ssh_pump_shell_output(s)
+    end
+    ssh_packet_flush(&s.pkt)
+    if s.state == SSH_STATE_CLOSING and (s.pkt.out_len == 0 or pit_ticks() >= s.close_deadline) then
+        ssh_end_session(s)
+        return
+    end
+    if s.close_sent and pit_ticks() >= s.close_deadline then
+        ssh_end_session(s)
+        return
+    end
+    if sock_peer_closed(s.conn) and s.pkt.in_len == 0 and s.pkt.out_len == 0 then
+        ssh_end_session(s)
+    end
+end
+
+-- One step of the server: accept new clients, then step every active session with ssh_current naming it for the output hooks.
+proc ssh_poll() in thread
+    ssh_accept()
+    for i in 0 .. SSH_MAX_SESSIONS do
+        if ssh_sessions[i].state != SSH_STATE_IDLE then
+            ssh_current <- i
+            ssh_step(&ssh_sessions[i])
+        end
+    end
+    ssh_current <- SSH_MAX_SESSIONS
+end
+
+proc ssh_selftest() -> bool in any
+    return kex_host_key_ready()
+end

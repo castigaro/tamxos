@@ -1,0 +1,1221 @@
+-- The exFAT volume of a mount under /mnt, read and written: the allocation bitmap, FAT chains and contiguous files, directory entry sets with their checksums and name hashes over the up-case table, and names in UTF-16.
+
+use "blkdev.tmxl"
+use "fat.tmxl"
+use "mnt.tmxl"
+use "rtc.tmxl"
+
+const EX_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const EX_EOC: u64 = 0xFFFFFFFF
+const EX_SET_MAX: u64 = 19
+const EX_NAME_MAX: u64 = 255
+
+const EX_T_BITMAP: u64 = 0x81
+const EX_T_UPCASE: u64 = 0x82
+const EX_T_LABEL: u64 = 0x83
+const EX_T_FILE: u64 = 0x85
+const EX_T_STREAM: u64 = 0xC0
+const EX_T_NAME: u64 = 0xC1
+
+const EX_A_DIR: u64 = 0x10
+const EX_A_ARCHIVE: u64 = 0x20
+const EX_F_ALLOC: u64 = 0x01
+const EX_F_NOFAT: u64 = 0x02
+
+-- Why exfat_mount refuses, as mnt.tmxl tells it.
+const EX_OK: u64 = 0
+const EX_E_READ: u64 = 1
+const EX_E_MAGIC: u64 = 2
+const EX_E_GEOMETRY: u64 = 4
+const EX_E_ROOT: u64 = 5
+
+static ex_on : bool in fs
+static ex_dev : u64 in fs
+static ex_first : u64 in fs
+static ex_sectors : u64 in fs
+-- In 512-byte sectors from the partition's start: the FAT, the cluster heap, and a cluster's length; and the cluster's bytes.
+static ex_fat : u64 in fs
+static ex_heap : u64 in fs
+static ex_spc : u64 in fs
+static ex_cluster : u64 in fs
+static ex_clusters : u64 in fs
+static ex_root : u64 in fs
+static ex_bm_first : u64 in fs
+static ex_bm_size : u64 in fs
+static ex_free : u64 in fs
+
+static ex_boot : [u8; 512] in fs
+static ex_sec : [u8; 512] in fs
+static ex_sec_lba : u64 in fs = 0xFFFFFFFFFFFFFFFF
+-- Where ex_ent left its entry in ex_sec.
+static ex_e : u64 in fs
+static ex_fat_sec : [u8; 512] in fs
+static ex_fat_lba : u64 in fs = 0xFFFFFFFFFFFFFFFF
+static ex_fat_dirty : bool in fs
+static ex_bm_sec : [u8; 512] in fs
+static ex_bm_lba : u64 in fs = 0xFFFFFFFFFFFFFFFF
+static ex_bm_dirty : bool in fs
+static ex_up : [u8; 131072] in fs
+static ex_buf : [u8; 512] in fs
+static ex_zero : [u8; 512] in fs
+
+-- A directory: its first cluster, whether it lies in one run without a chain, its size, and where its own entry set lies in its parent (pset EX_NONE for the root).
+record ExDir
+    first   : u64
+    nofat   : bool
+    size    : u64
+    pfirst  : u64
+    pnofat  : bool
+    psize   : u64
+    pset    : u64
+end
+
+-- The entry set ex_read_set read: where it starts, how many entries it has, and its fields.
+static ex_set : [u8; 640] in fs
+static ex_set_off : u64 in fs
+static ex_set_count : u64 in fs
+static ex_s_attr : u64 in fs
+static ex_s_flags : u64 in fs
+static ex_s_namelen : u64 in fs
+static ex_s_first : u64 in fs
+static ex_s_size : u64 in fs
+static ex_s_valid : u64 in fs
+static ex_s_name : [u8; 512] in fs
+static ex_name : [u8; 1024] in fs
+static ex_name_len : u64 in fs
+
+-- The name looked for, in upper case UTF-16, and as given.
+static ex_want : [u8; 512] in fs
+static ex_want_len : u64 in fs
+static ex_new : [u8; 512] in fs
+static ex_new_len : u64 in fs
+
+static ex_d : ExDir in fs
+static ex_pd : ExDir in fs
+static ex_list_dir : ExDir in fs
+static ex_list_off : u64 in fs
+static ex_list_count : u64 in fs
+static ex_is_root : bool in fs
+
+-- The chain position the last mapping reached, so that a stream read in order walks its chain once.
+static ex_map_first : u64 in fs
+static ex_map_index : u64 in fs
+static ex_map_cluster : u64 in fs
+
+-- The file written in pieces: its path, size, clusters and progress.
+static ex_st_on : bool in fs
+static ex_st_path : [u8; 256] in fs
+static ex_st_len : u64 in fs
+static ex_st_size : u64 in fs
+static ex_st_first : u64 in fs
+static ex_st_nofat : bool in fs
+static ex_st_pos : u64 in fs
+static ex_alloc_nofat : bool in fs
+-- The clock for the times of entry sets; host tests replace it.
+static ex_clock : proc() -> u64 in fs in fs = fs_unix
+
+-- Bytes
+
+proc ex_r16(p: @u8, at: u64) -> u64 in fs
+    return p[at] as u64 | (p[at + 1] as u64 << 8)
+end
+
+proc ex_r32(p: @u8, at: u64) -> u64 in fs
+    return ex_r16(p, at) | (ex_r16(p, at + 2) << 16)
+end
+
+proc ex_r64(p: @u8, at: u64) -> u64 in fs
+    return ex_r32(p, at) | (ex_r32(p, at + 4) << 32)
+end
+
+proc ex_w16(p: @u8, at: u64, v: u64) in fs
+    p[at] <- (v & 0xFF) as u8
+    p[at + 1] <- (v >> 8 & 0xFF) as u8
+end
+
+proc ex_w32(p: @u8, at: u64, v: u64) in fs
+    ex_w16(p, at, v & 0xFFFF)
+    ex_w16(p, at + 2, v >> 16 & 0xFFFF)
+end
+
+proc ex_w64(p: @u8, at: u64, v: u64) in fs
+    ex_w32(p, at, v & 0xFFFFFFFF)
+    ex_w32(p, at + 4, v >> 32)
+end
+
+proc ex_fail(code: u64) -> bool in fs
+    return fat_fail(code)
+end
+
+proc ex_dir_copy(dst: @ExDir, src: @ExDir) in fs
+    dst.first <- src.first
+    dst.nofat <- src.nofat
+    dst.size <- src.size
+    dst.pfirst <- src.pfirst
+    dst.pnofat <- src.pnofat
+    dst.psize <- src.psize
+    dst.pset <- src.pset
+end
+
+-- Sectors
+
+proc ex_rd(lba: u64, buf: @u8) -> bool in fs
+    if lba >= ex_sectors or not blkdev_read(ex_dev, ex_first + lba, 1, buf) then return ex_fail(FAT_E_IO) end
+    return true
+end
+
+proc ex_wr(lba: u64, buf: @u8) -> bool in fs
+    if lba >= ex_sectors or not blkdev_write(ex_dev, ex_first + lba, 1, buf) then return ex_fail(FAT_E_IO) end
+    if lba == ex_sec_lba and buf != &ex_sec[0] then ex_sec_lba <- EX_NONE end
+    return true
+end
+
+proc ex_lba(c: u64) -> u64 in fs
+    return ex_heap + (c - 2) * ex_spc
+end
+
+proc ex_valid(c: u64) -> bool in fs
+    return c >= 2 and c < ex_clusters + 2
+end
+
+-- The FAT
+
+proc ex_fat_flush() -> bool in fs
+    if not ex_fat_dirty then return true end
+    if not ex_wr(ex_fat_lba, &ex_fat_sec[0]) then return false end
+    ex_fat_dirty <- false
+    return true
+end
+
+proc ex_fat_load(c: u64) -> bool in fs
+    lba = ex_fat + c * 4 / 512
+    if lba == ex_fat_lba then return true end
+    if not ex_fat_flush() then return false end
+    ex_fat_lba <- EX_NONE
+    if not ex_rd(lba, &ex_fat_sec[0]) then return false end
+    ex_fat_lba <- lba
+    return true
+end
+
+proc ex_fat_get(c: u64) -> u64 in fs
+    if not ex_fat_load(c) then return EX_NONE end
+    return ex_r32(&ex_fat_sec[0], c * 4 % 512)
+end
+
+proc ex_fat_set(c: u64, v: u64) -> bool in fs
+    if not ex_fat_load(c) then return false end
+    ex_w32(&ex_fat_sec[0], c * 4 % 512, v)
+    ex_fat_dirty <- true
+    return true
+end
+
+-- The cluster at index i of a stream that starts at first, without a chain when nofat; EX_NONE when the stream ends before it.
+proc ex_map(first: u64, nofat: bool, i: u64) -> u64 in fs
+    if nofat then
+        c = first + i
+        if not ex_valid(c) then return EX_NONE end
+        return c
+    end
+    var c = first
+    var k: u64 = 0
+    if ex_map_first == first and ex_map_index <= i and ex_map_first != 0 then
+        c <- ex_map_cluster
+        k <- ex_map_index
+    end
+    while k < i do
+        if not ex_valid(c) then return EX_NONE end
+        c <- ex_fat_get(c)
+        k <- k + 1
+    end
+    if not ex_valid(c) then return EX_NONE end
+    ex_map_first <- first
+    ex_map_index <- i
+    ex_map_cluster <- c
+    return c
+end
+
+-- The 512-byte sector at byte offset off of a stream; EX_NONE past its clusters.
+proc ex_stream_lba(first: u64, nofat: bool, off: u64) -> u64 in fs
+    c = ex_map(first, nofat, off / ex_cluster)
+    if c == EX_NONE then return EX_NONE end
+    return ex_lba(c) + off % ex_cluster / 512
+end
+
+-- The allocation bitmap
+
+proc ex_bm_flush() -> bool in fs
+    if not ex_bm_dirty then return true end
+    if not ex_wr(ex_bm_lba, &ex_bm_sec[0]) then return false end
+    ex_bm_dirty <- false
+    return true
+end
+
+-- Loads the bitmap sector that holds the bit of cluster c.
+proc ex_bm_load(c: u64) -> bool in fs
+    byte = (c - 2) / 8
+    lba = ex_stream_lba(ex_bm_first, false, byte - byte % 512)
+    if lba == EX_NONE then return ex_fail(FAT_E_DAMAGED) end
+    if lba == ex_bm_lba then return true end
+    if not ex_bm_flush() then return false end
+    ex_bm_lba <- EX_NONE
+    if not ex_rd(lba, &ex_bm_sec[0]) then return false end
+    ex_bm_lba <- lba
+    return true
+end
+
+-- True when cluster c is in use, or the bitmap cannot be read.
+proc ex_bm_get(c: u64) -> bool in fs
+    if not ex_bm_load(c) then return true end
+    i = c - 2
+    return ex_bm_sec[i / 8 % 512] & (1 << (i % 8)) as u8 != 0
+end
+
+proc ex_bm_set(c: u64, used: bool) -> bool in fs
+    if not ex_bm_load(c) then return false end
+    i = c - 2
+    at = i / 8 % 512
+    bit = (1 << (i % 8)) as u8
+    was = ex_bm_sec[at] & bit != 0
+    if used then ex_bm_sec[at] <- ex_bm_sec[at] | bit else ex_bm_sec[at] <- ex_bm_sec[at] & ~bit end
+    if was and not used then ex_free <- ex_free + 1 end
+    if used and not was then ex_free <- ex_free - 1 end
+    ex_bm_dirty <- true
+    return true
+end
+
+-- Mounting
+
+proc exfat_mounted() -> bool in fs
+    return ex_on
+end
+
+proc exfat_on_partition(dev: u64, first: u64) -> bool in fs
+    return ex_on and ex_dev == dev and ex_first == first
+end
+
+proc exfat_stream_active() -> bool in fs
+    return ex_st_on
+end
+
+-- Writes back what the caches still hold.
+proc exfat_sync() -> bool in fs
+    if not ex_on then return true end
+    if not ex_fat_flush() or not ex_bm_flush() then return false end
+    if not blkdev_flush(ex_dev) then return ex_fail(FAT_E_IO) end
+    return true
+end
+
+proc exfat_umount() in fs
+    if ex_on then exfat_sync() end
+    ex_on <- false
+    ex_st_on <- false
+    ex_fat_lba <- EX_NONE
+    ex_bm_lba <- EX_NONE
+    ex_sec_lba <- EX_NONE
+    ex_map_first <- 0
+end
+
+proc exfat_is_boot(p: @u8) -> bool in fs
+    o = "EXFAT   "
+    for k in 0 .. 8 do
+        if p[3 + k] != o.bytes[k] then return false end
+    end
+    return p[510] == 0x55 and p[511] == 0xAA
+end
+
+-- Takes the partition as the volume after checking its boot sector and finding the bitmap and the up-case table in the root; EX_OK or why not.
+proc exfat_mount(dev: u64, first: u64, sectors: u64) -> u64 in fs
+    exfat_umount()
+    if sectors < 64 or not blkdev_read(dev, first, 1, &ex_boot[0]) then return EX_E_READ end
+    b = &ex_boot[0]
+    if not exfat_is_boot(b) then return EX_E_MAGIC end
+    bps = b[0x6C] as u64
+    spc = b[0x6D] as u64
+    if bps < 9 or bps > 12 or bps + spc > 25 then return EX_E_GEOMETRY end
+    scale = 1 << (bps - 9)
+    ex_dev <- dev
+    ex_first <- first
+    ex_sectors <- sectors
+    ex_fat <- ex_r32(b, 0x50) * scale
+    ex_heap <- ex_r32(b, 0x58) * scale
+    ex_spc <- (1 << spc) * scale
+    ex_cluster <- ex_spc * 512
+    ex_clusters <- ex_r32(b, 0x5C)
+    ex_root <- ex_r32(b, 0x60)
+    if ex_r64(b, 0x48) * scale > sectors or ex_heap + ex_clusters * ex_spc > sectors or not ex_valid(ex_root) then return EX_E_GEOMETRY end
+    ex_on <- true
+    ex_map_first <- 0
+    for k in 0 .. 65536 do
+        ex_up[2 * k] <- (k & 0xFF) as u8
+        ex_up[2 * k + 1] <- (k >> 8) as u8
+    end
+    -- The root's entries name the bitmap and the up-case table.
+    ex_bm_first <- 0
+    if not ex_root_dir(&ex_d) then
+        ex_on <- false
+        return EX_E_ROOT
+    end
+    var off: u64 = 0
+    var up_first: u64 = 0
+    var up_size: u64 = 0
+    while off < ex_d.size do
+        if not ex_ent(&ex_d, off) then
+            ex_on <- false
+            return EX_E_ROOT
+        end
+        e = &ex_sec[ex_e]
+        t = e[0] as u64
+        if t == 0 then break end
+        if t == EX_T_BITMAP and e[1] & 1 == 0 then
+            ex_bm_first <- ex_r32(e, 20)
+            ex_bm_size <- ex_r64(e, 24)
+        elif t == EX_T_UPCASE then
+            up_first <- ex_r32(e, 20)
+            up_size <- ex_r64(e, 24)
+        end
+        off <- off + 32
+    end
+    if not ex_valid(ex_bm_first) or ex_bm_size * 8 < ex_clusters then
+        ex_on <- false
+        return EX_E_ROOT
+    end
+    if ex_valid(up_first) and up_size <= 131072 then ex_load_upcase(up_first, up_size) end
+    ex_free <- 0
+    for c in 2 .. ex_clusters + 2 do
+        if not ex_bm_get(c) then ex_free <- ex_free + 1 end
+    end
+    return EX_OK
+end
+
+-- Unpacks the up-case table: a unit of 0xFFFF and a count skip that many identical units.
+proc ex_load_upcase(first: u64, size: u64) in fs
+    var idx: u64 = 0
+    var pos: u64 = 0
+    var skip = false
+    while pos + 2 <= size and idx < 65536 do
+        if pos % 512 == 0 then
+            lba = ex_stream_lba(first, false, pos)
+            if lba == EX_NONE or not ex_rd(lba, &ex_buf[0]) then return end
+        end
+        v = ex_r16(&ex_buf[0], pos % 512)
+        pos <- pos + 2
+        if skip then
+            idx <- idx + v
+            skip <- false
+        elif v == 0xFFFF then
+            skip <- true
+        else
+            ex_up[2 * idx] <- (v & 0xFF) as u8
+            ex_up[2 * idx + 1] <- (v >> 8) as u8
+            idx <- idx + 1
+        end
+    end
+end
+
+proc ex_upper(u: u64) -> u64 in fs
+    if u >= 65536 then return u end
+    return ex_r16(&ex_up[0], 2 * u)
+end
+
+proc exfat_use(dev: u64, first: u64, sectors: u64) -> bool in fs
+    if ex_on and ex_dev == dev and ex_first == first and ex_sectors == sectors then return true end
+    if ex_st_on then return ex_fail(FAT_E_BUSY) end
+    if exfat_mount(dev, first, sectors) == EX_OK then return true end
+    return ex_fail(FAT_E_DAMAGED)
+end
+
+-- The label of the exFAT volume on the partition into out, for the list of partitions; its length, 0 when it has none.
+proc exfat_label(dev: u64, first: u64, sectors: u64, out: @u8, cap: u64) -> u64 in fs
+    if ex_st_on then return 0 end
+    var n: u64 = 0
+    if exfat_mount(dev, first, sectors) == EX_OK then
+        var off: u64 = 0
+        while off < ex_d.size and off < 8192 and ex_ent(&ex_d, off) do
+            e = &ex_sec[ex_e]
+            if e[0] == 0 then break end
+            if e[0] as u64 == EX_T_LABEL then
+                chars = e[1] as u64
+                if chars <= 11 then n <- fat_utf8(&e[2], chars, out, cap) end
+                break
+            end
+            off <- off + 32
+        end
+    end
+    exfat_umount()
+    return n
+end
+
+-- Directories
+
+-- The root as a directory: its chain from the boot sector, its size from the chain's length.
+proc ex_root_dir(d: @ExDir) -> bool in fs
+    d.first <- ex_root
+    d.nofat <- false
+    d.pset <- EX_NONE
+    var n: u64 = 0
+    var c = ex_root
+    while ex_valid(c) and n <= ex_clusters do
+        n <- n + 1
+        c <- ex_fat_get(c)
+    end
+    if n == 0 or n > ex_clusters then return ex_fail(FAT_E_DAMAGED) end
+    d.size <- n * ex_cluster
+    return true
+end
+
+-- Reads the sector of the entry at offset off of the directory into ex_sec and its place into ex_e.
+proc ex_ent(d: @ExDir, off: u64) -> bool in fs
+    lba = ex_stream_lba(d.first, d.nofat, off)
+    if lba == EX_NONE then return ex_fail(FAT_E_DAMAGED) end
+    if lba != ex_sec_lba then
+        ex_sec_lba <- EX_NONE
+        if not ex_rd(lba, &ex_sec[0]) then return false end
+        ex_sec_lba <- lba
+    end
+    ex_e <- off % 512
+    return true
+end
+
+-- Writes the 32 bytes at e as the entry at offset off of the directory.
+proc ex_ent_put(d: @ExDir, off: u64, e: @u8) -> bool in fs
+    if not ex_ent(d, off) then return false end
+    mem.copy(&ex_sec[ex_e], e, 32)
+    return ex_wr(ex_sec_lba, &ex_sec[0])
+end
+
+proc ex_set_sum(p: @u8, count: u64) -> u64 in fs
+    var s: u64 = 0
+    for i in 0 .. count * 32 do
+        if i != 2 and i != 3 then s <- ((((s & 1) << 15) | (s >> 1)) + p[i] as u64) & 0xFFFF end
+    end
+    return s
+end
+
+-- The name hash over the units of a name in upper case.
+proc ex_name_hash(p: @u8, units: u64) -> u64 in fs
+    var h: u64 = 0
+    for k in 0 .. units do
+        u = ex_upper(ex_r16(p, 2 * k))
+        h <- ((((h & 1) << 15) | (h >> 1)) + (u & 0xFF)) & 0xFFFF
+        h <- ((((h & 1) << 15) | (h >> 1)) + (u >> 8)) & 0xFFFF
+    end
+    return h
+end
+
+-- Reads the entry set at offset off into ex_set and its fields; false when it is broken.
+proc ex_read_set(d: @ExDir, off: u64) -> bool in fs
+    if not ex_ent(d, off) then return false end
+    sc = ex_sec[ex_e + 1] as u64
+    if sc < 2 or sc > EX_SET_MAX - 1 or off + 32 * (sc + 1) > d.size then return ex_fail(FAT_E_DAMAGED) end
+    for k in 0 .. sc + 1 do
+        if not ex_ent(d, off + 32 * k) then return false end
+        mem.copy(&ex_set[32 * k], &ex_sec[ex_e], 32)
+    end
+    s = &ex_set[0]
+    if ex_r16(s, 2) != ex_set_sum(s, sc + 1) or s[32] as u64 != EX_T_STREAM then return ex_fail(FAT_E_DAMAGED) end
+    ex_set_off <- off
+    ex_set_count <- sc + 1
+    ex_s_attr <- ex_r16(s, 4)
+    st = &s[32]
+    ex_s_flags <- st[1] as u64
+    ex_s_namelen <- st[3] as u64
+    ex_s_valid <- ex_r64(st, 8)
+    ex_s_first <- ex_r32(st, 20)
+    ex_s_size <- ex_r64(st, 24)
+    var n: u64 = 0
+    for k in 2 .. sc + 1 do
+        q = &s[32 * k]
+        if q[0] as u64 != EX_T_NAME then return ex_fail(FAT_E_DAMAGED) end
+        for j in 0 .. 15 do
+            if n < ex_s_namelen then
+                ex_s_name[2 * n] <- q[2 + 2 * j]
+                ex_s_name[2 * n + 1] <- q[3 + 2 * j]
+                n <- n + 1
+            end
+        end
+    end
+    if n != ex_s_namelen or n == 0 then return ex_fail(FAT_E_DAMAGED) end
+    ex_name_len <- fat_utf8(&ex_s_name[0], n, &ex_name[0], 1024)
+    return true
+end
+
+-- True when the set ex_read_set read has the name in ex_want, compared in upper case.
+proc ex_set_is_want() -> bool in fs
+    if ex_s_namelen != ex_want_len then return false end
+    for k in 0 .. ex_want_len do
+        if ex_upper(ex_r16(&ex_s_name[0], 2 * k)) != ex_r16(&ex_want[0], 2 * k) then return false end
+    end
+    return true
+end
+
+-- Searches the directory for the name in ex_want; true with its set in ex_set, false with FAT_E_NOT_FOUND or another error.
+proc ex_find(d: @ExDir) -> bool in fs
+    fat_fail(FAT_E_NONE)
+    var off: u64 = 0
+    while off < d.size do
+        if not ex_ent(d, off) then return false end
+        t = ex_sec[ex_e] as u64
+        if t == 0 then return ex_fail(FAT_E_NOT_FOUND) end
+        if t == EX_T_FILE and ex_read_set(d, off) then
+            if ex_set_is_want() then return true end
+            off <- off + 32 * ex_set_count
+        else
+            off <- off + 32
+        end
+    end
+    return ex_fail(FAT_E_NOT_FOUND)
+end
+
+-- Sets ex_want and ex_new to the UTF-8 name p[0..n), in upper case and as given.
+proc ex_set_want(p: @u8, n: u64) -> bool in fs
+    if not fat_utf16(p, n) or fat_wu_len > EX_NAME_MAX then return ex_fail(FAT_E_NAME) end
+    mem.copy(&ex_new[0], &fat_wu[0], 2 * fat_wu_len)
+    ex_new_len <- fat_wu_len
+    for k in 0 .. fat_wu_len do ex_w16(&ex_want[0], 2 * k, ex_upper(ex_r16(&fat_wu[0], 2 * k))) end
+    ex_want_len <- fat_wu_len
+    return true
+end
+
+-- Makes d the directory the set in ex_set describes, its own set lying in pd.
+proc ex_dir_of_set(pd: @ExDir, d: @ExDir) in fs
+    first = ex_s_first
+    nofat = ex_s_flags & EX_F_NOFAT != 0
+    size = ex_s_size
+    d.pfirst <- pd.first
+    d.pnofat <- pd.nofat
+    d.psize <- pd.size
+    d.pset <- ex_set_off
+    d.first <- first
+    d.nofat <- nofat
+    d.size <- size
+end
+
+-- Walks the path of n bytes: true with the last set in ex_set and its directory in ex_pd, or, for the root, ex_is_root and the root in ex_d.
+proc ex_walk(path: @u8, n: u64) -> bool in fs
+    fat_fail(FAT_E_NONE)
+    if not ex_root_dir(&ex_d) then return false end
+    ex_is_root <- true
+    var i: u64 = 0
+    while i < n and path[i] == '/' do i <- i + 1 end
+    while i < n do
+        var j = i
+        while j < n and path[j] != '/' do j <- j + 1 end
+        if not ex_is_root then
+            if ex_s_attr & EX_A_DIR == 0 then return ex_fail(FAT_E_NOT_DIR) end
+            ex_dir_of_set(&ex_pd, &ex_d)
+        end
+        ex_dir_copy(&ex_pd, &ex_d)
+        if not ex_set_want(&path[i], j - i) or not ex_find(&ex_pd) then return false end
+        ex_is_root <- false
+        i <- j
+        while i < n and path[i] == '/' do i <- i + 1 end
+    end
+    return true
+end
+
+-- Splits a path into its directory, which ex_walk then finds as ex_d, and its last name in ex_want and ex_new; false for the root or a missing directory.
+static ex_leaf_at : u64 in fs
+static ex_leaf_len : u64 in fs
+
+proc ex_parent(path: @u8, n: u64) -> bool in fs
+    var e = n
+    while e > 0 and path[e - 1] == '/' do e <- e - 1 end
+    var s = e
+    while s > 0 and path[s - 1] != '/' do s <- s - 1 end
+    if s == e then return ex_fail(FAT_E_DENIED) end
+    if not fat_long_ok(&path[s], e - s) then return ex_fail(FAT_E_NAME) end
+    if not ex_walk(path, s) then return false end
+    if not ex_is_root then
+        if ex_s_attr & EX_A_DIR == 0 then return ex_fail(FAT_E_NOT_DIR) end
+        ex_dir_of_set(&ex_pd, &ex_d)
+    end
+    ex_leaf_at <- s
+    ex_leaf_len <- e - s
+    return ex_set_want(&path[s], e - s)
+end
+
+-- Reading
+
+proc ex_ready() -> bool in fs
+    if not ex_on then return ex_fail(FAT_E_NO_MOUNT) end
+    if not mnt_allowed then return ex_fail(FAT_E_DENIED) end
+    return true
+end
+
+proc exfat_kind(path: @u8, n: u64) -> u64 in fs
+    if not ex_ready() or not ex_walk(path, n) then return FAT_KIND_NONE end
+    if ex_is_root or ex_s_attr & EX_A_DIR != 0 then return FAT_KIND_DIR end
+    return FAT_KIND_FILE
+end
+
+proc exfat_size(path: @u8, n: u64) -> u64 in fs
+    k = exfat_kind(path, n)
+    if k == FAT_KIND_NONE then return FAT_NONE end
+    if k == FAT_KIND_DIR then
+        fat_fail(FAT_E_IS_DIR)
+        return FAT_NONE
+    end
+    return ex_s_size
+end
+
+proc exfat_read(path: @u8, n: u64, offset: u64, buf: @u8, cap: u64) -> u64 in fs
+    size = exfat_size(path, n)
+    if size == FAT_NONE then return FAT_NONE end
+    if offset >= size then return 0 end
+    var m = size - offset
+    if m > cap then m <- cap end
+    first = ex_s_first
+    nofat = ex_s_flags & EX_F_NOFAT != 0
+    valid = ex_s_valid
+    var done: u64 = 0
+    while done < m do
+        pos = offset + done
+        off = pos % 512
+        var part = 512 - off
+        if part > m - done then part <- m - done end
+        if pos >= valid then
+            mem.set(&buf[done], 0, part)
+        else
+            lba = ex_stream_lba(first, nofat, pos)
+            if lba == EX_NONE then
+                ex_fail(FAT_E_DAMAGED)
+                return FAT_NONE
+            end
+            -- Whole sectors in a run of the cluster go in one read.
+            if off == 0 and m - done >= 512 and pos + 512 <= valid then
+                var count = (m - done) / 512
+                left = (ex_cluster - pos % ex_cluster) / 512
+                if count > left then count <- left end
+                if pos + count * 512 > valid then count <- (valid - pos) / 512 end
+                if not blkdev_read(ex_dev, ex_first + lba, count, &buf[done]) then
+                    ex_fail(FAT_E_IO)
+                    return FAT_NONE
+                end
+                part <- count * 512
+            else
+                if not ex_rd(lba, &ex_buf[0]) then return FAT_NONE end
+                mem.copy(&buf[done], &ex_buf[off], part)
+                if pos + part > valid then mem.set(&buf[done + valid - pos], 0, pos + part - valid) end
+            end
+        end
+        done <- done + part
+    end
+    return m
+end
+
+proc exfat_list_open(path: @u8, n: u64) -> bool in fs
+    ex_list_count <- 0
+    k = exfat_kind(path, n)
+    if k == FAT_KIND_NONE then return false end
+    if k != FAT_KIND_DIR then return ex_fail(FAT_E_NOT_DIR) end
+    if ex_is_root then ex_dir_copy(&ex_list_dir, &ex_d) else ex_dir_of_set(&ex_pd, &ex_list_dir) end
+    ex_list_off <- 0
+    return true
+end
+
+-- Writes the next entry of the open directory as a line "name size" or "name/" into out; its length, 0 at the end, FAT_NONE on an error.
+proc exfat_list_next(out: @u8, cap: u64) -> u64 in fs
+    d = &ex_list_dir
+    while ex_list_off < d.size do
+        if not ex_ent(d, ex_list_off) then return FAT_NONE end
+        t = ex_sec[ex_e] as u64
+        if t == 0 then return 0 end
+        if t == EX_T_FILE and ex_read_set(d, ex_list_off) then
+            ex_list_off <- ex_list_off + 32 * ex_set_count
+            var p = blkdev_put_bytes(out, cap, 0, &ex_name[0], ex_name_len)
+            if ex_s_attr & EX_A_DIR != 0 then
+                p <- blkdev_put_str(out, cap, p, "/")
+            else
+                p <- blkdev_put_str(out, cap, p, " ")
+                p <- blkdev_put_dec(out, cap, p, ex_s_size)
+            end
+            p <- blkdev_put_str(out, cap, p, "\n")
+            ex_list_count <- ex_list_count + 1
+            return p
+        end
+        ex_list_off <- ex_list_off + 32
+    end
+    return 0
+end
+
+-- Writing: the volume flag, clusters and entry sets
+
+-- Sets or clears VolumeDirty in the boot sector, which its checksum leaves out.
+proc ex_mark(dirty: bool) -> bool in fs
+    if not ex_rd(0, &ex_buf[0]) then return false end
+    var f = ex_r16(&ex_buf[0], 0x6A)
+    if dirty then f <- f | 2 else f <- f & ~2 end
+    ex_w16(&ex_buf[0], 0x6A, f)
+    return ex_wr(0, &ex_buf[0])
+end
+
+-- Zeroes cluster c.
+proc ex_zero_cluster(c: u64) -> bool in fs
+    for k in 0 .. ex_spc do
+        if not ex_wr(ex_lba(c) + k, &ex_zero[0]) then return false end
+    end
+    return true
+end
+
+-- Takes count clusters for a stream: one run without a chain when the bitmap has one, else a chain over free clusters; the first, with ex_alloc_nofat telling which; 0 on failure.
+proc ex_alloc(count: u64) -> u64 in fs
+    ex_alloc_nofat <- true
+    if count == 0 then return 0 end
+    if count > ex_free then
+        ex_fail(FAT_E_NO_SPACE)
+        return 0
+    end
+    var run: u64 = 0
+    var start: u64 = 0
+    for c in 2 .. ex_clusters + 2 do
+        if ex_bm_get(c) then
+            run <- 0
+        else
+            if run == 0 then start <- c end
+            run <- run + 1
+            if run == count then
+                for k in start .. start + count do
+                    if not ex_bm_set(k, true) then return 0 end
+                end
+                return start
+            end
+        end
+    end
+    -- No run is long enough: the free clusters are chained in order.
+    ex_alloc_nofat <- false
+    var first: u64 = 0
+    var prev: u64 = 0
+    var got: u64 = 0
+    var c: u64 = 2
+    while got < count and c < ex_clusters + 2 do
+        if not ex_bm_get(c) then
+            if not ex_bm_set(c, true) then return 0 end
+            if prev == 0 then
+                first <- c
+            elif not ex_fat_set(prev, c) then
+                return 0
+            end
+            prev <- c
+            got <- got + 1
+        end
+        c <- c + 1
+    end
+    if got < count or not ex_fat_set(prev, EX_EOC) then
+        ex_fail(FAT_E_NO_SPACE)
+        return 0
+    end
+    return first
+end
+
+-- Gives back the clusters of a stream of size bytes.
+proc ex_release(first: u64, nofat: bool, size: u64) -> bool in fs
+    if first == 0 or size == 0 then return true end
+    n = (size + ex_cluster - 1) / ex_cluster
+    if nofat then
+        for k in 0 .. n do
+            if not ex_bm_set(first + k, false) then return false end
+        end
+        return true
+    end
+    var c = first
+    for k in 0 .. n do
+        if not ex_valid(c) then return ex_fail(FAT_E_DAMAGED) end
+        next = ex_fat_get(c)
+        if not ex_bm_set(c, false) or not ex_fat_set(c, 0) then return false end
+        c <- next
+    end
+    ex_map_first <- 0
+    return true
+end
+
+-- The date and time of seconds since 1970 as an exFAT timestamp.
+proc ex_stamp(t: u64) -> u64 in fs
+    var days = t / 86400
+    secs = t % 86400
+    var y: u64 = 1970
+    loop
+        var len: u64 = 365
+        if y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) then len <- 366 end
+        if days < len then break end
+        days <- days - len
+        y <- y + 1
+    end
+    var m: u64 = 1
+    loop
+        var len: u64 = 31
+        if m == 4 or m == 6 or m == 9 or m == 11 then len <- 30 end
+        if m == 2 then
+            len <- 28
+            if y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) then len <- 29 end
+        end
+        if days < len or m == 12 then break end
+        days <- days - len
+        m <- m + 1
+    end
+    if y < 1980 then y <- 1980 end
+    return ((y - 1980) << 25) | (m << 21) | ((days + 1) << 16) | ((secs / 3600) << 11) | ((secs / 60 % 60) << 5) | (secs % 60 / 2)
+end
+
+-- Builds in ex_set the entry set for the name in ex_new with its attributes, first cluster, size and flags, the times taken from t at 8; its entry count.
+proc ex_build_set(attr: u64, first: u64, size: u64, flags: u64, times: @u8) -> u64 in fs
+    names = (ex_new_len + 14) / 15
+    count = 2 + names
+    mem.set(&ex_set[0], 0, 32 * count)
+    s = &ex_set[0]
+    s[0] <- EX_T_FILE as u8
+    s[1] <- (count - 1) as u8
+    ex_w16(s, 4, attr)
+    mem.copy(&s[8], times, 24)
+    st = &s[32]
+    st[0] <- EX_T_STREAM as u8
+    st[1] <- flags as u8
+    st[3] <- ex_new_len as u8
+    ex_w16(st, 4, ex_name_hash(&ex_new[0], ex_new_len))
+    ex_w64(st, 8, size)
+    ex_w32(st, 20, first)
+    ex_w64(st, 24, size)
+    for k in 0 .. names do
+        q = &s[64 + 32 * k]
+        q[0] <- EX_T_NAME as u8
+        for j in 0 .. 15 do
+            u = 15 * k + j
+            if u < ex_new_len then ex_w16(q, 2 + 2 * j, ex_r16(&ex_new[0], 2 * u)) end
+        end
+    end
+    ex_w16(s, 2, ex_set_sum(s, count))
+    return count
+end
+
+-- Fresh times for a new set: created, changed and read now, in UTC.
+static ex_times : [u8; 24] in fs
+
+proc ex_times_now() in fs
+    st = ex_stamp(ex_clock())
+    mem.set(&ex_times[0], 0, 24)
+    ex_w32(&ex_times[0], 0, st)
+    ex_w32(&ex_times[0], 4, st)
+    ex_w32(&ex_times[0], 8, st)
+    ex_times[14] <- 0x80
+    ex_times[15] <- 0x80
+    ex_times[16] <- 0x80
+end
+
+-- Writes the count entries of ex_set into the directory from offset off.
+proc ex_write_set(d: @ExDir, off: u64, count: u64) -> bool in fs
+    for k in 0 .. count do
+        if not ex_ent_put(d, off + 32 * k, &ex_set[32 * k]) then return false end
+    end
+    return true
+end
+
+-- Rewrites the stream of the set at off of the directory: first cluster, size and flags, with a new checksum.
+proc ex_update_set(d: @ExDir, off: u64, first: u64, size: u64, flags: u64) -> bool in fs
+    if not ex_read_set(d, off) then return false end
+    st = &ex_set[32]
+    st[1] <- flags as u8
+    ex_w64(st, 8, size)
+    ex_w32(st, 20, first)
+    ex_w64(st, 24, size)
+    stamp = ex_stamp(ex_clock())
+    ex_w32(&ex_set[0], 12, stamp)
+    ex_w32(&ex_set[0], 16, stamp)
+    ex_w16(&ex_set[0], 2, ex_set_sum(&ex_set[0], ex_set_count))
+    return ex_write_set(d, off, ex_set_count)
+end
+
+-- Adds a cluster to the directory, a chain replacing its single run when the cluster does not follow it, and gives its own entry the new size.
+proc ex_grow(d: @ExDir) -> bool in fs
+    c = ex_alloc(1)
+    if c == 0 then return false end
+    if not ex_zero_cluster(c) then return false end
+    n = d.size / ex_cluster
+    if d.nofat then
+        if c != d.first + n then
+            for k in 0 .. n - 1 do
+                if not ex_fat_set(d.first + k, d.first + k + 1) then return false end
+            end
+            if not ex_fat_set(d.first + n - 1, c) then return false end
+            d.nofat <- false
+        end
+    else
+        last = ex_map(d.first, false, n - 1)
+        if last == EX_NONE or not ex_fat_set(last, c) then return ex_fail(FAT_E_DAMAGED) end
+    end
+    if not d.nofat and not ex_fat_set(c, EX_EOC) then return false end
+    ex_map_first <- 0
+    d.size <- d.size + ex_cluster
+    if d.pset == EX_NONE then return true end
+    var pd: ExDir
+    pd.first <- d.pfirst
+    pd.nofat <- d.pnofat
+    pd.size <- d.psize
+    pd.pset <- EX_NONE
+    var flags = EX_F_ALLOC
+    if d.nofat then flags <- flags | EX_F_NOFAT end
+    return ex_update_set(&pd, d.pset, d.first, d.size, flags)
+end
+
+-- Puts the set in ex_set of count entries into free entries of the directory, growing it when it has none in a row.
+proc ex_insert(d: @ExDir, count: u64) -> bool in fs
+    mem.copy(&ex_new_set[0], &ex_set[0], 32 * count)
+    loop
+        var run: u64 = 0
+        var start: u64 = 0
+        var off: u64 = 0
+        while off < d.size do
+            if not ex_ent(d, off) then return false end
+            t = ex_sec[ex_e]
+            if t < 0x80 then
+                if run == 0 then start <- off end
+                run <- run + 1
+                if run == count then
+                    mem.copy(&ex_set[0], &ex_new_set[0], 32 * count)
+                    return ex_write_set(d, start, count)
+                end
+            else
+                run <- 0
+            end
+            off <- off + 32
+        end
+        if not ex_grow(d) then return false end
+    end
+    return false
+end
+
+static ex_new_set : [u8; 640] in fs
+
+-- Marks the entries of the set at off of the directory as unused.
+proc ex_delete_set(d: @ExDir, off: u64, count: u64) -> bool in fs
+    for k in 0 .. count do
+        if not ex_ent(d, off + 32 * k) then return false end
+        ex_sec[ex_e] <- ex_sec[ex_e] & 0x7F
+        if not ex_wr(ex_sec_lba, &ex_sec[0]) then return false end
+    end
+    return true
+end
+
+-- True when the directory holds no file or directory.
+proc ex_dir_empty(d: @ExDir) -> bool in fs
+    var off: u64 = 0
+    while off < d.size do
+        if not ex_ent(d, off) then return false end
+        t = ex_sec[ex_e] as u64
+        if t == 0 then return true end
+        if t == EX_T_FILE then return ex_fail(FAT_E_NOT_EMPTY) end
+        off <- off + 32
+    end
+    return true
+end
+
+-- Ends a change, done or given up: the caches written, the volume marked clean again; ok when it was done.
+proc ex_done(ok: bool) -> bool in fs
+    code = fat_error()
+    clean = exfat_sync() and ex_mark(false) and exfat_sync()
+    if not ok then
+        if code != FAT_E_NONE then fat_fail(code) end
+        return false
+    end
+    return clean
+end
+
+-- Writes data into the clusters of a stream from offset at.
+proc ex_put(first: u64, nofat: bool, at: u64, data: @u8, n: u64) -> bool in fs
+    var done: u64 = 0
+    while done < n do
+        pos = at + done
+        off = pos % 512
+        var part = 512 - off
+        if part > n - done then part <- n - done end
+        lba = ex_stream_lba(first, nofat, pos)
+        if lba == EX_NONE then return ex_fail(FAT_E_DAMAGED) end
+        if off == 0 and part == 512 then
+            if not ex_wr(lba, &data[done]) then return false end
+        else
+            -- A piece shorter than a sector ends the file; the rest of its sector is zero.
+            mem.set(&ex_buf[0], 0, 512)
+            mem.copy(&ex_buf[off], &data[done], part)
+            if not ex_wr(lba, &ex_buf[0]) then return false end
+        end
+        done <- done + part
+    end
+    return true
+end
+
+-- The changes of the path layer
+
+proc exfat_mkdir(path: @u8, n: u64) -> bool in fs
+    if not ex_ready() then return false end
+    if ex_st_on then return ex_fail(FAT_E_BUSY) end
+    if not ex_parent(path, n) then
+        if fat_error() == FAT_E_DENIED then return ex_fail(FAT_E_EXISTS) end
+        return false
+    end
+    if ex_find(&ex_d) then return ex_fail(FAT_E_EXISTS) end
+    if fat_error() != FAT_E_NOT_FOUND then return false end
+    if not ex_mark(true) then return false end
+    c = ex_alloc(1)
+    var ok = c != 0 and ex_zero_cluster(c)
+    if ok then
+        ex_times_now()
+        count = ex_build_set(EX_A_DIR, c, ex_cluster, EX_F_ALLOC | EX_F_NOFAT, &ex_times[0])
+        ok <- ex_insert(&ex_d, count)
+    end
+    return ex_done(ok)
+end
+
+proc exfat_remove(path: @u8, n: u64) -> bool in fs
+    if not ex_ready() then return false end
+    if ex_st_on then return ex_fail(FAT_E_BUSY) end
+    if not ex_walk(path, n) then return false end
+    if ex_is_root then return ex_fail(FAT_E_DENIED) end
+    off = ex_set_off
+    count = ex_set_count
+    first = ex_s_first
+    size = ex_s_size
+    nofat = ex_s_flags & EX_F_NOFAT != 0
+    if ex_s_attr & EX_A_DIR != 0 then
+        var sub: ExDir
+        ex_dir_of_set(&ex_pd, &sub)
+        if not ex_dir_empty(&sub) then return false end
+    end
+    if not ex_mark(true) then return false end
+    ok = ex_delete_set(&ex_pd, off, count) and ex_release(first, nofat, size)
+    return ex_done(ok)
+end
+
+-- Starts a file of size bytes at path, replacing a file of that name at the end; its clusters are taken now.
+proc exfat_stream_begin(path: @u8, n: u64, size: u64) -> bool in fs
+    ex_st_on <- false
+    if not ex_ready() then return false end
+    if n > 256 then return ex_fail(FAT_E_NAME) end
+    if not ex_parent(path, n) then
+        if fat_error() == FAT_E_DENIED then return ex_fail(FAT_E_IS_DIR) end
+        return false
+    end
+    if ex_find(&ex_d) then
+        if ex_s_attr & EX_A_DIR != 0 then return ex_fail(FAT_E_IS_DIR) end
+    elif fat_error() != FAT_E_NOT_FOUND then
+        return false
+    end
+    if not ex_mark(true) then return false end
+    count = (size + ex_cluster - 1) / ex_cluster
+    first = ex_alloc(count)
+    if count > 0 and first == 0 then
+        ex_done(false)
+        return false
+    end
+    mem.copy(&ex_st_path[0], path, n)
+    ex_st_len <- n
+    ex_st_size <- size
+    ex_st_first <- first
+    ex_st_nofat <- ex_alloc_nofat
+    ex_st_pos <- 0
+    ex_st_on <- true
+    return true
+end
+
+proc exfat_stream_put(data: @u8, n: u64) -> bool in fs
+    if not ex_st_on then return ex_fail(FAT_E_IO) end
+    if ex_st_pos + n > ex_st_size or (n % 512 != 0 and ex_st_pos + n != ex_st_size) then return ex_fail(FAT_E_IO) end
+    if not ex_put(ex_st_first, ex_st_nofat, ex_st_pos, data, n) then return false end
+    ex_st_pos <- ex_st_pos + n
+    return true
+end
+
+-- Ends the file: with ok and every byte written its set points to the new clusters and the old ones are freed; otherwise the new ones are.
+proc exfat_stream_end(ok: bool) -> bool in fs
+    if not ex_st_on then return false end
+    ex_st_on <- false
+    var flags = EX_F_ALLOC
+    if ex_st_nofat then flags <- flags | EX_F_NOFAT end
+    var good = ok and ex_st_pos == ex_st_size and ex_parent(&ex_st_path[0], ex_st_len)
+    if good then
+        if ex_find(&ex_d) then
+            old = ex_s_first
+            oldsize = ex_s_size
+            oldnofat = ex_s_flags & EX_F_NOFAT != 0
+            good <- ex_update_set(&ex_d, ex_set_off, ex_st_first, ex_st_size, flags) and ex_release(old, oldnofat, oldsize)
+        elif fat_error() == FAT_E_NOT_FOUND then
+            ex_times_now()
+            count = ex_build_set(EX_A_ARCHIVE, ex_st_first, ex_st_size, flags, &ex_times[0])
+            good <- ex_insert(&ex_d, count)
+        else
+            good <- false
+        end
+    end
+    if not good then
+        code = fat_error()
+        ex_release(ex_st_first, ex_st_nofat, ex_st_size)
+        ex_done(false)
+        if not ok then return false end
+        if code == FAT_E_NONE then return ex_fail(FAT_E_IO) end
+        return ex_fail(code)
+    end
+    return ex_done(true)
+end
+
+proc exfat_write_file(path: @u8, n: u64, data: @u8, len: u64) -> bool in fs
+    if not exfat_stream_begin(path, n, len) then return false end
+    -- The last piece may be shorter than a sector; the pieces before are whole sectors.
+    whole = len - len % 512
+    if whole > 0 and not exfat_stream_put(data, whole) then
+        exfat_stream_end(false)
+        return false
+    end
+    if len > whole and not exfat_stream_put(&data[whole], len - whole) then
+        exfat_stream_end(false)
+        return false
+    end
+    return exfat_stream_end(true)
+end
+
+-- Moves or renames within the volume: a new set with the old one's attributes, times and stream, then the old set goes; a file of the new name is replaced.
+proc exfat_rename(old: @u8, on: u64, new: @u8, nn: u64) -> bool in fs
+    if not ex_ready() then return false end
+    if ex_st_on then return ex_fail(FAT_E_BUSY) end
+    if not ex_walk(old, on) then return false end
+    if ex_is_root then return ex_fail(FAT_E_DENIED) end
+    var src: ExDir
+    ex_dir_copy(&src, &ex_pd)
+    soff = ex_set_off
+    scount = ex_set_count
+    attr = ex_s_attr
+    first = ex_s_first
+    size = ex_s_size
+    flags = ex_s_flags
+    var times: [u8; 24]
+    mem.copy(&times[0], &ex_set[8], 24)
+    -- A directory cannot go into itself or below it.
+    if attr & EX_A_DIR != 0 and nn > on and new[on] == '/' then
+        var inside = true
+        for k in 0 .. on do
+            if fat_upper(old[k]) != fat_upper(new[k]) then inside <- false end
+        end
+        if inside then return ex_fail(FAT_E_DENIED) end
+    end
+    if not ex_parent(new, nn) then
+        if fat_error() == FAT_E_DENIED then return ex_fail(FAT_E_EXISTS) end
+        return false
+    end
+    if not ex_mark(true) then return false end
+    var ok = true
+    if ex_find(&ex_d) then
+        same = ex_set_off == soff and ex_d.first == src.first
+        if same then return ex_done(true) end
+        if attr & EX_A_DIR != 0 or ex_s_attr & EX_A_DIR != 0 then
+            ex_done(true)
+            return ex_fail(FAT_E_EXISTS)
+        end
+        ok <- ex_delete_set(&ex_d, ex_set_off, ex_set_count) and ex_release(ex_s_first, ex_s_flags & EX_F_NOFAT != 0, ex_s_size)
+    elif fat_error() != FAT_E_NOT_FOUND then
+        ex_done(false)
+        return false
+    end
+    if ok then
+        count = ex_build_set(attr, first, size, flags, &times[0])
+        ok <- ex_insert(&ex_d, count)
+    end
+    -- The old set is deleted after the new one is in place; a directory that grew keeps it where it was.
+    if ok then ok <- ex_delete_set(&src, soff, scount) end
+    return ex_done(ok)
+end

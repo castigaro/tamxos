@@ -1,0 +1,250 @@
+-- Host test of the directories of TamFS 2: mkdir, rmdir, stat, list, parents created by writes, renames across directories, hundreds of files in one directory, a directory beyond its inode's extents, depth-first names, deep paths and the consistency of the image.
+
+use "fs_check.tmxl"
+
+const DISK_SIZE: u64 = 4194304
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+const MANY: u64 = 600
+const FRAG: u64 = 700
+
+static disk : [u8; DISK_SIZE] in fs
+static buf : [u8; 8192] in fs
+static name_buf : [u8; 64] in fs
+static out : [u8; 256] in fs
+static deep : [u8; 256] in fs
+static st : FsStat in fs
+static ent : FsEntry in fs
+
+proc ram_read(sector: u64, count: u64, b: @u8) -> bool in fs
+    mem.copy(b, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, b: @u8) -> bool in fs
+    mem.copy(&disk[sector * BLK_SECTOR], b, count * BLK_SECTOR)
+    return true
+end
+
+proc mk(path: str, text: str) -> bool in fs
+    return fs_write(&path.bytes[0], path.len, 0, &text.bytes[0], text.len)
+end
+
+proc mkd(path: str) -> bool in fs
+    return fs_mkdir(&path.bytes[0], path.len)
+end
+
+proc rmd(path: str) -> bool in fs
+    return fs_rmdir(&path.bytes[0], path.len)
+end
+
+proc del(path: str) -> bool in fs
+    return fs_delete(&path.bytes[0], path.len)
+end
+
+proc mv(old: str, new: str) -> bool in fs
+    return fs_rename(&old.bytes[0], old.len, &new.bytes[0], new.len)
+end
+
+proc stat(path: str) -> bool in fs
+    return fs_stat(&path.bytes[0], path.len, &st)
+end
+
+proc is_dir(path: str) -> bool in fs
+    return stat(path) and st.kind == FS_KIND_DIR
+end
+
+proc is_file(path: str) -> bool in fs
+    return stat(path) and st.kind == FS_KIND_FILE
+end
+
+proc lst(path: str, i: u64) -> bool in fs
+    return fs_list(&path.bytes[0], path.len, i, &ent)
+end
+
+proc bytes_are(p: @u8, text: str) -> bool in fs
+    for i in 0 .. text.len do
+        if p[i] != text.bytes[i] then return false end
+    end
+    return true
+end
+
+-- True when the listing entry holds the given name and kind.
+proc ent_is(name: str, kind: u64) -> bool in fs
+    return ent.name_len == name.len and bytes_are(&ent.name[0], name) and ent.kind == kind
+end
+
+proc name_is(n: u64, text: str) -> bool in fs
+    return n == text.len and bytes_are(&out[0], text)
+end
+
+-- Writes prefix followed by a three-digit number into name_buf and returns the length.
+proc gen(prefix: str, i: u64) -> u64 in fs
+    mem.copy(&name_buf[0], &prefix.bytes[0], prefix.len)
+    p = prefix.len
+    name_buf[p] <- (i / 100 % 10) as u8 + '0'
+    name_buf[p + 1] <- (i / 10 % 10) as u8 + '0'
+    name_buf[p + 2] <- (i % 10) as u8 + '0'
+    return p + 3
+end
+
+proc root_inode() -> @TamInode in fs
+    return trust @TamInode &disk[2 * FS_BLOCK + FS_INODE_SIZE]
+end
+
+proc t_main(u: u64) -> u64 in fs
+    blk_sectors <- DISK_SECTORS
+    blk_read <- ram_read
+    blk_write <- ram_write
+    for i in 0 .. 8192 do
+        buf[i] <- (i * 7 + 3) as u8
+    end
+    if not fs_format(DISK_SECTORS) then return 100 end
+
+    -- 1: the root is a directory of user 1 with the default bits and lists nothing.
+    if not stat("") or st.kind != FS_KIND_DIR or st.owner != 1 or st.mode != FS_MODE_DIR or st.size != 0 then return 1 end
+    if not stat("/") or not stat(".") or lst("", 0) or fs_error() != FS_E_NONE then return 1 end
+
+    -- 2: mkdir creates nested directories of the caller with the default bits.
+    if not mkd("a") or not mkd("a/b") or not mkd("/a/b/c/") then return 2 end
+    if not is_dir("a/b/c") or st.owner != 0 or st.mode != FS_MODE_DIR or st.size != 0 then return 2 end
+    if fs_exists(&"a".bytes[0], 1) or fs_size(&"a".bytes[0], 1) != FS_NONE or fs_error() != FS_E_IS_DIR then return 2 end
+
+    -- 3: a write creates the missing directories on its path.
+    if not mk("x/y/z/file.txt", "hello") or not is_dir("x") or not is_dir("x/y") or not is_dir("x/y/z") then return 3 end
+    if not is_file("x/y/z/file.txt") or st.size != 5 or st.mode != FS_MODE_FILE then return 3 end
+    if not mk("a/b/c/deeper/f", "1") or not is_dir("a/b/c/deeper") then return 3 end
+
+    -- 4: fs_list reports the entries in slot order with their attributes and ends with FS_E_NONE.
+    if not lst("", 0) or not ent_is("a", FS_KIND_DIR) or ent.owner != 0 or ent.mode != FS_MODE_DIR then return 4 end
+    if not lst("", 1) or not ent_is("x", FS_KIND_DIR) or lst("", 2) or fs_error() != FS_E_NONE then return 4 end
+    if not lst("x/y/z", 0) or not ent_is("file.txt", FS_KIND_FILE) or ent.size != 5 or ent.mode != FS_MODE_FILE then return 4 end
+    if lst("x/y/z/file.txt", 0) or fs_error() != FS_E_NOT_DIR or lst("nope", 0) or fs_error() != FS_E_NOT_FOUND then return 4 end
+    if lst("x/nope/z", 0) or fs_error() != FS_E_NOT_FOUND or lst("x/y/z/file.txt/q", 0) or fs_error() != FS_E_NOT_DIR then return 4 end
+
+    -- 5: the kinds do not mix: directories are not read, written, truncated or deleted as files, and files are not removed with rmdir.
+    if mk("a", "x") or fs_error() != FS_E_IS_DIR or fs_read(&"a/b".bytes[0], 3, 0, &out[0], 10) != 0 or fs_error() != FS_E_IS_DIR then return 5 end
+    if fs_truncate(&"a".bytes[0], 1, 0) or fs_error() != FS_E_IS_DIR or del("a/b") or fs_error() != FS_E_IS_DIR then return 5 end
+    if rmd("x/y/z/file.txt") or fs_error() != FS_E_NOT_DIR then return 5 end
+    if mk("x/y/z/file.txt/sub", "q") or fs_error() != FS_E_NOT_DIR then return 5 end
+
+    -- 6: mkdir refuses existing names, the root, missing parents and parents that are files.
+    if mkd("a") or fs_error() != FS_E_EXISTS or mkd("x/y/z/file.txt") or fs_error() != FS_E_EXISTS or mkd("") or fs_error() != FS_E_EXISTS then return 6 end
+    if mkd("no/parent") or fs_error() != FS_E_NOT_FOUND or mkd("x/y/z/file.txt/d") or fs_error() != FS_E_NOT_DIR then return 6 end
+
+    -- 7: rmdir removes empty directories only, never the root.
+    if rmd("a/b") or fs_error() != FS_E_NOT_EMPTY or rmd("") or fs_error() != FS_E_DENIED or rmd("/") or fs_error() != FS_E_DENIED then return 7 end
+    if rmd("gone") or fs_error() != FS_E_NOT_FOUND then return 7 end
+    if not del("a/b/c/deeper/f") or not rmd("a/b/c/deeper") or is_dir("a/b/c/deeper") or not is_dir("a/b/c") then return 7 end
+    if fsck(&disk[0]) != FSCK_OK then return 7 end
+
+    -- 8: six hundred files in one directory, listed in order and counted.
+    free0 = fs_free_blocks()
+    for i in 0 .. MANY do
+        n = gen("many/f", i)
+        if not fs_write(&name_buf[0], n, 0, &buf[i], 1) then return 8 end
+    end
+    if not is_dir("many") or st.size != MANY * FS_DIRENT_SIZE or fs_count() != MANY + 1 then return 8 end
+    for i in 0 .. MANY do
+        n = gen("f", i)
+        if not lst("many", i) or ent.name_len != n or not fs_same(&ent.name[0], &name_buf[0], n) or ent.size != 1 then return 8 end
+    end
+    if lst("many", MANY) or fs_error() != FS_E_NONE then return 8 end
+    if not lst("many", 17) or not ent_is("f017", FS_KIND_FILE) then return 8 end
+    if fsck(&disk[0]) != FSCK_OK then return 8 end
+
+    -- 9: deleting every other file keeps the rest readable and listable; new files reuse the free slots.
+    for i in 0 .. MANY do
+        if i % 2 == 1 then
+            n = gen("many/f", i)
+            if not fs_delete(&name_buf[0], n) then return 9 end
+        end
+    end
+    if fs_count() != MANY / 2 + 1 or not lst("many", 1) or not ent_is("f002", FS_KIND_FILE) then return 9 end
+    for i in 0 .. MANY do
+        n = gen("many/f", i)
+        got = fs_read(&name_buf[0], n, 0, &out[0], 10)
+        if i % 2 == 0 and (got != 1 or out[0] != buf[i]) then return 9 end
+        if i % 2 == 1 and (got != 0 or fs_error() != FS_E_NOT_FOUND) then return 9 end
+    end
+    if not mk("many/new", "n") or not lst("many", 1) or not ent_is("new", FS_KIND_FILE) then return 9 end
+    if fsck(&disk[0]) != FSCK_OK then return 9 end
+
+    -- 10: removing the tree frees its blocks again, except the inode table that grew.
+    for i in 0 .. MANY do
+        if i % 2 == 0 then
+            n = gen("many/f", i)
+            if not fs_delete(&name_buf[0], n) then return 10 end
+        end
+    end
+    if not del("many/new") or not is_dir("many") or st.size != 0 or not rmd("many") then return 10 end
+    grown = disk_table_growth()
+    if fs_free_blocks() + grown != free0 or fsck(&disk[0]) != FSCK_OK then return 10 end
+
+    -- 11: renames move files and directories across directories, update the parent and create missing parents.
+    if not mv("x/y/z/file.txt", "a/file.txt") or is_file("x/y/z/file.txt") or not is_file("a/file.txt") or st.size != 5 then return 11 end
+    if not mv("x/y", "a/b/c/y") or is_dir("x/y") or not is_dir("a/b/c/y/z") then return 11 end
+    if not mv("a/file.txt", "new/dirs/here.txt") or not is_file("new/dirs/here.txt") or not is_dir("new/dirs") then return 11 end
+    if mv("a", "a/b/c/inside") or fs_error() != FS_E_NAME or mv("a/b", "a/b") or fs_error() != FS_E_EXISTS then return 11 end
+    if mv("new/dirs/here.txt", "a") or fs_error() != FS_E_EXISTS or not mv("x", "a/b/c/y/z/x") or not is_dir("a/b/c/y/z/x") then return 11 end
+    if mv("", "q") or fs_error() != FS_E_DENIED or mv("a", "") or fs_error() != FS_E_EXISTS then return 11 end
+    if fsck(&disk[0]) != FSCK_OK then return 11 end
+
+    -- 12: fs_count and fs_name visit every file depth first in slot order, as full paths; zz takes the slot x left in the root.
+    if not mk("a/b/c/y/z/x/f1", "1") or not mk("a/b/top", "2") or not mk("zz", "3") then return 12 end
+    if fs_count() != 4 then return 12 end
+    if not name_is(fs_name(0, &out[0]), "a/b/c/y/z/x/f1") or not name_is(fs_name(1, &out[0]), "a/b/top") then return 12 end
+    if not name_is(fs_name(2, &out[0]), "zz") or not name_is(fs_name(3, &out[0]), "new/dirs/here.txt") or fs_name(4, &out[0]) != 0 then return 12 end
+    if not name_is(fs_name(1, &out[0]), "a/b/top") or not name_is(fs_name(1, &out[0]), "a/b/top") then return 12 end
+
+    -- 13: a path of 255 bytes reaches 128 levels deep and its file is listed by fs_name.
+    if not fs_format(DISK_SECTORS) then return 13 end
+    for i in 0 .. 127 do
+        deep[i * 2] <- 'd'
+        deep[i * 2 + 1] <- '/'
+    end
+    deep[254] <- 'f'
+    if not fs_write(&deep[0], 255, 0, &buf[0], 10) or fs_count() != 1 or fs_name(0, &out[0]) != 255 then return 13 end
+    if not fs_same(&out[0], &deep[0], 255) or fs_read(&deep[0], 255, 0, &out[0], 100) != 10 then return 13 end
+    deep[254] <- 'g'
+    deep[255] <- 'g'
+    if fs_write(&deep[0], 256, 0, &buf[0], 1) or fs_error() != FS_E_NAME then return 13 end
+    if fsck(&disk[0]) != FSCK_OK then return 13 end
+
+    -- 14: a directory whose blocks lie between file blocks needs its indirect extent block and gives it back when it shrinks.
+    if not fs_format(DISK_SECTORS) then return 14 end
+    free1 = fs_free_blocks()
+    for i in 0 .. FRAG do
+        n = gen("frag/g", i)
+        if not fs_write(&name_buf[0], n, 0, &buf[0], FS_BLOCK) then return 14 end
+    end
+    dir = fsck_inode(2)
+    if dir.kind as u64 != FS_KIND_DIR or dir.extents as u64 <= FS_EXT_INODE or dir.indirect == 0 then return 14 end
+    if fsck(&disk[0]) != FSCK_OK then return 14 end
+    for i in 0 .. FRAG do
+        n = gen("frag/g", FRAG - 1 - i)
+        if not fs_delete(&name_buf[0], n) then return 14 end
+    end
+    dir2 = fsck_inode(2)
+    if dir2.size != 0 or dir2.extents != 0 or dir2.indirect != 0 or fsck(&disk[0]) != FSCK_OK then return 14 end
+    if fs_free_blocks() + disk_table_growth() + 1 != free1 then return 14 end
+
+    -- 15: everything survives a remount.
+    if not mk("keep/me", "kept") or not fs_mount() or not is_file("keep/me") or st.size != 4 or not is_dir("frag") then return 15 end
+    if fsck(&disk[0]) != FSCK_OK or not fs_selftest() or fsck(&disk[0]) != FSCK_OK then return 15 end
+    return 0
+end
+
+-- Blocks the inode table grew by since the format.
+proc disk_table_growth() -> u64 in fs
+    s = trust @TamSuper &disk[0]
+    return s.table.size / FS_BLOCK - 1
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

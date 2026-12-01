@@ -1,0 +1,146 @@
+-- Pages on demand (M54): "[MiB] [reads]" charges MiB (256 without one), touches pages far apart, then 64 MiB page by page, reads its own source R times (100 without) into fresh pages and gives it all back; "beyond" writes past its heap and must end with a page fault; each logs what it found.
+
+use "/lib/sys.tmxl"
+
+const MIB: u64 = 1048576
+
+static args : [u8; 64]
+static words : [u64; 2]
+static nwords : u64
+static beyond : bool
+static g : Grant
+static g2 : Grant
+static m : MemInfo
+static fr : FileReq
+
+proc parse_args() in any
+    n = sys_args(&args[0], 64)
+    var at: u64 = 0
+    while at < n and nwords < 2 do
+        while at < n and args[at] == ' ' do at <- at + 1 end
+        if at >= n then break end
+        var v: u64 = 0
+        while at < n and args[at] != ' ' do
+            if args[at] >= '0' and args[at] <= '9' then v <- v * 10 + (args[at] - '0') as u64 end
+            if args[at] == 'b' then beyond <- true end
+            at <- at + 1
+        end
+        words[nwords] <- v
+        nwords <- nwords + 1
+    end
+end
+
+proc free_now() -> u64 in any
+    sys_meminfo(&m)
+    return m.free
+end
+
+-- Writes past the heap's end into the free part of the window, which no page backs.
+proc go_beyond() -> u64 in any
+    sys_reserve(&g, 4096)
+    match g
+    case granted(p) then
+        p[0] <- 1
+        sys_print("touch: beyond\n")
+        p[4 * MIB] <- 1
+        sys_print("touch: beyond did not fault\n")
+    case refused(free) then
+        sys_print("touch: refused\n")
+    end
+    return 1
+end
+
+-- Reads the start of its own source into a fresh area of 64 KiB, n times, each area given back after; the reads that saw the source.
+proc reads(n: u64) -> u64 in any
+    var ok: u64 = 0
+    for k in 0 .. n do
+        sys_reserve(&g2, 65536)
+        match g2
+        case granted(q) then
+            fr.path <- &"/programs/touch.tmxl".bytes[0]
+            fr.path_len <- 20
+            fr.offset <- 0
+            fr.buf <- q
+            fr.len <- 4096
+            got = sys_read(&fr)
+            if got == 4096 and q[0] == '-' and q[1] == '-' and q[4096] == 0 then ok <- ok + 1 end
+            sys_shrink(q)
+        case refused(free) then
+            sys_print("touch: refused a read area\n")
+        end
+    end
+    return ok
+end
+
+proc kmain(u: u64) -> u64 in boot
+    parse_args()
+    if beyond then return go_beyond() end
+    var size = 256 * MIB
+    if nwords > 0 and words[0] > 0 then size <- words[0] * MIB end
+    var count: u64 = 100
+    if nwords > 1 then count <- words[1] end
+    free0 = free_now()
+    t0 = sys_uptime_ms()
+    sys_reserve(&g, size)
+    t1 = sys_uptime_ms()
+    match g
+    case granted(p) then
+        free1 = free_now()
+        sys_print("touch: reserved ")
+        sys_print_dec(size / MIB)
+        sys_print(" MiB in ")
+        sys_print_dec(t1 - t0)
+        sys_print(" ms, free dropped ")
+        sys_print_dec((free0 - free1) / MIB)
+        sys_print(" MiB\n")
+        -- Eight pages far apart start as zeros and keep what was written.
+        step = size / 8
+        var bad: u64 = 0
+        for k in 0 .. 8 do
+            if p[k * step + 100] != 0 then bad <- bad + 1 end
+            p[k * step + 100] <- (k + 1) as u8
+        end
+        for k in 0 .. 8 do
+            if p[k * step + 100] != (k + 1) as u8 then bad <- bad + 1 end
+        end
+        if bad == 0 then sys_print("touch: 8 pages far apart ok\n") else sys_print("touch: 8 pages far apart wrong\n") end
+        -- 64 MiB page by page.
+        var span = 64 * MIB
+        if span > size then span <- size end
+        t2 = sys_uptime_ms()
+        var at: u64 = 0
+        var sum: u64 = 0
+        while at < span do
+            sum <- sum + p[at + 8] as u64
+            p[at + 8] <- 7
+            at <- at + 4096
+        end
+        t3 = sys_uptime_ms()
+        sys_print("touch: ")
+        sys_print_dec(span / MIB)
+        sys_print(" MiB page by page in ")
+        sys_print_dec(t3 - t2)
+        sys_print(" ms, sum ")
+        sys_print_dec(sum)
+        sys_print("\n")
+        ok = reads(count)
+        sys_print("touch: ")
+        sys_print_dec(ok)
+        sys_print(" of ")
+        sys_print_dec(count)
+        sys_print(" reads into fresh pages ok\n")
+        sys_shrink(p)
+        free2 = free_now()
+        sys_print("touch: shrink gave back ")
+        sys_print_dec((free2 - free1) / MIB)
+        sys_print(" MiB\n")
+        if bad != 0 or ok != count then return 2 end
+    case refused(free) then
+        sys_print("touch: refused, free ")
+        sys_print_dec(free / MIB)
+        sys_print(" MiB\n")
+        return 1
+    end
+    sys_print("touch: done\n")
+    return 0
+end

@@ -1,0 +1,623 @@
+-- Users: the table /etc/users with lines name:uid:role:home:hash, password checks with PBKDF2, and the file-system credential of the acting session.
+
+use "fs.tmxl"
+use "keys.tmxl"
+use "serial.tmxl"
+use "pit.tmxl"
+use "crypto/pbkdf2.tmxl"
+use "ssh/random.tmxl"
+
+const USERS_NONE: u32 = 0xFFFFFFFF
+-- The first admin tam, whose home is the root, so the paths of earlier rounds keep working.
+const USERS_TAM: u32 = 1
+const USERS_FIRST_UID: u32 = 1000
+const USERS_NAME_MAX: u64 = 16
+const USERS_HOME_MAX: u64 = 255
+-- One check costs 4.5 microseconds per iteration on the developer machine (Core i5-10300H, same code as under KVM), so 40000 take about 0.18 s.
+const USERS_ITERATIONS: u64 = 40000
+const USERS_PASSWORD_MIN: u64 = 8
+const USERS_PASSWORD_MAX: u64 = 128
+const USERS_FILE_MAX: u64 = 16384
+const USERS_LINE_MAX: u64 = 512
+const USERS_PATH: str = "/etc/users"
+const USERS_HOME_BASE: str = "/home"
+
+-- Error codes of the last failed users_add, users_delete or users_set_hash.
+const USERS_E_NONE: u64 = 0
+const USERS_E_NAME: u64 = 1
+const USERS_E_EXISTS: u64 = 2
+const USERS_E_UNKNOWN: u64 = 3
+const USERS_E_HASH: u64 = 4
+const USERS_E_FULL: u64 = 5
+const USERS_E_FILE: u64 = 6
+const USERS_E_PROTECTED: u64 = 7
+
+-- What /etc/users says about one user; home and hash are written as in the file, the hash "*" meaning no password.
+record UserInfo
+    uid      : u32
+    admin    : bool
+    name_len : u64
+    home_len : u64
+    hash_len : u64
+    name     : [u8; 16]
+    home     : [u8; 256]
+    hash     : [u8; 128]
+end
+
+-- The text of /etc/users, or the built-in line of tam when the file cannot be read.
+static users_file : [u8; 16384] in fs
+static users_file_len : u64 in fs
+static users_from_file : bool in fs
+static users_new : [u8; 16384] in fs
+static users_line_buf : [u8; 512] in fs
+static users_scratch : UserInfo in fs
+-- The credential of the session that is acting, which every users_ procedure restores after reading the table as the system.
+static users_cred_uid : u32 in fs
+static users_cred_admin : bool in fs
+static users_err : u64 in fs
+-- The name and hash string the first admin gets when /etc/users is created; an install sets them from its setup block (M52b), else the admin is tam.
+static users_first_name : [u8; 16] in fs
+static users_first_len : u64 in fs
+static users_first_hash : [u8; 128] in fs
+static users_first_hash_len : u64 in fs
+-- The file-system error of the last home directory users_add could not prepare, FS_E_NONE when it could.
+static users_home_err : u64 in fs
+
+-- Sets the credential of a session for its file-system calls; users_leave returns to the system.
+proc users_enter(uid: u32, admin: bool) in fs
+    users_cred_uid <- uid
+    users_cred_admin <- admin
+    if uid == FS_UID_SYSTEM then
+        fs_as_system()
+    else
+        fs_as(uid, admin)
+    end
+end
+
+proc users_leave() in fs
+    users_enter(FS_UID_SYSTEM, false)
+end
+
+proc users_sys_begin() in fs
+    fs_as_system()
+end
+
+proc users_sys_end() in fs
+    if users_cred_uid == FS_UID_SYSTEM then
+        fs_as_system()
+    else
+        fs_as(users_cred_uid, users_cred_admin)
+    end
+end
+
+proc users_error() -> u64 in fs
+    return users_err
+end
+
+proc users_error_text(code: u64) -> str in any
+    if code == USERS_E_NAME then return "invalid user name" end
+    if code == USERS_E_EXISTS then return "user exists" end
+    if code == USERS_E_UNKNOWN then return "no such user" end
+    if code == USERS_E_HASH then return "invalid hash" end
+    if code == USERS_E_FULL then return "user table full" end
+    if code == USERS_E_FILE then return "cannot write /etc/users" end
+    if code == USERS_E_PROTECTED then return "tam cannot be deleted" end
+    return "no error"
+end
+
+proc users_home_error() -> u64 in fs
+    return users_home_err
+end
+
+-- True for 1 to 16 bytes of a-z, 0-9, _ and - that start with a letter.
+proc users_name_ok(name: @u8, len: u64) -> bool in any
+    if len == 0 or len > USERS_NAME_MAX or name[0] < 'a' or name[0] > 'z' then return false end
+    for i in 0 .. len do
+        c = name[i]
+        if not ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-') then return false end
+    end
+    return true
+end
+
+-- True for "*" and for a hash string pbkdf2_parse accepts.
+proc users_hash_ok(hash: @u8, len: u64) -> bool in any
+    if len == 1 and hash[0] == '*' then return true end
+    var count: u64 = 0
+    var salt: [u8; 16]
+    var digest: [u8; 32]
+    return pbkdf2_parse(hash, len, &count, &salt[0], &digest[0])
+end
+
+proc users_bytes_equal(a: @u8, b: @u8, n: u64) -> bool in any
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+-- Parses a decimal user number of 1 to 10 digits; USERS_NONE for anything else, 0 and USERS_NONE itself included.
+proc users_parse_uid(p: @u8, len: u64) -> u32 in fs
+    if len == 0 or len > 10 then return USERS_NONE end
+    var v: u64 = 0
+    for i in 0 .. len do
+        if p[i] < '0' or p[i] > '9' then return USERS_NONE end
+        v <- v * 10 + (p[i] - '0') as u64
+    end
+    if v == 0 or v >= USERS_NONE as u64 then return USERS_NONE end
+    return v as u32
+end
+
+-- Parses one line without its line end into out; false for a line that is not name:uid:role:home:hash with a valid name, number and home; a malformed hash counts as "*".
+proc users_parse_line(line: @u8, len: u64, out: @UserInfo) -> bool in fs
+    var cut: [u64; 4]
+    var found: u64 = 0
+    for i in 0 .. len do
+        if line[i] == ':' then
+            if found == 4 then return false end
+            cut[found] <- i
+            found <- found + 1
+        end
+    end
+    if found != 4 then return false end
+    name_len = cut[0]
+    if not users_name_ok(line, name_len) then return false end
+    uid = users_parse_uid(&line[cut[0] + 1], cut[1] - cut[0] - 1)
+    if uid == USERS_NONE then return false end
+    role = &line[cut[1] + 1]
+    role_len = cut[2] - cut[1] - 1
+    home = &line[cut[2] + 1]
+    home_len = cut[3] - cut[2] - 1
+    if home_len == 0 or home_len > USERS_HOME_MAX or home[0] != '/' then return false end
+    for i in 0 .. home_len do
+        if home[i] == 0 then return false end
+    end
+    hash = &line[cut[3] + 1]
+    hash_len = len - cut[3] - 1
+    out.uid <- uid
+    out.admin <- role_len == 5 and users_bytes_equal(role, &"admin".bytes[0], 5)
+    out.name_len <- name_len
+    mem.copy(&out.name[0], line, name_len)
+    out.home_len <- home_len
+    mem.copy(&out.home[0], home, home_len)
+    if users_hash_ok(hash, hash_len) then
+        out.hash_len <- hash_len
+        mem.copy(&out.hash[0], hash, hash_len)
+    else
+        out.hash_len <- 1
+        out.hash[0] <- '*'
+    end
+    return true
+end
+
+proc users_put(out: @u8, at: u64, data: @u8, n: u64) -> u64 in fs
+    mem.copy(&out[at], data, n)
+    return at + n
+end
+
+proc users_put_dec(out: @u8, at: u64, v: u64) -> u64 in fs
+    var digits: [u8; 20]
+    var n = v
+    var d: u64 = 20
+    loop
+        d <- d - 1
+        digits[d] <- (n % 10) as u8 + '0'
+        n <- n / 10
+        if n == 0 then break end
+    end
+    return users_put(out, at, &digits[d], 20 - d)
+end
+
+-- Writes the line of a user with the given fields and a line end into out and returns its length; the caller keeps it under USERS_LINE_MAX.
+proc users_format_line(out: @u8, name: @u8, name_len: u64, uid: u32, admin: bool, home: @u8, home_len: u64, hash: @u8, hash_len: u64) -> u64 in fs
+    var at = users_put(out, 0, name, name_len)
+    out[at] <- ':'
+    at <- users_put_dec(out, at + 1, uid as u64)
+    out[at] <- ':'
+    if admin then
+        at <- users_put(out, at + 1, &"admin".bytes[0], 5)
+    else
+        at <- users_put(out, at + 1, &"user".bytes[0], 4)
+    end
+    out[at] <- ':'
+    at <- users_put(out, at + 1, home, home_len)
+    out[at] <- ':'
+    at <- users_put(out, at + 1, hash, hash_len)
+    out[at] <- 0x0A
+    return at + 1
+end
+
+-- The hash string of TAMXOS_PASSWORD from the .env, copied in by kmain before users_init.
+static users_env_hash : [u8; 128] in fs
+static users_env_len : u64 in fs
+
+proc users_set_env_hash(p: @u8, n: u64) in fs
+    var k = n
+    if k > 128 then k <- 128 end
+    mem.copy(&users_env_hash[0], p, k)
+    users_env_len <- k
+end
+
+-- Builds the line of the first admin as users_init writes it: tam with the hash from TAMXOS_PASSWORD or "*", or the name and hash of an install's setup block.
+proc users_tam_line(out: @u8) -> u64 in fs
+    if users_first_len > 0 then
+        return users_format_line(out, &users_first_name[0], users_first_len, USERS_TAM, true, &"/".bytes[0], 1, &users_first_hash[0], users_first_hash_len)
+    end
+    if users_env_len > 0 then
+        return users_format_line(out, &"tam".bytes[0], 3, USERS_TAM, true, &"/".bytes[0], 1, &users_env_hash[0], users_env_len)
+    end
+    return users_format_line(out, &"tam".bytes[0], 3, USERS_TAM, true, &"/".bytes[0], 1, &"*".bytes[0], 1)
+end
+
+-- Sets the name and hash string the first admin gets when /etc/users is created; false for an invalid name or hash.
+proc users_first(name: @u8, len: u64, hash: @u8, hash_len: u64) -> bool in fs
+    if not users_name_ok(name, len) or hash_len > 128 or not users_hash_ok(hash, hash_len) then return false end
+    mem.copy(&users_first_name[0], name, len)
+    users_first_len <- len
+    mem.copy(&users_first_hash[0], hash, hash_len)
+    users_first_hash_len <- hash_len
+    return true
+end
+
+-- Gives the first admin a new name and hash string in /etc/users, as stick user does on a persistent stick; false with users_error set on failure.
+proc users_rename_admin(name: @u8, len: u64, hash: @u8, hash_len: u64) -> bool in fs
+    users_err <- USERS_E_NONE
+    if not users_name_ok(name, len) then
+        users_err <- USERS_E_NAME
+        return false
+    end
+    if not users_hash_ok(hash, hash_len) then
+        users_err <- USERS_E_HASH
+        return false
+    end
+    found = users_find(name, len)
+    if found != USERS_NONE and found != USERS_TAM then
+        users_err <- USERS_E_EXISTS
+        return false
+    end
+    users_sys_begin()
+    users_load()
+    -- The admin's line is dropped and written anew in front of the others.
+    var n = users_format_line(&users_new[0], name, len, USERS_TAM, true, &"/".bytes[0], 1, hash, hash_len)
+    var at: u64 = 0
+    while at < users_file_len do
+        var stop = at
+        while stop < users_file_len and users_file[stop] != 0x0A do stop <- stop + 1 end
+        var end_at = stop
+        if end_at > at and users_file[end_at - 1] == 0x0D then end_at <- end_at - 1 end
+        keep = not (users_parse_line(&users_file[at], end_at - at, &users_scratch) and users_scratch.uid == USERS_TAM)
+        if keep and end_at > at and n + end_at - at + 1 <= USERS_FILE_MAX then
+            n <- users_put(&users_new[0], n, &users_file[at], end_at - at)
+            users_new[n] <- 0x0A
+            n <- n + 1
+        end
+        at <- stop + 1
+    end
+    ok = users_store(&users_new[0], n)
+    users_sys_end()
+    if not ok then
+        users_err <- USERS_E_FILE
+        return false
+    end
+    users_load()
+    return true
+end
+
+-- Reads /etc/users into users_file as the system; without a readable file the table is the built-in line of tam.
+proc users_load() in fs
+    users_from_file <- false
+    p = &USERS_PATH.bytes[0]
+    if fs_mounted() then
+        size = fs_size(p, USERS_PATH.len)
+        if size != FS_NONE and size <= USERS_FILE_MAX then
+            got = fs_read(p, USERS_PATH.len, 0, &users_file[0], size)
+            if got == size then
+                users_file_len <- size
+                users_from_file <- true
+                return
+            end
+        end
+    end
+    users_file_len <- users_tam_line(&users_file[0])
+end
+
+-- Parses the next valid line at or after pos^ into out and moves pos^ past it; false at the end of the table.
+proc users_next(pos: @u64, out: @UserInfo) -> bool in fs
+    var at = pos^
+    while at < users_file_len do
+        var stop = at
+        while stop < users_file_len and users_file[stop] != 0x0A do stop <- stop + 1 end
+        var end_at = stop
+        if end_at > at and users_file[end_at - 1] == 0x0D then end_at <- end_at - 1 end
+        ok = users_parse_line(&users_file[at], end_at - at, out)
+        at <- stop + 1
+        if ok then
+            pos^ <- at
+            return true
+        end
+    end
+    pos^ <- users_file_len
+    return false
+end
+
+-- Looks a user up by number in the loaded table.
+proc users_lookup(uid: u32, out: @UserInfo) -> bool in fs
+    if uid == USERS_NONE then return false end
+    var pos: u64 = 0
+    while users_next(&pos, out) do
+        if out.uid == uid then return true end
+    end
+    return false
+end
+
+-- The number of a user name, USERS_NONE when no user has it.
+proc users_find(name: @u8, len: u64) -> u32 in fs
+    if not users_name_ok(name, len) then return USERS_NONE end
+    users_sys_begin()
+    users_load()
+    var pos: u64 = 0
+    var found = USERS_NONE
+    while found == USERS_NONE and users_next(&pos, &users_scratch) do
+        if users_scratch.name_len == len and users_bytes_equal(&users_scratch.name[0], name, len) then found <- users_scratch.uid end
+    end
+    users_sys_end()
+    return found
+end
+
+-- Fills out with the user's name, role, home and hash; false for an unknown number.
+proc users_info(uid: u32, out: @UserInfo) -> bool in fs
+    users_sys_begin()
+    users_load()
+    ok = users_lookup(uid, out)
+    users_sys_end()
+    return ok
+end
+
+proc users_is_admin(uid: u32) -> bool in fs
+    return users_info(uid, &users_scratch) and users_scratch.admin
+end
+
+-- The number of users in the table and the index-th of them, for listings.
+proc users_count() -> u64 in fs
+    users_sys_begin()
+    users_load()
+    var pos: u64 = 0
+    var n: u64 = 0
+    while users_next(&pos, &users_scratch) do n <- n + 1 end
+    users_sys_end()
+    return n
+end
+
+proc users_at(index: u64, out: @UserInfo) -> bool in fs
+    users_sys_begin()
+    users_load()
+    var pos: u64 = 0
+    var n: u64 = 0
+    var ok = false
+    while not ok and users_next(&pos, out) do
+        if n == index then ok <- true end
+        n <- n + 1
+    end
+    users_sys_end()
+    return ok
+end
+
+-- Checks a password; an unknown user or one without a password costs the same PBKDF2 run and fails, so the answer and its time do not tell whether the user exists.
+proc users_check_password(uid: u32, pw: @u8, len: u64) -> bool in fs
+    var ok = false
+    var known = false
+    if users_info(uid, &users_scratch) and users_scratch.hash_len > 1 then
+        known <- true
+        ok <- pbkdf2_verify(&users_scratch.hash[0], users_scratch.hash_len, pw, len)
+    end
+    if not known then
+        var salt: [u8; 16]
+        var digest: [u8; 32]
+        pbkdf2_sha256(pw, len, &salt[0], PBKDF2_SALT_LEN, USERS_ITERATIONS, &digest[0], PBKDF2_HASH_LEN)
+    end
+    return ok
+end
+
+-- The iteration count, the 16-byte salt and the 32-byte hash of a user's password, for the desktop challenge; false for an unknown user or one without a password.
+proc users_hash(uid: u32, iterations: @u64, salt: @u8, hash: @u8) -> bool in fs
+    if not users_info(uid, &users_scratch) or users_scratch.hash_len <= 1 then return false end
+    return pbkdf2_parse(&users_scratch.hash[0], users_scratch.hash_len, iterations, salt, hash)
+end
+
+-- True when a user has a password, false for "*" and for an unknown user.
+proc users_has_password(uid: u32) -> bool in fs
+    return users_info(uid, &users_scratch) and users_scratch.hash_len > 1
+end
+
+-- Writes the hash string of a password with a fresh salt from the random pool and USERS_ITERATIONS into out (room for PBKDF2_TEXT_MAX bytes) and returns its length.
+proc users_make_hash(pw: @u8, len: u64, out: @u8) -> u64 in fs
+    var salt: [u8; 16]
+    var digest: [u8; 32]
+    random_bytes(&salt[0], PBKDF2_SALT_LEN)
+    pbkdf2_sha256(pw, len, &salt[0], PBKDF2_SALT_LEN, USERS_ITERATIONS, &digest[0], PBKDF2_HASH_LEN)
+    n = pbkdf2_format(USERS_ITERATIONS, &salt[0], &digest[0], out)
+    mem.set(&digest[0], 0, 32)
+    return n
+end
+
+-- Writes n bytes as the new /etc/users of the system with the bits 60, creating /etc when it is missing.
+proc users_store(data: @u8, n: u64) -> bool in fs
+    if not fs_mounted() or not keys_system_dir("/etc") then return false end
+    return keys_system_file(USERS_PATH, data, n)
+end
+
+-- Copies the table into users_new, leaving out the line of uid or giving it the new hash; returns the new length.
+proc users_rewrite(uid: u32, drop: bool, hash: @u8, hash_len: u64) -> u64 in fs
+    var at: u64 = 0
+    var n: u64 = 0
+    while at < users_file_len do
+        var stop = at
+        while stop < users_file_len and users_file[stop] != 0x0A do stop <- stop + 1 end
+        var end_at = stop
+        if end_at > at and users_file[end_at - 1] == 0x0D then end_at <- end_at - 1 end
+        if users_parse_line(&users_file[at], end_at - at, &users_scratch) and users_scratch.uid == uid then
+            if not drop then
+                u = &users_scratch
+                n <- n + users_format_line(&users_new[n], &u.name[0], u.name_len, u.uid, u.admin, &u.home[0], u.home_len, hash, hash_len)
+            end
+        else
+            n <- users_put(&users_new[0], n, &users_file[at], end_at - at)
+            users_new[n] <- 0x0A
+            n <- n + 1
+        end
+        at <- stop + 1
+    end
+    return n
+end
+
+-- Creates /home and the home of a new user, owned by the user with the bits 75; records the file-system error when that fails.
+proc users_make_home(uid: u32, home: @u8, len: u64) in fs
+    users_home_err <- FS_E_NONE
+    var st: FsStat
+    if not keys_system_dir(USERS_HOME_BASE) then
+        users_home_err <- fs_error()
+        return
+    end
+    if not fs_stat(home, len, &st) and not fs_mkdir(home, len) then
+        users_home_err <- fs_error()
+        return
+    end
+    if not fs_chown(home, len, uid) or not fs_chmod(home, len, KEYS_MODE_75) then
+        users_home_err <- fs_error()
+    end
+end
+
+-- Adds a user with the role user, the home /home/<name> and a hash string or "*"; returns the new number, USERS_NONE with users_error set on failure.
+proc users_add(name: @u8, len: u64, hash: @u8, hash_len: u64) -> u32 in fs
+    users_err <- USERS_E_NONE
+    if not users_name_ok(name, len) then
+        users_err <- USERS_E_NAME
+        return USERS_NONE
+    end
+    if not users_hash_ok(hash, hash_len) then
+        users_err <- USERS_E_HASH
+        return USERS_NONE
+    end
+    users_sys_begin()
+    users_load()
+    var pos: u64 = 0
+    var top = USERS_FIRST_UID - 1
+    while users_next(&pos, &users_scratch) do
+        if users_scratch.name_len == len and users_bytes_equal(&users_scratch.name[0], name, len) then
+            users_err <- USERS_E_EXISTS
+        end
+        if users_scratch.uid > top then top <- users_scratch.uid end
+    end
+    var home: [u8; 32]
+    hlen = users_put(&home[0], 0, &USERS_HOME_BASE.bytes[0], USERS_HOME_BASE.len)
+    home[hlen] <- '/'
+    home_len = users_put(&home[0], hlen + 1, name, len)
+    if users_err == USERS_E_NONE and top >= USERS_NONE - 1 then users_err <- USERS_E_FULL end
+    var line_len: u64 = 0
+    if users_err == USERS_E_NONE then
+        line_len <- users_format_line(&users_line_buf[0], name, len, top + 1, false, &home[0], home_len, hash, hash_len)
+        if users_file_len + line_len > USERS_FILE_MAX then users_err <- USERS_E_FULL end
+    end
+    if users_err == USERS_E_NONE then
+        mem.copy(&users_new[0], &users_file[0], users_file_len)
+        mem.copy(&users_new[users_file_len], &users_line_buf[0], line_len)
+        if not users_store(&users_new[0], users_file_len + line_len) then users_err <- USERS_E_FILE end
+    end
+    if users_err != USERS_E_NONE then
+        users_sys_end()
+        return USERS_NONE
+    end
+    users_make_home(top + 1, &home[0], home_len)
+    users_sys_end()
+    return top + 1
+end
+
+-- Removes a user's line; tam cannot be removed, and the home directory stays.
+proc users_delete(uid: u32) -> bool in fs
+    users_err <- USERS_E_NONE
+    if uid == USERS_TAM then
+        users_err <- USERS_E_PROTECTED
+        return false
+    end
+    users_sys_begin()
+    users_load()
+    if not users_lookup(uid, &users_scratch) then
+        users_err <- USERS_E_UNKNOWN
+    else
+        n = users_rewrite(uid, true, &"*".bytes[0], 1)
+        if not users_store(&users_new[0], n) then users_err <- USERS_E_FILE end
+    end
+    users_sys_end()
+    return users_err == USERS_E_NONE
+end
+
+-- Replaces a user's hash string; "*" removes the password.
+proc users_set_hash(uid: u32, hash: @u8, hash_len: u64) -> bool in fs
+    users_err <- USERS_E_NONE
+    if not users_hash_ok(hash, hash_len) then
+        users_err <- USERS_E_HASH
+        return false
+    end
+    users_sys_begin()
+    users_load()
+    if not users_lookup(uid, &users_scratch) then
+        users_err <- USERS_E_UNKNOWN
+    else
+        n = users_rewrite(uid, false, hash, hash_len)
+        if not users_store(&users_new[0], n) then users_err <- USERS_E_FILE end
+    end
+    users_sys_end()
+    return users_err == USERS_E_NONE
+end
+
+-- Results of users_create.
+const USERS_INIT_NO_FS: u64 = 0
+const USERS_INIT_FOUND: u64 = 1
+const USERS_INIT_CREATED: u64 = 2
+const USERS_INIT_FAILED: u64 = 3
+
+-- Writes /etc/users with the line of tam when the file is missing.
+proc users_create() -> u64 in fs
+    if not fs_mounted() then return USERS_INIT_NO_FS end
+    users_sys_begin()
+    var result = USERS_INIT_FOUND
+    if not fs_exists(&USERS_PATH.bytes[0], USERS_PATH.len) then
+        n = users_tam_line(&users_new[0])
+        result <- USERS_INIT_CREATED
+        if not users_store(&users_new[0], n) then result <- USERS_INIT_FAILED end
+    end
+    users_sys_end()
+    return result
+end
+
+-- Creates /etc/users at boot when it is missing, reports the table and measures one password check on this machine.
+proc users_init() in fs
+    users_leave()
+    result = users_create()
+    if result == USERS_INIT_NO_FS then
+        fsl_line("users: no file system, tam is the only user")
+    elif result == USERS_INIT_CREATED and users_first_len > 0 then
+        fsl_str("users: created /etc/users with ")
+        for i in 0 .. users_first_len do fsl_byte(users_first_name[i]) end
+        fsl_line(" from the install")
+    elif result == USERS_INIT_CREATED and users_env_len > 1 then
+        fsl_line("users: created /etc/users with tam, password from TAMXOS_PASSWORD")
+    elif result == USERS_INIT_CREATED then
+        fsl_line("users: created /etc/users with tam, no password")
+    elif result == USERS_INIT_FAILED then
+        fsl_str("users: cannot write /etc/users: ")
+        fsl_line(fs_error_text(fs_error()))
+    else
+        fsl_str("users: ")
+        fsl_dec(users_count())
+        fsl_line(" users in /etc/users")
+    end
+    var salt: [u8; 16]
+    var digest: [u8; 32]
+    start = pit_ticks()
+    pbkdf2_sha256(&"tamxos".bytes[0], 6, &salt[0], PBKDF2_SALT_LEN, USERS_ITERATIONS, &digest[0], PBKDF2_HASH_LEN)
+    fsl_str("users: a password check takes ")
+    fsl_dec((pit_ticks() - start) * 10)
+    fsl_str(" ms (")
+    fsl_dec(USERS_ITERATIONS)
+    fsl_line(" iterations)")
+end

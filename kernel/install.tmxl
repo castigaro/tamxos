@@ -1,0 +1,446 @@
+-- Installs a boot image into the sectors reserved before the file system, copies its loader to the ESP and marks the disk as self-installed.
+
+use "fs.tmxl"
+use "blk.tmxl"
+use "gpt.tmxl"
+use "vfs.tmxl"
+use "users.tmxl"
+use "keys.tmxl"
+
+-- The first 4 MiB of the disk hold stage 1, stage 2 and the kernel; the last reserved sector carries the marker.
+const INSTALL_BOOT_SECTORS: u64 = 8192
+const INSTALL_MARKER_SECTOR: u64 = 8191
+const INSTALL_IMAGE_CAP: u64 = 4193792
+const INSTALL_CHUNK: u64 = 1024
+const INSTALL_MARKER: str = "TAMXOS-SELF"
+-- Stage 2 starts at this sector; the sectors before it hold the GPT on the disk and zeros in an image of this layout.
+const INSTALL_STAGE2_SECTOR: u64 = 34
+-- Bytes 0x1B8 to 0x1FD of sector 0 hold the disk signature and the partition table, which a GPT disk keeps.
+const INSTALL_TABLE_START: u64 = 0x1B8
+const INSTALL_TABLE_END: u64 = 0x1FE
+const INSTALL_EFI_CAP: u64 = 4194304
+const INSTALL_EFI_TARGET: str = "/boot/EFI/BOOT/BOOTX64.EFI"
+-- The loader's place on an ESP that TamXOs shares with another system.
+const INSTALL_EFI_SHARED: str = "/boot/EFI/TamXOs/TAMXOS.EFI"
+const INSTALL_EFI_SUFFIX: str = ".efi"
+
+const INSTALL_ERR_NONE: u64 = 0
+const INSTALL_ERR_NO_FILE: u64 = 1
+const INSTALL_ERR_TOO_LARGE: u64 = 2
+const INSTALL_ERR_SIGNATURE: u64 = 3
+const INSTALL_ERR_READ: u64 = 4
+const INSTALL_ERR_WRITE: u64 = 5
+const INSTALL_ERR_LAYOUT: u64 = 6
+-- The image's stage 1 has no part_base, so it cannot boot from a partition.
+const INSTALL_ERR_PART: u64 = 7
+-- The root disk is shared and the loader next to the image is missing or cannot be copied.
+const INSTALL_ERR_SHARED: u64 = 8
+
+-- Stage 1 of a partition boot area: the tag at 0x1A4 and the partition's first sector at 0x1A8.
+const INSTALL_PART_TAG_AT: u64 = 0x1A4
+const INSTALL_PART_BASE_AT: u64 = 0x1A8
+const INSTALL_PART_TAG: str = "TXPB"
+
+-- What happened to the loader next to the image at the last install.
+const INSTALL_EFI_NONE: u64 = 0
+const INSTALL_EFI_COPIED: u64 = 1
+const INSTALL_EFI_FAILED: u64 = 2
+
+static install_buf : [u8; 4194304] in fs
+static install_sector_buf : [u8; 512] in fs
+static install_error : u64 in fs
+static install_efi : u64 in fs
+static install_efi_path : [u8; 256] in fs
+-- Set when the root is a TamXOs partition: the image then goes to its boot area with its first sector patched in.
+static install_part_root : bool in fs
+static install_part_base : u64 in fs
+-- Set when the root disk is shared with another system: install then only copies the loader below /boot/EFI/TamXOs.
+static install_shared : bool in fs
+static install_efi_target : str in fs = "/boot/EFI/BOOT/BOOTX64.EFI"
+
+-- The screen mode chosen for the next boot (M39): /etc/screen holds "<W>x<H>", stage 2 and the loader a field after the tag TXSM with width << 16 | height.
+const SCREEN_PATH: str = "/etc/screen"
+const SCREEN_MODE_64: u64 = 6 * 8 + 4
+-- Stage 1 and stage 2 lie in the first 42 sectors of an image, the loader in the first 64 KiB of its file; the kernel's own copy of the tag lies beyond both.
+const SCREEN_IMAGE_SCAN: u64 = 42 * 512
+const SCREEN_EFI_SCAN: u64 = 65536
+const SCREEN_STAGE2_SECTOR: u64 = 34
+const SCREEN_STAGE2_SECTORS: u64 = 8
+-- What screen_apply reached: stage 2 in the boot area, the loader on the ESP.
+const SCREEN_DONE_STAGE2: u64 = 1
+const SCREEN_DONE_EFI: u64 = 2
+
+-- Width << 16 | height of "<W>x<H>" within 640x480 to 4096x2400, 0 for anything else.
+proc screen_parse(p: @u8, n: u64) -> u64 in any
+    var w: u64 = 0
+    var h: u64 = 0
+    var i: u64 = 0
+    while i < n and p[i] >= '0' and p[i] <= '9' and w < 10000 do
+        w <- w * 10 + (p[i] - '0') as u64
+        i <- i + 1
+    end
+    if i == 0 or i >= n or p[i] != 'x' then return 0 end
+    i <- i + 1
+    first = i
+    while i < n and p[i] >= '0' and p[i] <= '9' and h < 10000 do
+        h <- h * 10 + (p[i] - '0') as u64
+        i <- i + 1
+    end
+    if i == first or i != n then return 0 end
+    if w < 640 or w > 4096 or h < 480 or h > 2400 then return 0 end
+    return w << 16 | h
+end
+
+-- The mode of /etc/screen, 0 without the file or with another text.
+proc screen_pref_read() -> u64 in fs
+    if not fs_mounted() then return 0 end
+    var buf: [u8; 16]
+    p = &SCREEN_PATH.bytes[0]
+    users_sys_begin()
+    size = fs_size(p, SCREEN_PATH.len)
+    var got: u64 = 0
+    if size != FS_NONE and size <= 16 then got <- fs_read(p, SCREEN_PATH.len, 0, &buf[0], size) end
+    users_sys_end()
+    var n = got
+    while n > 0 and (buf[n - 1] == 10 or buf[n - 1] == 13 or buf[n - 1] == ' ') do n <- n - 1 end
+    return screen_parse(&buf[0], n)
+end
+
+-- Writes "<W>x<H>" to /etc/screen as the system, or removes the file for 0.
+proc screen_pref_store(v: u64) -> bool in fs
+    if not fs_mounted() then return false end
+    p = &SCREEN_PATH.bytes[0]
+    len = SCREEN_PATH.len
+    var text: [u8; 16]
+    var n: u64 = 0
+    if v != 0 then
+        n <- screen_put_dec(&text[0], 0, v >> 16)
+        text[n] <- 'x'
+        n <- screen_put_dec(&text[0], n + 1, v & 0xFFFF)
+        text[n] <- 10
+        n <- n + 1
+    end
+    users_sys_begin()
+    var ok = true
+    if v == 0 then
+        if fs_size(p, len) != FS_NONE then ok <- fs_delete(p, len) end
+    else
+        ok <- (keys_system_dir("/etc") and fs_truncate(p, len, 0) and fs_write(p, len, 0, &text[0], n)
+            and fs_chown(p, len, FS_UID_SYSTEM) and fs_chmod(p, len, SCREEN_MODE_64))
+    end
+    users_sys_end()
+    return ok
+end
+
+proc screen_put_dec(buf: @u8, pos: u64, v: u64) -> u64 in fs
+    var digits: [u8; 20]
+    var n: u64 = 0
+    var x = v
+    loop
+        digits[n] <- (x % 10) as u8 + '0'
+        n <- n + 1
+        x <- x / 10
+        if x == 0 then break end
+    end
+    var p = pos
+    while n > 0 do
+        n <- n - 1
+        buf[p] <- digits[n]
+        p <- p + 1
+    end
+    return p
+end
+
+-- Writes v after the first tag TXSM in buf[0 .. n); false when the tag is not there.
+proc screen_patch(buf: @u8, n: u64, v: u64) -> bool in fs
+    return tag_patch(buf, n, 'S', 'M', v)
+end
+
+-- The offset of the dword after the first tag TX followed by c and d in buf[0 .. n), n when there is none; the kernel never holds the tag in one piece.
+proc tag_find(buf: @u8, n: u64, c: u8, d: u8) -> u64 in fs
+    if n < 8 then return n end
+    for i in 0 .. n - 7 do
+        if buf[i] == 'T' and buf[i + 1] == 'X' and buf[i + 2] == c and buf[i + 3] == d then return i + 4 end
+    end
+    return n
+end
+
+proc tag_patch(buf: @u8, n: u64, c: u8, d: u8, v: u64) -> bool in fs
+    at = tag_find(buf, n, c, d)
+    if at == n then return false end
+    for k in 0 .. 4 do buf[at + k] <- (v >> (8 * k) as u32 & 0xFF) as u8 end
+    return true
+end
+
+-- The seconds the loader's boot menu counts down (0.36.0): /etc/bootmenu holds them, the loader a field after the tag TXBM.
+const BOOTMENU_PATH: str = "/etc/bootmenu"
+const BOOTMENU_DEFAULT: u64 = 5
+const BOOTMENU_MAX: u64 = 60
+
+-- Seconds of 1 to 60 as decimal digits, 0 for anything else.
+proc bootmenu_parse(p: @u8, n: u64) -> u64 in any
+    if n == 0 or n > 2 then return 0 end
+    var v: u64 = 0
+    for i in 0 .. n do
+        if p[i] < '0' or p[i] > '9' then return 0 end
+        v <- v * 10 + (p[i] - '0') as u64
+    end
+    if v == 0 or v > BOOTMENU_MAX then return 0 end
+    return v
+end
+
+-- The seconds of /etc/bootmenu, 0 without the file or with another text.
+proc bootmenu_read() -> u64 in fs
+    if not fs_mounted() then return 0 end
+    var buf: [u8; 8]
+    p = &BOOTMENU_PATH.bytes[0]
+    users_sys_begin()
+    size = fs_size(p, BOOTMENU_PATH.len)
+    var got: u64 = 0
+    if size != FS_NONE and size <= 8 then got <- fs_read(p, BOOTMENU_PATH.len, 0, &buf[0], size) end
+    users_sys_end()
+    var n = got
+    while n > 0 and (buf[n - 1] == 10 or buf[n - 1] == 13 or buf[n - 1] == ' ') do n <- n - 1 end
+    return bootmenu_parse(&buf[0], n)
+end
+
+-- Writes the seconds to /etc/bootmenu as the system.
+proc bootmenu_store(v: u64) -> bool in fs
+    if not fs_mounted() then return false end
+    p = &BOOTMENU_PATH.bytes[0]
+    len = BOOTMENU_PATH.len
+    var text: [u8; 8]
+    var n = screen_put_dec(&text[0], 0, v)
+    text[n] <- 10
+    n <- n + 1
+    users_sys_begin()
+    ok = (keys_system_dir("/etc") and fs_truncate(p, len, 0) and fs_write(p, len, 0, &text[0], n)
+        and fs_chown(p, len, FS_UID_SYSTEM) and fs_chmod(p, len, SCREEN_MODE_64))
+    users_sys_end()
+    return ok
+end
+
+-- Puts the seconds into the loader installed on the ESP; false when there is none or it has no field.
+proc bootmenu_apply(v: u64) -> bool in fs
+    t = install_efi_target
+    size = boot_size(&t.bytes[0], t.len)
+    if size == FAT_NONE or size == 0 or size > INSTALL_EFI_CAP then return false end
+    if boot_read(&t.bytes[0], t.len, 0, &install_buf[0], size) != size then return false end
+    var scan = size
+    if scan > SCREEN_EFI_SCAN then scan <- SCREEN_EFI_SCAN end
+    return tag_patch(&install_buf[0], scan, 'B', 'M', v) and boot_write_file(&t.bytes[0], t.len, &install_buf[0], size)
+end
+
+-- The seconds the installed loader holds, 0 when there is no loader or no field.
+proc bootmenu_installed() -> u64 in fs
+    t = install_efi_target
+    size = boot_size(&t.bytes[0], t.len)
+    if size == FAT_NONE or size < 8 then return 0 end
+    var scan = size
+    if scan > SCREEN_EFI_SCAN then scan <- SCREEN_EFI_SCAN end
+    if boot_read(&t.bytes[0], t.len, 0, &install_buf[0], scan) != scan then return 0 end
+    at = tag_find(&install_buf[0], scan, 'B', 'M')
+    if at == scan then return 0 end
+    var v: u64 = 0
+    for k in 0 .. 4 do v <- v | (install_buf[at + k] as u64) << (8 * k) as u32 end
+    return v
+end
+
+-- Puts v into stage 2 in the boot area and into the loader on the ESP as they are installed; says which it reached.
+proc screen_apply(v: u64) -> u64 in fs
+    var done: u64 = 0
+    if not install_shared then
+        n = SCREEN_STAGE2_SECTORS * BLK_SECTOR
+        if blk_read_raw(SCREEN_STAGE2_SECTOR, SCREEN_STAGE2_SECTORS, &install_buf[0]) and screen_patch(&install_buf[0], n, v) then
+            if blk_write_raw(SCREEN_STAGE2_SECTOR, SCREEN_STAGE2_SECTORS, &install_buf[0]) then done <- done | SCREEN_DONE_STAGE2 end
+        end
+    end
+    t = install_efi_target
+    size = boot_size(&t.bytes[0], t.len)
+    if size != FAT_NONE and size > 0 and size <= INSTALL_EFI_CAP then
+        if boot_read(&t.bytes[0], t.len, 0, &install_buf[0], size) == size then
+            var scan = size
+            if scan > SCREEN_EFI_SCAN then scan <- SCREEN_EFI_SCAN end
+            if screen_patch(&install_buf[0], scan, v) and boot_write_file(&t.bytes[0], t.len, &install_buf[0], size) then
+                done <- done | SCREEN_DONE_EFI
+            end
+        end
+    end
+    return done
+end
+
+proc install_last_error() -> u64 in fs
+    return install_error
+end
+
+proc install_efi_state() -> u64 in fs
+    return install_efi
+end
+
+-- Length of the name without its suffix: up to the last dot after the last slash, else all of it.
+proc install_stem(name: @u8, len: u64) -> u64 in any
+    var i = len
+    while i > 0 do
+        c = name[i - 1]
+        if c == '/' then return len end
+        if c == '.' then return i - 1 end
+        i <- i - 1
+    end
+    return len
+end
+
+-- True when the image has the old layout: one of its sectors 1 to 33 is not zero.
+proc install_old_layout(size: u64) -> bool in fs
+    var stop = INSTALL_STAGE2_SECTOR * BLK_SECTOR
+    if stop > size then stop <- size end
+    for i in BLK_SECTOR .. stop do
+        if install_buf[i] != 0 then return true end
+    end
+    return false
+end
+
+proc install_write(first: u64, sectors: u64) -> bool in fs
+    var done = first
+    while done < sectors do
+        var n = sectors - done
+        if n > INSTALL_CHUNK then n <- INSTALL_CHUNK end
+        if not blk_write_raw(done, n, &install_buf[done * BLK_SECTOR]) then return false end
+        done <- done + n
+    end
+    return true
+end
+
+-- Copies the file onto the boot sectors; returns the sectors written, 0 on failure with the reason in install_error.
+proc install_image(name: @u8, len: u64) -> u64 in fs
+    install_error <- INSTALL_ERR_NONE
+    install_efi <- INSTALL_EFI_NONE
+    size = fs_size(name, len)
+    if size == FS_NONE then
+        install_error <- INSTALL_ERR_NO_FILE
+        return 0
+    end
+    if size > INSTALL_IMAGE_CAP or size < 512 then
+        install_error <- INSTALL_ERR_TOO_LARGE
+        return 0
+    end
+    got = fs_read(name, len, 0, &install_buf[0], INSTALL_IMAGE_CAP)
+    if got != size then
+        install_error <- INSTALL_ERR_READ
+        return 0
+    end
+    if install_buf[510] != 0x55 or install_buf[511] != 0xAA then
+        install_error <- INSTALL_ERR_SIGNATURE
+        return 0
+    end
+    sectors = (size + BLK_SECTOR - 1) / BLK_SECTOR
+    if sectors * BLK_SECTOR > size then
+        mem.set(&install_buf[size], 0, sectors * BLK_SECTOR - size)
+    end
+    -- The mode screen chose goes into the new stage 2, so an update keeps it.
+    var scan = size
+    if scan > SCREEN_IMAGE_SCAN then scan <- SCREEN_IMAGE_SCAN end
+    screen_patch(&install_buf[0], scan, screen_pref_read())
+    if install_shared then
+        install_copy_efi(name, len)
+        if install_efi != INSTALL_EFI_COPIED then
+            install_error <- INSTALL_ERR_SHARED
+            return 0
+        end
+        return sectors
+    end
+    if gpt_disk() then
+        if install_old_layout(size) then
+            install_error <- INSTALL_ERR_LAYOUT
+            return 0
+        end
+        -- Sector 0 keeps the disk's signature and protective entry, and sectors 1 to 33 keep the GPT.
+        if not blk_read_raw(0, 1, &install_sector_buf[0]) then
+            install_error <- INSTALL_ERR_WRITE
+            return 0
+        end
+        mem.copy(&install_sector_buf[0], &install_buf[0], INSTALL_TABLE_START)
+        mem.copy(&install_sector_buf[INSTALL_TABLE_END], &install_buf[INSTALL_TABLE_END], BLK_SECTOR - INSTALL_TABLE_END)
+        if not install_write(INSTALL_STAGE2_SECTOR, sectors) or not blk_write_raw(0, 1, &install_sector_buf[0]) then
+            install_error <- INSTALL_ERR_WRITE
+            return 0
+        end
+    elif install_part_root then
+        if install_old_layout(size) then
+            install_error <- INSTALL_ERR_LAYOUT
+            return 0
+        end
+        if not install_patch_base(&install_buf[0], install_part_base) then
+            install_error <- INSTALL_ERR_PART
+            return 0
+        end
+        if not install_write(0, sectors) then
+            install_error <- INSTALL_ERR_WRITE
+            return 0
+        end
+    elif not install_write(0, sectors) then
+        install_error <- INSTALL_ERR_WRITE
+        return 0
+    end
+    -- A partition shares its disk and has no ESP of its own to copy the loader to.
+    if not install_part_root then install_copy_efi(name, len) end
+    if not install_mark() then
+        install_error <- INSTALL_ERR_WRITE
+        return 0
+    end
+    return sectors
+end
+
+-- Writes the partition's first sector into a stage 1 that carries the tag; false for a stage 1 without it.
+proc install_patch_base(sector0: @u8, base: u64) -> bool in fs
+    t = INSTALL_PART_TAG
+    for i in 0 .. t.len do
+        if sector0[INSTALL_PART_TAG_AT + i] != t.bytes[i] then return false end
+    end
+    for k in 0 .. 8 do
+        sector0[INSTALL_PART_BASE_AT + k] <- (base >> (8 * k) as u32 & 0xFF) as u8
+    end
+    return true
+end
+
+-- Copies the file with the image's stem and the suffix .efi to the ESP when it exists; a failure leaves the boot area installed.
+proc install_copy_efi(name: @u8, len: u64) in fs
+    stem = install_stem(name, len)
+    if stem + 4 > 256 then return end
+    mem.copy(&install_efi_path[0], name, stem)
+    mem.copy(&install_efi_path[stem], &INSTALL_EFI_SUFFIX.bytes[0], 4)
+    n = stem + 4
+    size = fs_size(&install_efi_path[0], n)
+    if size == FS_NONE then return end
+    install_efi <- INSTALL_EFI_FAILED
+    if size > INSTALL_EFI_CAP then return end
+    if fs_read(&install_efi_path[0], n, 0, &install_buf[0], INSTALL_EFI_CAP) != size then return end
+    var scan = size
+    if scan > SCREEN_EFI_SCAN then scan <- SCREEN_EFI_SCAN end
+    screen_patch(&install_buf[0], scan, screen_pref_read())
+    -- The seconds bootmenu chose go into the new loader, so an update keeps them.
+    secs = bootmenu_read()
+    if secs != 0 then tag_patch(&install_buf[0], scan, 'B', 'M', secs) end
+    t = install_efi_target
+    if boot_write_file(&t.bytes[0], t.len, &install_buf[0], size) then
+        install_efi <- INSTALL_EFI_COPIED
+    end
+end
+
+proc install_mark() -> bool in fs
+    mem.set(&install_sector_buf[0], 0, 512)
+    mem.copy(&install_sector_buf[0], &INSTALL_MARKER.bytes[0], INSTALL_MARKER.len)
+    return blk_write_raw(INSTALL_MARKER_SECTOR, 1, &install_sector_buf[0])
+end
+
+-- True when the boot area was written by TamXOs itself.
+proc install_marked() -> bool in fs
+    if not blk_read_raw(INSTALL_MARKER_SECTOR, 1, &install_sector_buf[0]) then
+        return false
+    end
+    for i in 0 .. INSTALL_MARKER.len do
+        if install_sector_buf[i] != INSTALL_MARKER.bytes[i] then
+            return false
+        end
+    end
+    return true
+end

@@ -1,0 +1,199 @@
+-- Host test of lib/audio: the mixer's voices, gains, pitch, formats, loops, clamping and clock, and the FM synthesizer's frequency, envelope, modulation, waves and registers.
+
+use "../../lib/audio/mix.tmxl"
+use "../../lib/audio/opl.tmxl"
+
+static m : AudioMix
+static opl : Opl
+static samples : [u8; 16]
+static acc : [i32; 96000]
+
+-- Clears the first n frames of acc.
+proc t_clear(n: u64) in any
+    for k in 0 .. n * 2 do acc[k] <- 0 end
+end
+
+-- The largest left sample among frames a to b of acc, as a magnitude.
+proc t_peak(a: u64, b: u64) -> i32 in any
+    var best: i32 = 0
+    for f in a .. b do
+        var s = acc[f * 2]
+        if s < 0 then s <- -s end
+        if s > best then best <- s end
+    end
+    return best
+end
+
+-- The rising zero crossings of the left channel among frames a to b.
+proc t_rises(a: u64, b: u64) -> u64 in any
+    var n: u64 = 0
+    for f in a + 1 .. b do
+        if acc[(f - 1) * 2] < 0 and acc[f * 2] >= 0 then n <- n + 1 end
+    end
+    return n
+end
+
+-- Writes a pure tone on channel 0: a silent modulator and a carrier that holds at full level.
+proc t_tone(fnum: u64, block: u64) in any
+    opl_reset(&opl)
+    opl_write(&opl, 0x20, 0x01)
+    opl_write(&opl, 0x40, 0x3F)
+    opl_write(&opl, 0x60, 0x00)
+    opl_write(&opl, 0x23, 0x21)
+    opl_write(&opl, 0x43, 0x00)
+    opl_write(&opl, 0x63, 0xF0)
+    opl_write(&opl, 0x83, 0x0F)
+    opl_write(&opl, 0xC0, 0x00)
+    opl_write(&opl, 0xA0, fnum & 0xFF)
+    opl_write(&opl, 0xB0, 0x20 | block << 2 | fnum >> 8)
+end
+
+proc kmain(u: u64) -> u64 in boot
+    -- 1: a voice at the output rate plays each 8-bit sample once at unity gain on both sides and ends after its last one.
+    am_init(&m, 4)
+    samples[0] <- 192
+    samples[1] <- 64
+    samples[2] <- 128
+    samples[3] <- 255
+    h = am_play_on(&m, 0, &samples[0], 4, AM_U8, 65536, AM_UNITY, AM_UNITY, false)
+    if h == 0 or not am_playing(&m, h) then return 1 end
+    am_mix(&m, 6)
+    if m.acc[0] != 16384 or m.acc[1] != 16384 or m.acc[2] != -16384 or m.acc[4] != 0 or m.acc[6] != 32512 then return 1 end
+    if m.acc[8] != 0 or am_playing(&m, h) then return 1 end
+    -- 2: half the rate plays each sample twice; a pan to the left leaves the right silent.
+    if am_step(24000) != 32768 then return 2 end
+    var l: i32 = 0
+    var r: i32 = 0
+    am_pan(256, 0, &l, &r)
+    if l != 256 or r != 0 then return 2 end
+    am_pan(256, 128, &l, &r)
+    if l != 256 or r != 256 then return 2 end
+    am_pan(128, 256, &l, &r)
+    if l != 0 or r != 128 then return 2 end
+    am_pan(256, 0, &l, &r)
+    h2 = am_play(&m, &samples[0], 2, AM_U8, 24000, 256, 0)
+    am_mix(&m, 5)
+    if m.acc[0] != 16384 or m.acc[2] != 16384 or m.acc[4] != -16384 or m.acc[6] != -16384 or m.acc[1] != 0 or m.acc[8] != 0 then return 2 end
+    if am_playing(&m, h2) then return 2 end
+    -- 3: 16-bit samples are signed, a looping voice starts over, half gain halves.
+    samples[4] <- 0x00
+    samples[5] <- 0x80
+    samples[6] <- 0xFF
+    samples[7] <- 0x7F
+    h3 = am_play_on(&m, 1, &samples[4], 2, AM_S16, 65536, 128, 128, true)
+    am_mix(&m, 5)
+    if m.acc[0] != -16384 or m.acc[2] != 16383 or m.acc[4] != -16384 or m.acc[8] != -16384 or not am_playing(&m, h3) then return 3 end
+    am_silence(&m, h3)
+    if am_playing(&m, h3) then return 3 end
+    -- 4: a full mixer gives the voice that started first to a new sound, and the old handle no longer finds it.
+    am_init(&m, 2)
+    a = am_play_on(&m, 0, &samples[0], 4, AM_U8, 65536, 256, 256, true)
+    b = am_play_on(&m, 1, &samples[0], 4, AM_U8, 65536, 256, 256, true)
+    if am_voice(&m) != 0 then return 4 end
+    c = am_play(&m, &samples[0], 4, AM_U8, 48000, 256, 128)
+    if am_playing(&m, a) or not am_playing(&m, b) or not am_playing(&m, c) or am_find(&m, c) != 0 then return 4 end
+    am_set_gains(&m, c, 10, 20)
+    am_set_step(&m, c, 1234)
+    if m.voice[0].left != 10 or m.voice[0].right != 20 or m.voice[0].step != 1234 then return 4 end
+    am_silence_all(&m)
+    if am_playing(&m, b) then return 4 end
+    -- 5: sending clamps the sums into little-endian 16-bit samples.
+    m.acc[0] <- 40000
+    m.acc[1] <- -40000
+    m.acc[2] <- 258
+    m.acc[3] <- -2
+    am_send(&m, 2)
+    if m.out[0] != 0xFF or m.out[1] != 0x7F or m.out[2] != 0x00 or m.out[3] != 0x80 then return 5 end
+    if m.out[4] != 0x02 or m.out[5] != 0x01 or m.out[6] != 0xFE or m.out[7] != 0xFF or m.frames != 2 then return 5 end
+    -- 6: the clock asks for the lead at the start, then only what time added, at most AM_FRAMES, and skips a long stall.
+    am_init(&m, 2)
+    if am_due_at(&m, 0) != 2880 then return 6 end
+    m.frames <- 2880
+    if am_due_at(&m, 0) != 0 or am_due_at(&m, 10) != 480 then return 6 end
+    n6 = am_due_at(&m, 5000)
+    if n6 != AM_FRAMES or m.frames != (5060 * 48) - AM_FRAMES then return 6 end
+    -- 7: the envelope's rates: rate 4 is the data sheet's slowest decay, rate 60 its fastest.
+    if opl_rate_inc(4) != 17 or opl_rate_inc(60) != 291968 or opl_rate_inc(63) != 510944 then return 7 end
+    -- 8: a held tone of frequency number 580 in block 4 is 440 Hz at full level.
+    t_tone(580, 4)
+    t_clear(48000)
+    opl_render(&opl, &acc[0], 48000, 256)
+    rises = t_rises(0, 48000)
+    if rises < 438 or rises > 442 then return 8 end
+    if t_peak(1000, 48000) < 4000 or t_peak(1000, 48000) > 4095 then return 8 end
+    if acc[1] != acc[0] or acc[777] != acc[776] then return 8 end
+    -- 9: one block up is an octave up; a quarter of the gain is a quarter of the level.
+    t_tone(580, 5)
+    t_clear(48000)
+    opl_render(&opl, &acc[0], 48000, 64)
+    rises9 = t_rises(0, 48000)
+    if rises9 < 876 or rises9 > 884 then return 9 end
+    if t_peak(1000, 48000) < 1000 or t_peak(1000, 48000) > 1024 then return 9 end
+    -- 10: key off with release rate 15 silences the tone within a few milliseconds and the operators end.
+    opl_write(&opl, 0xB0, 5 << 2 | 580 >> 8)
+    t_clear(2000)
+    opl_render(&opl, &acc[0], 2000, 256)
+    if t_peak(1000, 2000) != 0 or opl.ch[0].op[1].stage != OPL_OFF then return 10 end
+    -- 11: a tone that decays to the lowest sustain level is quieter later than at its start.
+    t_tone(580, 4)
+    opl_write(&opl, 0x63, 0xF4)
+    opl_write(&opl, 0x83, 0xF0)
+    opl_write(&opl, 0xB0, 0x20 | 4 << 2 | 580 >> 8)
+    t_clear(48000)
+    opl_render(&opl, &acc[0], 48000, 256)
+    if t_peak(0, 1000) < 3000 or t_peak(40000, 41000) * 4 > t_peak(0, 1000) then return 11 end
+    -- 12: a modulator at full level changes the carrier's wave, and its feedback keeps it bounded.
+    t_tone(580, 4)
+    t_clear(4800)
+    opl_render(&opl, &acc[0], 4800, 256)
+    var plain: [i32; 64]
+    for k in 0 .. 64 do plain[k] <- acc[(1000 + k) * 2] end
+    t_tone(580, 4)
+    opl_write(&opl, 0x40, 0x00)
+    opl_write(&opl, 0x60, 0xF0)
+    opl_write(&opl, 0xC0, 0x0E)
+    opl_write(&opl, 0xB0, 0x00)
+    opl_write(&opl, 0xB0, 0x20 | 4 << 2 | 580 >> 8)
+    t_clear(4800)
+    opl_render(&opl, &acc[0], 4800, 256)
+    var diff: i64 = 0
+    for k in 0 .. 64 do
+        var d = (acc[(1000 + k) * 2] - plain[k]) as i64
+        if d < 0 then d <- -d end
+        diff <- diff + d
+    end
+    if diff < 20000 or t_peak(0, 4800) > 4095 then return 12 end
+    -- 13: with wave select on, the half sine of wave 1 has no negative samples, the sine of wave 0 has.
+    t_tone(580, 4)
+    opl_write(&opl, 0x01, 0x20)
+    opl_write(&opl, 0xE3, 0x01)
+    t_clear(4800)
+    opl_render(&opl, &acc[0], 4800, 256)
+    for f in 0 .. 4800 do
+        if acc[f * 2] < 0 then return 13 end
+    end
+    if t_peak(0, 4800) < 4000 then return 13 end
+    opl_write(&opl, 0x01, 0x00)
+    t_clear(4800)
+    opl_render(&opl, &acc[0], 4800, 256)
+    if t_rises(0, 4800) < 40 then return 13 end
+    -- 14: additive connection plays both operators: two full sines an octave apart can reach past one.
+    t_tone(580, 4)
+    opl_write(&opl, 0x20, 0x02)
+    opl_write(&opl, 0x40, 0x00)
+    opl_write(&opl, 0x60, 0xF0)
+    opl_write(&opl, 0xC0, 0x01)
+    opl_write(&opl, 0xB0, 0x00)
+    opl_write(&opl, 0xB0, 0x20 | 4 << 2 | 580 >> 8)
+    t_clear(4800)
+    opl_render(&opl, &acc[0], 4800, 256)
+    if t_peak(0, 4800) <= 4095 then return 14 end
+    -- 15: registers of the missing operator slots change nothing, and a reset silences everything.
+    opl_write(&opl, 0x26, 0xFF)
+    opl_write(&opl, 0x5E, 0xFF)
+    opl_reset(&opl)
+    t_clear(1000)
+    opl_render(&opl, &acc[0], 1000, 256)
+    if t_peak(0, 1000) != 0 then return 15 end
+    return 0
+end

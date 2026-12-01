@@ -1,0 +1,200 @@
+-- Self-signed X.509 v3 certificates (RFC 5280) for a P-256 key, written in DER.
+
+use "../crypto/p256.tmxl"
+use "../crypto/sha2.tmxl"
+
+-- 2026-01-01 00:00:00 UTC, the start of validity when the clock is unknown.
+const X509_DEFAULT_NOT_BEFORE: u64 = 1767225600
+-- A buffer of this size holds every certificate x509_self_signed builds.
+const X509_CERT_MAX: u64 = 1024
+-- Longest name; "TamXOs " and the name fill the 64 characters RFC 5280 allows for a common name.
+const X509_NAME_MAX: u64 = 57
+const X509_PREFIX: str = "TamXOs "
+
+-- OIDs with their tag and length: ecdsa-with-SHA256, id-ecPublicKey, prime256v1, commonName.
+static x509_oid_ecdsa_sha256: [u8; 10] shared = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]
+static x509_oid_ec_public_key: [u8; 9] shared = [0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+static x509_oid_prime256v1: [u8; 10] shared = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+static x509_oid_cn: [u8; 5] shared = [0x06, 0x03, 0x55, 0x04, 0x03]
+-- The extensions subjectAltName (DNS tamxos, DNS localhost, IP 127.0.0.1), critical basicConstraints with CA false, critical keyUsage digitalSignature and extKeyUsage serverAuth.
+static x509_extensions: [u8; 87] shared = [
+    0x30, 0x22, 0x06, 0x03, 0x55, 0x1D, 0x11, 0x04, 0x1B, 0x30, 0x19,
+    0x82, 0x06, 't', 'a', 'm', 'x', 'o', 's',
+    0x82, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't',
+    0x87, 0x04, 0x7F, 0x00, 0x00, 0x01,
+    0x30, 0x0C, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x01, 0x01, 0xFF, 0x04, 0x02, 0x30, 0x00,
+    0x30, 0x0E, 0x06, 0x03, 0x55, 0x1D, 0x0F, 0x01, 0x01, 0xFF, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80,
+    0x30, 0x13, 0x06, 0x03, 0x55, 0x1D, 0x25, 0x04, 0x0C, 0x30, 0x0A,
+    0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01
+]
+
+record DerOut
+    buf : @u8
+    pos : u64
+    cap : u64
+    bad : bool
+end
+
+proc der_byte(w: @DerOut, b: u8) in any
+    if w.pos >= w.cap then
+        w.bad <- true
+        return
+    end
+    w.buf[w.pos] <- b
+    w.pos <- w.pos + 1
+end
+
+proc der_bytes(w: @DerOut, p: @u8, n: u64) in any
+    for i in 0 .. n do
+        der_byte(w, p[i])
+    end
+end
+
+-- Reserves room for a header of up to 4 bytes and returns where the element starts.
+proc der_open(w: @DerOut) -> u64 in any
+    start = w.pos
+    for i in 0 .. 4 do
+        der_byte(w, 0)
+    end
+    return start
+end
+
+-- Writes the header with the shortest length form and moves the content up against it.
+proc der_close(w: @DerOut, start: u64, tag: u8) in any
+    if w.bad then return end
+    n = w.pos - start - 4
+    w.buf[start] <- tag
+    var h: u64 = 2
+    if n < 0x80 then
+        w.buf[start + 1] <- n as u8
+    elif n < 0x100 then
+        w.buf[start + 1] <- 0x81
+        w.buf[start + 2] <- n as u8
+        h <- 3
+    else
+        w.buf[start + 1] <- 0x82
+        w.buf[start + 2] <- (n >> 8) as u8
+        w.buf[start + 3] <- n as u8
+        h <- 4
+    end
+    if h < 4 and n > 0 then
+        mem.copy(&w.buf[start + h], &w.buf[start + 4], n)
+    end
+    w.pos <- start + h + n
+end
+
+proc x509_two_digits(w: @DerOut, v: u64) in any
+    der_byte(w, (v / 10 % 10) as u8 + '0')
+    der_byte(w, (v % 10) as u8 + '0')
+end
+
+-- Writes the time t (seconds since 1970) as UTCTime before 2050 and as GeneralizedTime from then on; years_on moves the date by whole years, 29 February becoming 28.
+proc x509_time(w: @DerOut, t: u64, years_on: u64) in any
+    secs = t % 86400
+    z = t / 86400 + 719468
+    era = z / 146097
+    doe = z - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    var d: u64 = doy - (153 * mp + 2) / 5 + 1
+    var m: u64 = mp + 3
+    if mp >= 10 then m <- mp - 9 end
+    var y: u64 = yoe + era * 400
+    if m <= 2 then y <- y + 1 end
+    y <- y + years_on
+    if years_on != 0 and m == 2 and d == 29 then d <- 28 end
+    start = der_open(w)
+    if y >= 2050 then
+        x509_two_digits(w, y / 100)
+    end
+    x509_two_digits(w, y)
+    x509_two_digits(w, m)
+    x509_two_digits(w, d)
+    x509_two_digits(w, secs / 3600)
+    x509_two_digits(w, secs / 60 % 60)
+    x509_two_digits(w, secs % 60)
+    der_byte(w, 'Z')
+    if y >= 2050 then
+        der_close(w, start, 0x18)
+    else
+        der_close(w, start, 0x17)
+    end
+end
+
+proc x509_alg_id(w: @DerOut) in any
+    s = der_open(w)
+    der_bytes(w, &x509_oid_ecdsa_sha256[0], 10)
+    der_close(w, s, 0x30)
+end
+
+-- Writes the Name with the single common name "TamXOs <name>".
+proc x509_name(w: @DerOut, name: @u8, name_len: u64) in any
+    s1 = der_open(w)
+    s2 = der_open(w)
+    s3 = der_open(w)
+    der_bytes(w, &x509_oid_cn[0], 5)
+    s4 = der_open(w)
+    der_bytes(w, &X509_PREFIX.bytes[0], X509_PREFIX.len)
+    der_bytes(w, name, name_len)
+    der_close(w, s4, 0x0C)
+    der_close(w, s3, 0x30)
+    der_close(w, s2, 0x31)
+    der_close(w, s1, 0x30)
+end
+
+-- Builds the self-signed certificate for the key pair (priv as for p256_sign, pub 65 bytes uncompressed) into out and returns its length, or 0 when it does not fit cap or the name is longer than X509_NAME_MAX; the 16-byte serial gets its top bits set to 01 so that it stays positive and 16 bytes long.
+proc x509_self_signed(priv: secret@u8, pub: @u8, name: @u8, name_len: u64, serial: @u8, not_before: u64, out: @u8, cap: u64) -> u64 in any
+    var w: DerOut
+    var hash: [u8; 32]
+    var sig: [u8; 64]
+    var der: [u8; 72]
+    if name_len > X509_NAME_MAX then return 0 end
+    w.buf <- out
+    w.cap <- cap
+    cert = der_open(&w)
+    tbs = der_open(&w)
+    v = der_open(&w)
+    der_byte(&w, 0x02)
+    der_byte(&w, 0x01)
+    der_byte(&w, 0x02)
+    der_close(&w, v, 0xA0)
+    sn = der_open(&w)
+    der_byte(&w, (serial[0] & 0x3F) | 0x40)
+    der_bytes(&w, &serial[1], 15)
+    der_close(&w, sn, 0x02)
+    x509_alg_id(&w)
+    x509_name(&w, name, name_len)
+    val = der_open(&w)
+    x509_time(&w, not_before, 0)
+    x509_time(&w, not_before, 10)
+    der_close(&w, val, 0x30)
+    x509_name(&w, name, name_len)
+    spki = der_open(&w)
+    alg = der_open(&w)
+    der_bytes(&w, &x509_oid_ec_public_key[0], 9)
+    der_bytes(&w, &x509_oid_prime256v1[0], 10)
+    der_close(&w, alg, 0x30)
+    key = der_open(&w)
+    der_byte(&w, 0)
+    der_bytes(&w, pub, 65)
+    der_close(&w, key, 0x03)
+    der_close(&w, spki, 0x30)
+    ext = der_open(&w)
+    exts = der_open(&w)
+    der_bytes(&w, &x509_extensions[0], 87)
+    der_close(&w, exts, 0x30)
+    der_close(&w, ext, 0xA3)
+    der_close(&w, tbs, 0x30)
+    if w.bad then return 0 end
+    sha256(&out[tbs], w.pos - tbs, &hash[0])
+    p256_sign(priv, &hash[0], 0, &sig[0])
+    x509_alg_id(&w)
+    bits = der_open(&w)
+    der_byte(&w, 0)
+    der_bytes(&w, &der[0], ecdsa_der(&sig[0], &der[0]))
+    der_close(&w, bits, 0x03)
+    der_close(&w, cert, 0x30)
+    if w.bad then return 0 end
+    return w.pos
+end

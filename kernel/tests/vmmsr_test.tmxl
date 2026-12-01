@@ -1,0 +1,121 @@
+-- Host test of vmmsr.tmxl: the reset values, EFER with LMA, the APIC base, the TSC, the stored and the quiet MSRs, the x2APIC register file through vmapic.tmxl (M59b: the self-IPI requests its vector, the TSC deadline arms the timer), and unknown MSRs counted and named in the log.
+
+use "../vmmsr.tmxl"
+
+static g : Guest
+
+-- A fresh guest record as vm_reset leaves it.
+proc fresh() in any
+    mem.set(trust @u8 &g, 0, sizeof(Guest))
+end
+
+-- The value the guest reads from msr, or 0xBAD when the read was refused.
+proc rd(msr: u64) -> u64 in any
+    var v: u64 = 0xBAD
+    if not vmmsr_read(&g, msr, &v) then return 0xBAD end
+    return v
+end
+
+-- Writes value to msr and answers whether the write was taken without a #GP.
+proc wr(msr: u64, value: u64) -> bool in any
+    return vmmsr_write(&g, msr, value)
+end
+
+-- True when out holds exactly s.
+proc out_is(s: str) -> bool in any
+    if g.out_n != s.len then return false end
+    for i in 0 .. s.len do
+        if g.out[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc kmain(info: u64) -> u64 in boot
+    -- 1: reset values: the APIC base with BSP, x2APIC and enable, PAT, MISC_ENABLE, FEATURE_CONTROL locked, the APIC's version, LDR, SPIV and masked LVTs.
+    fresh()
+    if rd(0x1B) != 0xFEE00D00 then return 1 end
+    if rd(0x277) != 0x0007040600070406 then return 1 end
+    if rd(0x1A0) != 1 or rd(0x3A) != 1 then return 1 end
+    if rd(0x803) != 0x1050014 or rd(0x80D) != 1 or rd(0x80F) != 0xFF or rd(0x802) != 0 then return 1 end
+    for m in 0x832 .. 0x838 do
+        if rd(m) != 0x10000 then return 1 end
+    end
+    if g.msrs.unknown != 0 or g.out_n != 0 then return 1 end
+    -- 2: EFER: SCE, LME and NXE taken, other bits dropped, LMA only with LME and CR0.PG, or LMA kept while LME stays; every write marks EFER dirty.
+    fresh()
+    if not wr(0xC0000080, 0xFFFF) or g.efer != 0x901 or not g.efer_dirty or rd(0xC0000080) != 0x901 then return 2 end
+    g.efer_dirty <- false
+    g.cr0 <- 0x80000031
+    if not wr(0xC0000080, 0x100) or g.efer != 0x500 or not g.efer_dirty then return 2 end
+    g.cr0 <- 0x31
+    if not wr(0xC0000080, 0x901) or g.efer != 0xD01 then return 2 end
+    if not wr(0xC0000080, 0x801) or g.efer != 0x801 then return 2 end
+    if not wr(0xC0000080, 0x101) or g.efer != 0x101 then return 2 end
+    -- 3: the APIC base keeps only the x2APIC and enable bits a guest writes.
+    if not wr(0x1B, 0x12345000) or rd(0x1B) != 0xFEE00100 then return 3 end
+    if not wr(0x1B, 0xC00) or rd(0x1B) != 0xFEE00D00 then return 3 end
+    -- 4: the TSC reads the processor's and takes no write; TSC_DEADLINE, PAT and DEBUGCTL are stored; MISC_ENABLE and FEATURE_CONTROL take no write.
+    t1 = rd(0x10)
+    if not wr(0x10, 5) then return 4 end
+    t2 = rd(0x10)
+    if t1 == 0 or t2 < t1 then return 4 end
+    if not wr(0x6E0, 0x123456789A) or rd(0x6E0) != 0x123456789A then return 4 end
+    if g.pat_dirty or not wr(0x277, 0x0606060606060606) or rd(0x277) != 0x0606060606060606 or not g.pat_dirty then return 4 end
+    -- 4a (0.50.0): a PAT with a reserved type (2, 3 or above 7) is ignored and leaves the flag as it was.
+    g.pat_dirty <- false
+    if not wr(0x277, 0x0007040600070402) or not wr(0x277, 0x0007040600070403) or not wr(0x277, 0x0007040600070408) then return 4 end
+    if rd(0x277) != 0x0606060606060606 or g.pat_dirty then return 4 end
+    if not wr(0x277, 0x0007010600070106) or rd(0x277) != 0x0007010600070106 or not g.pat_dirty then return 4 end
+    if not wr(0x1D9, 3) or rd(0x1D9) != 3 then return 4 end
+    if not wr(0x1A0, 0xFFFF) or rd(0x1A0) != 1 or not wr(0x3A, 5) or rd(0x3A) != 1 then return 4 end
+    -- 5: the quiet MSRs read 0 and take writes without counting as unknown.
+    fresh()
+    if rd(0xCE) != 0 or rd(0x8B) != 0 or rd(0x17) != 0 or rd(0x34) != 0 or rd(0xE2) != 0 or rd(0x1A2) != 0 or rd(0x1AD) != 0 then return 5 end
+    if rd(0x198) != 0 or rd(0x199) != 0 or rd(0x19A) != 0 or rd(0x1FC) != 0 or rd(0x606) != 0 or rd(0x64E) != 0 or rd(0x64F) != 0 or rd(0x1B0) != 0 then return 5 end
+    if not wr(0x199, 0x1234) or not wr(0x1B0, 6) or rd(0x199) != 0 then return 5 end
+    if g.msrs.unknown != 0 or g.out_n != 0 then return 5 end
+    -- 6: x2APIC registers: TPR and PPR, EOI with nothing in service, SPIV, ISR and TMR 0, the self-IPI's vector 0x30 in IRR, ESR cleared by a write, ICR 64-bit (an INIT requests nothing), LVTs, timer counts, DCR, read-only ones ignored.
+    fresh()
+    if not wr(0x808, 0x1F0) or rd(0x808) != 0xF0 or rd(0x80A) != 0xF0 then return 6 end
+    if not wr(0x80B, 0) or not wr(0x83F, 0x30) then return 6 end
+    if not wr(0x80F, 0x1FF) or rd(0x80F) != 0x1FF then return 6 end
+    if rd(0x821) != 0x10000 then return 6 end
+    for m in 0x810 .. 0x830 do
+        if m != 0x828 and m != 0x821 and rd(m) != 0 then return 6 end
+    end
+    g.apic.esr <- 0x40
+    if rd(0x828) != 0x40 or not wr(0x828, 0) or rd(0x828) != 0 then return 6 end
+    if not wr(0x830, 0x00000003000C4500) or rd(0x830) != 0x00000003000C4500 then return 6 end
+    if not wr(0x832, 0x400EC) or rd(0x832) != 0x400EC then return 6 end
+    if not wr(0x835, 0x700) or rd(0x835) != 0x700 or not wr(0x836, 0x400) or rd(0x836) != 0x400 then return 6 end
+    if not wr(0x837, 0xFE) or rd(0x837) != 0xFE or not wr(0x833, 0x10000) or rd(0x833) != 0x10000 then return 6 end
+    if not wr(0x834, 0x400) or rd(0x834) != 0x400 then return 6 end
+    if not wr(0x838, 0x12345) or rd(0x838) != 0x12345 or rd(0x839) != 0 then return 6 end
+    if not wr(0x83E, 0xB) or rd(0x83E) != 0xB then return 6 end
+    if not wr(0x802, 7) or rd(0x802) != 0 or not wr(0x803, 7) or rd(0x803) != 0x1050014 or not wr(0x80D, 7) or rd(0x80D) != 1 then return 6 end
+    if not wr(0x8FF, 1) or rd(0x8FF) != 0 or not wr(0x839, 9) or rd(0x839) != 0 then return 6 end
+    if g.msrs.unknown != 0 or g.out_n != 0 or g.apic.irr[0] != (1 as u64) << 0x30 then return 6 end
+    -- 8: the TSC deadline in TSC-deadline mode arms the timer of vmapic.tmxl, 0 stops it, and leaving the mode forgets it.
+    fresh()
+    if not wr(0x832, 0x400EC) or not wr(0x6E0, 0x5000) or g.apic.deadline != 0x5000 or rd(0x6E0) != 0x5000 then return 8 end
+    if not wr(0x6E0, 0) or g.apic.deadline != 0 then return 8 end
+    if not wr(0x6E0, 0x6000) or not wr(0x832, 0xEC) or g.apic.deadline != 0 or rd(0x6E0) != 0 then return 8 end
+    -- 9: a one-shot count through the MSRs arms the timer from the real TSC, the current count falls, and 0 stops it.
+    if not wr(0x83E, 0xB) or not wr(0x838, 1000000000) or g.apic.deadline == 0 or g.apic.period != 1000000000 then return 9 end
+    c = rd(0x839)
+    if c == 0 or c > 1000000000 then return 9 end
+    if not wr(0x838, 0) or g.apic.deadline != 0 or rd(0x839) != 0 then return 9 end
+    -- 7: an unknown MSR reads 0, takes no write, is counted and named in the log; past 16 only counted.
+    fresh()
+    if rd(0x140) != 0 or not wr(0x140, 1) or rd(0x140) != 0 then return 7 end
+    if g.msrs.unknown != 3 then return 7 end
+    if not out_is("vm: unknown msr 0x140 read\nvm: unknown msr 0x140 write\nvm: unknown msr 0x140 read\n") then return 7 end
+    var shown: u64 = 0
+    for k in 0 .. 20 do
+        g.out_n <- 0
+        if rd(0xC0001000 + k) != 0 then return 7 end
+        if g.out_n != 0 then shown <- shown + 1 end
+    end
+    if g.msrs.unknown != 23 or shown != 13 then return 7 end
+    return 0
+end

@@ -1,0 +1,474 @@
+-- Host test of ntfsw.tmxl through /mnt in vfs.tmxl on the NTFS fixture with its hiberfil.sys cleared: directories made and removed, files written whole and in pieces, replaced, renamed and moved, a directory of 800 names whose index grows three levels deep, the MFT grown, names Windows refuses, every cluster and record given back, and a hibernated volume refused.
+
+use "../vfs.tmxl"
+use "../parts.tmxl"
+
+const P1_FIRST: u64 = 2048
+const P1_SECTORS: u64 = 65536
+const SD_SECTORS: u64 = 69632
+const MANY: u64 = 800
+
+static fx_idx : str in fs = embed "data/ntfs.idx"
+static fx_dat : str in fs = embed "data/ntfs.dat"
+
+static disk : [u8; 35651584] in fs
+static buf : [u8; 65536] in fs
+static big : [u8; 300000] in fs
+static path : [u8; 256] in fs
+static path_len : u64 in fs
+static path2 : [u8; 256] in fs
+static path2_len : u64 in fs
+
+proc fa_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(b, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc fa_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(&disk[sector * BLK_SECTOR], b, count * BLK_SECTOR)
+    return true
+end
+
+proc fa_flush(i: u64) -> bool in fs
+    return true
+end
+
+proc fa_sectors(i: u64) -> u64 in fs
+    return SD_SECTORS
+end
+
+proc no_virtio() -> bool in fs
+    return false
+end
+
+proc no_count() -> u64 in fs
+    return 0
+end
+
+proc one() -> u64 in fs
+    return 1
+end
+
+proc no_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return 0
+end
+
+proc no_log(p: @u8, n: u64) in fs
+end
+
+proc fixed_clock() -> u64 in fs
+    return 1790000000
+end
+
+proc number(s: str, at: u64) -> u64 in fs
+    var v: u64 = 0
+    var i = at
+    while i < s.len and s.bytes[i] >= '0' and s.bytes[i] <= '9' do
+        v <- v * 10 + (s.bytes[i] - '0') as u64
+        i <- i + 1
+    end
+    return v
+end
+
+proc load() in fs
+    mem.set(&disk[0], 0, SD_SECTORS * BLK_SECTOR)
+    p = &disk[0]
+    mbr_put32(p, MBR_SIGNATURE, 0x1A2B3C4D)
+    p[MBR_TABLE + 4] <- 0x07
+    mbr_put32(p, MBR_TABLE + 8, P1_FIRST)
+    mbr_put32(p, MBR_TABLE + 12, P1_SECTORS)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    var at: u64 = 0
+    var data: u64 = 0
+    while at < fx_idx.len do
+        start = number(fx_idx, at)
+        while fx_idx.bytes[at] != ' ' do at <- at + 1 end
+        at <- at + 1
+        count = number(fx_idx, at)
+        while at < fx_idx.len and fx_idx.bytes[at] != 10 do at <- at + 1 end
+        at <- at + 1
+        mem.copy(&disk[(P1_FIRST + start) * BLK_SECTOR], &fx_dat.bytes[data], count * BLK_SECTOR)
+        data <- data + count * BLK_SECTOR
+    end
+end
+
+proc set_path(s: str) in fs
+    mem.copy(&path[0], &s.bytes[0], s.len)
+    path_len <- s.len
+end
+
+proc add_path(s: str) in fs
+    mem.copy(&path[path_len], &s.bytes[0], s.len)
+    path_len <- path_len + s.len
+end
+
+-- Adds v with four digits, so that the names sort as their numbers.
+proc add_num(v: u64) in fs
+    var d: u64 = 1000
+    while d > 0 do
+        path[path_len] <- ('0' as u64 + v / d % 10) as u8
+        path_len <- path_len + 1
+        d <- d / 10
+    end
+end
+
+proc same(p: @u8, s: str) -> bool in fs
+    for k in 0 .. s.len do
+        if p[k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+proc kind_of(s: str) -> u64 in fs
+    return boot_kind(&s.bytes[0], s.len)
+end
+
+proc holds(s: str, t: str) -> bool in fs
+    if boot_size(&s.bytes[0], s.len) != t.len then return false end
+    if boot_read(&s.bytes[0], s.len, 0, &buf[0], 65536) != t.len then return false end
+    return same(&buf[0], t)
+end
+
+proc write(s: str, t: str) -> bool in fs
+    return boot_write_file(&s.bytes[0], s.len, &t.bytes[0], t.len)
+end
+
+proc listed(got: u64, t: str) -> bool in fs
+    var at: u64 = 0
+    while at < got do
+        var e = at
+        while e < got and buf[e] != 10 do e <- e + 1 end
+        if e - at == t.len and same(&buf[at], t) then return true end
+        at <- e + 1
+    end
+    return false
+end
+
+proc lines(got: u64) -> u64 in fs
+    var n: u64 = 0
+    for k in 0 .. got do
+        if buf[k] == 10 then n <- n + 1 end
+    end
+    return n
+end
+
+-- The free clusters in $Bitmap and the free records in the MFT's bitmap, as the writer sees them.
+proc free_clusters() -> u64 in fs
+    var n: u64 = 0
+    for c in 0 .. ntfs_clusters do
+        if not ntw_bit(0, c) then n <- n + 1 end
+    end
+    return n
+end
+
+proc free_records() -> u64 in fs
+    var n: u64 = 0
+    for r in NTW_FIRST_FREE .. ntfs_mft.init / ntfs_rec_size do
+        if not ntw_bit(1, r) then n <- n + 1 end
+    end
+    return n
+end
+
+-- Mounts sd0p1 as win and gives the read-only code of the mount.
+proc attach() -> u64 in fs
+    blkdev_scan()
+    if mounts_scan() != 1 then return 9999 end
+    c = mounts_cand_find(&"sd0p1".bytes[0], 5)
+    if c == MOUNTS_NONE then return 9998 end
+    if mounts_attach(mounts_cand_at(c), &"win".bytes[0], 3) != MOUNTS_OK then return 9997 end
+    mnt_allowed <- true
+    return mounts_slot(mounts_find(&"win".bytes[0], 3)).ro_code
+end
+
+proc detach() -> bool in fs
+    return mounts_detach(mounts_find(&"win".bytes[0], 3))
+end
+
+-- The hibernated fixture is refused; with hiberfil.sys cleared it may be written.
+proc check_setup() -> u64 in fs
+    load()
+    if attach() != NTW_RO_HIBER then return 100 end
+    if write("/mnt/win/x.txt", "x") or fat_error() != FAT_E_READ_ONLY then return 101 end
+    h = "hiberfil.sys"
+    if not ntfs_lookup(&h.bytes[0], h.len) or not ntfs_stream(ntfs_found_ref, &ntfs_rec[0], NTFS_A_DATA, "", &ntfs_data) or ntfs_data.resident then return 102 end
+    lcn = ntfs_data.lcn[0]
+    mem.set(&disk[(P1_FIRST + lcn * 8) * BLK_SECTOR], 0, 4096)
+    if not detach() then return 103 end
+    if attach() != NTW_OK then return 104 end
+    return 0
+end
+
+proc check_files() -> u64 in fs
+    if not boot_mkdir(&"/mnt/win/rescue".bytes[0], 15) then return 200 + fat_error() end
+    if kind_of("/mnt/win/rescue") != FAT_KIND_DIR then return 201 end
+    if boot_mkdir(&"/mnt/win/RESCUE".bytes[0], 15) or fat_error() != FAT_E_EXISTS then return 202 end
+    if not write("/mnt/win/rescue/a.txt", "hello ntfs\n") then return 203 + fat_error() end
+    if not holds("/mnt/win/rescue/a.txt", "hello ntfs\n") then return 204 end
+    if not write("/mnt/win/rescue/empty.txt", "") or boot_size(&"/mnt/win/rescue/empty.txt".bytes[0], 25) != 0 then return 205 end
+    -- A file over many clusters, written in pieces of whole sectors and a short last one.
+    for k in 0 .. 300000 do big[k] <- ((k * 7 + k / 4096) & 0xFF) as u8 end
+    s = "/mnt/win/rescue/big.bin"
+    if not boot_stream_begin(&s.bytes[0], s.len, 300000) then return 206 end
+    var at: u64 = 0
+    while at < 300000 do
+        var n: u64 = 65536
+        if at + n > 300000 then n <- 300000 - at end
+        if not boot_stream_put(&big[at], n) then return 207 end
+        at <- at + n
+    end
+    if not boot_stream_end(true) then return 208 + fat_error() end
+    if boot_size(&s.bytes[0], s.len) != 300000 then return 209 end
+    at <- 0
+    while at < 300000 do
+        got = boot_read(&s.bytes[0], s.len, at, &buf[0], 65536)
+        if got == FAT_NONE or got == 0 then return 210 end
+        for k in 0 .. got do
+            if buf[k] != big[at + k] then return 211 end
+        end
+        at <- at + got
+    end
+    -- A file of the same name is replaced, and its clusters come back.
+    before = free_clusters()
+    if not write("/mnt/win/rescue/big.bin", "small now\n") or not holds("/mnt/win/rescue/big.bin", "small now\n") then return 212 end
+    if free_clusters() != before + 74 - 1 then return 213 end
+    -- A broken copy leaves the old file and takes no clusters.
+    if not boot_stream_begin(&s.bytes[0], s.len, 8192) or not boot_stream_put(&big[0], 4096) or boot_stream_end(false) then return 214 end
+    if not holds("/mnt/win/rescue/big.bin", "small now\n") or free_clusters() != before + 73 then return 215 end
+    -- Names Windows refuses, and one with umlauts.
+    if write("/mnt/win/rescue/a:b", "x") or fat_error() != FAT_E_NAME then return 216 end
+    if write("/mnt/win/rescue/CON.txt", "x") or fat_error() != FAT_E_NAME then return 217 end
+    if write("/mnt/win/rescue/dot.", "x") or fat_error() != FAT_E_NAME then return 218 end
+    if not write("/mnt/win/rescue/Grüße aus Daun.txt", "hallo\n") or not holds("/mnt/win/rescue/Grüße aus Daun.txt", "hallo\n") then return 219 end
+    -- Directories on the way are made.
+    if not write("/mnt/win/rescue/deep/er/still.txt", "deep\n") or not holds("/mnt/win/rescue/deep/er/still.txt", "deep\n") then return 220 end
+    if boot_remove(&"/mnt/win/rescue/deep".bytes[0], 20) or fat_error() != FAT_E_NOT_EMPTY then return 221 end
+    if boot_remove(&"/mnt/win/$MFT".bytes[0], 13) then return 222 end
+    return 0
+end
+
+-- 800 names in one directory: the index moves from the root into blocks and grows a level above the leaves, and the MFT grows.
+proc check_many() -> u64 in fs
+    if not boot_mkdir(&"/mnt/win/rescue/many".bytes[0], 20) then return 300 end
+    records = ntfs_mft.init / ntfs_rec_size
+    for i in 0 .. MANY do
+        set_path("/mnt/win/rescue/many/a file with a longer name ")
+        add_num(i)
+        add_path(".txt")
+        if not boot_write_file(&path[0], path_len, &path[16], path_len - 16) then return 100000 + 1000 * fat_error() + i end
+    end
+    if ntfs_mft.init / ntfs_rec_size <= records then return 302 end
+    got = boot_list(&"/mnt/win/rescue/many".bytes[0], 20, &buf[0], 65536)
+    if got == FAT_NONE then return 303 end
+    if lines(got) != MANY then return 304 end
+    -- The walk of the B-tree gives the names in their order.
+    var at: u64 = 0
+    var prev: u64 = 0
+    var first = true
+    while at < got do
+        var e = at
+        while e < got and buf[e] != 10 do e <- e + 1 end
+        if e - at > 32 and same(&buf[at], "a file with a longer name ") then
+            v = number_at(&buf[at + 26])
+            if not first and v != prev + 1 then return 305 end
+            prev <- v
+            first <- false
+        end
+        at <- e + 1
+    end
+    if prev != MANY - 1 then return 306 end
+    for i in 0 .. MANY do
+        set_path("/mnt/win/rescue/many/A FILE WITH A LONGER NAME ")
+        add_num(i)
+        add_path(".TXT")
+        if boot_read(&path[0], path_len, 0, &buf[0], 64) != path_len - 16 then return 307 end
+    end
+    return 0
+end
+
+proc number_at(p: @u8) -> u64 in fs
+    var v: u64 = 0
+    for k in 0 .. 4 do v <- v * 10 + (p[k] - '0') as u64 end
+    return v
+end
+
+proc check_moves() -> u64 in fs
+    if not boot_rename(&"/mnt/win/rescue/a.txt".bytes[0], 21, &"/mnt/win/rescue/b.txt".bytes[0], 21) then return 400 end
+    if kind_of("/mnt/win/rescue/a.txt") != FAT_KIND_NONE or not holds("/mnt/win/rescue/b.txt", "hello ntfs\n") then return 401 end
+    -- Only the case changes.
+    if not boot_rename(&"/mnt/win/rescue/b.txt".bytes[0], 21, &"/mnt/win/rescue/B.TXT".bytes[0], 21) then return 402 end
+    got = boot_list(&"/mnt/win/rescue".bytes[0], 15, &buf[0], 65536)
+    if not listed(got, "B.TXT 11") or listed(got, "b.txt 11") then return 403 end
+    -- Into another directory, onto a file that it replaces, and a directory with its contents.
+    if not boot_rename(&"/mnt/win/rescue/B.TXT".bytes[0], 21, &"/mnt/win/Users/testuser/b.txt".bytes[0], 29) then return 404 end
+    if not holds("/mnt/win/Users/testuser/b.txt", "hello ntfs\n") or kind_of("/mnt/win/rescue/B.TXT") != FAT_KIND_NONE then return 405 end
+    if not boot_rename(&"/mnt/win/rescue/big.bin".bytes[0], 23, &"/mnt/win/Users/testuser/b.txt".bytes[0], 29) then return 406 end
+    if not holds("/mnt/win/Users/testuser/b.txt", "small now\n") then return 407 end
+    if not boot_rename(&"/mnt/win/rescue/deep".bytes[0], 20, &"/mnt/win/moved".bytes[0], 14) then return 408 end
+    if not holds("/mnt/win/moved/er/still.txt", "deep\n") then return 409 end
+    if boot_rename(&"/mnt/win/moved".bytes[0], 14, &"/mnt/win/moved/er/in".bytes[0], 20) or fat_error() != FAT_E_DENIED then return 410 end
+    if boot_rename(&"/mnt/win/moved".bytes[0], 14, &"/mnt/win/rescue/many".bytes[0], 20) or fat_error() != FAT_E_EXISTS then return 411 end
+    return 0
+end
+
+-- What chkdsk checks of a record TamXOs made or moved: a POSIX name whose sizes match the data, and a security id.
+proc check_names() -> u64 in fs
+    s = "/mnt/win/Users/testuser/b.txt"
+    if not ntfs_lookup(&s.bytes[8], s.len - 8) then return 450 end
+    p = &ntfs_rec[0]
+    fa = ntfs_attr(p, NTFS_A_NAME, "", NTFS_NONE)
+    if fa == 0 then return 451 end
+    v = fa + ntfs_r16(p, fa + 0x14)
+    if p[v + 0x41] != 0 then return 452 end
+    if ntfs_r64(p, v + 0x30) != 10 or ntfs_r64(p, v + 0x28) < 10 then return 453 end
+    sa = ntfs_attr(p, NTW_A_SI, "", NTFS_NONE)
+    if sa == 0 or ntfs_r32(p, sa + ntfs_r16(p, sa + 0x14) + 0x34) == 0 then return 454 end
+    d = "/mnt/win/moved"
+    if not ntfs_lookup(&d.bytes[8], d.len - 8) then return 455 end
+    q = &ntfs_rec[0]
+    da = ntfs_attr(q, NTFS_A_NAME, "", NTFS_NONE)
+    if ntfs_r32(q, da + ntfs_r16(q, da + 0x14) + 0x38) & NTW_FN_DIR == 0 then return 456 end
+    return 0
+end
+
+-- The entries of $R, which a removed file with a reparse point leaves.
+proc reparse_entries() -> u64 in fs
+    file = ntw_extend_ref("$Reparse")
+    if file == NTFS_NONE then return NTFS_NONE end
+    ntw_ix <- NTW_IX_R
+    var n = NTFS_NONE
+    if ntw_collect(file) then n <- ntw_ent_n end
+    ntw_ix <- NTW_IX_I30
+    return n
+end
+
+proc check_reparse() -> u64 in fs
+    before = reparse_entries()
+    if before == NTFS_NONE or before == 0 then return 700 end
+    if not boot_remove(&"/mnt/win/compact/xpress.txt".bytes[0], 27) then return 701 + fat_error() end
+    if reparse_entries() != before - 1 then return 720 end
+    return 0
+end
+
+-- The clusters of the index blocks of the directory at s, 0 when it has none.
+proc alloc_of(s: str) -> u64 in fs
+    if not ntfs_lookup(&s.bytes[8], s.len - 8) then return NTFS_NONE end
+    a = ntfs_attr(&ntfs_rec[0], NTFS_A_ALLOC, "$I30", NTFS_NONE)
+    if a == 0 then return 0 end
+    return ntfs_r64(&ntfs_rec[0], a + 0x28) / ntfs_cluster
+end
+
+-- The clusters in the runs of $MFT.
+proc mft_clusters() -> u64 in fs
+    return ntfs_mft.vcn[ntfs_mft.n - 1] + ntfs_mft.len[ntfs_mft.n - 1]
+end
+
+-- The clusters of the bitmap of $MFT.
+proc mbmp_clusters() -> u64 in fs
+    return ntw_mbmp.vcn[ntw_mbmp.n - 1] + ntw_mbmp.len[ntw_mbmp.n - 1]
+end
+
+-- Everything made goes again, and the volume has its clusters and records back, but for what the MFT and the index blocks of the fixture's directories keep.
+proc check_cleanup(clusters: u64, free0: u64, rec0: u64, root0: u64, user0: u64, mb0: u64, mc0: u64) -> u64 in fs
+    for i in 0 .. MANY do
+        set_path("/mnt/win/rescue/many/a file with a longer name ")
+        add_num(i)
+        add_path(".txt")
+        if not boot_remove(&path[0], path_len) then return 500 end
+    end
+    got = boot_list(&"/mnt/win/rescue/many".bytes[0], 20, &buf[0], 65536)
+    if got != 0 then return 501 end
+    names = "/mnt/win/rescue/many /mnt/win/rescue/empty.txt /mnt/win/moved/er/still.txt /mnt/win/moved/er /mnt/win/moved /mnt/win/Users/testuser/b.txt "
+    var at: u64 = 0
+    while at < names.len do
+        var e = at
+        while names.bytes[e] != ' ' do e <- e + 1 end
+        if not boot_remove(&names.bytes[at], e - at) then return 502 end
+        at <- e + 1
+    end
+    g = "/mnt/win/rescue/Grüße aus Daun.txt"
+    if not boot_remove(&g.bytes[0], g.len) then return 503 end
+    if not boot_remove(&"/mnt/win/rescue".bytes[0], 15) then return 504 + fat_error() end
+    if kind_of("/mnt/win/rescue") != FAT_KIND_NONE then return 505 end
+    rec1 = ntfs_mft.init / ntfs_rec_size
+    kept = mft_clusters() - mc0 + alloc_of("/mnt/win/") - root0 + alloc_of("/mnt/win/Users/testuser") - user0 + mbmp_clusters() - mb0
+    fc = free_clusters()
+    if fc != clusters - kept then return 506 end
+    if free_records() != free0 + rec1 - rec0 then return 507 end
+    -- The files of the fixture are still there.
+    if not holds("/mnt/win/Users/testuser/Documents/small.txt", "hello ntfs\n") then return 508 end
+    got2 = boot_list(&"/mnt/win/many".bytes[0], 13, &buf[0], 65536)
+    if got2 == FAT_NONE or lines(got2) != 300 then return 509 end
+    return 0
+end
+
+proc run() -> u64 in fs
+    blkdev_virtio_ready <- no_virtio
+    blkdev_nvme_count <- no_count
+    blkdev_usb_count <- no_count
+    blkdev_ahci_count <- one
+    blkdev_ahci_sectors <- fa_sectors
+    blkdev_ahci_read <- fa_read
+    blkdev_ahci_write <- fa_write
+    blkdev_ahci_flush <- fa_flush
+    blkdev_ahci_model <- no_model
+    blkdev_log <- no_log
+    mounts_log <- no_log
+    ntw_clock <- fixed_clock
+    r1 = check_setup()
+    if r1 != 0 then return r1 end
+    if not ntw_maps() then return 110 end
+    clusters = free_clusters()
+    free0 = free_records()
+    rec0 = ntfs_mft.init / ntfs_rec_size
+    root0 = alloc_of("/mnt/win/")
+    user0 = alloc_of("/mnt/win/Users/testuser")
+    mb0 = mbmp_clusters()
+    mc0 = mft_clusters()
+    r2 = check_files()
+    if r2 != 0 then return r2 end
+    r3 = check_many()
+    if r3 != 0 then return r3 end
+    r4 = check_moves()
+    if r4 != 0 then return r4 end
+    r4b = check_names()
+    if r4b != 0 then return r4b end
+    r5 = check_cleanup(clusters, free0, rec0, root0, user0, mb0, mc0)
+    if r5 != 0 then return r5 end
+    r6 = check_reparse()
+    if r6 != 0 then return r6 end
+    -- The volume is left clean, and mounts again for writing.
+    if not detach() or attach() != NTW_OK then return 600 end
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in fs
+    r = run()
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_virtio_sectors <- virtio_blk_sectors
+    blkdev_virtio_read <- virtio_blk_read
+    blkdev_virtio_write <- virtio_blk_write
+    blkdev_virtio_flush <- virtio_blk_flush
+    blkdev_nvme_count <- nvme_count
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_usb_count <- msc_count
+    blkdev_log <- fs_klog
+    mounts_log <- fs_klog
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

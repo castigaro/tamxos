@@ -1,0 +1,237 @@
+-- Table of network card drivers: the first card that comes up carries the stack, through the link hook and the procedures below.
+
+use "config.tmxl"
+use "link.tmxl"
+use "virtio_net.tmxl"
+use "e1000.tmxl"
+use "igb.tmxl"
+use "rtl8169.tmxl"
+use "../pci.tmxl"
+use "../intr.tmxl"
+use "../serial.tmxl"
+
+const NIC_NONE: u64 = 0
+const NIC_VIRTIO: u64 = 1
+const NIC_E1000: u64 = 2
+const NIC_IGB: u64 = 3
+const NIC_RTL: u64 = 4
+const NIC_VECTOR: u8 = 49
+const NIC_LINE_CAP: u64 = 96
+
+static nic_kind : u64 in net
+static nic_msi_on : bool in net
+static nic_irqs : u64 shared
+static nic_line : [u8; 96] in net
+
+-- Driver entry points in probe order; tests replace them with fakes.
+static nic_probe_virtio : proc() -> bool in boot = virtio_net_init
+static nic_probe_e1000 : proc() -> bool in boot = e1000_probe
+static nic_probe_igb : proc() -> bool in boot = igb_probe
+static nic_probe_rtl : proc() -> bool in boot = rtl_probe
+static nic_msi : proc(@PciDevice, u8) -> bool = pci_msi_enable
+static nic_log : proc(@u8, u64) in net in net = net_klog
+
+-- The card's operations, pointed at its driver by nic_init.
+static nic_recv_hook : proc(@u8, u64) -> u64 in net in net = nic_recv_none
+static nic_link_hook : proc() -> bool in net in net = nic_false
+static nic_name_hook : proc() -> str in net in net = nic_name_none
+static nic_drops_hook : proc() -> u64 in net in net = nic_zero
+static nic_ack_hook : proc() in net in net = nic_ack_none
+static nic_selftest_hook : proc() -> bool in net in net = nic_false
+-- Writes the driver's receive and transmit diagnostics as one line into a buffer; drivers without them leave it empty.
+static nic_diag_hook : proc(@u8, u64) -> u64 in net in net = nic_diag_none
+-- Turns the card's promiscuous mode on or off, for the guests' taps (M60b); cards without it ignore the call.
+static nic_promisc_hook : proc(bool) in net in net = nic_promisc_none
+-- Promiscuous mode as last asked for, which the shell's net shows.
+static nic_promisc_on : bool in net
+
+proc nic_promisc_none(on: bool) in net
+end
+
+proc nic_diag_none(buf: @u8, cap: u64) -> u64 in net
+    return 0
+end
+
+proc nic_recv_none(buf: @u8, max: u64) -> u64 in net
+    return 0
+end
+
+proc nic_false() -> bool in net
+    return false
+end
+
+proc nic_zero() -> u64 in net
+    return 0
+end
+
+proc nic_name_none() -> str in net
+    return "none"
+end
+
+proc nic_ack_none() in net
+end
+
+proc nic_virtio_name() -> str in net
+    return "virtio-net"
+end
+
+proc nic_virtio_drops() -> u64 in net
+    return virtio_tx_dropped
+end
+
+-- The card's causes are read by the pump in the domain (nic_ack), not here.
+handler nic_msi_irq at 49 (f: @IrqFrame)
+    net_irq()
+    atomic.add(&nic_irqs, 1)
+    intr_eoi_vector()
+end
+
+-- Takes the driver's operations; the Intel and Realtek cards interrupt on vector 49.
+proc nic_use(kind: u64, send: proc(@u8, u64) in net, recv: proc(@u8, u64) -> u64 in net, link: proc() -> bool in net, name: proc() -> str in net, drops: proc() -> u64 in net, ack: proc() in net, test: proc() -> bool in net, promisc: proc(bool) in net) in net
+    nic_kind <- kind
+    link_send <- send
+    nic_recv_hook <- recv
+    nic_link_hook <- link
+    nic_name_hook <- name
+    nic_drops_hook <- drops
+    nic_ack_hook <- ack
+    nic_selftest_hook <- test
+    nic_promisc_hook <- promisc
+    nic_promisc_on <- false
+    nic_msi_on <- false
+end
+
+-- Appends the bytes of s to nic_line from n and returns the new length.
+proc nic_put(n: u64, s: str) -> u64 in net
+    var l = n
+    for i in 0 .. s.len do
+        if l < NIC_LINE_CAP then
+            nic_line[l] <- s.bytes[i]
+            l <- l + 1
+        end
+    end
+    return l
+end
+
+proc nic_put_hex2(n: u64, v: u8) -> u64 in net
+    digits = "0123456789abcdef"
+    var l = n
+    if l + 2 <= NIC_LINE_CAP then
+        nic_line[l] <- digits.bytes[(v >> 4) as u64]
+        nic_line[l + 1] <- digits.bytes[(v & 15) as u64]
+        l <- l + 2
+    end
+    return l
+end
+
+-- Tries virtio-net, the Intel 8254x/82574/I219 family, the Intel 82576/I210/I225 family and the Realtek chips, and keeps the first card that comes up; its MSI is the first core's.
+proc nic_init() -> bool in boot
+    var kind = NIC_NONE
+    if nic_probe_virtio() then
+        kind <- NIC_VIRTIO
+    elif nic_probe_e1000() then
+        kind <- NIC_E1000
+    elif nic_probe_igb() then
+        kind <- NIC_IGB
+    elif nic_probe_rtl() then
+        kind <- NIC_RTL
+    end
+    var dev = trust @PciDevice 0
+    enter net do
+        dev <- nic_take(kind)
+    end
+    var msi = false
+    if dev != 0 then msi <- nic_msi(dev, NIC_VECTOR) end
+    enter net do
+        nic_announce(kind, msi)
+    end
+    return kind != NIC_NONE
+end
+
+-- Puts the operations of the card of kind behind the stack and returns its PCI device for MSI, 0 for virtio-net, which has its own.
+proc nic_take(kind: u64) -> @PciDevice in net
+    nic_kind <- NIC_NONE
+    nic_diag_hook <- nic_diag_none
+    nic_promisc_hook <- nic_promisc_none
+    if kind == NIC_VIRTIO then
+        nic_use(NIC_VIRTIO, virtio_send, virtio_recv, virtio_link_up, nic_virtio_name, nic_virtio_drops, nic_ack_none, virtio_net_selftest, virtio_net_promisc)
+    elif kind == NIC_E1000 then
+        nic_use(NIC_E1000, e1000_send, e1000_recv, e1000_link_up, e1000_name, e1000_tx_dropped, e1000_ack, e1000_selftest, e1000_promisc)
+        nic_diag_hook <- e1000_diag
+        return e1000_device()
+    elif kind == NIC_IGB then
+        nic_use(NIC_IGB, igb_send, igb_recv, igb_link_up, igb_name, igb_tx_dropped, igb_ack, igb_selftest, igb_promisc)
+        return igb_device()
+    elif kind == NIC_RTL then
+        nic_use(NIC_RTL, rtl_send, rtl_recv, rtl_link_up, rtl_name, rtl_tx_dropped, rtl_ack, rtl_selftest, rtl_promisc)
+        nic_diag_hook <- rtl_diag
+        return rtl_device()
+    end
+    return trust @PciDevice 0
+end
+
+-- Logs the card, its MAC and whether MSI works, or that there is none.
+proc nic_announce(kind: u64, msi: bool) in net
+    if kind == NIC_NONE then
+        n = nic_put(0, "net: no network card")
+        nic_log(&nic_line[0], n)
+        return
+    end
+    nic_msi_on <- msi
+    var n = nic_put(0, "net: nic ")
+    n <- nic_put(n, nic_name_hook())
+    n <- nic_put(n, " mac ")
+    for i in 0 .. 6 do
+        if i > 0 then n <- nic_put(n, ":") end
+        n <- nic_put_hex2(n, net_mac[i])
+    end
+    if nic_kind != NIC_VIRTIO then
+        if nic_msi_on then n <- nic_put(n, " msi") else n <- nic_put(n, " polled") end
+    end
+    nic_log(&nic_line[0], n)
+end
+
+-- Reads and clears the card's interrupt causes, so its next frame interrupts again; the pump calls it before it drains the ring.
+proc nic_ack() in net
+    nic_ack_hook()
+end
+
+proc nic_recv(buf: @u8, max: u64) -> u64 in net
+    return nic_recv_hook(buf, max)
+end
+
+proc nic_link_up() -> bool in net
+    return nic_link_hook()
+end
+
+proc nic_name() -> str in net
+    return nic_name_hook()
+end
+
+proc nic_tx_dropped() -> u64 in net
+    return nic_drops_hook()
+end
+
+-- Interrupts of the card: virtio-net counts its own on vector 48, the others on vector 49.
+proc nic_irq_count() -> u64 in net
+    if nic_kind == NIC_VIRTIO then return atomic.load(&virtio_irq_count) end
+    return atomic.load(&nic_irqs)
+end
+
+proc nic_diag(buf: @u8, cap: u64) -> u64 in net
+    return nic_diag_hook(buf, cap)
+end
+
+proc nic_selftest() -> bool in net
+    return nic_selftest_hook()
+end
+
+-- Turns the card's promiscuous mode on or off and keeps what was asked for.
+proc nic_promisc(on: bool) in net
+    nic_promisc_on <- on
+    nic_promisc_hook(on)
+end
+
+proc nic_promisc_state() -> bool in net
+    return nic_promisc_on
+end

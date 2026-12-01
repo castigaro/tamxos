@@ -1,0 +1,287 @@
+-- Host test of virtio_net.tmxl against a model of the legacy device in memory: feature negotiation, the queues, the MAC, a sent frame, and the control queue's promiscuous command answered, refused and unanswered.
+
+use "../net/virtio_net.tmxl"
+
+const FAKE_PORT: u32 = 0xC041
+const F_MAC: u32 = 0x20
+const F_STATUS: u32 = 0x10000
+const F_CTRL_VQ: u32 = 0x20000
+const F_CTRL_RX: u32 = 0x40000
+
+-- The model's registers: what the device offers, what the driver chose, the queues by number, the notifications and the configuration.
+static m_offer : u32 in net
+static m_guest : u32 in net
+static m_status : u8 in net
+static m_select : u64 in net
+static m_size : [u64; 3] in net
+static m_pfn : [u64; 3] in net
+static m_notify : [u64; 3] in net
+static m_mac : [u8; 6] in net
+-- How the control queue answers: 0 OK, 1 an error, 2 not at all.
+static m_ctrl_mode : u64 in net
+static m_ctrl_seen : u64 in net
+static m_ctrl_used : u64 in net
+static m_promisc : u64 in net
+static m_last_class : u8 in net
+static m_last_cmd : u8 in net
+static m_bad : u64 in net
+static m_tx_len : u64 in net
+static log_buf : [u8; 1024] in net
+static log_len : u64 in net
+static log_lines : u64 in net
+static dev0 : PciDevice in net
+static frame : [u8; 2048] in net
+
+proc cap_log(p: @u8, n: u64) in net
+    for i in 0 .. n do
+        if log_len < 1024 then
+            log_buf[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < 1024 then
+        log_buf[log_len] <- 10
+        log_len <- log_len + 1
+    end
+    log_lines <- log_lines + 1
+end
+
+proc log_is(text: str) -> bool in net
+    if log_len != text.len then return false end
+    for i in 0 .. text.len do
+        if log_buf[i] != text.bytes[i] then return false end
+    end
+    return true
+end
+
+proc get8(addr: u64) -> u8 in net
+    p = trust @u8 addr
+    return p^
+end
+
+proc get16(addr: u64) -> u64 in net
+    p = trust @u16 addr
+    return p^ as u64
+end
+
+proc get32(addr: u64) -> u64 in net
+    p = trust @u32 addr
+    return p^ as u64
+end
+
+proc get64(addr: u64) -> u64 in net
+    p = trust @u64 addr
+    return p^
+end
+
+proc put8(addr: u64, v: u8) in net
+    p = trust @u8 addr
+    p^ <- v
+end
+
+proc put16(addr: u64, v: u16) in net
+    p = trust @u16 addr
+    p^ <- v
+end
+
+proc put32(addr: u64, v: u32) in net
+    p = trust @u32 addr
+    p^ <- v
+end
+
+-- The split ring of queue q as the legacy layout places it: descriptors, then the available ring, the used ring on the next page.
+proc q_desc(q: u64) -> u64 in net
+    return m_pfn[q] << 12
+end
+
+proc q_avail(q: u64) -> u64 in net
+    return q_desc(q) + 16 * m_size[q]
+end
+
+proc q_used(q: u64) -> u64 in net
+    return (q_avail(q) + 6 + 2 * m_size[q] + 4095) & ~4095
+end
+
+-- Takes every new chain of the control queue as the device does: header, one data byte, one writable ack byte.
+proc model_ctrl() in net
+    q = VIRTIO_NET_CTRL_QUEUE
+    if m_pfn[q] == 0 then
+        m_bad <- 1
+        return
+    end
+    avail = get16(q_avail(q) + 2)
+    while m_ctrl_seen & 0xFFFF != avail do
+        head = get16(q_avail(q) + 4 + 2 * (m_ctrl_seen % m_size[q]))
+        m_ctrl_seen <- m_ctrl_seen + 1
+        d0 = q_desc(q) + 16 * head
+        if get32(d0 + 8) != 2 or get16(d0 + 12) != 1 then m_bad <- 2 end
+        d1 = q_desc(q) + 16 * get16(d0 + 14)
+        if get32(d1 + 8) != 1 or get16(d1 + 12) != 1 then m_bad <- 3 end
+        d2 = q_desc(q) + 16 * get16(d1 + 14)
+        if get32(d2 + 8) != 1 or get16(d2 + 12) != 2 then m_bad <- 4 end
+        if m_ctrl_mode == 2 then return end
+        m_last_class <- get8(get64(d0))
+        m_last_cmd <- get8(get64(d0) + 1)
+        if m_last_class == 0 and m_last_cmd == 0 then m_promisc <- get8(get64(d1)) as u64 end
+        put8(get64(d2), m_ctrl_mode as u8)
+        used = q_used(q)
+        slot = m_ctrl_used % m_size[q]
+        put32(used + 4 + 8 * slot, head as u32)
+        put32(used + 8 + 8 * slot, 1)
+        m_ctrl_used <- m_ctrl_used + 1
+        put16(used + 2, (m_ctrl_used & 0xFFFF) as u16)
+    end
+end
+
+-- The transmit queue's newest chain: its length, which holds the 10-byte header and the frame.
+proc model_tx() in net
+    q = VIRTIO_NET_CTRL_QUEUE - 1
+    avail = get16(q_avail(q) + 2)
+    head = get16(q_avail(q) + 4 + 2 * ((avail + m_size[q] - 1) % m_size[q]))
+    m_tx_len <- get32(q_desc(q) + 16 * head + 8)
+end
+
+proc fake_read(off: u64, width: u64) -> u32 in net
+    if off == 0 and width == 4 then return m_offer end
+    if off == 4 and width == 4 then return m_guest end
+    if off == 12 and width == 2 then
+        if m_select < 3 then return m_size[m_select] as u32 end
+        return 0
+    end
+    if off == 0x12 and width == 1 then return m_status as u32 end
+    if off >= 0x14 and off < 0x1A and width == 1 then return m_mac[off - 0x14] as u32 end
+    if off == 0x1A and width == 2 then return 1 end
+    m_bad <- 10
+    return 0
+end
+
+proc fake_write(off: u64, width: u64, v: u32) in net
+    if off == 4 and width == 4 then
+        m_guest <- v
+    elif off == 8 and width == 4 then
+        if m_select < 3 then m_pfn[m_select] <- v as u64 end
+    elif off == 14 and width == 2 then
+        m_select <- v as u64
+    elif off == 16 and width == 2 then
+        if v < 3 then m_notify[v] <- m_notify[v] + 1 end
+        if v == 2 then model_ctrl() end
+        if v == 1 then model_tx() end
+    elif off == 0x12 and width == 1 then
+        m_status <- v as u8
+    else
+        m_bad <- 11
+    end
+end
+
+-- A fresh device offering features, with queues of 256, 256 and ctrl entries; ctrl 0 means no third queue.
+proc setup(offer: u32, ctrl: u64) in net
+    m_offer <- offer
+    m_guest <- 0
+    m_status <- 0
+    m_select <- 0
+    m_size[0] <- 256
+    m_size[1] <- 256
+    m_size[2] <- ctrl
+    for q in 0 .. 3 do
+        m_pfn[q] <- 0
+        m_notify[q] <- 0
+    end
+    m_ctrl_mode <- 0
+    m_ctrl_seen <- 0
+    m_ctrl_used <- 0
+    m_promisc <- 7
+    m_bad <- 0
+    log_len <- 0
+    log_lines <- 0
+    virtio_promisc_said <- false
+    virtio_present <- false
+    dev0.bar[0] <- FAKE_PORT
+    for i in 0 .. 6 do m_mac[i] <- (0x52 + i) as u8 end
+end
+
+-- The domain's part of the probe on the model and DRIVER_OK.
+proc t_start() -> bool in net
+    if not virtio_net_start(&dev0, 0) then return false end
+    virtio_net_finish(false, false)
+    return true
+end
+
+proc t_main() -> u64 in net
+    virtio_io_read <- fake_read
+    virtio_io_write <- fake_write
+    virtio_log <- cap_log
+
+    -- 1: a device with the control queue: both features taken, three queues placed, the MAC, DRIVER_OK.
+    setup(F_MAC | F_STATUS | F_CTRL_VQ | F_CTRL_RX | 0x400000, 64)
+    if not t_start() then return 1 end
+    if m_guest != (F_MAC | F_STATUS | F_CTRL_VQ | F_CTRL_RX) then return 2 end
+    if m_pfn[0] == 0 or m_pfn[1] == 0 or m_pfn[2] == 0 or m_pfn[2] == m_pfn[0] or m_pfn[2] == m_pfn[1] then return 3 end
+    if m_status != 7 or net_mac[0] != 0x52 or net_mac[5] != 0x57 then return 4 end
+    if not virtio_ctrl_on or virtio_ctrl_size_seen != 64 or not virtio_link_up() then return 5 end
+    if m_notify[2] != 0 or m_bad != 0 then return 6 end
+
+    -- 2: promiscuous on and off: one chain each on queue 2, acknowledged, nothing logged.
+    virtio_net_promisc(true)
+    if m_bad != 0 then return 10 + m_bad end
+    if m_notify[2] != 1 or m_promisc != 1 or m_last_class != 0 or m_last_cmd != 0 then return 20 end
+    if virtio_ctrl.last_used != 1 or log_len != 0 then return 21 end
+    virtio_net_promisc(false)
+    if m_notify[2] != 2 or m_promisc != 0 or virtio_ctrl.last_used != 2 or log_len != 0 then return 22 end
+    -- Many commands wrap the 64 entries of the available and used rings.
+    for i in 0 .. 150 do
+        virtio_net_promisc(i % 2 == 0)
+    end
+    if m_bad != 0 or m_notify[2] != 152 or m_promisc != 0 or virtio_ctrl.last_used != 152 or log_len != 0 then return 23 end
+    if virtio_ctrl_sent < 152 then return 24 end
+
+    -- 3: a frame sent with its 10-byte header goes out on queue 1.
+    for i in 0 .. 60 do frame[i] <- i as u8 end
+    virtio_send(&frame[0], 60)
+    if m_notify[1] != 1 or m_tx_len != 70 then return 30 end
+
+    -- 4: a refused command is logged and the queue stays on.
+    m_ctrl_mode <- 1
+    failed = virtio_ctrl_failed
+    virtio_net_promisc(true)
+    if not log_is("virtio-net: promiscuous mode refused\n") or virtio_ctrl_failed != failed + 1 then return 40 end
+    if not virtio_ctrl_on then return 41 end
+
+    -- 5: an unanswered command gives up after its polls, turns the queue off, and later calls say once that the card cannot.
+    m_ctrl_mode <- 2
+    log_len <- 0
+    log_lines <- 0
+    virtio_net_promisc(true)
+    if not log_is("virtio-net: control command not answered, control queue off\n") or virtio_ctrl_on then return 50 end
+    virtio_net_promisc(false)
+    virtio_net_promisc(true)
+    if log_lines != 2 or m_notify[2] != 154 then return 51 end
+    if m_bad != 0 then return 10 + m_bad end
+
+    -- 6: a device without the control queue: neither feature taken, no third queue, one log line for any number of calls.
+    setup(F_MAC | F_STATUS | F_CTRL_RX, 64)
+    if not t_start() then return 60 end
+    if m_guest != (F_MAC | F_STATUS) or m_pfn[2] != 0 or virtio_ctrl_on then return 61 end
+    virtio_net_promisc(true)
+    virtio_net_promisc(false)
+    if not log_is("virtio-net: no control queue, the card cannot be made promiscuous\n") or m_notify[2] != 0 then return 62 end
+
+    -- 7: the control queue without the receive class is not taken either.
+    setup(F_MAC | F_STATUS | F_CTRL_VQ, 64)
+    if not t_start() or m_guest != (F_MAC | F_STATUS) or virtio_ctrl_on then return 70 end
+
+    -- 8: a device that offers the control queue but sizes it 0 keeps working without it.
+    setup(F_MAC | F_STATUS | F_CTRL_VQ | F_CTRL_RX, 0)
+    if not t_start() or virtio_ctrl_on or m_pfn[2] != 0 or virtio_ctrl_size_seen != 0 then return 80 end
+    virtio_net_promisc(true)
+    if m_notify[2] != 0 or log_lines != 1 then return 81 end
+    if m_bad != 0 then return 10 + m_bad end
+    return 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter net do
+        r <- t_main()
+    end
+    return r
+end

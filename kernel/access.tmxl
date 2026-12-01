@@ -1,0 +1,163 @@
+-- Remote access (M40): which ways in listen – SSH, the web desktop over HTTP and HTTPS, the native viewer, the echo – as /etc/access keeps them; a fresh machine opens none until the first start chooses.
+
+use "etc.tmxl"
+use "fs.tmxl"
+use "users.tmxl"
+use "keys.tmxl"
+use "serial.tmxl"
+use "net/sock.tmxl"
+use "ssh/ssh.tmxl"
+use "net/remote.tmxl"
+use "tlskeys.tmxl"
+
+const ACCESS_PATH: str = "/etc/access"
+const ACCESS_MODE_64: u64 = 6 * 8 + 4
+const ACCESS_FILE_MAX: u64 = 64
+const ACCESS_SSH: u64 = 1
+const ACCESS_WEB: u64 = 2
+const ACCESS_VIEWER: u64 = 4
+const ACCESS_ECHO: u64 = 8
+const ACCESS_ALL: u64 = 15
+const ACCESS_BAD: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- The ways that listen now.
+static access_mask : u64
+-- Where the lines about access go; host tests replace the serial console, since port I/O faults there.
+static access_out : proc(@u8, u64) = serial_line_bytes
+
+-- The bit of a way's name: ssh, web, viewer, echo; 0 for another word.
+proc access_way(p: @u8, n: u64) -> u64 in any
+    if n == 3 and p[0] == 's' and p[1] == 's' and p[2] == 'h' then return ACCESS_SSH end
+    if n == 3 and p[0] == 'w' and p[1] == 'e' and p[2] == 'b' then return ACCESS_WEB end
+    if n == 6 and p[0] == 'v' and p[1] == 'i' and p[2] == 'e' and p[3] == 'w' and p[4] == 'e' and p[5] == 'r' then return ACCESS_VIEWER end
+    if n == 4 and p[0] == 'e' and p[1] == 'c' and p[2] == 'h' and p[3] == 'o' then return ACCESS_ECHO end
+    return 0
+end
+
+proc access_way_name(bit: u64) -> str in any
+    if bit == ACCESS_SSH then return "ssh" end
+    if bit == ACCESS_WEB then return "web" end
+    if bit == ACCESS_VIEWER then return "viewer" end
+    return "echo"
+end
+
+-- The ways named in the text, separated by spaces, commas or line ends; "none" or nothing is 0, an unknown word ACCESS_BAD.
+proc access_parse(p: @u8, n: u64) -> u64 in any
+    var mask: u64 = 0
+    var i: u64 = 0
+    while i < n do
+        while i < n and (p[i] == ' ' or p[i] == ',' or p[i] == 10 or p[i] == 13 or p[i] == 9) do i <- i + 1 end
+        if i == n then break end
+        first = i
+        while i < n and p[i] != ' ' and p[i] != ',' and p[i] != 10 and p[i] != 13 and p[i] != 9 do i <- i + 1 end
+        w = &p[first]
+        len = i - first
+        if len == 4 and w[0] == 'n' and w[1] == 'o' and w[2] == 'n' and w[3] == 'e' then
+            continue
+        end
+        bit = access_way(w, len)
+        if bit == 0 then return ACCESS_BAD end
+        mask <- mask | bit
+    end
+    return mask
+end
+
+-- The ways of the mask as "ssh web", or "none", into buf; its length.
+proc access_format(mask: u64, buf: @u8) -> u64 in any
+    var n: u64 = 0
+    var bit: u64 = 1
+    while bit <= ACCESS_ECHO do
+        if mask & bit != 0 then
+            if n > 0 then
+                buf[n] <- ' '
+                n <- n + 1
+            end
+            name = access_way_name(bit)
+            mem.copy(&buf[n], &name.bytes[0], name.len)
+            n <- n + name.len
+        end
+        bit <- bit << 1
+    end
+    if n == 0 then
+        mem.copy(buf, &"none".bytes[0], 4)
+        n <- 4
+    end
+    return n
+end
+
+-- Opens and closes the listeners to match the mask; connections already open stay until they end.
+proc access_apply(mask: u64) in any
+    access_mask <- mask
+    access_port(SSH_PORT, mask & ACCESS_SSH != 0)
+    access_port(REMOTE_PORT, mask & ACCESS_WEB != 0)
+    access_port(REMOTE_TLS_PORT, mask & ACCESS_WEB != 0 and tls_keys_ready())
+    access_port(REMOTE_RAW_PORT, mask & ACCESS_VIEWER != 0)
+    access_port(TCP_ECHO_PORT, mask & ACCESS_ECHO != 0)
+    sock_udp_echo(mask & ACCESS_ECHO != 0)
+end
+
+proc access_port(port: u16, on: bool) in any
+    if on then
+        sock_listen(port)
+    else
+        sock_unlisten(port)
+    end
+end
+
+-- Writes the mask as /etc/access of the system with the bits 64.
+proc access_store(mask: u64) -> bool in any
+    var text: [u8; 64]
+    var n = access_format(mask, &text[0])
+    text[n] <- 10
+    n <- n + 1
+    return etc_write(ACCESS_PATH, &text[0], n, ACCESS_MODE_64)
+end
+
+-- The mask of /etc/access, ACCESS_BAD without the file or with a word it does not know.
+proc access_read() -> u64 in any
+    var buf: [u8; 64]
+    got = etc_read_full(ACCESS_PATH, &buf[0], ACCESS_FILE_MAX)
+    if got == FS_NONE then return ACCESS_BAD end
+    return access_parse(&buf[0], got)
+end
+
+-- Sets the ways, keeps them for the next boot and logs them; false when /etc/access cannot be written, the listeners then unchanged.
+proc access_set(mask: u64) -> bool in any
+    if not access_store(mask) then return false end
+    access_apply(mask)
+    access_log()
+    return true
+end
+
+proc access_log() in any
+    var text: [u8; 64]
+    mem.copy(&text[0], &"access: ".bytes[0], 8)
+    n = 8 + access_format(access_mask, &text[8])
+    access_out(&text[0], n)
+end
+
+-- The ways of the boot: /etc/access when it exists; otherwise SSH alone on a system set up from a .env or whose tam already has a password (one installed before M40), and none on a fresh one, written at once, so a restart in the middle of the first start opens nothing.
+proc access_start() in boot
+    var mask = access_read()
+    if mask == ACCESS_BAD then
+        if keys_from_fwcfg() or access_tam_password() then
+            mask <- ACCESS_SSH
+        else
+            mask <- 0
+        end
+        if not access_store(mask) then
+            t = "access: cannot write /etc/access"
+            access_out(&t.bytes[0], t.len)
+        end
+    end
+    access_apply(mask)
+    access_log()
+end
+
+proc access_tam_password() -> bool in any
+    var r = false
+    enter fs do
+        r <- users_has_password(USERS_TAM)
+    end
+    return r
+end

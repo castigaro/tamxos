@@ -1,0 +1,804 @@
+-- Host fuzz test of the IPv4 receive path: mutated ARP, ICMP, UDP, DHCP and TCP frames through eth_input and mutated options through dhcp_parse and tcp_parse_mss, checking guard bytes, sent frame lengths, TCP ring invariants and a final echo.
+
+use "../eth.tmxl"
+use "../tcp.tmxl"
+use "../dhcp.tmxl"
+
+const FZ_PEER_IP: u32 = 0x0A000202
+const FZ_OFFER_IP: u32 = 0x0A000263
+const FZ_GUARD: u64 = 64
+const FZ_RX_CAP: u64 = ETH_FRAME_MAX + FZ_GUARD
+const FZ_GUARD_BYTE: u8 = 0xA5
+const FZ_ROUNDS: u64 = 20000
+const FZ_LISTEN_PORT: u16 = 2222
+const FZ_SYN_PORT_FIRST: u16 = 30000
+const FZ_SYN_PORTS: u64 = 4096
+const FZ_EST_PORT_FIRST: u16 = 41000
+const FZ_EST_PORT_LAST: u16 = 48999
+const FZ_PK_MAX: u64 = 64
+-- Poke kinds: a byte, a big-endian 16-bit word, the IHL nibble and the TCP data offset nibble.
+const FZ_PK_BYTE: u64 = 0
+const FZ_PK_WORD: u64 = 1
+const FZ_PK_IHL: u64 = 2
+const FZ_PK_DOFF: u64 = 3
+-- Categories; a failure code is ten times the category plus the check (1 guard, 2 input changed, 3 sent frame length, 4 to 8 TCP invariants, 9 MSS range).
+const FZ_CAT_ARP: u64 = 1
+const FZ_CAT_ICMP: u64 = 2
+const FZ_CAT_UDP: u64 = 3
+const FZ_CAT_DHCP: u64 = 4
+const FZ_CAT_SYN: u64 = 5
+const FZ_CAT_EST: u64 = 6
+const FZ_CAT_DHCP_PARSE: u64 = 7
+const FZ_CAT_MSS: u64 = 8
+const FZ_CAT_FINAL: u64 = 9
+-- Failures after tcp_tick, the echo poll and dhcp_poll are 200 plus the check.
+const FZ_HOUSEKEEP: u64 = 200
+
+static fz_our_mac : [u8; 6] in net = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+static fz_peer_mac : [u8; 6] in net = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]
+static fz_mss_vals : [u16; 9] in net = [0, 1, 63, 64, 536, 1460, 1461, 65535, 1200]
+static fz_lease_vals : [u32; 5] in net = [0, 1, 0xFFFFFFFF, 86400, 0xFFFFFFFE]
+
+static fz_rx : [u8; FZ_RX_CAP] in net
+static fz_copy : [u8; FZ_RX_CAP] in net
+static fz_cap : [u8; ETH_FRAME_MAX] in net
+static fz_cap_len : u64 in net
+static fz_cap_count : u64 in net
+static fz_link_bad : bool in net
+static fz_state : u64 in net = 0x9E3779B97F4A7C15
+static fz_now : u64 in net = 1000
+static fz_fail : u64 in net
+static fz_fail_round : u64 in net
+static fz_round : u64 in net
+-- Fields of the current seed frame that the mutator pokes: position, kind and the length they describe.
+static fz_pk_pos : [u64; FZ_PK_MAX] in net
+static fz_pk_kind : [u64; FZ_PK_MAX] in net
+static fz_pk_ref : [u64; FZ_PK_MAX] in net
+static fz_pk_n : u64 in net
+-- The connection the established category drives: handle, peer port, local port and how many handshakes completed.
+static fz_est_h : u64 in net = TCP_NONE
+static fz_est_port : u16 in net = FZ_EST_PORT_FIRST
+static fz_est_lport : u16 in net = FZ_LISTEN_PORT
+static fz_opens : u64 in net
+-- Value of the last MSS option written and of the leading one of the current option block.
+static fz_last_mss : u64 in net
+static fz_first_mss : u64 in net
+static fz_mss_exact : u64 in net
+-- Largest receive ring fill and out-of-order range count seen, to prove the fuzzing reached them.
+static fz_rx_peak : u64 in net
+static fz_ooo_peak : u64 in net
+
+-- Link hook: flags a frame outside 14 to 1514 bytes and keeps the last one.
+proc fz_link(frame: @u8, len: u64) in net
+    if len < ETH_HEADER_LEN or len > ETH_FRAME_MAX then
+        fz_link_bad <- true
+        return
+    end
+    mem.copy(&fz_cap[0], frame, len)
+    fz_cap_len <- len
+    fz_cap_count <- fz_cap_count + 1
+end
+
+-- xorshift64 with a fixed seed, so every run feeds the same frames.
+proc fz_rand() -> u64 in net
+    var x = fz_state
+    x <- x xor (x << 13)
+    x <- x xor (x >> 7)
+    x <- x xor (x << 17)
+    fz_state <- x
+    return x
+end
+
+proc fz_below(n: u64) -> u64 in net
+    if n == 0 then return 0 end
+    return fz_rand() % n
+end
+
+proc fz_put16(p: u64, v: u64) in net
+    fz_rx[p] <- (v >> 8) as u8
+    fz_rx[p + 1] <- v as u8
+end
+
+proc fz_put32(p: u64, v: u32) in net
+    fz_rx[p] <- (v >> 24) as u8
+    fz_rx[p + 1] <- (v >> 16) as u8
+    fz_rx[p + 2] <- (v >> 8) as u8
+    fz_rx[p + 3] <- v as u8
+end
+
+proc fz_get16(p: u64) -> u64 in net
+    return fz_rx[p] as u64 << 8 | fz_rx[p + 1] as u64
+end
+
+proc fz_get32(p: u64) -> u32 in net
+    return fz_rx[p] as u32 << 24 | fz_rx[p + 1] as u32 << 16 | fz_rx[p + 2] as u32 << 8 | fz_rx[p + 3] as u32
+end
+
+proc fz_fill(p: u64, n: u64) in net
+    for i in 0 .. n do
+        fz_rx[p + i] <- fz_rand() as u8
+    end
+end
+
+proc fz_poke_add(pos: u64, kind: u64, r: u64) in net
+    if fz_pk_n >= FZ_PK_MAX then return end
+    fz_pk_pos[fz_pk_n] <- pos
+    fz_pk_kind[fz_pk_n] <- kind
+    fz_pk_ref[fz_pk_n] <- r
+    fz_pk_n <- fz_pk_n + 1
+end
+
+proc fz_reset_frame() in net
+    mem.set(&fz_rx[0], 0, FZ_RX_CAP)
+    fz_pk_n <- 0
+end
+
+proc fz_set_fail(code: u64) in net
+    if fz_fail != 0 then return end
+    fz_fail <- code
+    fz_fail_round <- fz_round
+end
+
+-- First broken TCP invariant over all slots: 4 receive ring overfull, 5 too many out-of-order ranges, 6 send ring overfull, 7 a range outside the free ring, 8 an unknown state; 0 when all hold.
+proc fz_tcp_check() -> u64 in net
+    for i in 0 .. TCP_MAX_CONNS do
+        c = &tcp_conns[i]
+        if c.used then
+            fill = c.rx_tail - c.rx_head
+            if fill > TCP_RX_RING_SIZE then return 4 end
+            if c.ooo_count > TCP_OOO_MAX then return 5 end
+            if fill > fz_rx_peak then fz_rx_peak <- fill end
+            if c.ooo_count > fz_ooo_peak then fz_ooo_peak <- c.ooo_count end
+            if c.tx_tail - c.tx_head > TCP_TX_RING_SIZE then return 6 end
+            if c.state > TCP_TIME_WAIT then return 8 end
+            st = c.state
+            -- Only the receiving states keep the ranges in step with rcv_nxt; after the peer's FIN they are dead.
+            if st == TCP_ESTABLISHED or st == TCP_FIN_WAIT_1 or st == TCP_FIN_WAIT_2 then
+                free = TCP_RX_RING_SIZE - (c.rx_tail - c.rx_head)
+                for k in 0 .. c.ooo_count do
+                    s = (c.ooo_start[k] - c.rcv_nxt) as u64
+                    e = (c.ooo_end[k] - c.rcv_nxt) as u64
+                    if s == 0 or s >= e or e > free then return 7 end
+                end
+            end
+        end
+    end
+    return 0
+end
+
+-- Checks the guard and the input bytes of the last call, the sent frame lengths and the TCP invariants, failing with base plus the check.
+proc fz_after(len: u64, base: u64) in net
+    for i in 0 .. FZ_GUARD do
+        if fz_rx[len + i] != FZ_GUARD_BYTE then fz_set_fail(base + 1) end
+    end
+    for i in 0 .. len do
+        if fz_rx[i] != fz_copy[i] then fz_set_fail(base + 2) end
+    end
+    if fz_link_bad then fz_set_fail(base + 3) end
+    t = fz_tcp_check()
+    if t != 0 then fz_set_fail(base + t) end
+end
+
+-- Feeds the len bytes in fz_rx to eth_input behind a fresh guard and checks what it left.
+proc fz_feed(len: u64, cat: u64) in net
+    mem.copy(&fz_copy[0], &fz_rx[0], len)
+    mem.set(&fz_rx[len], FZ_GUARD_BYTE, FZ_GUARD)
+    eth_input(&fz_rx[0], len)
+    fz_after(len, cat * 10)
+end
+
+proc fz_eth(bcast: bool, ethertype: u16) in net
+    e = trust @EthHeader &fz_rx[0]
+    if bcast then mac_copy(&e.dst[0], &mac_broadcast[0]) else mac_copy(&e.dst[0], &net_mac[0]) end
+    mac_copy(&e.src[0], &fz_peer_mac[0])
+    e.ethertype <- ethertype
+end
+
+-- Wraps the len payload bytes at fz_rx[34] into IPv4 and Ethernet and registers the IHL and total length for pokes; returns the frame length.
+proc fz_ip(bcast: bool, src: u32, dst: u32, proto: u8, len: u64) -> u64 in net
+    fz_eth(bcast, ETHERTYPE_IPV4)
+    h = trust @IpHeader &fz_rx[ETH_HEADER_LEN]
+    h.ver_ihl <- IP_VER_IHL
+    h.tos <- 0
+    h.total_len <- (IP_HEADER_LEN + len) as u16
+    h.id <- fz_rand() as u16
+    h.flags_frag <- IP_FLAG_DF
+    h.ttl <- IP_TTL
+    h.proto <- proto
+    h.checksum <- 0
+    h.src <- src
+    h.dst <- dst
+    h.checksum <- checksum(&fz_rx[ETH_HEADER_LEN], IP_HEADER_LEN)
+    fz_poke_add(14, FZ_PK_IHL, 5)
+    fz_poke_add(16, FZ_PK_WORD, IP_HEADER_LEN + len)
+    return ETH_HEADER_LEN + IP_HEADER_LEN + len
+end
+
+proc fz_seed_arp() -> u64 in net
+    fz_eth(fz_below(4) != 0, ETHERTYPE_ARP)
+    a = trust @ArpPacket &fz_rx[ETH_HEADER_LEN]
+    a.htype <- ARP_HTYPE_ETHERNET
+    a.ptype <- ETHERTYPE_IPV4
+    a.hlen <- 6
+    a.plen <- 4
+    if fz_below(2) == 0 then a.oper <- ARP_OP_REQUEST else a.oper <- ARP_OP_REPLY end
+    mac_copy(&a.sha[0], &fz_peer_mac[0])
+    a.spa <- FZ_PEER_IP
+    if fz_below(4) == 0 then a.spa <- 0x0A000200 | fz_below(256) as u32 end
+    mac_copy(&a.tha[0], &mac_zero[0])
+    a.tpa <- net_ip
+    fz_poke_add(18, FZ_PK_BYTE, 6)
+    fz_poke_add(19, FZ_PK_BYTE, 4)
+    if fz_below(2) == 0 then return ETH_FRAME_MIN end
+    return ETH_HEADER_LEN + ARP_PACKET_LEN
+end
+
+proc fz_seed_icmp() -> u64 in net
+    p = fz_below(65)
+    b = &fz_rx[34]
+    m = trust @IcmpHeader b
+    m.kind <- ICMP_ECHO_REQUEST
+    if fz_below(8) == 0 then m.kind <- ICMP_ECHO_REPLY end
+    m.code <- 0
+    m.checksum <- 0
+    m.id <- fz_rand() as u16
+    m.seq <- fz_rand() as u16
+    fz_fill(34 + ICMP_HEADER_LEN, p)
+    m.checksum <- checksum(b, ICMP_HEADER_LEN + p)
+    return fz_ip(false, FZ_PEER_IP, net_ip, IP_PROTO_ICMP, ICMP_HEADER_LEN + p)
+end
+
+proc fz_seed_udp() -> u64 in net
+    p = fz_below(200)
+    n = UDP_HEADER_LEN + p
+    d = trust @UdpHeader &fz_rx[34]
+    d.src_port <- (40000 + fz_below(1000)) as u16
+    d.dst_port <- UDP_ECHO_PORT
+    d.len <- n as u16
+    d.checksum <- 0
+    fz_fill(34 + UDP_HEADER_LEN, p)
+    if fz_below(4) != 0 then
+        var s = udp_checksum(FZ_PEER_IP, net_ip, &fz_rx[34], n)
+        if s == 0 then s <- 0xFFFF end
+        d.checksum <- s
+    end
+    fz_poke_add(38, FZ_PK_WORD, n)
+    return fz_ip(false, FZ_PEER_IP, net_ip, IP_PROTO_UDP, n)
+end
+
+-- Writes DHCP option code with n random value bytes at p and registers its length byte; returns the position after it.
+proc fz_dopt(p: u64, code: u8, n: u64) -> u64 in net
+    fz_rx[p] <- code
+    fz_rx[p + 1] <- n as u8
+    fz_poke_add(p + 1, FZ_PK_BYTE, n)
+    fz_fill(p + 2, n)
+    return p + 2 + n
+end
+
+proc fz_dopt32(p: u64, code: u8, v: u32) -> u64 in net
+    q = fz_dopt(p, code, 4)
+    fz_put32(p + 2, v)
+    return q
+end
+
+-- Writes a DHCP option block of message type kind with a random mix of known, padding and unknown options at base; returns its end.
+proc fz_dhcp_opts(base: u64, kind: u8) -> u64 in net
+    var p = fz_dopt(base, DHCP_OPT_MSG_TYPE, 1)
+    fz_rx[base + 2] <- kind
+    if fz_below(8) != 0 then p <- fz_dopt32(p, DHCP_OPT_SERVER_ID, FZ_PEER_IP) end
+    count = fz_below(9)
+    for k in 0 .. count do
+        pick = fz_below(9)
+        if pick == 0 then
+            var mask: u32 = NET_FIXED_NETMASK
+            if fz_below(4) == 0 then mask <- fz_rand() as u32 end
+            p <- fz_dopt32(p, DHCP_OPT_MASK, mask)
+        elif pick == 1 or pick == 2 then
+            var code = DHCP_OPT_ROUTER
+            if pick == 2 then code <- DHCP_OPT_DNS end
+            q = fz_dopt(p, code, 4 * (1 + fz_below(2)))
+            fz_put32(p + 2, FZ_PEER_IP)
+            p <- q
+        elif pick == 3 then
+            p <- fz_dopt32(p, DHCP_OPT_LEASE, fz_lease_vals[fz_below(5)])
+        elif pick == 4 then
+            p <- fz_dopt32(p, DHCP_OPT_T1, fz_below(100000) as u32)
+        elif pick == 5 then
+            p <- fz_dopt32(p, DHCP_OPT_T2, fz_below(100000) as u32)
+        elif pick == 6 then
+            for j in 0 .. 1 + fz_below(3) do
+                fz_rx[p] <- DHCP_OPT_PAD
+                p <- p + 1
+            end
+        elif pick == 7 then
+            p <- fz_dopt32(p, DHCP_OPT_SERVER_ID, fz_rand() as u32)
+        else
+            p <- fz_dopt(p, (60 + fz_below(190)) as u8, fz_below(21))
+        end
+    end
+    if fz_below(8) != 0 then
+        fz_rx[p] <- DHCP_OPT_END
+        p <- p + 1
+    end
+    return p
+end
+
+-- A reply of the kind the client waits for (offer while selecting, ack or nak while requesting) to the broadcast address.
+proc fz_seed_dhcp() -> u64 in net
+    p = trust @DhcpPacket &fz_rx[42]
+    p.op <- DHCP_OP_REPLY
+    p.htype <- 1
+    p.hlen <- 6
+    p.xid <- dhcp_xid
+    p.yiaddr <- FZ_OFFER_IP
+    if fz_below(16) == 0 then p.yiaddr <- IP_BROADCAST end
+    mac_copy(&p.chaddr[0], &net_mac[0])
+    p.cookie <- DHCP_COOKIE
+    var kind = DHCP_OFFER
+    if dhcp_state == DHCP_REQUESTING then
+        kind <- DHCP_ACK
+        if fz_below(8) == 0 then kind <- DHCP_NAK end
+    end
+    if fz_below(8) == 0 then kind <- fz_below(9) as u8 end
+    e = fz_dhcp_opts(42 + DHCP_HEADER_LEN, kind)
+    n = e - 34
+    d = trust @UdpHeader &fz_rx[34]
+    d.src_port <- DHCP_SERVER_PORT
+    d.dst_port <- UDP_DHCP_CLIENT_PORT
+    d.len <- n as u16
+    d.checksum <- 0
+    if fz_below(2) == 0 then
+        var s = udp_checksum(FZ_PEER_IP, IP_BROADCAST, &fz_rx[34], n)
+        if s == 0 then s <- 0xFFFF end
+        d.checksum <- s
+    end
+    fz_poke_add(38, FZ_PK_WORD, n)
+    return fz_ip(true, FZ_PEER_IP, IP_BROADCAST, IP_PROTO_UDP, n)
+end
+
+-- Writes an MSS option at p with a boundary or random value and registers its length byte; returns the position after it.
+proc fz_opt_mss(p: u64) -> u64 in net
+    pick = fz_below(10)
+    var v = fz_below(65536)
+    if pick < 9 then v <- fz_mss_vals[pick] as u64 end
+    fz_rx[p] <- 2
+    fz_rx[p + 1] <- 4
+    fz_put16(p + 2, v)
+    fz_poke_add(p + 1, FZ_PK_BYTE, 4)
+    fz_last_mss <- v
+    return p + 4
+end
+
+-- Writes up to 40 bytes of TCP options at base (MSS, NOP, window scale, SACK permitted, timestamps, unknown kinds), padded with zeros to a multiple of four; returns their length.
+proc fz_tcp_opts(base: u64, mss_first: bool) -> u64 in net
+    lim = base + 40
+    var p = base
+    if mss_first then
+        p <- fz_opt_mss(p)
+        fz_first_mss <- fz_last_mss
+    end
+    count = fz_below(6)
+    for k in 0 .. count do
+        pick = fz_below(6)
+        if pick == 0 and p + 4 <= lim then
+            p <- fz_opt_mss(p)
+        elif pick == 1 and p < lim then
+            fz_rx[p] <- 1
+            p <- p + 1
+        elif pick == 2 and p + 3 <= lim then
+            fz_rx[p] <- 3
+            fz_rx[p + 1] <- 3
+            fz_rx[p + 2] <- fz_below(16) as u8
+            fz_poke_add(p + 1, FZ_PK_BYTE, 3)
+            p <- p + 3
+        elif pick == 3 and p + 2 <= lim then
+            fz_rx[p] <- 4
+            fz_rx[p + 1] <- 2
+            fz_poke_add(p + 1, FZ_PK_BYTE, 2)
+            p <- p + 2
+        elif pick == 4 and p + 10 <= lim then
+            fz_rx[p] <- 8
+            fz_rx[p + 1] <- 10
+            fz_fill(p + 2, 8)
+            fz_poke_add(p + 1, FZ_PK_BYTE, 10)
+            p <- p + 10
+        elif pick == 5 then
+            n = 2 + fz_below(7)
+            if p + n <= lim then
+                fz_rx[p] <- (9 + fz_below(200)) as u8
+                fz_rx[p + 1] <- n as u8
+                fz_fill(p + 2, n - 2)
+                fz_poke_add(p + 1, FZ_PK_BYTE, n)
+                p <- p + n
+            end
+        end
+    end
+    while (p - base) % 4 != 0 do
+        fz_rx[p] <- 0
+        p <- p + 1
+    end
+    return p - base
+end
+
+-- Fills the TCP header at fz_rx[34] in front of the options and data already in place, adds its checksum and wraps it in IPv4 from the peer; returns the frame length.
+proc fz_tcp(sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, window: u16, olen: u64, dlen: u64) -> u64 in net
+    h = trust @TcpHeader &fz_rx[34]
+    hlen = TCP_HEADER_LEN + olen
+    len = hlen + dlen
+    h.src_port <- sport
+    h.dst_port <- dport
+    h.seq <- seq
+    h.ack <- ack
+    h.data_off <- (hlen / 4 << 4) as u8
+    h.flags <- flags
+    h.window <- window
+    h.checksum <- 0
+    h.urgent <- 0
+    h.checksum <- checksum_finish(checksum_sum(checksum_pseudo(0, FZ_PEER_IP, net_ip, TCP_PROTO, len), &fz_rx[34], len))
+    fz_poke_add(46, FZ_PK_DOFF, hlen / 4)
+    return fz_ip(false, FZ_PEER_IP, net_ip, IP_PROTO_TCP, len)
+end
+
+-- A SYN with options to the echo port, the unread listening port or a closed one.
+proc fz_seed_syn() -> u64 in net
+    olen = fz_tcp_opts(54, fz_below(4) != 0)
+    var dport = TCP_ECHO_PORT
+    r = fz_below(8)
+    if r == 5 or r == 6 then dport <- FZ_LISTEN_PORT elif r == 7 then dport <- 9 end
+    var dlen: u64 = 0
+    if fz_below(8) == 0 then dlen <- fz_below(32) end
+    fz_fill(54 + olen, dlen)
+    sport = FZ_SYN_PORT_FIRST + fz_below(FZ_SYN_PORTS) as u16
+    return fz_tcp(sport, dport, fz_rand() as u32, 0, TCP_SYN, fz_rand() as u16, olen, dlen)
+end
+
+-- Opens the next established connection with a handshake through eth_input, alternating between the echo port and the unread listening port.
+proc fz_est_open() -> bool in net
+    fz_est_port <- fz_est_port + 1
+    if fz_est_port > FZ_EST_PORT_LAST then fz_est_port <- FZ_EST_PORT_FIRST end
+    if fz_est_lport == TCP_ECHO_PORT then fz_est_lport <- FZ_LISTEN_PORT else fz_est_lport <- TCP_ECHO_PORT end
+    fz_reset_frame()
+    fz_rx[54] <- 2
+    fz_rx[55] <- 4
+    fz_put16(56, TCP_MSS)
+    n = fz_tcp(fz_est_port, fz_est_lport, fz_rand() as u32, 0, TCP_SYN, 65535, 4, 0)
+    fz_feed(n, FZ_CAT_EST)
+    slot = tcp_find(FZ_PEER_IP, fz_est_port, fz_est_lport)
+    if slot == TCP_NONE or tcp_conns[slot].state != TCP_SYN_RECEIVED then return false end
+    c = &tcp_conns[slot]
+    fz_reset_frame()
+    n2 = fz_tcp(fz_est_port, fz_est_lport, c.rcv_nxt, c.snd_nxt, TCP_ACK, 65535, 0, 0)
+    fz_feed(n2, FZ_CAT_EST)
+    if c.state != TCP_ESTABLISHED then return false end
+    fz_est_h <- tcp_handle(slot)
+    fz_opens <- fz_opens + 1
+    return true
+end
+
+-- A segment of the driven connection: mostly in order with data and acknowledging all we sent, sometimes ahead, behind, with FIN, RST, SYN, without ACK or with options.
+proc fz_seed_est() -> u64 in net
+    if tcp_state(fz_est_h) != TCP_ESTABLISHED then fz_est_open() end
+    fz_reset_frame()
+    slot = tcp_slot(fz_est_h)
+    var seq = fz_rand() as u32
+    var ack = fz_rand() as u32
+    if slot != TCP_NONE then
+        c = &tcp_conns[slot]
+        seq <- c.rcv_nxt
+        r = fz_below(8)
+        if r == 5 or r == 6 then
+            seq <- c.rcv_nxt + (1 + fz_below(20000)) as u32
+        elif r == 7 then
+            seq <- c.rcv_nxt - fz_below(3000) as u32
+        end
+        ack <- c.snd_nxt
+        if fz_below(4) == 0 then ack <- c.snd_una end
+        if fz_below(16) == 0 then ack <- c.snd_max + fz_below(70000) as u32 end
+    end
+    var flags = TCP_PSH | TCP_ACK
+    if fz_below(16) == 0 then flags <- flags | TCP_FIN end
+    if fz_below(32) == 0 then flags <- flags | TCP_RST end
+    if fz_below(32) == 0 then flags <- flags | TCP_SYN end
+    if fz_below(32) == 0 then flags <- flags xor TCP_ACK end
+    var olen: u64 = 0
+    if fz_below(2) == 0 then olen <- fz_tcp_opts(54, fz_below(4) == 0) end
+    room = ETH_FRAME_MAX - 54 - olen
+    var dlen = fz_below(1400)
+    if fz_below(4) == 0 then dlen <- fz_below(64) end
+    if dlen > room then dlen <- room end
+    fz_fill(54 + olen, dlen)
+    var window: u16 = 65535
+    w = fz_below(8)
+    if w == 0 then window <- 0 elif w == 1 then window <- fz_rand() as u16 end
+    return fz_tcp(fz_est_port, fz_est_lport, seq, ack, flags, window, olen, dlen)
+end
+
+proc fz_flip(len: u64, k: u64) in net
+    if len == 0 then return end
+    for j in 0 .. k do
+        at = fz_below(len)
+        fz_rx[at] <- fz_rx[at] xor (1 << fz_below(8)) as u8
+    end
+end
+
+proc fz_scribble(len: u64, k: u64) in net
+    if len == 0 then return end
+    for j in 0 .. k do
+        fz_rx[fz_below(len)] <- fz_rand() as u8
+    end
+end
+
+-- Appends random bytes up to the largest frame and sometimes makes the IP total length claim them; returns the new length.
+proc fz_extend(len: u64) -> u64 in net
+    if len >= ETH_FRAME_MAX then return len end
+    room = ETH_FRAME_MAX - len
+    var add = 1 + fz_below(room)
+    if fz_below(2) == 0 and room > 16 then add <- 1 + fz_below(16) end
+    fz_fill(len, add)
+    n = len + add
+    if fz_below(2) == 0 and n >= 18 then fz_put16(16, n - ETH_HEADER_LEN) end
+    return n
+end
+
+-- Sets one registered field to 0, 1, its maximum, its length minus one, the length, plus one or a random value, if it lies within len.
+proc fz_poke(len: u64) in net
+    if fz_pk_n == 0 then
+        fz_flip(len, 1)
+        return
+    end
+    i = fz_below(fz_pk_n)
+    pos = fz_pk_pos[i]
+    kind = fz_pk_kind[i]
+    r = fz_pk_ref[i]
+    var top: u64 = 0xFF
+    if kind == FZ_PK_WORD then top <- 0xFFFF elif kind == FZ_PK_IHL or kind == FZ_PK_DOFF then top <- 15 end
+    sel = fz_below(7)
+    var v = fz_rand() & top
+    if sel == 0 then
+        v <- 0
+    elif sel == 1 then
+        v <- 1
+    elif sel == 2 then
+        v <- top
+    elif sel == 3 then
+        v <- (r - 1) & top
+    elif sel == 4 then
+        v <- r & top
+    elif sel == 5 then
+        v <- (r + 1) & top
+    end
+    if kind == FZ_PK_WORD then
+        if pos + 1 < len then fz_put16(pos, v) end
+    elif pos < len then
+        if kind == FZ_PK_BYTE then
+            fz_rx[pos] <- v as u8
+        elif kind == FZ_PK_IHL then
+            fz_rx[pos] <- (fz_rx[pos] & 0xF0) | (v as u8)
+        else
+            fz_rx[pos] <- (fz_rx[pos] & 0x0F) | ((v << 4) as u8)
+        end
+    end
+end
+
+-- Applies one mutation to the n bytes in fz_rx: bit flips, byte overwrites, truncation, extension, field pokes or a mix; returns the new length.
+proc fz_mutate(n: u64) -> u64 in net
+    var len = n
+    op = fz_below(8)
+    if op == 0 then
+        fz_flip(len, 1 + fz_below(8))
+    elif op == 1 then
+        fz_scribble(len, 1 + fz_below(8))
+    elif op == 2 then
+        if fz_below(2) == 0 and len > 60 then len <- fz_below(61) else len <- fz_below(len + 1) end
+    elif op == 3 then
+        len <- fz_extend(len)
+    elif op < 7 then
+        for k in 0 .. 1 + fz_below(3) do
+            fz_poke(len)
+        end
+    else
+        fz_poke(len)
+        fz_flip(len, 1)
+        if fz_below(2) == 0 then len <- fz_extend(len) else len <- fz_below(len + 1) end
+    end
+    return len
+end
+
+-- Recomputes the IP header checksum and the ICMP, UDP or TCP checksum where the mutated lengths still fit the frame, so mutations reach past the checksum checks.
+proc fz_fix(len: u64) in net
+    if len < ETH_HEADER_LEN + IP_HEADER_LEN or fz_rx[12] != 0x08 or fz_rx[13] != 0x00 then return end
+    ihl = (fz_rx[14] & 0x0F) as u64 * 4
+    if ihl < IP_HEADER_LEN or ETH_HEADER_LEN + ihl > len then return end
+    fz_put16(24, 0)
+    fz_put16(24, checksum(&fz_rx[ETH_HEADER_LEN], ihl) as u64)
+    total = fz_get16(16)
+    if total < ihl or ETH_HEADER_LEN + total > len then return end
+    off = ETH_HEADER_LEN + ihl
+    n = total - ihl
+    proto = fz_rx[23]
+    src = fz_get32(26)
+    dst = fz_get32(30)
+    if proto == IP_PROTO_TCP and n >= 18 then
+        fz_put16(off + 16, 0)
+        fz_put16(off + 16, checksum_finish(checksum_sum(checksum_pseudo(0, src, dst, TCP_PROTO, n), &fz_rx[off], n)) as u64)
+    elif proto == IP_PROTO_UDP and n >= 8 then
+        ulen = fz_get16(off + 4)
+        if fz_get16(off + 6) != 0 and ulen >= 8 and ulen <= n then
+            fz_put16(off + 6, 0)
+            var s = udp_checksum(src, dst, &fz_rx[off], ulen)
+            if s == 0 then s <- 0xFFFF end
+            fz_put16(off + 6, s as u64)
+        end
+    elif proto == IP_PROTO_ICMP and n >= 4 then
+        fz_put16(off + 2, 0)
+        fz_put16(off + 2, checksum(&fz_rx[off], n) as u64)
+    end
+end
+
+-- Resets most connections the SYN category opened with a valid RST, so slots stay free for the driven connection; the rest linger until their timers end them.
+proc fz_reap() in net
+    for i in 0 .. TCP_MAX_CONNS do
+        c = &tcp_conns[i]
+        rp = c.remote_port
+        if c.used and c.remote_ip == FZ_PEER_IP and rp >= FZ_SYN_PORT_FIRST and rp < FZ_EST_PORT_FIRST and fz_below(8) != 0 then
+            fz_reset_frame()
+            n = fz_tcp(rp, c.local_port, c.rcv_nxt, 0, TCP_RST, 0, 0, 0)
+            fz_feed(n, FZ_CAT_SYN)
+        end
+    end
+end
+
+-- Moves the clock, runs the TCP timers, the echo service and the DHCP client, undoes addresses a fuzzed ACK installed, keeps DHCP waiting for a reply and the peer in the ARP cache.
+proc fz_housekeep() in net
+    fz_now <- fz_now + fz_below(8)
+    if fz_below(512) == 0 then fz_now <- fz_now + 2500 end
+    tcp_tick(fz_now)
+    tcp_echo_poll()
+    dhcp_poll(fz_now)
+    if net_ip != NET_FIXED_IP or net_netmask != NET_FIXED_NETMASK or net_gateway != NET_FIXED_GATEWAY then net_use_fixed() end
+    s = dhcp_state
+    if s != DHCP_SELECTING and s != DHCP_REQUESTING then dhcp_discover(fz_now) end
+    arp_learn(FZ_PEER_IP, &fz_peer_mac[0])
+    if fz_link_bad then fz_set_fail(FZ_HOUSEKEEP + 3) end
+    t = fz_tcp_check()
+    if t != 0 then fz_set_fail(FZ_HOUSEKEEP + t) end
+end
+
+-- dhcp_parse on a mutated option block behind a guard.
+proc fz_dhcp_direct() in net
+    fz_reset_frame()
+    var n = fz_dhcp_opts(0, (1 + fz_below(8)) as u8)
+    if fz_below(8) != 0 then n <- fz_mutate(n) end
+    mem.copy(&fz_copy[0], &fz_rx[0], n)
+    mem.set(&fz_rx[n], FZ_GUARD_BYTE, FZ_GUARD)
+    dhcp_parse(&fz_rx[0], n)
+    fz_after(n, FZ_CAT_DHCP_PARSE * 10)
+end
+
+-- tcp_parse_mss on a mutated header of 20 to 60 bytes behind a guard; the result stays within 64 to 1460 and matches a leading MSS option that was not mutated.
+proc fz_mss_direct() in net
+    fz_reset_frame()
+    fz_fill(0, TCP_HEADER_LEN)
+    lead = fz_below(2) == 0
+    var hlen = TCP_HEADER_LEN + fz_tcp_opts(TCP_HEADER_LEN, lead)
+    var exact = lead
+    op = fz_below(8)
+    if op < 5 then
+        hlen <- fz_mutate(hlen)
+        exact <- false
+    elif op == 5 then
+        hlen <- TCP_HEADER_LEN + fz_below(41)
+        exact <- false
+    end
+    if hlen > 60 then hlen <- 60 end
+    mem.copy(&fz_copy[0], &fz_rx[0], hlen)
+    mem.set(&fz_rx[hlen], FZ_GUARD_BYTE, FZ_GUARD)
+    m = tcp_parse_mss(&fz_rx[0], hlen)
+    fz_after(hlen, FZ_CAT_MSS * 10)
+    if m < TCP_MIN_MSS or m > TCP_MSS then fz_set_fail(FZ_CAT_MSS * 10 + 9) end
+    if exact then
+        var want = fz_first_mss
+        if want == 0 then want <- TCP_DEFAULT_MSS elif want > TCP_MSS then want <- TCP_MSS elif want < TCP_MIN_MSS then want <- TCP_MIN_MSS end
+        if m != want then fz_set_fail(99) end
+        fz_mss_exact <- fz_mss_exact + 1
+    end
+end
+
+-- A fresh echo request after the fuzzing must still get a correct reply; failures are 101 to 106.
+proc fz_final_echo() -> u64 in net
+    arp_learn(FZ_PEER_IP, &fz_peer_mac[0])
+    fz_reset_frame()
+    b = &fz_rx[34]
+    m = trust @IcmpHeader b
+    m.kind <- ICMP_ECHO_REQUEST
+    m.code <- 0
+    m.checksum <- 0
+    m.id <- 0x7777
+    m.seq <- 0x4242
+    for i in 0 .. 16 do
+        b[ICMP_HEADER_LEN + i] <- (0xC0 + i) as u8
+    end
+    m.checksum <- checksum(b, ICMP_HEADER_LEN + 16)
+    n = fz_ip(false, FZ_PEER_IP, net_ip, IP_PROTO_ICMP, ICMP_HEADER_LEN + 16)
+    before = fz_cap_count
+    fz_feed(n, FZ_CAT_FINAL)
+    if fz_fail != 0 then return fz_fail end
+    if fz_cap_count != before + 1 then return 101 end
+    e = trust @EthHeader &fz_cap[0]
+    if not mac_equal(&e.dst[0], &fz_peer_mac[0]) or not mac_equal(&e.src[0], &fz_our_mac[0]) or e.ethertype != ETHERTYPE_IPV4 then return 102 end
+    h = trust @IpHeader &fz_cap[ETH_HEADER_LEN]
+    if checksum(&fz_cap[ETH_HEADER_LEN], IP_HEADER_LEN) != 0 or h.proto != IP_PROTO_ICMP then return 103 end
+    if h.src != net_ip or h.dst != FZ_PEER_IP or h.total_len != 44 or fz_cap_len != ETH_FRAME_MIN then return 104 end
+    r = trust @IcmpHeader &fz_cap[34]
+    if r.kind != ICMP_ECHO_REPLY or r.code != 0 or r.id != 0x7777 or r.seq != 0x4242 or checksum(&fz_cap[34], 24) != 0 then return 105 end
+    for i in 0 .. 16 do
+        if fz_cap[34 + ICMP_HEADER_LEN + i] != (0xC0 + i) as u8 then return 106 end
+    end
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in net
+    -- The echo answers only where /etc/access opens it (M40); these tests need it.
+    udp_echo_on <- true
+    mac_copy(&net_mac[0], &fz_our_mac[0])
+    net_use_fixed()
+    link_send <- fz_link
+    ip_tcp_input <- tcp_input
+    tcp_output <- ip_send_tcp
+    tcp_tick(fz_now)
+    if not tcp_listen(TCP_ECHO_PORT) or not tcp_listen(FZ_LISTEN_PORT) then return 1000 end
+    dhcp_init()
+    dhcp_discover(fz_now)
+    arp_learn(FZ_PEER_IP, &fz_peer_mac[0])
+
+    for r in 0 .. FZ_ROUNDS do
+        fz_round <- r
+        for cat in FZ_CAT_ARP .. FZ_CAT_EST + 1 do
+            var n: u64 = 0
+            if cat == FZ_CAT_EST then
+                n <- fz_seed_est()
+            else
+                fz_reset_frame()
+                if cat == FZ_CAT_ARP then
+                    n <- fz_seed_arp()
+                elif cat == FZ_CAT_ICMP then
+                    n <- fz_seed_icmp()
+                elif cat == FZ_CAT_UDP then
+                    n <- fz_seed_udp()
+                elif cat == FZ_CAT_DHCP then
+                    n <- fz_seed_dhcp()
+                else
+                    n <- fz_seed_syn()
+                end
+            end
+            -- One seed in eight goes in unchanged, so the state machines also see valid traffic.
+            if fz_below(8) != 0 then
+                n <- fz_mutate(n)
+                if fz_below(4) != 0 then fz_fix(n) end
+            end
+            fz_feed(n, cat)
+            if cat == FZ_CAT_SYN then fz_reap() end
+            fz_housekeep()
+        end
+        fz_dhcp_direct()
+        fz_mss_direct()
+        if fz_fail != 0 then return fz_fail end
+    end
+
+    -- The valid seeds must have reached the services, or the fuzzing proved nothing.
+    if fz_opens < 50 then return 1001 end
+    if icmp_echo_count() < 100 or udp_echo_count() < 100 then return 1002 end
+    if dhcp_stat_offers < 20 or dhcp_stat_acks < 20 then return 1003 end
+    if fz_mss_exact < 100 then return 1004 end
+    if fz_rx_peak != TCP_RX_RING_SIZE or fz_ooo_peak != TCP_OOO_MAX then return 1005 end
+    return fz_final_echo()
+end
+
+-- The test runs inside the domain net.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter net do
+        r <- t_main(u)
+    end
+    return r
+end

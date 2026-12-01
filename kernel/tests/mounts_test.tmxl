@@ -1,0 +1,301 @@
+-- Host test of mounts.tmxl with vfs.tmxl: two FAT32 partitions of sd0 mounted side by side, files written whole and in pieces while the volumes take turns, an aborted piece write, names, and /etc/mounts on a TamFS RAM disk mounting again by serial.
+
+use "../vfs.tmxl"
+
+-- sd0: an MBR with two FAT32 partitions of 73728 sectors each.
+const P1_FIRST: u64 = 2048
+const P2_FIRST: u64 = 75776
+const PART_SECTORS: u64 = 73728
+const SD_SECTORS: u64 = 151552
+const FS_SIZE: u64 = 2097152
+const FS_SECTORS: u64 = FS_SIZE / BLK_SECTOR
+const BIG: u64 = 200000
+
+static sd : [u8; 77594624] in fs
+static tam : [u8; FS_SIZE] in fs
+static data : [u8; 200000] in fs
+static back : [u8; 200000] in fs
+static out : [u8; 4096] in fs
+
+proc sd_read(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(b, &sd[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc sd_write(i: u64, sector: u64, count: u64, b: @u8) -> bool in fs
+    if sector + count > SD_SECTORS then return false end
+    mem.copy(&sd[sector * BLK_SECTOR], b, count * BLK_SECTOR)
+    return true
+end
+
+proc sd_flush(i: u64) -> bool in fs
+    return true
+end
+
+proc sd_sectors(i: u64) -> u64 in fs
+    return SD_SECTORS
+end
+
+proc tam_read(sector: u64, count: u64, b: @u8) -> bool in fs
+    mem.copy(b, &tam[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc tam_write(sector: u64, count: u64, b: @u8) -> bool in fs
+    mem.copy(&tam[sector * BLK_SECTOR], b, count * BLK_SECTOR)
+    return true
+end
+
+proc no_virtio() -> bool in fs
+    return false
+end
+
+proc no_count() -> u64 in fs
+    return 0
+end
+
+proc one() -> u64 in fs
+    return 1
+end
+
+proc no_model(i: u64, out: @u8, cap: u64) -> u64 in fs
+    return 0
+end
+
+proc no_log(p: @u8, n: u64) in fs
+end
+
+proc setup() in fs
+    blkdev_virtio_ready <- no_virtio
+    blkdev_nvme_count <- no_count
+    blkdev_usb_count <- no_count
+    blkdev_ahci_count <- one
+    blkdev_ahci_sectors <- sd_sectors
+    blkdev_ahci_read <- sd_read
+    blkdev_ahci_write <- sd_write
+    blkdev_ahci_flush <- sd_flush
+    blkdev_ahci_model <- no_model
+    blkdev_log <- no_log
+    mounts_log <- no_log
+end
+
+proc same_as(p: @u8, n: u64, s: str) -> bool in fs
+    if n != s.len then return false end
+    for k in 0 .. n do
+        if p[k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+proc same_bytes(a: @u8, b: @u8, n: u64) -> bool in fs
+    for k in 0 .. n do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+proc write(path: str, p: @u8, n: u64) -> bool in fs
+    return boot_write_file(&path.bytes[0], path.len, p, n)
+end
+
+proc size(path: str) -> u64 in fs
+    return boot_size(&path.bytes[0], path.len)
+end
+
+proc read(path: str, n: u64) -> u64 in fs
+    return boot_read(&path.bytes[0], path.len, 0, &back[0], n)
+end
+
+proc attach(part: str, name: str) -> u64 in fs
+    c = mounts_cand_find(&part.bytes[0], part.len)
+    if c == MOUNTS_NONE then return MOUNTS_E_PART end
+    return mounts_attach(mounts_cand_at(c), &name.bytes[0], name.len)
+end
+
+-- Lays out the MBR and formats both partitions through the hooks a FAT mount uses.
+proc load() -> bool in fs
+    mem.set(&sd[0], 0, SD_SECTORS * BLK_SECTOR)
+    p = &sd[0]
+    mbr_put32(p, MBR_SIGNATURE, 0x11223344)
+    p[MBR_TABLE + 4] <- 0x0C
+    mbr_put32(p, MBR_TABLE + 8, P1_FIRST)
+    mbr_put32(p, MBR_TABLE + 12, PART_SECTORS)
+    p[MBR_TABLE + 16 + 4] <- 0x0C
+    mbr_put32(p, MBR_TABLE + 16 + 8, P2_FIRST)
+    mbr_put32(p, MBR_TABLE + 16 + 12, PART_SECTORS)
+    p[510] <- 0x55
+    p[511] <- 0xAA
+    mounts_fat_release()
+    mounts_fat_dev <- 0
+    fat_dev_read <- mounts_fat_rd
+    fat_dev_write <- mounts_fat_wr
+    ok = fat_format(P1_FIRST, PART_SECTORS) and fat_format(P2_FIRST, PART_SECTORS)
+    fat_unmount()
+    fat_dev_read <- blk_read_raw
+    fat_dev_write <- blk_write_raw
+    -- The two serials must differ, so that /etc/mounts tells the volumes apart.
+    sd[P2_FIRST * BLK_SECTOR + 67] <- sd[P1_FIRST * BLK_SECTOR + 67] xor 0x5A
+    return ok
+end
+
+proc check_names() -> u64 in fs
+    if not mounts_name_ok(&"debian".bytes[0], 6) or not mounts_name_ok(&"a-b_c.d9".bytes[0], 8) then return 10 end
+    if mounts_name_ok(&"".bytes[0], 0) or mounts_name_ok(&".".bytes[0], 1) or mounts_name_ok(&"..".bytes[0], 2) then return 11 end
+    if mounts_name_ok(&"a/b".bytes[0], 3) or mounts_name_ok(&"a b".bytes[0], 3) then return 12 end
+    if mounts_name_ok(&"abcdefghijklmnopqrstuvwxy".bytes[0], 25) then return 13 end
+    return 0
+end
+
+proc check_mounts() -> u64 in fs
+    if mounts_scan() != 2 then return 20 end
+    c = mounts_cand_at(0)
+    fs = mounts_cand_fs(c)
+    if c.kind != MOUNTS_KIND_FAT or c.id_len != 4 or not same_as(&fs.bytes[0], fs.len, "fat32") then return 21 end
+    if not same_as(&c.part[0], c.part_len, "sd0p1") or not same_as(&c.label[0], c.label_len, "TAMXOS ESP") then return 22 end
+    var name: [u8; 24]
+    n = mounts_suggest(c, &name[0])
+    if not same_as(&name[0], n, "tamxos-esp") then return 23 end
+    if attach("sd0p1", "a") != MOUNTS_OK or attach("sd0p2", "a") != MOUNTS_E_TAKEN or attach("sd0p2", "b") != MOUNTS_OK then return 24 end
+    if attach("sd0p1", "c") != MOUNTS_E_TWICE or mounts_count() != 2 then return 25 end
+    -- With "a" taken by sd0p1's label name, the second volume gets a number.
+    n2 = mounts_suggest(mounts_cand_at(1), &name[0])
+    if not same_as(&name[0], n2, "tamxos-esp") then return 26 end
+    top = "/mnt"
+    got = boot_list(&top.bytes[0], top.len, &out[0], 4096)
+    if not same_as(&out[0], got, "a/\nb/\n") then return 27 end
+    return 0
+end
+
+proc check_files() -> u64 in fs
+    for i in 0 .. BIG do data[i] <- ((i * 7 + i / 513) & 0xFF) as u8 end
+    -- Whole files on both volumes, read back while the volumes take turns.
+    if not write("/mnt/a/dir/f.txt", &data[0], 1000) or not write("/mnt/b/g.bin", &data[3], 70000) then return 30 end
+    if size("/mnt/a/dir/f.txt") != 1000 or size("/mnt/b/g.bin") != 70000 then return 31 end
+    if read("/mnt/a/dir/f.txt", 1000) != 1000 or not same_bytes(&back[0], &data[0], 1000) then return 32 end
+    if read("/mnt/b/g.bin", 70000) != 70000 or not same_bytes(&back[0], &data[3], 70000) then return 33 end
+    -- A file in pieces on b, with reads from a between the pieces.
+    mounts_use(mounts_find(&"b".bytes[0], 1))
+    free_b = fat_free_clusters()
+    big = "/mnt/b/big"
+    if not boot_stream_begin(&big.bytes[0], big.len, BIG) then return 34 end
+    var at: u64 = 0
+    while at < BIG do
+        var piece = BIG - at
+        if piece > 65536 then piece <- 65536 end
+        if not boot_stream_put(&data[at], piece) then return 35 end
+        if read("/mnt/a/dir/f.txt", 10) != 10 then return 36 end
+        at <- at + piece
+    end
+    if size(big) != FAT_NONE then return 37 end
+    if not boot_stream_end(true) then return 38 end
+    if size(big) != BIG or read(big, BIG) != BIG or not same_bytes(&back[0], &data[0], BIG) then return 39 end
+    if fat_free_clusters() != free_b - (BIG + 511) / 512 then return 40 end
+    -- An aborted piece write leaves nothing and gives its clusters back.
+    mounts_use(mounts_find(&"a".bytes[0], 1))
+    free_a = fat_free_clusters()
+    x = "/mnt/a/x"
+    if not boot_stream_begin(&x.bytes[0], x.len, 100000) or not boot_stream_put(&data[0], 65536) then return 41 end
+    boot_stream_end(false)
+    if size(x) != FAT_NONE or fat_free_clusters() != free_a then return 42 end
+    -- A piece that is no whole number of clusters, before the last, is refused.
+    if not boot_stream_begin(&x.bytes[0], x.len, 2000) or boot_stream_put(&data[0], 1000) then return 43 end
+    boot_stream_end(false)
+    -- After umount and mount again the files read from the disk as written.
+    if not mounts_detach(mounts_find(&"b".bytes[0], 1)) or attach("sd0p2", "b") != MOUNTS_OK then return 44 end
+    if read(big, BIG) != BIG or not same_bytes(&back[0], &data[0], BIG) then return 45 end
+    if fat_free_clusters() != free_b - (BIG + 511) / 512 then return 46 end
+    -- Removing and making directories reach the right volume.
+    d = "/mnt/b/new"
+    if not boot_mkdir(&d.bytes[0], d.len) or boot_kind(&d.bytes[0], d.len) != FAT_KIND_DIR then return 47 end
+    da = "/mnt/a/new"
+    if boot_kind(&da.bytes[0], da.len) != FAT_KIND_NONE then return 48 end
+    f = "/mnt/a/dir/f.txt"
+    if not boot_remove(&f.bytes[0], f.len) or size(f) != FAT_NONE or size("/mnt/b/g.bin") != 70000 then return 49 end
+    return 0
+end
+
+proc check_keep() -> u64 in fs
+    blk_sectors <- FS_SECTORS
+    blk_read <- tam_read
+    blk_write <- tam_write
+    if not fs_format(FS_SECTORS) then return 60 end
+    k = mounts_find(&"a".bytes[0], 1)
+    if not mounts_keep_add(k) or not mounts_kept(k) then return 61 end
+    users_sys_begin()
+    p = MOUNTS_PATH
+    n = fs_read(&p.bytes[0], p.len, 0, &out[0], 4096)
+    var st: FsStat
+    good = fs_stat(&p.bytes[0], p.len, &st) and st.owner == FS_UID_SYSTEM and st.mode == MOUNTS_MODE_64
+    users_sys_end()
+    if not good or n != 15 or not same_as(&out[0], 6, "a fat ") or out[14] != 10 then return 62 end
+    -- At the next boot the entry mounts sd0p1 again, found by its serial.
+    for j in 0 .. MOUNTS_MAX do mounts_detach(j) end
+    mounts_keeps <- 0
+    mounts_boot()
+    k2 = mounts_find(&"a".bytes[0], 1)
+    if k2 == MOUNTS_NONE or mounts_slot(k2).first != P1_FIRST or mounts_count() != 1 then return 63 end
+    if size("/mnt/b/g.bin") != FAT_NONE or size("/mnt/a/x") != FAT_NONE then return 64 end
+    -- Lines that are not understood are dropped.
+    t = "bad\nx ext zz\ny fat 0102\n../ fat 00\nz xfs 00\n"
+    mounts_keep_parse(&t.bytes[0], t.len)
+    if mounts_keeps != 1 or mounts_keep[0].name[0] != 'y' or mounts_keep[0].id_len != 2 then return 65 end
+    -- Dropping the last entry removes the file.
+    mounts_keeps <- 0
+    if not mounts_keep_add(k2) or not mounts_keep_drop(&"a".bytes[0], 1) then return 66 end
+    users_sys_begin()
+    gone = not fs_exists(&p.bytes[0], p.len)
+    users_sys_end()
+    if not gone or mounts_keeps != 0 then return 67 end
+    return 0
+end
+
+proc run() -> u64 in fs
+    setup()
+    blkdev_scan()
+    if blkdev_count() != 1 then return 2 end
+    if not load() then return 1 end
+    mnt_allowed <- true
+    r1 = check_names()
+    if r1 != 0 then return r1 end
+    r2 = check_mounts()
+    if r2 != 0 then return r2 end
+    r3 = check_files()
+    if r3 != 0 then return r3 end
+    return check_keep()
+end
+
+proc t_main(u: u64) -> u64 in fs
+    saved_read = blk_read
+    saved_write = blk_write
+    saved_sectors = blk_sectors
+    r = run()
+    for k in 0 .. MOUNTS_MAX do mounts_detach(k) end
+    mounts_keeps <- 0
+    mnt_allowed <- false
+    blk_read <- saved_read
+    blk_write <- saved_write
+    blk_sectors <- saved_sectors
+    blkdev_virtio_ready <- virtio_blk_ready
+    blkdev_nvme_count <- nvme_count
+    blkdev_usb_count <- msc_count
+    blkdev_ahci_count <- ahci_count
+    blkdev_ahci_sectors <- ahci_sectors
+    blkdev_ahci_read <- ahci_read
+    blkdev_ahci_write <- ahci_write
+    blkdev_ahci_flush <- ahci_flush
+    blkdev_ahci_model <- ahci_model
+    blkdev_log <- fs_klog
+    blkdev_entries <- 0
+    mounts_log <- fs_log_unset
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

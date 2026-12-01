@@ -1,0 +1,321 @@
+-- Host test of the editor: its text (programs/edit/text.tmxl) with the gap, lines, undo and redo, indentation, search and brackets, and the lexer copy under lib/tamxl/ against the compiler's own lexer on real sources.
+
+use "../tamxl/lexer.tmxl"
+use "../../lib/tamxl/lexer.tmxl"
+use "../../programs/edit/text.tmxl"
+
+static edit_src : str = embed "../../programs/edit/main.tmxl"
+static view_src : str = embed "../../programs/edit/view.tmxl"
+static shell_src : str = embed "../shell.tmxl"
+static math_src : str = embed "../../lib/math.tmxl"
+static t : EdText
+static t2 : EdText
+static area : [u8; 8388608]
+static heap : Alloc
+static small_area : [u8; 200000]
+static small : Alloc
+static seed : u64 = 7
+static idx : [u64; 4096]
+static mk : [u8; 4096]
+static jt : JlTok
+static out : [u8; 4096]
+
+
+-- The compiler's kind for a kind of the copy, 0 for the kinds it has no token for.
+proc tok_kind_of(k: u64) -> u64 in any
+    if k == TL_IDENT then return TOK_IDENT end
+    if k == TL_INT then return TOK_INT end
+    if k == TL_FLOAT then return TOK_FLOAT end
+    if k == TL_STR then return TOK_STR end
+    if k == TL_CHAR then return TOK_CHAR end
+    if k == TL_KW then return TOK_KW end
+    if k == TL_PUNCT then return TOK_PUNCT end
+    return 0
+end
+
+-- True when both lexers give the same tokens with the same lines, keyword and punctuation numbers; the copy's space, comments and line feeds are not tokens of the compiler.
+proc same_tokens(src: str) -> bool in thread
+    var r = false
+    enter compile do
+        arena.reset(compile)
+        str_reset()
+        diag_reset()
+        r <- same_tokens_in(src)
+    end
+    return r
+end
+
+-- same_tokens inside the compiler's domain.
+proc same_tokens_in(src: str) -> bool in compile
+    var lt: JlTok
+    if not lex_file(&src.bytes[0], src.len, 1) then return false end
+    var i: u64 = 0
+    var at: u64 = 0
+    var line: u64 = 1
+    while tl_next(&src.bytes[0], src.len, at, &lt) do
+        at <- lt.start + lt.len
+        k = lt.kind
+        if k == TL_NEWLINE then
+            line <- line + 1
+        elif k == TL_BAD then
+            return false
+        elif k != TL_SPACE and k != TL_COMMENT then
+            while i < tok_count and tok_at(i).kind as u64 == TOK_NEWLINE do i <- i + 1 end
+            if i >= tok_count then return false end
+            ct = tok_at(i)
+            if ct.line as u64 != line or ct.kind as u64 != tok_kind_of(k) then return false end
+            if (k == TL_KW or k == TL_PUNCT) and ct.val != lt.val then return false end
+            i <- i + 1
+        end
+    end
+    while i < tok_count and (tok_at(i).kind as u64 == TOK_NEWLINE or tok_at(i).kind as u64 == TOK_EOF) do i <- i + 1 end
+    return i == tok_count
+end
+
+-- Makes s the text, as a read of a file would.
+proc load(s: str) -> bool in any
+    ed_free(&t)
+    ed_init(&t, &heap)
+    ed_load_room(&t, s.len)
+    mem.copy(&t.buf[0], &s.bytes[0], s.len)
+    return ed_take(&t, s.len)
+end
+
+-- True when the index kept through the changes is the one a rebuild gives.
+proc index_holds() -> bool in any
+    if not t.lines_ok then return false end
+    n = t.line_n
+    if n > 4096 then return false end
+    for k in 0 .. n do
+        idx[k] <- ed_lget(&t, k)
+        mk[k] <- t.asm_line[k]
+    end
+    t.lines_ok <- false
+    ed_lines(&t)
+    if t.line_n != n then return false end
+    for k in 0 .. n do
+        if ed_lget(&t, k) != idx[k] or t.asm_line[k] != mk[k] then return false end
+    end
+    return true
+end
+
+proc next_rand() -> u64 in any
+    seed <- seed * 6364136223846793005 + 1442695040888963407
+    return seed >> 33
+end
+
+proc text_is(s: str) -> bool in any
+    if t.len != s.len then return false end
+    ed_copy(&t, 0, t.len, &out[0])
+    for i in 0 .. s.len do
+        if out[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc type_str(s: str) in any
+    for i in 0 .. s.len do ed_type(&t, s.bytes[i]) end
+end
+
+proc kmain(info: u64) -> u64 in boot
+    alloc_init(&heap, &area[0], 8388608, false)
+    -- 1: the lexer copy gives the compiler's tokens for the editor's sources and the shell.
+    if not same_tokens(edit_src) or not same_tokens(view_src) or not same_tokens(shell_src) then return 1 end
+    if not same_tokens(math_src) or not same_tokens("x = 1.5 + 2e3 * 0x1.8p-3 - 7E+2 / 1_0.0_5\nfor i in 0..3 do a.b <- 0x1e5 end\n") then return 1 end
+    if tl_kw_lookup(&"arena".bytes[0], 5) != KW_ARENA or tl_kw_lookup(&"arenas".bytes[0], 6) != 0 then return 1 end
+    for k in 1 .. KW_COUNT + 1 do
+        a = kw_text(k)
+        b = tl_kw_text(k)
+        if a.len != b.len or tl_kw_lookup(&a.bytes[0], a.len) != k then return 1 end
+    end
+    for k in 1 .. P_COUNT + 1 do
+        a = punct_text(k)
+        if tl_punct_lookup(&a.bytes[0], a.len) != k then return 1 end
+    end
+    -- 2: unterminated literals, bad numbers and stray bytes are bad tokens; a comment runs to the line's end.
+    if not tl_next(&"\"abc\n".bytes[0], 5, 0, &jt) or jt.kind != TL_BAD or jt.len != 4 then return 2 end
+    if not tl_next(&"0xZZ".bytes[0], 4, 0, &jt) or jt.kind != TL_BAD then return 2 end
+    if not tl_next(&"$".bytes[0], 1, 0, &jt) or jt.kind != TL_BAD then return 2 end
+    if not tl_next(&"-- x\ny".bytes[0], 6, 0, &jt) or jt.kind != TL_COMMENT or jt.len != 4 then return 2 end
+    if not tl_next(&"'\\''".bytes[0], 4, 0, &jt) or jt.kind != TL_CHAR or jt.len != 4 then return 2 end
+    if not tl_is_type_name(&"u32be".bytes[0], 5) or tl_is_type_name(&"u31".bytes[0], 3) then return 2 end
+    if not tl_is_type_name(&"f64".bytes[0], 3) or not tl_is_type_name(&"f32".bytes[0], 3) or tl_is_type_name(&"f16".bytes[0], 3) then return 2 end
+    if not tl_next(&"1.5f".bytes[0], 4, 0, &jt) or jt.kind != TL_BAD or jt.len != 4 then return 2 end
+    if not tl_next(&"0x1.8 ".bytes[0], 6, 0, &jt) or jt.kind != TL_BAD or jt.len != 5 then return 2 end
+    if not tl_next(&"2.5e-3)".bytes[0], 7, 0, &jt) or jt.kind != TL_FLOAT or jt.len != 6 then return 2 end
+    -- 3: a read drops the CR of CR LF, and the lines follow.
+    if not load("a\r\nb\n") or not text_is("a\nb\n") or t.changed then return 3 end
+    if ed_line_count(&t) != 3 or ed_line_start(&t, 1) != 2 or ed_line_end(&t, 1) != 3 or ed_line_of(&t, 3) != 1 then return 3 end
+    if load("x\ry") or not text_is("x\ry") then return 3 end
+    -- 4: typing undoes as one action, redo brings it back, and the gap moves with the cursor.
+    load("a\nb\n")
+    type_str("xy")
+    if not text_is("xya\nb\n") or t.cursor != 2 or not t.changed then return 4 end
+    ed_set_cursor(&t, 6, false)
+    type_str("z")
+    if not text_is("xya\nb\nz") then return 4 end
+    if not ed_undo(&t) or not text_is("xya\nb\n") then return 4 end
+    if not ed_undo(&t) or not text_is("a\nb\n") or t.cursor != 0 then return 4 end
+    if ed_undo(&t) then return 4 end
+    if not ed_redo(&t) or not text_is("xya\nb\n") or t.cursor != 2 then return 4 end
+    if not ed_redo(&t) or not text_is("xya\nb\nz") or ed_redo(&t) then return 4 end
+    -- 5: a new change after an undo forgets the redo.
+    ed_undo(&t)
+    ed_set_cursor(&t, 0, false)
+    type_str("q")
+    if ed_redo(&t) or not text_is("qxya\nb\n") then return 5 end
+    -- 6: Backspace, Delete and a selection replaced by typing.
+    ed_set_cursor(&t, 1, false)
+    ed_backspace(&t)
+    ed_delete_forward(&t)
+    if not text_is("ya\nb\n") then return 6 end
+    t.anchor <- 0
+    t.cursor <- 2
+    type_str("Z")
+    if not text_is("Z\nb\n") or t.cursor != 1 then return 6 end
+    if not ed_undo(&t) or not text_is("ya\nb\n") then return 6 end
+    -- 7: Enter keeps the indentation, Tab fills to the next stop, Shift+Tab takes it back.
+    load("    foo")
+    ed_set_cursor(&t, 7, false)
+    ed_newline(&t)
+    if not text_is("    foo\n    ") or t.cursor != 12 then return 7 end
+    load("ab")
+    ed_set_cursor(&t, 1, false)
+    ed_indent(&t, false)
+    if not text_is("a   b") or t.cursor != 4 then return 7 end
+    load("        x")
+    ed_set_cursor(&t, 9, false)
+    ed_indent(&t, true)
+    if not text_is("    x") then return 7 end
+    -- 8: a selection over lines moves them all, empty lines stay empty, and it undoes as one.
+    load("a\n\nb\nc\n")
+    t.anchor <- 0
+    t.cursor <- 6
+    ed_indent(&t, false)
+    if not text_is("    a\n\n    b\n    c\n") then return 8 end
+    ed_indent(&t, true)
+    if not text_is("a\n\nb\nc\n") then return 8 end
+    ed_undo(&t)
+    if not text_is("    a\n\n    b\n    c\n") then return 8 end
+    -- 9: find forwards and backwards with wrapping, replace all as one action.
+    load("one two one")
+    if ed_find(&t, &"one".bytes[0], 3, 1, true) != 8 or ed_find(&t, &"one".bytes[0], 3, 9, true) != 0 then return 9 end
+    if ed_find(&t, &"one".bytes[0], 3, 8, false) != 0 or ed_find(&t, &"two".bytes[0], 3, 0, false) != 4 then return 9 end
+    if ed_find(&t, &"six".bytes[0], 3, 0, true) != ED_NONE then return 9 end
+    if ed_replace_all(&t, &"one".bytes[0], 3, &"three".bytes[0], 5) != 2 or not text_is("three two three") then return 9 end
+    if not ed_undo(&t) or not text_is("one two one") then return 9 end
+    -- 10: brackets match both ways and over nesting; a lone one has no partner.
+    load("f(a[1]) (")
+    if ed_match_bracket(&t, 1) != 6 or ed_match_bracket(&t, 3) != 5 or ed_match_bracket(&t, 6) != 1 then return 10 end
+    if ed_match_bracket(&t, 8) != ED_NONE or ed_match_bracket(&t, 0) != ED_NONE then return 10 end
+    -- 11: an asm procedure is marked: its asm line, its body, its end line, and the lines after it as outside.
+    load("asm proc x()\n    ret\nend\nproc y()\nend\n")
+    ed_lines(&t)
+    if t.asm_line[0] != 3 or t.asm_line[1] != 1 or t.asm_line[2] != 2 or t.asm_line[3] != 0 then return 11 end
+    -- 12: moving by words, lines with the kept column, Home to the first non-blank.
+    load("  alpha beta\nx\n  gamma")
+    ed_set_cursor(&t, 12, false)
+    if ed_word_left(&t, 12) != 8 or ed_word_right(&t, 2) != 7 then return 12 end
+    ed_move_lines(&t, false, 1, false)
+    if t.cursor != 14 then return 12 end
+    ed_move_lines(&t, false, 1, true)
+    if t.cursor != 22 or t.anchor != 14 then return 12 end
+    ed_home(&t, false)
+    if t.cursor != 17 then return 12 end
+    ed_home(&t, false)
+    if t.cursor != 15 then return 12 end
+    ed_goto_line(&t, 2)
+    if t.cursor != 13 then return 12 end
+    -- 13: a full history drops its oldest actions and still undoes the newest.
+    load("")
+    for i in 0 .. 1500 do ed_type(&t, ' ') end
+    if t.len != 1500 or t.undo_n > ED_UNDO_RECS then return 13 end
+    if not ed_undo(&t) or t.len != 1499 then return 13 end
+    -- 14: a change larger than the history clears it and says so; the text still changes.
+    load("")
+    ed_load_room(&t, 40000)
+    for i in 0 .. 40000 do t.buf[i] <- 'x' end
+    ed_take(&t, 40000)
+    t.anchor <- 0
+    t.cursor <- 40000
+    ed_backspace(&t)
+    if t.len != 0 or not t.lost or ed_undo(&t) then return 14 end
+    -- 15: a text grows past its first block and keeps its bytes; a heap that refuses leaves the text whole and the typing refused.
+    load("ab")
+    ed_set_cursor(&t, 1, false)
+    mem.set(&out[0], 'x', 4000)
+    for i in 0 .. 50 do ed_insert_at(&t, 1 + i * 4000, &out[0], 4000) end
+    if t.len != 200002 or t.cap < 200002 or ed_at(&t, 0) != 'a' or ed_at(&t, 100000) != 'x' or ed_at(&t, 200001) != 'b' then return 15 end
+    alloc_init(&small, &small_area[0], 200000, false)
+    if not ed_init(&t2, &small) then return 15 end
+    var typed: u64 = 0
+    mem.set(&out[0], 'y', 4000)
+    while ed_insert_at(&t2, t2.len, &out[0], 4000) do typed <- typed + 4000 end
+    if typed == 0 or t2.len != typed or ed_at(&t2, typed - 1) != 'y' then return 15 end
+    ed_free(&t2)
+    if alloc_free(&small) != 200000 then return 15 end
+    -- 16: the flat view holds the text in one piece after edits in the middle.
+    load("hello world")
+    ed_set_cursor(&t, 5, false)
+    type_str(",")
+    p = ed_flat(&t)
+    if p[0] != 'h' or p[5] != ',' or p[11] != 'd' or t.len != 12 then return 16 end
+
+    -- 17: UTF-8: typing a Latin-1 character puts two bytes, the arrows, Backspace and Delete take whole characters, columns count characters.
+    load("a\xC3\xA4b\nx")
+    if ed_next(&t, 1) != 3 or ed_prev(&t, 3) != 1 or ed_prev(&t, 4) != 3 or ed_next(&t, 6) != 6 then return 17 end
+    if ed_col_of(&t, 3) != 2 or ed_col_of(&t, 4) != 3 or ed_pos_at(&t, 0, 2) != 3 or ed_pos_at(&t, 1, 1) != 6 then return 17 end
+    ed_set_cursor(&t, 3, false)
+    ed_move_lines(&t, false, 1, false)
+    if t.cursor != 6 then return 17 end
+    ed_move_lines(&t, true, 1, false)
+    if t.cursor != 3 then return 17 end
+    if not ed_type(&t, 0xDF) or t.len != 8 or t.cursor != 5 or ed_at(&t, 3) != 0xC3 or ed_at(&t, 4) != 0x9F then return 17 end
+    ed_backspace(&t)
+    if t.len != 6 or t.cursor != 3 then return 17 end
+    ed_set_cursor(&t, 1, false)
+    ed_delete_forward(&t)
+    if t.len != 4 or ed_at(&t, 1) != 'b' then return 17 end
+    if not ed_undo(&t) or t.len != 6 or ed_at(&t, 2) != 0xA4 then return 17 end
+    if ed_word_right(&t, 0) != 4 then return 17 end
+    -- 18: the index follows every change as a rebuild would: line feeds typed and deleted, pastes over lines, undo and redo, asm bodies opened and closed.
+    load("a\nasm proc x()\n    ret\nend\nb\n")
+    ed_lines(&t)
+    ed_set_cursor(&t, 2, false)
+    type_str("q\n")
+    if not index_holds() then return 18 end
+    t.anchor <- 0
+    t.cursor <- 10
+    ed_backspace(&t)
+    if not index_holds() then return 18 end
+    if not ed_insert(&t, &"x\nasm y\nend\n".bytes[0], 12) or not index_holds() then return 18 end
+    if not ed_undo(&t) or not index_holds() or not ed_redo(&t) or not index_holds() then return 18 end
+    for step in 0 .. 400 do
+        r = next_rand()
+        pos = next_rand() % (t.len + 1)
+        c = r % 7
+        if c == 0 then
+            ed_insert_at(&t, pos, &"\n".bytes[0], 1)
+        elif c == 1 then
+            ed_insert_at(&t, pos, &"asm p()\n".bytes[0], 8)
+        elif c == 2 then
+            ed_insert_at(&t, pos, &"end\n".bytes[0], 4)
+        elif c == 3 then
+            ed_insert_at(&t, pos, &"ab".bytes[0], 2)
+        elif c == 4 then
+            var n = next_rand() % 9
+            if n > t.len - pos then n <- t.len - pos end
+            ed_delete_at(&t, pos, n)
+        elif c == 5 then
+            ed_undo(&t)
+        else
+            ed_redo(&t)
+        end
+        if not index_holds() then return 18 end
+    end
+    -- 19: freed texts give every block back.
+    ed_free(&t)
+    ed_free(&t2)
+    if alloc_free(&heap) != 8388608 then return 19 end
+    return 0
+end

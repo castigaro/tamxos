@@ -1,0 +1,659 @@
+-- Host test of the desktop over TLS: a TLS socket of the domain net (ADR 0071) on a connection behind which a minimal TLS 1.3 client in memory stands; it shakes hands, checks the certificate, its signature and the server Finished, fetches the page and the certificate through remote.tmxl, upgrades to the WebSocket and has a record larger than the viewer's input buffer handed over whole; an AES-only offer, a broken record and bytes that are no TLS end the session.
+
+use "../remote.tmxl"
+
+const T_PRIV_BYTE: u8 = 0x5A
+const T_WIRE_CAP: u64 = 65536
+
+-- The client side: transcript, keys, bytes from the server not yet parsed, and what its records carried.
+static t_hash : Sha256 in net
+static t_rd : TlsDir in net
+static t_wr : TlsDir in net
+static t_in : [u8; 65536] in net
+static t_in_len : u64 in net
+static t_hs : [u8; 8192] in net
+static t_hs_len : u64 in net
+static t_plain : [u8; 65536] in net
+static t_plain_len : u64 in net
+static t_alert : u8 in net
+static t_alert_level : u8 in net
+static t_rec : [u8; 17408] in net
+static t_big : [u8; 12288] in net
+static t_server_pub : [u8; 32] in net
+-- The bytes the client sent that the server's TCP has not handed over yet.
+static t_wire : [u8; 65536] in net
+static t_wire_len : u64 in net
+-- The handshake's secrets and the place in the server's flight.
+static t_priv : [secret u8; 32] in net
+static t_shared : [secret u8; 32] in net
+static t_hsec : [secret u8; 32] in net
+static t_master : [secret u8; 32] in net
+static t_c_hs : [secret u8; 32] in net
+static t_s_hs : [secret u8; 32] in net
+static t_c_ap : [secret u8; 32] in net
+static t_s_ap : [secret u8; 32] in net
+static t_verify : [secret u8; 32] in net
+static t_th : [u8; 32] in net
+static t_pos : u64 in net
+-- The session the test drives and how often the server closed its connection.
+static t_h : u64 in net
+static t_closes : u64 in net
+
+proc t_get16(p: @u8) -> u64 in any
+    return p[0] as u64 << 8 | p[1] as u64
+end
+
+proc t_get24(p: @u8) -> u64 in any
+    return p[0] as u64 << 16 | p[1] as u64 << 8 | p[2] as u64
+end
+
+proc t_put16(p: @u8, v: u64) in any
+    p[0] <- (v >> 8) as u8
+    p[1] <- v as u8
+end
+
+proc t_same(a: @u8, b: @u8, n: u64) -> bool in any
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+-- The connection the session runs on: what the client sent comes out of t_wire, what the server sends goes to t_in.
+proc fake_recv(conn: u64, buf: @u8, max: u64) -> u64 in net
+    var n = t_wire_len
+    if n > max then n <- max end
+    if n == 0 then return 0 end
+    mem.copy(buf, &t_wire[0], n)
+    mem.copy(&t_wire[0], &t_wire[n], t_wire_len - n)
+    t_wire_len <- t_wire_len - n
+    return n
+end
+
+proc fake_send(conn: u64, data: @u8, len: u64) -> u64 in net
+    mem.copy(&t_in[t_in_len], data, len)
+    t_in_len <- t_in_len + len
+    return len
+end
+
+proc fake_state(conn: u64) -> u64 in net
+    return TCP_ESTABLISHED
+end
+
+proc fake_peer_closed(conn: u64) -> bool in net
+    return false
+end
+
+proc fake_close(conn: u64) in net
+    t_closes <- t_closes + 1
+end
+
+proc t_reset_client() in net
+    sha256_init(&t_hash)
+    mem.set(trust @u8 &t_rd, 0, sizeof(TlsDir))
+    mem.set(trust @u8 &t_wr, 0, sizeof(TlsDir))
+    t_in_len <- 0
+    t_hs_len <- 0
+    t_plain_len <- 0
+    t_alert <- 0
+    t_alert_level <- 0
+    t_wire_len <- 0
+end
+
+-- Hands bytes to the server's TCP, as the network would.
+proc t_feed(data: @u8, len: u64) in net
+    mem.copy(&t_wire[t_wire_len], data, len)
+    t_wire_len <- t_wire_len + len
+end
+
+-- Seals data as one record under the client's write keys and feeds it to the server.
+proc t_send(inner: u8, data: @u8, len: u64) in net
+    n = tls_seal(&t_wr, inner, data, len, &t_rec[0])
+    t_feed(&t_rec[0], n)
+end
+
+-- The session of t_h, 0 once it is gone.
+proc t_sock() -> @TlsSock in net
+    slot = tlssock_slot(t_h)
+    if slot >= TLSSOCK_MAX then return trust @TlsSock 0 end
+    return &tlssock_slots[slot]
+end
+
+proc t_ready() -> bool in net
+    s = t_sock()
+    if s == 0 then return false end
+    return tls_ready(&s.session) and not tls_failed(&s.session)
+end
+
+-- True while the session still holds ciphertext or plaintext the viewer has not taken.
+proc t_holds() -> bool in net
+    s = t_sock()
+    if s == 0 then return false end
+    return s.plain_len != 0 or s.tin_len != 0 or t_wire_len != 0
+end
+
+-- True when no session is left: close_notify or the alert went out and the connection was closed.
+proc t_gone() -> bool in net
+    for i in 0 .. TLSSOCK_MAX do
+        if tlssock_slots[i].used then return false end
+    end
+    return true
+end
+
+-- Parses one complete record from the server: handshake bytes go to t_hs, application data to t_plain, an alert to t_alert; returns its content type, 0 when no record is complete and 255 when it does not open.
+proc t_record() -> u8 in net
+    if t_in_len < 5 then return 0 end
+    n = t_get16(&t_in[3])
+    if t_in_len < 5 + n then return 0 end
+    var kind = t_in[0]
+    var body: u64 = 5
+    var m = n
+    if t_rd.on and kind == 23 then
+        m <- tls_open(&t_rd, &t_in[0], n)
+        if m > TLS_MAX_PLAIN then return 255 end
+        kind <- t_in[5 + m]
+    end
+    if kind == 22 then
+        mem.copy(&t_hs[t_hs_len], &t_in[body], m)
+        t_hs_len <- t_hs_len + m
+    elif kind == 23 then
+        mem.copy(&t_plain[t_plain_len], &t_in[body], m)
+        t_plain_len <- t_plain_len + m
+    elif kind == 21 and m == 2 then
+        t_alert_level <- t_in[body]
+        t_alert <- t_in[body + 1]
+    end
+    mem.copy(&t_in[0], &t_in[5 + n], t_in_len - 5 - n)
+    t_in_len <- t_in_len - 5 - n
+    return kind
+end
+
+-- One round of the system: the viewer's step on the first core, then the pump of the domain.
+proc t_pump(v: @RemoteViewer) in thread
+    if v.state != REMOTE_STATE_IDLE then remote_step(v) end
+    enter net do
+        tlssock_pump()
+    end
+end
+
+-- Pumps until a record arrives and returns its type, 0 when none came.
+proc t_next(v: @RemoteViewer) -> u8 in thread
+    for i in 0 .. 64 do
+        var k: u8 = 0
+        enter net do
+            k <- t_record()
+        end
+        if k != 0 then return k end
+        t_pump(v)
+    end
+    return 0
+end
+
+-- Pumps and parses records until the input is used up and nothing new arrives for a few rounds.
+proc t_drain(v: @RemoteViewer) in thread
+    var idle: u64 = 0
+    var rounds: u64 = 0
+    while idle < 4 and rounds < 400 do
+        t_pump(v)
+        var busy = false
+        enter net do
+            while t_record() != 0 do busy <- true end
+            if t_holds() then busy <- true end
+        end
+        if busy or v.in_len != 0 then idle <- 0 else idle <- idle + 1 end
+        rounds <- rounds + 1
+    end
+end
+
+-- Builds a ClientHello with an x25519 share, the given cipher suite and ecdsa_secp256r1_sha256, adds it to the transcript and returns the record length in t_rec.
+proc t_client_hello(suite: u64, pub: @u8) -> u64 in net
+    r = &t_rec[0]
+    m = &t_rec[5]
+    m[0] <- 1
+    m[4] <- 3
+    m[5] <- 3
+    for i in 0 .. 32 do
+        m[6 + i] <- (i * 7) as u8
+    end
+    m[38] <- 0
+    t_put16(&m[39], 2)
+    t_put16(&m[41], suite)
+    m[43] <- 1
+    m[44] <- 0
+    var p: u64 = 47
+    t_put16(&m[p], 0x002B)
+    t_put16(&m[p + 2], 3)
+    m[p + 4] <- 2
+    t_put16(&m[p + 5], 0x0304)
+    p <- p + 7
+    t_put16(&m[p], 0x000A)
+    t_put16(&m[p + 2], 4)
+    t_put16(&m[p + 4], 2)
+    t_put16(&m[p + 6], 0x001D)
+    p <- p + 8
+    t_put16(&m[p], 0x000D)
+    t_put16(&m[p + 2], 4)
+    t_put16(&m[p + 4], 2)
+    t_put16(&m[p + 6], 0x0403)
+    p <- p + 8
+    t_put16(&m[p], 0x0033)
+    t_put16(&m[p + 2], 38)
+    t_put16(&m[p + 4], 36)
+    t_put16(&m[p + 6], 0x001D)
+    t_put16(&m[p + 8], 32)
+    mem.copy(&m[p + 10], pub, 32)
+    p <- p + 42
+    t_put16(&m[45], p - 47)
+    m[1] <- 0
+    t_put16(&m[2], p - 4)
+    sha256_update(&t_hash, m, p)
+    r[0] <- 22
+    r[1] <- 3
+    r[2] <- 1
+    t_put16(&r[3], p)
+    return 5 + p
+end
+
+-- Finds the x25519 share in the ServerHello at t_hs and checks its suite; false when it is not there.
+proc t_server_hello(len: u64) -> bool in net
+    m = &t_hs[4]
+    if t_hs[0] != 2 or len < 4 + 38 then return false end
+    sid = m[34] as u64
+    var p = 35 + sid
+    if t_get16(&m[p]) != 0x1303 or m[p + 2] != 0 then return false end
+    ext_end = p + 5 + t_get16(&m[p + 3])
+    p <- p + 5
+    while p + 4 <= ext_end do
+        et = t_get16(&m[p])
+        el = t_get16(&m[p + 2])
+        if et == 0x0033 and el == 36 and t_get16(&m[p + 4]) == 0x001D and t_get16(&m[p + 6]) == 32 then
+            mem.copy(&t_server_pub[0], &m[p + 8], 32)
+            return true
+        end
+        p <- p + 4 + el
+    end
+    return false
+end
+
+-- Turns a DER ECDSA signature into r || s of 32 bytes each; false when it is malformed.
+proc t_der_to_rs(der: @u8, len: u64, rs: @u8) -> bool in any
+    mem.set(rs, 0, 64)
+    if len < 8 or der[0] != 0x30 or der[1] as u64 + 2 != len then return false end
+    var p: u64 = 2
+    for half in 0 .. 2 do
+        if der[p] != 2 then return false end
+        var n = der[p + 1] as u64
+        var at = p + 2
+        p <- at + n
+        if p > len then return false end
+        while n > 32 and der[at] == 0 do
+            at <- at + 1
+            n <- n - 1
+        end
+        if n > 32 then return false end
+        mem.copy(&rs[half * 32 + 32 - n], &der[at], n)
+    end
+    return p == len
+end
+
+-- The client's ClientHello with its key share; returns the record length in t_rec.
+proc t_hello_ours() -> u64 in net
+    t_reset_client()
+    mem.set(&t_priv[0], T_PRIV_BYTE, 32)
+    var pub: [u8; 32]
+    x25519_base(&pub[0], &t_priv[0])
+    return t_client_hello(0x1303, &pub[0])
+end
+
+-- After the ServerHello: checks its suite and share and derives the handshake keys; 0 or 3.
+proc t_after_server_hello() -> u64 in net
+    sh_len = 4 + t_get24(&t_hs[1])
+    if t_hs_len != sh_len or not t_server_hello(sh_len) then return 3 end
+    sha256_update(&t_hash, &t_hs[0], sh_len)
+    t_hs_len <- 0
+    tls_transcript(&t_hash, &t_th[0])
+    x25519(&t_shared[0], &t_priv[0], &t_server_pub[0])
+    tls_schedule(&t_shared[0], &t_hsec[0], &t_master[0])
+    hkdf_derive_secret(&t_hsec[0], "c hs traffic", &t_th[0], &t_c_hs[0])
+    hkdf_derive_secret(&t_hsec[0], "s hs traffic", &t_th[0], &t_s_hs[0])
+    tls_dir_keys(&t_rd, &t_s_hs[0])
+    t_pos <- 0
+    return 0
+end
+
+-- Checks the next message of EncryptedExtensions, Certificate, CertificateVerify and Finished when it is complete, else sets need; 0 or the number of the failed step.
+proc t_stage(stage: @u64, need: @bool) -> u64 in net
+    need^ <- false
+    if t_pos + 4 > t_hs_len or t_pos + 4 + t_get24(&t_hs[t_pos + 1]) > t_hs_len then
+        need^ <- true
+        return 0
+    end
+    msg = &t_hs[t_pos]
+    len = 4 + t_get24(&t_hs[t_pos + 1])
+    st = stage^
+    if st == 0 then
+        if msg[0] != 8 then return 5 end
+    elif st == 1 then
+        if msg[0] != 11 or msg[4] != 0 then return 6 end
+        if t_get24(&msg[8]) != tlssock_cert_len or not t_same(&msg[11], &tlssock_cert[0], tlssock_cert_len) then return 6 end
+    elif st == 2 then
+        if msg[0] != 15 or t_get16(&msg[4]) != 0x0403 then return 7 end
+        var cvh: [u8; 32]
+        var rs: [u8; 64]
+        tls_cv_hash(&t_th[0], &cvh[0])
+        if not t_der_to_rs(&msg[8], t_get16(&msg[6]), &rs[0]) or not t_verify_sig(&cvh[0], &rs[0]) then return 7 end
+    else
+        if msg[0] != 20 or len != 36 then return 8 end
+        tls_finished(&t_s_hs[0], &t_th[0], &t_verify[0])
+        var diff: secret u8 = 0
+        for i in 0 .. 32 do
+            diff <- diff | (t_verify[i] xor msg[4 + i])
+        end
+        if trust u8 diff != 0 then return 8 end
+    end
+    sha256_update(&t_hash, msg, len)
+    tls_transcript(&t_hash, &t_th[0])
+    t_pos <- t_pos + len
+    stage^ <- st + 1
+    return 0
+end
+
+-- The public key the first core handed over with the certificate.
+static t_pub_key : [u8; 65] in net
+
+proc t_verify_sig(hash: @u8, rs: @u8) -> bool in net
+    return p256_verify(&t_pub_key[0], hash, rs)
+end
+
+-- Derives the application keys and sends the client Finished; 0 or 9.
+proc t_finish_client() -> u64 in net
+    if t_pos != t_hs_len then return 9 end
+    t_hs_len <- 0
+    hkdf_derive_secret(&t_master[0], "c ap traffic", &t_th[0], &t_c_ap[0])
+    hkdf_derive_secret(&t_master[0], "s ap traffic", &t_th[0], &t_s_ap[0])
+    tls_finished(&t_c_hs[0], &t_th[0], &t_verify[0])
+    var fin: [u8; 36]
+    fin[0] <- 20
+    fin[1] <- 0
+    fin[2] <- 0
+    fin[3] <- 32
+    for i in 0 .. 32 do
+        fin[4 + i] <- t_verify[i]
+    end
+    tls_dir_keys(&t_wr, &t_c_hs[0])
+    t_send(22, &fin[0], 36)
+    return 0
+end
+
+-- Once the server took the Finished: the client switches to the application keys; 0 or 10.
+proc t_switch() -> u64 in net
+    if not t_ready() then return 10 end
+    tls_dir_keys(&t_wr, &t_c_ap[0])
+    tls_dir_keys(&t_rd, &t_s_ap[0])
+    mem.set(&t_shared[0], 0, 32)
+    mem.set(&t_master[0], 0, 32)
+    return 0
+end
+
+-- Shakes hands with the server; feeds the ClientHello in two pieces and returns 0 when every check passed, else the number of the failed step.
+proc t_handshake(v: @RemoteViewer) -> u64 in thread
+    var n: u64 = 0
+    var early = false
+    enter net do
+        n <- t_hello_ours()
+        t_feed(&t_rec[0], 10)
+    end
+    t_pump(v)
+    enter net do
+        early <- t_in_len != 0 or t_ready()
+        t_feed(&t_rec[10], n - 10)
+    end
+    if early then return 1 end
+    if t_next(v) != 22 then return 2 end
+    var r: u64 = 0
+    enter net do
+        r <- t_after_server_hello()
+    end
+    if r != 0 then return r end
+    var stage: u64 = 0
+    while stage < 4 do
+        var need = false
+        enter net do
+            r <- t_stage(&stage, &need)
+        end
+        if r != 0 then return r end
+        if need and t_next(v) != 22 then return 4 end
+    end
+    enter net do
+        r <- t_finish_client()
+    end
+    if r != 0 then return r end
+    t_pump(v)
+    enter net do
+        r <- t_switch()
+    end
+    return r
+end
+
+-- Sends an HTTP request over the session.
+proc t_request(text: str) in any
+    enter net do
+        t_send(23, &text.bytes[0], text.len)
+    end
+end
+
+-- The offset after the blank line that ends the HTTP header in t_plain, 0 when there is none.
+proc t_header_end() -> u64 in net
+    var i: u64 = 0
+    while i + 4 <= t_plain_len do
+        if t_plain[i] == 13 and t_plain[i + 1] == 10 and t_plain[i + 2] == 13 and t_plain[i + 3] == 10 then return i + 4 end
+        i <- i + 1
+    end
+    return 0
+end
+
+-- Writes a masked client WebSocket frame with a short payload at out and returns its length.
+proc t_ws_frame(out: @u8, payload: @u8, len: u64) -> u64 in any
+    out[0] <- 0x82
+    out[1] <- 0x80 | len as u8
+    out[2] <- 0x11
+    out[3] <- 0x22
+    out[4] <- 0x33
+    out[5] <- 0x44
+    for i in 0 .. len do
+        out[6 + i] <- payload[i] xor out[2 + i % 4]
+    end
+    return 6 + len
+end
+
+-- A session on a new connection for the viewer slot.
+proc t_open(v: @RemoteViewer) in thread
+    var h: u64 = 0
+    enter net do
+        t_reset_client()
+        t_h <- tlssock_open(0)
+        h <- t_h
+    end
+    remote_attach_tls(v, h)
+end
+
+-- The parts of a check that read the domain: the plaintext's header and length, the alert and the failures counted.
+proc t_page_ok(head_len: @u64) -> bool in net
+    head = t_header_end()
+    head_len^ <- head
+    return head != 0 and str_equal_bytes("HTTP/1.1 200 OK", &t_plain[0], 15) and t_plain_len == head + remote_page.len and t_same(&t_plain[head], &remote_page.bytes[0], remote_page.len)
+end
+
+proc t_closed_ok(level: u8, alert: u8, failures: u64) -> bool in net
+    return t_alert_level == level and t_alert == alert and t_gone() and tlssock_failures == failures
+end
+
+proc t_cert_ok() -> bool in net
+    head = t_header_end()
+    ct = "HTTP/1.1 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\n"
+    return head != 0 and str_equal_bytes(ct, &t_plain[0], ct.len) and t_plain_len == head + tlssock_cert_len and t_same(&t_plain[head], &tlssock_cert[0], tlssock_cert_len)
+end
+
+proc t_ws_ok() -> bool in net
+    head = t_header_end()
+    return head != 0 and str_equal_bytes("HTTP/1.1 101", &t_plain[0], 12) and t_plain_len == head + 7 and t_plain[head] == 0x82 and t_plain[head + 1] == 5 and t_plain[head + 2] == REMOTE_MSG_INFO
+end
+
+-- 999 ignored MOUSE messages and a LOGIN_USER in one record of 12000 bytes.
+proc t_big_record() -> bool in net
+    var mouse: [u8; 6]
+    mouse[0] <- REMOTE_MSG_MOUSE
+    var at: u64 = 0
+    for i in 0 .. 999 do
+        at <- at + t_ws_frame(&t_big[at], &mouse[0], 6)
+    end
+    var user: [u8; 6]
+    user[0] <- REMOTE_MSG_LOGIN_USER
+    user[1] <- 'z'
+    user[2] <- 'e'
+    user[3] <- 'd'
+    user[4] <- 'e'
+    user[5] <- 'd'
+    at <- at + t_ws_frame(&t_big[at], &user[0], 6)
+    if at != 12000 then return false end
+    t_plain_len <- 0
+    t_send(23, &t_big[0], at)
+    return true
+end
+
+proc t_challenge_ok() -> bool in net
+    return t_plain_len == 2 + REMOTE_CHALLENGE_LEN and t_plain[0] == 0x82 and t_plain[2] == REMOTE_MSG_LOGIN_CHALLENGE and not t_holds()
+end
+
+-- A record with a broken tag.
+proc t_broken() in net
+    var mouse: [u8; 6]
+    mouse[0] <- REMOTE_MSG_MOUSE
+    bad = tls_seal(&t_wr, 23, &mouse[0], 6, &t_rec[0])
+    t_rec[bad - 1] <- t_rec[bad - 1] xor 1
+    t_feed(&t_rec[0], bad)
+end
+
+-- An offer of AES-128-GCM alone.
+proc t_aes_only() in net
+    var pub: [u8; 32]
+    mem.set(&pub[0], 9, 32)
+    hello = t_client_hello(0x1301, &pub[0])
+    t_feed(&t_rec[0], hello)
+end
+
+proc t_junk() in net
+    junk = "GET / HTTP/1.1\r\n\r\n"
+    t_feed(&junk.bytes[0], junk.len)
+end
+
+proc t_hooks() in net
+    tlssock_tcp_recv <- fake_recv
+    tlssock_tcp_send <- fake_send
+    tlssock_tcp_state <- fake_state
+    tlssock_tcp_peer_closed <- fake_peer_closed
+    tlssock_tcp_close <- fake_close
+end
+
+proc kmain(u: u64) -> u64 in boot
+    if tls_keys_choose() != TLS_KEYS_MEMORY or not tls_keys_ready() then return 1 end
+    sock_tls_keys(&tls_keys_cert[0], tls_keys_cert_len, &tls_keys_key[0])
+    var pubk: [u8; 65]
+    mem.copy(&pubk[0], &tls_keys_pub[0], 65)
+    enter net do
+        t_hooks()
+        mem.copy(&t_pub_key[0], &pubk[0], 65)
+    end
+    v = &remote_slots[0]
+    var ok = false
+
+    -- 1-10: the handshake, with the certificate, its signature and the server Finished checked.
+    t_open(v)
+    if not v.tls or v.state != REMOTE_STATE_HTTP or remote_tls_sessions != 1 then return 1 end
+    r = t_handshake(v)
+    if r != 0 then return r end
+
+    -- 11: GET / over TLS gives the page, sent in records behind its header, then close_notify, and the session is gone.
+    t_request("GET / HTTP/1.1\r\nHost: tamxos\r\n\r\n")
+    t_drain(v)
+    var head: u64 = 0
+    enter net do
+        ok <- t_page_ok(&head) and t_closed_ok(1, 0, 0)
+    end
+    if not ok or v.tls or v.state != REMOTE_STATE_IDLE then return 11 end
+
+    -- 12: GET /tamxos.crt over TLS gives the certificate.
+    t_open(v)
+    if t_handshake(v) != 0 then return 12 end
+    t_request("GET /tamxos.crt HTTP/1.1\r\nHost: tamxos\r\n\r\n")
+    t_drain(v)
+    enter net do
+        ok <- t_cert_ok()
+    end
+    if not ok then return 12 end
+
+    -- 13: GET /ws switches to the WebSocket, whose INFO arrives over TLS.
+    t_open(v)
+    if t_handshake(v) != 0 then return 13 end
+    t_request("GET /ws HTTP/1.1\r\nHost: tamxos\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    t_drain(v)
+    enter net do
+        ok <- t_ws_ok()
+    end
+    if v.state != REMOTE_STATE_WS or not ok then return 13 end
+
+    -- 14: one record of 12000 bytes, more than the viewer's input buffer takes, is handed over whole, so the challenge comes.
+    enter net do
+        ok <- t_big_record()
+    end
+    if not ok then return 14 end
+    t_drain(v)
+    enter net do
+        ok <- t_challenge_ok()
+    end
+    if not ok or v.auth != REMOTE_AUTH_CHALLENGED or v.in_len != 0 then return 14 end
+
+    -- 15: a record with a broken tag ends the session with bad_record_mac and counts as a TLS failure.
+    enter net do
+        t_broken()
+    end
+    t_drain(v)
+    enter net do
+        ok <- t_closed_ok(2, 20, 1)
+    end
+    if not ok or v.state != REMOTE_STATE_IDLE then return 15 end
+
+    -- 16: an offer of AES-128-GCM alone gets the plain alert handshake_failure and ends the session.
+    t_open(v)
+    enter net do
+        t_aes_only()
+    end
+    if t_next(v) != 21 then return 16 end
+    t_drain(v)
+    enter net do
+        ok <- t_closed_ok(2, 40, 2)
+    end
+    if not ok or v.state != REMOTE_STATE_IDLE or v.out_len != 0 then return 16 end
+
+    -- 17: bytes that are no TLS record at all, such as plain HTTP on port 443, end the session too.
+    t_open(v)
+    enter net do
+        t_junk()
+    end
+    t_drain(v)
+    enter net do
+        ok <- t_gone() and tlssock_failures == 3 and t_plain_len == 0
+    end
+    if not ok or v.state != REMOTE_STATE_IDLE then return 17 end
+
+    -- 18: plain port 80 still serves the certificate.
+    remote_attach(v, 0, REMOTE_STATE_HTTP)
+    get = "GET /tamxos.crt HTTP/1.1\r\nHost: tamxos\r\n\r\n"
+    mem.copy(&v.inbuf[0], &get.bytes[0], get.len)
+    v.in_len <- get.len
+    remote_serve(v)
+    if v.tls or v.state != REMOTE_STATE_CLOSING or v.out_len <= tls_keys_cert_len then return 18 end
+    if not t_same(&v.out[v.out_len - tls_keys_cert_len], &tls_keys_cert[0], tls_keys_cert_len) then return 18 end
+    remote_release(v)
+    return 0
+end

@@ -1,0 +1,528 @@
+-- Reader for the build manifest: the TOML subset of seed/src/manifest.rs held in static tables.
+
+use "strings.tmxl"
+use "diag.tmxl"
+
+const MF_ENTRY_CAP: u64 = 256
+
+const MF_STR: u64 = 1
+const MF_INT: u64 = 2
+const MF_LIST: u64 = 3
+
+record MfSection
+    name : u64
+end
+
+-- value is a string reference, an integer, or the index of the first list item.
+record MfEntry
+    section : u64
+    key     : u64
+    kind    : u64
+    value   : u64
+    count   : u64
+end
+
+arena mf_sections : [MfSection; 32] in compile
+arena mf_entries : [MfEntry; 256] in compile
+arena mf_items : [u64; 256] in compile
+static mf_dummy : [u8; 1] in compile
+static mf_cur : u64 in compile
+
+static mf_vkind : u64 in compile
+static mf_vval : u64 in compile
+static mf_vcount : u64 in compile
+
+proc mf_at(text: @u8, i: u64) -> u64 in any
+    return text[i] as u64
+end
+
+proc mf_space(c: u64) -> bool in any
+    return c == 32 or (c >= 9 and c <= 13)
+end
+
+proc mf_trim_start(text: @u8, a: u64, b: u64) -> u64 in any
+    var i = a
+    while i < b and mf_space(mf_at(text, i)) do
+        i <- i + 1
+    end
+    return i
+end
+
+proc mf_trim_end(text: @u8, a: u64, b: u64) -> u64 in any
+    var j = b
+    while j > a and mf_space(mf_at(text, j - 1)) do
+        j <- j - 1
+    end
+    return j
+end
+
+proc mf_err(no: u64, msg: str) -> bool in any
+    diag_begin(0, no)
+    diag_text("line ")
+    diag_dec(no)
+    diag_text(": ")
+    diag_text(msg)
+    return diag_end()
+end
+
+proc mf_err_text(no: u64, msg: str, text: @u8, a: u64, b: u64) -> bool in any
+    diag_begin(0, no)
+    diag_text("line ")
+    diag_dec(no)
+    diag_text(": ")
+    diag_text(msg)
+    if b > a then
+        diag_bytes(&text[a], b - a)
+    end
+    return diag_end()
+end
+
+-- Takes section 0, the unnamed top section, after the reset of the lifetime.
+proc manifest_reset() in compile
+    arena.new(mf_sections)
+end
+
+-- Returns the 1-based section index, 0 when the name is unknown.
+proc mf_find_section(p: @u8, n: u64) -> u64 in compile
+    for i in 0 .. arena.used(mf_sections) do
+        if str_ref_equal(mf_sections[i].name, p, n) then
+            return i + 1
+        end
+    end
+    return 0
+end
+
+proc mf_find_section_lit(s: str) -> u64 in compile
+    var p: @u8 = &mf_dummy[0]
+    if s.len > 0 then
+        p <- &s.bytes[0]
+    end
+    return mf_find_section(p, s.len)
+end
+
+-- Returns the 1-based entry index, 0 when absent.
+proc mf_find_entry(sec: u64, key: str) -> u64 in compile
+    if sec == 0 or key.len == 0 then
+        return 0
+    end
+    for i in 0 .. arena.used(mf_entries) do
+        e = &mf_entries[i]
+        if e.section == sec - 1 and str_equal(e.key, key) then
+            return i + 1
+        end
+    end
+    return 0
+end
+
+proc mf_lookup(section: str, key: str) -> u64 in compile
+    return mf_find_entry(mf_find_section_lit(section), key)
+end
+
+-- Parses a quoted string at text[a]; stores the reference in mf_vval.
+proc mf_parse_string(text: @u8, a: u64, b: u64, no: u64) -> bool in compile
+    var stop = a + 1
+    while stop < b and mf_at(text, stop) != 34 do
+        stop <- stop + 1
+    end
+    if stop >= b then
+        return mf_err(no, "unterminated string")
+    end
+    r = str_add(&text[a + 1], stop - a - 1)
+    if r == STR_NONE then
+        return mf_err(no, "string arena full")
+    end
+    mf_vkind <- MF_STR
+    mf_vval <- r
+    return true
+end
+
+-- Parses an integer the way the seed does: underscores dropped, 0x prefix for hex, i64 range.
+proc mf_parse_number(text: @u8, a: u64, b: u64, no: u64) -> bool in any
+    var buf: [u8; 64]
+    var n: u64 = 0
+    for i in a .. b do
+        c = text[i]
+        if c != 95 then
+            if n >= 64 then
+                return mf_err_text(no, "bad value ", text, a, b)
+            end
+            buf[n] <- c
+            n <- n + 1
+        end
+    end
+    var v: u64 = 0
+    if n >= 2 and buf[0] == 48 and buf[1] == 120 then
+        if n == 2 then
+            return mf_err_text(no, "bad number ", text, a, b)
+        end
+        for i in 2 .. n do
+            c = buf[i] as u64
+            var d: u64 = 0
+            if c >= 48 and c <= 57 then
+                d <- c - 48
+            elif c >= 97 and c <= 102 then
+                d <- c - 87
+            elif c >= 65 and c <= 70 then
+                d <- c - 55
+            else
+                return mf_err_text(no, "bad number ", text, a, b)
+            end
+            if v >> 59 != 0 then
+                return mf_err_text(no, "bad number ", text, a, b)
+            end
+            v <- (v << 4) | d
+        end
+    else
+        var neg = false
+        var i: u64 = 0
+        if n > 0 and (buf[0] == 45 or buf[0] == 43) then
+            neg <- buf[0] == 45
+            i <- 1
+        end
+        if i >= n then
+            return mf_err_text(no, "bad value ", text, a, b)
+        end
+        while i < n do
+            c = buf[i] as u64
+            if c < 48 or c > 57 then
+                return mf_err_text(no, "bad value ", text, a, b)
+            end
+            d = c - 48
+            if v > 922337203685477580 then
+                return mf_err_text(no, "bad value ", text, a, b)
+            end
+            if v == 922337203685477580 and d > 7 then
+                if not (neg and d == 8) then
+                    return mf_err_text(no, "bad value ", text, a, b)
+                end
+            end
+            v <- v * 10 + d
+            i <- i + 1
+        end
+        if neg then
+            v <- 0 - v
+        end
+    end
+    mf_vkind <- MF_INT
+    mf_vval <- v
+    return true
+end
+
+proc mf_parse_list(text: @u8, a: u64, b: u64, no: u64) -> bool in compile
+    var close = b
+    var found = false
+    while close > a + 1 and not found do
+        close <- close - 1
+        if mf_at(text, close) == 93 then
+            found <- true
+        end
+    end
+    if not found then
+        return mf_err(no, "unterminated list")
+    end
+    first = arena.used(mf_items)
+    var count: u64 = 0
+    var start = a + 1
+    var i = a + 1
+    while i <= close do
+        if i == close or mf_at(text, i) == 44 then
+            pa = mf_trim_start(text, start, i)
+            pb = mf_trim_end(text, pa, i)
+            if pb > pa then
+                if mf_at(text, pa) == 34 then
+                    if not mf_parse_string(text, pa, pb, no) then
+                        return false
+                    end
+                    item = arena.new(mf_items)
+                    if item == 0 then
+                        return mf_err(no, "too many list items")
+                    end
+                    item^ <- mf_vval
+                    count <- count + 1
+                elif mf_at(text, pa) == 91 then
+                    return mf_err(no, "lists may only hold strings")
+                else
+                    if not mf_parse_number(text, pa, pb, no) then
+                        return false
+                    end
+                    return mf_err(no, "lists may only hold strings")
+                end
+            end
+            start <- i + 1
+        end
+        i <- i + 1
+    end
+    mf_vkind <- MF_LIST
+    mf_vval <- first
+    mf_vcount <- count
+    return true
+end
+
+proc mf_parse_value(text: @u8, a: u64, b: u64, no: u64) -> bool in compile
+    mf_vcount <- 0
+    if b > a and mf_at(text, a) == 34 then
+        return mf_parse_string(text, a, b, no)
+    end
+    if b > a and mf_at(text, a) == 91 then
+        return mf_parse_list(text, a, b, no)
+    end
+    return mf_parse_number(text, a, b, no)
+end
+
+proc mf_set_section(text: @u8, a: u64, b: u64, no: u64) -> bool in compile
+    var p: @u8 = &mf_dummy[0]
+    if b > a then
+        p <- &text[a]
+    end
+    found = mf_find_section(p, b - a)
+    if found != 0 then
+        mf_cur <- found - 1
+        return true
+    end
+    index = arena.used(mf_sections)
+    sec = arena.new(mf_sections)
+    if sec == 0 then
+        return mf_err(no, "too many sections")
+    end
+    r = str_add(p, b - a)
+    if r == STR_NONE then
+        return mf_err(no, "string arena full")
+    end
+    sec.name <- r
+    mf_cur <- index
+    return true
+end
+
+-- A repeated key in a section replaces the earlier value, as the seed's map insert does.
+proc mf_store(text: @u8, ka: u64, kb: u64, no: u64) -> bool in compile
+    var idx: u64 = 0
+    for i in 0 .. arena.used(mf_entries) do
+        e = &mf_entries[i]
+        if idx == 0 and e.section == mf_cur and str_ref_equal(e.key, &text[ka], kb - ka) then
+            idx <- i + 1
+        end
+    end
+    if idx == 0 then
+        idx <- arena.used(mf_entries) + 1
+        ne = arena.new(mf_entries)
+        if ne == 0 then
+            return mf_err(no, "too many entries")
+        end
+        r = str_add(&text[ka], kb - ka)
+        if r == STR_NONE then
+            return mf_err(no, "string arena full")
+        end
+        ne.section <- mf_cur
+        ne.key <- r
+    end
+    e = &mf_entries[idx - 1]
+    e.kind <- mf_vkind
+    e.value <- mf_vval
+    e.count <- mf_vcount
+    return true
+end
+
+proc mf_line(text: @u8, a0: u64, b0: u64, no: u64) -> bool in compile
+    var b = b0
+    for i in a0 .. b0 do
+        if b == b0 and mf_at(text, i) == 35 then
+            b <- i
+        end
+    end
+    a = mf_trim_start(text, a0, b)
+    e = mf_trim_end(text, a, b)
+    if e == a then
+        return true
+    end
+    if e - a >= 2 and mf_at(text, a) == 91 and mf_at(text, e - 1) == 93 then
+        sa = mf_trim_start(text, a + 1, e - 1)
+        sb = mf_trim_end(text, sa, e - 1)
+        return mf_set_section(text, sa, sb, no)
+    end
+    var eq = e
+    for i in a .. e do
+        if eq == e and mf_at(text, i) == 61 then
+            eq <- i
+        end
+    end
+    if eq == e then
+        return mf_err(no, "expected key = value")
+    end
+    kb = mf_trim_end(text, a, eq)
+    va = mf_trim_start(text, eq + 1, e)
+    vb = mf_trim_end(text, va, e)
+    if not mf_parse_value(text, va, vb, no) then
+        return false
+    end
+    return mf_store(text, a, kb, no)
+end
+
+-- Parses the manifest text into the tables; false with a diagnostic on a malformed line.
+proc manifest_parse(text: @u8, len: u64) -> bool in compile
+    mf_cur <- 0
+    var pos: u64 = 0
+    var no: u64 = 1
+    while pos < len do
+        var e = pos
+        while e < len and mf_at(text, e) != 10 do
+            e <- e + 1
+        end
+        if not mf_line(text, pos, e, no) then
+            return false
+        end
+        pos <- e + 1
+        no <- no + 1
+    end
+    return true
+end
+
+proc mf_need(section: str, key: str) -> bool in any
+    diag_begin(0, 0)
+    diag_text("manifest needs [")
+    diag_text(section)
+    diag_text("] ")
+    diag_text(key)
+    return diag_end()
+end
+
+proc mf_wrong(section: str, key: str, what: str) -> bool in any
+    diag_begin(0, 0)
+    diag_text("[")
+    diag_text(section)
+    diag_text("] ")
+    diag_text(key)
+    diag_text(" must be ")
+    diag_text(what)
+    return diag_end()
+end
+
+-- Whether a named section exists, so an optional section can switch an output on.
+proc manifest_has_section(section: str) -> bool in compile
+    return section.len > 0 and mf_find_section_lit(section) != 0
+end
+
+proc manifest_string(section: str, key: str, ref: @u64) -> bool in compile
+    i = mf_lookup(section, key)
+    if i == 0 then
+        return mf_need(section, key)
+    end
+    if mf_entries[i - 1].kind != MF_STR then
+        return mf_wrong(section, key, "a string")
+    end
+    ref^ <- mf_entries[i - 1].value
+    return true
+end
+
+proc manifest_int(section: str, key: str, value: @u64) -> bool in compile
+    i = mf_lookup(section, key)
+    if i == 0 then
+        return mf_need(section, key)
+    end
+    if mf_entries[i - 1].kind != MF_INT then
+        return mf_wrong(section, key, "an integer")
+    end
+    value^ <- mf_entries[i - 1].value
+    return true
+end
+
+-- The default applies when the key is absent; a key of the wrong type records a diagnostic and yields the default.
+proc manifest_int_or(section: str, key: str, default: u64) -> u64 in compile
+    i = mf_lookup(section, key)
+    if i == 0 then
+        return default
+    end
+    if mf_entries[i - 1].kind != MF_INT then
+        mf_wrong(section, key, "an integer")
+        return default
+    end
+    return mf_entries[i - 1].value
+end
+
+-- A single string counts as a list of one item, as in the seed.
+proc manifest_list_count(section: str, key: str) -> u64 in compile
+    i = mf_lookup(section, key)
+    if i == 0 then
+        return 0
+    end
+    k = mf_entries[i - 1].kind
+    if k == MF_STR then
+        return 1
+    end
+    if k == MF_LIST then
+        return mf_entries[i - 1].count
+    end
+    return 0
+end
+
+proc manifest_list_item(section: str, key: str, n: u64) -> u64 in compile
+    i = mf_lookup(section, key)
+    if i == 0 or n >= manifest_list_count(section, key) then
+        return STR_NONE
+    end
+    e = &mf_entries[i - 1]
+    if e.kind == MF_STR then
+        return e.value
+    end
+    return mf_items[e.value + n]
+end
+
+-- Returns the entry index of the n-th string entry of the section in file order, or MF_ENTRY_CAP when none.
+proc mf_pair_entry(section: str, n: u64) -> u64 in compile
+    sec = mf_find_section_lit(section)
+    if sec == 0 then
+        return MF_ENTRY_CAP
+    end
+    var seen: u64 = 0
+    for i in 0 .. arena.used(mf_entries) do
+        e = &mf_entries[i]
+        if e.section == sec - 1 and e.kind == MF_STR then
+            if seen == n then
+                return i
+            end
+            seen <- seen + 1
+        end
+    end
+    return MF_ENTRY_CAP
+end
+
+proc manifest_pair_count(section: str) -> u64 in compile
+    sec = mf_find_section_lit(section)
+    var n: u64 = 0
+    if sec == 0 then
+        return 0
+    end
+    for i in 0 .. arena.used(mf_entries) do
+        e = &mf_entries[i]
+        if e.section == sec - 1 and e.kind == MF_STR then
+            n <- n + 1
+        end
+    end
+    return n
+end
+
+-- Quotes around the key are stripped, as the seed's section_strings does.
+proc manifest_pair_key(section: str, n: u64) -> u64 in compile
+    i = mf_pair_entry(section, n)
+    if i >= MF_ENTRY_CAP then
+        return STR_NONE
+    end
+    k = mf_entries[i].key
+    var off = str_offset(k)
+    var len = str_len(k)
+    while len > 0 and str_arena[off] == 34 do
+        off <- off + 1
+        len <- len - 1
+    end
+    while len > 0 and str_arena[off + len - 1] == 34 do
+        len <- len - 1
+    end
+    return str_make_ref(off, len)
+end
+
+proc manifest_pair_value(section: str, n: u64) -> u64 in compile
+    i = mf_pair_entry(section, n)
+    if i >= MF_ENTRY_CAP then
+        return STR_NONE
+    end
+    return mf_entries[i].value
+end

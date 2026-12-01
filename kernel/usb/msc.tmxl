@@ -1,0 +1,553 @@
+-- USB mass storage: the Bulk-Only Transport and the SCSI commands for disks of 512-byte blocks behind bulk endpoints of the xHCI driver.
+
+use "../blk.tmxl"
+use "xhci.tmxl"
+use "usb.tmxl"
+use "../pit.tmxl"
+use "../serial.tmxl"
+
+const MSC_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const MSC_MAX: u64 = 8
+const MSC_SECTOR: u64 = 512
+const MSC_CHUNK_SECTORS: u64 = 128
+const MSC_CHUNK: u64 = 65536
+
+-- Bulk-Only Transport: the signatures of the command block and status wrappers, their sizes and the class requests.
+const MSC_CBW_SIG: u32 = 0x43425355
+const MSC_CSW_SIG: u32 = 0x53425355
+const MSC_CBW_LEN: u64 = 31
+const MSC_CSW_LEN: u64 = 13
+const MSC_REQ_RESET: u8 = 0xFF
+const MSC_REQ_MAX_LUN: u8 = 0xFE
+const MSC_RT_CLASS_OUT: u8 = 0x21
+const MSC_RT_CLASS_IN: u8 = 0xA1
+const MSC_RT_ENDPOINT_OUT: u8 = 0x02
+const MSC_REQ_CLEAR_FEATURE: u8 = 1
+
+-- Outcome of one command: done, check condition (the sense data was read), or a transport failure after the reset recovery.
+const MSC_OK: u64 = 0
+const MSC_CHECK: u64 = 1
+const MSC_FAIL: u64 = 2
+
+const SCSI_TEST_UNIT_READY: u8 = 0x00
+const SCSI_REQUEST_SENSE: u8 = 0x03
+const SCSI_INQUIRY: u8 = 0x12
+const SCSI_READ_CAPACITY10: u8 = 0x25
+const SCSI_READ10: u8 = 0x28
+const SCSI_WRITE10: u8 = 0x2A
+const SCSI_SYNC_CACHE10: u8 = 0x35
+const SCSI_READ16: u8 = 0x88
+const SCSI_WRITE16: u8 = 0x8A
+const SCSI_SERVICE_IN16: u8 = 0x9E
+const SCSI_READ_CAPACITY16: u8 = 0x10
+
+const MSC_READY_MS: u64 = 5000
+const MSC_RETRY_MS: u64 = 100
+const MSC_READY_TRIES: u64 = 100
+const MSC_TRIES: u64 = 3
+const MSC_SPIN_LIMIT: u64 = 200000000
+const MSC_MODEL_CAP: u64 = 40
+const MSC_LINE_CAP: u64 = 120
+
+record MscDisk
+    used       : bool
+    gone       : bool
+    dev        : u64
+    ctrl       : u64
+    slot       : u64
+    iface      : u64
+    bin        : u64
+    bout       : u64
+    tag        : u32
+    max_lun    : u64
+    blocks     : u64
+    block_size : u64
+    sectors    : u64
+    resets     : u64
+    model      : [u8; 40]
+    model_len  : u64
+end
+
+static msc_disks : [MscDisk; 8] in fs
+-- One past the highest index ever attached; a pulled disk keeps its index for the rest of the boot.
+static msc_n : u64 in fs
+static msc_data : [u8; 65536] in fs
+static msc_cbw : [u8; 32] in fs
+static msc_csw : [u8; 16] in fs
+static msc_cdb : [u8; 16] in fs
+static msc_sense : [u8; 20] in fs
+static msc_line : [u8; 120] in fs
+static msc_moved : u64 in fs
+static msc_sense_key : u64 in fs
+
+-- The bulk and control transfers of the controller, the clock and the log; the host test replaces them with a model of a stick.
+static msc_bulk : proc(u64, u64, u64, @u8, u64) -> i64 in fs in fs = msc_usb_bulk
+static msc_clear : proc(u64, u64, u64) -> bool in fs in fs = msc_usb_clear
+static msc_control : proc(u64, u64, u8, u8, u16, u16, @u8, u64) -> i64 in fs in fs = msc_usb_control
+static msc_clock : proc() -> u64 in fs in fs = fs_ticks
+static msc_log : proc(@u8, u64) in fs in fs = fs_klog
+
+-- Text building: each helper appends to msc_line and returns the new length, never past its end.
+-- The transfers of xhci.tmxl, each inside the domain usb.
+proc msc_usb_bulk(c: u64, slot: u64, dci: u64, buf: @u8, len: u64) -> i64 in fs
+    var r: i64 = -1
+    enter usb do
+        r <- xhci_bulk(c, slot, dci, buf, len)
+    end
+    return r
+end
+
+proc msc_usb_clear(c: u64, slot: u64, dci: u64) -> bool in fs
+    var r = false
+    enter usb do
+        r <- xhci_clear_halt(c, slot, dci)
+    end
+    return r
+end
+
+proc msc_usb_control(c: u64, slot: u64, request_type: u8, request: u8, value: u16, index: u16, buf: @u8, len: u64) -> i64 in fs
+    var r: i64 = -1
+    enter usb do
+        r <- xhci_control(c, slot, request_type, request, value, index, buf, len)
+    end
+    return r
+end
+
+
+proc msc_put_bytes(len: u64, p: @u8, n: u64) -> u64 in fs
+    var l = len
+    for i in 0 .. n do
+        if l < MSC_LINE_CAP then
+            msc_line[l] <- p[i]
+            l <- l + 1
+        end
+    end
+    return l
+end
+
+proc msc_put_str(len: u64, s: str) -> u64 in fs
+    return msc_put_bytes(len, &s.bytes[0], s.len)
+end
+
+proc msc_put_dec(len: u64, v: u64) -> u64 in fs
+    var digits: [u8; 20]
+    var d: u64 = 20
+    var x = v
+    loop
+        d <- d - 1
+        digits[d] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    return msc_put_bytes(len, &digits[d], 20 - d)
+end
+
+-- Starts a line with "msc: ub<m>".
+proc msc_put_name(m: u64) -> u64 in fs
+    l = msc_put_str(0, "msc: ub")
+    return msc_put_dec(l, m)
+end
+
+-- Byte order helpers: the wrappers are little-endian, the SCSI fields big-endian.
+
+proc msc_put_le32(p: @u8, v: u32) in fs
+    for k in 0 .. 4 do
+        p[k] <- (v >> ((k * 8) as u32)) as u8
+    end
+end
+
+proc msc_get_le32(p: @u8) -> u32 in fs
+    return p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | (p[3] as u32) << 24
+end
+
+proc msc_put_be(p: @u8, v: u64, n: u64) in fs
+    for k in 0 .. n do
+        p[k] <- (v >> ((n - 1 - k) * 8)) as u8
+    end
+end
+
+proc msc_get_be(p: @u8, n: u64) -> u64 in fs
+    var v: u64 = 0
+    for k in 0 .. n do
+        v <- v << 8 | p[k] as u64
+    end
+    return v
+end
+
+-- Waits at least ms milliseconds, bounded by a spin limit when the clock stands still.
+proc msc_delay(ms: u64) in fs
+    start = msc_clock()
+    t = xhci_ticks(ms)
+    var spins: u64 = 0
+    while msc_clock() - start < t and spins < MSC_SPIN_LIMIT do
+        cpu.pause()
+        spins <- spins + 1
+    end
+end
+
+-- Transport
+
+-- CLEAR_FEATURE(ENDPOINT_HALT) to the device and the controller's reset of the endpoint, as after a stall.
+proc msc_clear_ep(d: @MscDisk, dci: u64) in fs
+    var address = (dci / 2) as u16
+    if dci % 2 == 1 then address <- address | 0x80 end
+    msc_control(d.ctrl, d.slot, MSC_RT_ENDPOINT_OUT, MSC_REQ_CLEAR_FEATURE, 0, address, 0, 0)
+    msc_clear(d.ctrl, d.slot, dci)
+end
+
+-- The reset recovery of BOT 5.3.4: Bulk-Only Mass Storage Reset, then clear halt on both bulk endpoints.
+proc msc_reset_recovery(d: @MscDisk) in fs
+    d.resets <- d.resets + 1
+    msc_control(d.ctrl, d.slot, MSC_RT_CLASS_OUT, MSC_REQ_RESET, 0, d.iface as u16, 0, 0)
+    msc_clear_ep(d, d.bin)
+    msc_clear_ep(d, d.bout)
+end
+
+-- Runs the command in msc_cdb through CBW, data and CSW with len bytes at data; the bytes moved in msc_moved.
+proc msc_command(d: @MscDisk, cdb_len: u64, dir_in: bool, data: @u8, len: u64) -> u64 in fs
+    msc_moved <- 0
+    if d.gone then return MSC_FAIL end
+    d.tag <- d.tag + 1
+    b = &msc_cbw[0]
+    mem.set(b, 0, 32)
+    msc_put_le32(&b[0], MSC_CBW_SIG)
+    msc_put_le32(&b[4], d.tag)
+    msc_put_le32(&b[8], len as u32)
+    if dir_in then b[12] <- 0x80 end
+    b[14] <- cdb_len as u8
+    mem.copy(&b[15], &msc_cdb[0], 16)
+    if msc_bulk(d.ctrl, d.slot, d.bout, b, MSC_CBW_LEN) != MSC_CBW_LEN as i64 then
+        msc_reset_recovery(d)
+        return MSC_FAIL
+    end
+    if len > 0 then
+        var ep = d.bout
+        if dir_in then ep <- d.bin end
+        r = msc_bulk(d.ctrl, d.slot, ep, data, len)
+        if r < 0 then
+            msc_clear_ep(d, ep)
+        else
+            msc_moved <- r as u64
+        end
+    end
+    c = &msc_csw[0]
+    mem.set(c, 0, 16)
+    var got = msc_bulk(d.ctrl, d.slot, d.bin, c, MSC_CSW_LEN)
+    if got < 0 then
+        msc_clear_ep(d, d.bin)
+        got <- msc_bulk(d.ctrl, d.slot, d.bin, c, MSC_CSW_LEN)
+    end
+    if got != MSC_CSW_LEN as i64 or msc_get_le32(&c[0]) != MSC_CSW_SIG or msc_get_le32(&c[4]) != d.tag then
+        msc_reset_recovery(d)
+        return MSC_FAIL
+    end
+    residue = msc_get_le32(&c[8]) as u64
+    status = c[12]
+    if status > 1 or residue > len then
+        msc_reset_recovery(d)
+        return MSC_FAIL
+    end
+    if status == 1 then return MSC_CHECK end
+    return MSC_OK
+end
+
+proc msc_cdb_begin(op: u8) in fs
+    mem.set(&msc_cdb[0], 0, 16)
+    msc_cdb[0] <- op
+end
+
+-- REQUEST SENSE after a check condition; the sense key in msc_sense_key.
+proc msc_request_sense(d: @MscDisk) in fs
+    msc_sense_key <- 0
+    msc_cdb_begin(SCSI_REQUEST_SENSE)
+    msc_cdb[4] <- 18
+    mem.set(&msc_sense[0], 0, 20)
+    if msc_command(d, 6, true, &msc_sense[0], 18) == MSC_OK and msc_moved >= 3 then
+        msc_sense_key <- (msc_sense[2] & 0xF) as u64
+    end
+end
+
+-- One SCSI command with the sense data read after a check condition.
+proc msc_scsi(d: @MscDisk, cdb_len: u64, dir_in: bool, data: @u8, len: u64) -> u64 in fs
+    st = msc_command(d, cdb_len, dir_in, data, len)
+    if st == MSC_CHECK then
+        moved = msc_moved
+        msc_request_sense(d)
+        msc_moved <- moved
+    end
+    return st
+end
+
+-- SCSI
+
+proc msc_printable(c: u8) -> bool in fs
+    return c > 0x20 and c < 0x7F
+end
+
+-- Appends the trimmed bytes of an INQUIRY field to the model, after a space when it already holds text.
+proc msc_model_add(d: @MscDisk, p: @u8, n: u64) in fs
+    var first: u64 = 0
+    while first < n and not msc_printable(p[first]) do first <- first + 1 end
+    var last = n
+    while last > first and not msc_printable(p[last - 1]) do last <- last - 1 end
+    if first == last then return end
+    if d.model_len > 0 and d.model_len < MSC_MODEL_CAP then
+        d.model[d.model_len] <- ' '
+        d.model_len <- d.model_len + 1
+    end
+    for k in first .. last do
+        if d.model_len < MSC_MODEL_CAP then
+            var c = p[k]
+            if c < 0x20 or c > 0x7E then c <- '?' end
+            d.model[d.model_len] <- c
+            d.model_len <- d.model_len + 1
+        end
+    end
+end
+
+proc msc_inquiry(d: @MscDisk) -> bool in fs
+    for t in 0 .. MSC_TRIES do
+        msc_cdb_begin(SCSI_INQUIRY)
+        msc_cdb[4] <- 36
+        mem.set(&msc_data[0], 0, 36)
+        if msc_scsi(d, 6, true, &msc_data[0], 36) == MSC_OK and msc_moved >= 32 then
+            d.model_len <- 0
+            msc_model_add(d, &msc_data[8], 8)
+            msc_model_add(d, &msc_data[16], 16)
+            return true
+        end
+        if d.gone then return false end
+    end
+    return false
+end
+
+-- TEST UNIT READY until the unit answers or 5 s have passed; a stick that never says ready is still asked for its capacity.
+proc msc_ready(d: @MscDisk) -> bool in fs
+    start = msc_clock()
+    limit = xhci_ticks(MSC_READY_MS)
+    for t in 0 .. MSC_READY_TRIES do
+        msc_cdb_begin(SCSI_TEST_UNIT_READY)
+        if msc_scsi(d, 6, false, 0, 0) == MSC_OK then return true end
+        if d.gone or msc_clock() - start >= limit then return false end
+        msc_delay(MSC_RETRY_MS)
+    end
+    return false
+end
+
+-- READ CAPACITY(10), and (16) when the disk has more blocks than the first can tell.
+proc msc_capacity(d: @MscDisk) -> bool in fs
+    for t in 0 .. MSC_TRIES do
+        msc_cdb_begin(SCSI_READ_CAPACITY10)
+        mem.set(&msc_data[0], 0, 32)
+        if msc_scsi(d, 10, true, &msc_data[0], 8) == MSC_OK and msc_moved >= 8 then
+            last = msc_get_be(&msc_data[0], 4)
+            d.block_size <- msc_get_be(&msc_data[4], 4)
+            if last != 0xFFFFFFFF then
+                d.blocks <- last + 1
+                return true
+            end
+            msc_cdb_begin(SCSI_SERVICE_IN16)
+            msc_cdb[1] <- SCSI_READ_CAPACITY16
+            msc_put_be(&msc_cdb[10], 32, 4)
+            mem.set(&msc_data[0], 0, 32)
+            if msc_scsi(d, 16, true, &msc_data[0], 32) == MSC_OK and msc_moved >= 12 then
+                big = msc_get_be(&msc_data[0], 8)
+                if big != 0xFFFFFFFFFFFFFFFF then
+                    d.block_size <- msc_get_be(&msc_data[8], 4)
+                    d.blocks <- big + 1
+                    return true
+                end
+            end
+        end
+        if d.gone then return false end
+    end
+    return false
+end
+
+-- READ or WRITE of n blocks at lba with the data in msc_data, in the 16-byte form beyond 2^32 blocks.
+proc msc_rw(d: @MscDisk, lba: u64, n: u64, write: bool) -> bool in fs
+    bytes = n * MSC_SECTOR
+    var cdb_len: u64 = 10
+    if lba + n - 1 > 0xFFFFFFFF then
+        if write then msc_cdb_begin(SCSI_WRITE16) else msc_cdb_begin(SCSI_READ16) end
+        msc_put_be(&msc_cdb[2], lba, 8)
+        msc_put_be(&msc_cdb[10], n, 4)
+        cdb_len <- 16
+    else
+        if write then msc_cdb_begin(SCSI_WRITE10) else msc_cdb_begin(SCSI_READ10) end
+        msc_put_be(&msc_cdb[2], lba, 4)
+        msc_put_be(&msc_cdb[7], n, 2)
+    end
+    return msc_scsi(d, cdb_len, not write, &msc_data[0], bytes) == MSC_OK and msc_moved == bytes
+end
+
+-- The interface
+
+proc msc_get(m: u64) -> @MscDisk in fs
+    if m >= MSC_MAX then return 0 end
+    d = &msc_disks[m]
+    if not d.used or d.gone then return 0 end
+    return d
+end
+
+proc msc_fail(d: @MscDisk) -> u64 in fs
+    mem.set(trust @u8 d, 0, sizeof(MscDisk))
+    return MSC_NONE
+end
+
+-- INQUIRY, TEST UNIT READY with retries and READ CAPACITY on a configured BOT interface with its two bulk endpoints; the msc index, MSC_NONE on failure.
+proc msc_attach(dev: u64, c: u64, slot: u64, iface: u8, bulk_in: u64, bulk_out: u64) -> u64 in fs
+    var m = MSC_NONE
+    for k in 0 .. MSC_MAX do
+        if m == MSC_NONE and not msc_disks[k].used then m <- k end
+    end
+    if m == MSC_NONE then
+        l = msc_put_str(0, "msc: table full")
+        msc_log(&msc_line[0], l)
+        return MSC_NONE
+    end
+    d = &msc_disks[m]
+    mem.set(trust @u8 d, 0, sizeof(MscDisk))
+    d.used <- true
+    d.dev <- dev
+    d.ctrl <- c
+    d.slot <- slot
+    d.iface <- iface as u64
+    d.bin <- bulk_in
+    d.bout <- bulk_out
+    msc_data[0] <- 0
+    if msc_control(c, slot, MSC_RT_CLASS_IN, MSC_REQ_MAX_LUN, 0, iface as u16, &msc_data[0], 1) == 1 then
+        d.max_lun <- (msc_data[0] & 0xF) as u64
+    end
+    if not msc_inquiry(d) then
+        l = msc_put_str(msc_put_name(m), " does not answer")
+        msc_log(&msc_line[0], l)
+        return msc_fail(d)
+    end
+    msc_ready(d)
+    if not msc_capacity(d) then
+        l = msc_put_str(msc_put_name(m), " has no capacity")
+        msc_log(&msc_line[0], l)
+        return msc_fail(d)
+    end
+    if d.block_size != MSC_SECTOR then
+        var l = msc_put_str(msc_put_name(m), " block size ")
+        l <- msc_put_dec(l, d.block_size)
+        l <- msc_put_str(l, " refused")
+        msc_log(&msc_line[0], l)
+        return msc_fail(d)
+    end
+    d.sectors <- d.blocks
+    if m + 1 > msc_n then msc_n <- m + 1 end
+    var l = msc_put_str(msc_put_name(m), " ")
+    if d.model_len > 0 then
+        l <- msc_put_bytes(l, &d.model[0], d.model_len)
+        l <- msc_put_str(l, " ")
+    end
+    l <- msc_put_dec(l, d.sectors)
+    l <- msc_put_str(l, " sectors")
+    msc_log(&msc_line[0], l)
+    return m
+end
+
+-- Marks the disk pulled; its index is not given out again, so a disk table entry never reaches another stick.
+proc msc_detach(m: u64) in fs
+    if m >= MSC_MAX then return end
+    d = &msc_disks[m]
+    if d.used then d.gone <- true end
+end
+
+proc msc_count() -> u64 in fs
+    return msc_n
+end
+
+proc msc_present(m: u64) -> bool in fs
+    return msc_get(m) != 0
+end
+
+proc msc_sectors(m: u64) -> u64 in fs
+    d = msc_get(m)
+    if d == 0 then return 0 end
+    return d.sectors
+end
+
+-- Moves count sectors in pieces of up to 128 through msc_data, each piece tried twice.
+proc msc_transfer(m: u64, lba: u64, count: u64, buf: @u8, write: bool) -> bool in fs
+    d = msc_get(m)
+    if d == 0 or count == 0 or lba >= d.sectors or count > d.sectors - lba then return false end
+    var done: u64 = 0
+    while done < count do
+        var n = count - done
+        if n > MSC_CHUNK_SECTORS then n <- MSC_CHUNK_SECTORS end
+        p = &buf[done * MSC_SECTOR]
+        var ok = false
+        for t in 0 .. 2 do
+            if not ok and not d.gone then
+                if write then mem.copy(&msc_data[0], p, n * MSC_SECTOR) end
+                ok <- msc_rw(d, lba + done, n, write)
+            end
+        end
+        if not ok then return false end
+        if not write then mem.copy(p, &msc_data[0], n * MSC_SECTOR) end
+        done <- done + n
+    end
+    return true
+end
+
+proc msc_read(m: u64, lba: u64, count: u64, buf: @u8) -> bool in fs
+    return msc_transfer(m, lba, count, buf, false)
+end
+
+proc msc_write(m: u64, lba: u64, count: u64, buf: @u8) -> bool in fs
+    return msc_transfer(m, lba, count, buf, true)
+end
+
+-- SYNCHRONIZE CACHE(10); a device that rejects it with a check condition counts as flushed.
+proc msc_flush(m: u64) -> bool in fs
+    d = msc_get(m)
+    if d == 0 then return false end
+    msc_cdb_begin(SCSI_SYNC_CACHE10)
+    return msc_scsi(d, 10, false, 0, 0) != MSC_FAIL
+end
+
+-- Vendor and product from INQUIRY, trimmed and joined by a space.
+proc msc_model(m: u64, out: @u8, cap: u64) -> u64 in fs
+    if m >= MSC_MAX or not msc_disks[m].used then return 0 end
+    d = &msc_disks[m]
+    var n = d.model_len
+    if n > cap then n <- cap end
+    for k in 0 .. n do
+        out[k] <- d.model[k]
+    end
+    return n
+end
+
+-- Drops the disks of pulled devices and attaches the storage devices usb found; true when a disk was added.
+proc msc_poll() -> bool in fs
+    var added = false
+    loop
+        var gone = USB_GONE_NONE
+        enter usb do
+            gone <- usb_storage_gone()
+        end
+        if gone == USB_GONE_NONE then break end
+        msc_detach(gone)
+    end
+    loop
+        var st: UsbStorage
+        var got = false
+        enter usb do
+            got <- usb_storage_take(&st)
+        end
+        if not got then break end
+        m = msc_attach(st.dev, st.ctrl, st.slot, st.iface, st.din, st.dout)
+        var kept = false
+        enter usb do
+            kept <- usb_storage_done(&st, m, m != MSC_NONE)
+        end
+        if m != MSC_NONE then
+            if kept then added <- true else msc_detach(m) end
+        end
+    end
+    return added
+end

@@ -1,0 +1,356 @@
+-- The calculator's state: the entry being typed, the value shown, the pending operation and its left side, worked left to right like a pocket calculator.
+
+use "/lib/ui/widgets.tmxl"
+use "num.tmxl"
+
+const CALC_ENTRY_MAX: u64 = 20
+-- The keys of the state machine; digits, the point and the four operations are their own characters.
+const CK_EQUALS: u8 = '='
+const CK_PERCENT: u8 = '%'
+const CK_SIGN: u8 = 's'
+const CK_BACK: u8 = 'b'
+const CK_CLEAR: u8 = 'c'
+const CK_CLEAR_ENTRY: u8 = 'e'
+
+-- The buttons: four columns of five rows from the display down.
+const CALC_GRID_X: u64 = 8
+const CALC_GRID_Y: u64 = 72
+const CALC_BUTTON_W: u64 = 76
+const CALC_BUTTON_H: u64 = 44
+const CALC_STEP_X: u64 = 82
+const CALC_STEP_Y: u64 = 50
+const CALC_COLS: u64 = 4
+const CALC_BUTTONS: u64 = 20
+
+-- Where the display, the buttons and the hint line lie in a window of a given size.
+record CalcLayout
+    margin  : u64
+    gap     : u64
+    gx      : u64
+    gy      : u64
+    bw      : u64
+    bh      : u64
+    sx      : u64
+    sy      : u64
+    disp_y  : u64
+    disp_h  : u64
+    scale   : u64
+    hint    : u64
+    hint_y  : u64
+end
+
+-- The hint line: none, the short one or the full one.
+const CALC_HINT_NONE: u64 = 0
+const CALC_HINT_SHORT: u64 = 1
+const CALC_HINT_FULL: u64 = 2
+const CALC_HINT_SHORT_COLS: u64 = 23
+const CALC_HINT_FULL_COLS: u64 = 39
+
+-- Lays the calculator out for w x h: the display across the top, the buttons as large as the rest allows, the hint line at the bottom when it fits.
+proc calc_layout(l: @CalcLayout, w: u64, h: u64) in any
+    var m: u64 = 8
+    var gap: u64 = 6
+    if w < 240 or h < 240 then
+        m <- 4
+        gap <- 4
+    end
+    var dh: u64 = 56
+    if h < 240 then dh <- 44 end
+    if h >= 480 and w >= 240 then dh <- 72 end
+    l.margin <- m
+    l.gap <- gap
+    l.disp_y <- m
+    l.disp_h <- dh
+    l.gy <- m + dh + m
+    var hint = CALC_HINT_NONE
+    if w >= CALC_HINT_FULL_COLS * UI_GLYPH_W + 2 * m then
+        hint <- CALC_HINT_FULL
+    elif w >= CALC_HINT_SHORT_COLS * UI_GLYPH_W + 2 * m then
+        hint <- CALC_HINT_SHORT
+    end
+    if hint != CALC_HINT_NONE and (h < l.gy + 30 + 5 * 24 + 4 * gap) then hint <- CALC_HINT_NONE end
+    var bottom = h - m
+    if hint != CALC_HINT_NONE then bottom <- h - 30 end
+    l.hint <- hint
+    l.hint_y <- h - 18
+    l.sy <- gap + 1
+    if bottom > l.gy then l.sy <- (bottom - l.gy + gap) / 5 end
+    if l.sy <= gap then l.sy <- gap + 1 end
+    l.bh <- l.sy - gap
+    l.sx <- gap + 1
+    if w > 2 * m then l.sx <- (w - 2 * m + gap) / 4 end
+    if l.sx <= gap then l.sx <- gap + 1 end
+    l.bw <- l.sx - gap
+    l.gx <- 0
+    if w > 4 * l.sx - gap then l.gx <- (w - (4 * l.sx - gap)) / 2 end
+    var s = l.bw * 2 / 3 / 16
+    if l.bh / 16 < s then s <- l.bh / 16 end
+    if s < 1 then s <- 1 end
+    if s > 4 then s <- 4 end
+    l.scale <- s
+end
+
+-- The button under the point in the grid of a layout, UI_NONE between and outside them.
+proc calc_layout_button_at(l: @CalcLayout, px: u64, py: u64) -> u64 in any
+    return calc_button_in(px, py, l.gx, l.gy, l.bw, l.bh, l.sx, l.sy)
+end
+
+record Calc
+    acc          : CalcNum
+    shown        : CalcNum
+    op           : u8
+    entering     : bool
+    have_operand : bool
+    entry        : [u8; 20]
+    entry_len    : u64
+    entry_neg    : bool
+    err          : u64
+    -- The text of the last result, for the program's log.
+    result_ready : bool
+end
+
+proc calc_reset(c: @Calc) in any
+    cn_set(&c.acc, false, 0)
+    cn_set(&c.shown, false, 0)
+    c.op <- 0
+    c.entering <- false
+    c.have_operand <- false
+    c.entry_len <- 0
+    c.entry_neg <- false
+    c.err <- CN_OK
+    c.result_ready <- false
+end
+
+-- The value of the entry or, without one, the value shown.
+proc calc_current(c: @Calc, out: @CalcNum) in any
+    if c.entering and cn_parse(&c.entry[0], c.entry_len, c.entry_neg, out) then return end
+    cn_copy(out, &c.shown)
+end
+
+-- Ends the entry: its value becomes the value shown.
+proc calc_settle(c: @Calc) in any
+    var v: CalcNum
+    calc_current(c, &v)
+    cn_copy(&c.shown, &v)
+    c.entering <- false
+end
+
+-- Applies the pending operation to the left side and x; false with the error kept.
+proc calc_apply(c: @Calc, x: @CalcNum) -> bool in any
+    var r: CalcNum
+    var code = CN_OK
+    if c.op == '+' then
+        code <- cn_add(&r, &c.acc, x, false)
+    elif c.op == '-' then
+        code <- cn_add(&r, &c.acc, x, true)
+    elif c.op == '*' then
+        code <- cn_mul(&r, &c.acc, x)
+    elif c.op == '/' then
+        code <- cn_div(&r, &c.acc, x)
+    else
+        cn_copy(&r, x)
+    end
+    if code != CN_OK then
+        c.err <- code
+        return false
+    end
+    cn_copy(&c.acc, &r)
+    cn_copy(&c.shown, &r)
+    return true
+end
+
+proc calc_digit(c: @Calc, d: u8) in any
+    if not c.entering then
+        c.entering <- true
+        c.entry_len <- 0
+        c.entry_neg <- false
+    end
+    c.have_operand <- true
+    if c.entry_len == 1 and c.entry[0] == '0' and d != '.' then c.entry_len <- 0 end
+    if d == '.' then
+        for i in 0 .. c.entry_len do
+            if c.entry[i] == '.' then return end
+        end
+        if c.entry_len == 0 then
+            c.entry[0] <- '0'
+            c.entry_len <- 1
+        end
+    end
+    if c.entry_len == CALC_ENTRY_MAX then return end
+    c.entry[c.entry_len] <- d
+    var probe: CalcNum
+    if not cn_parse(&c.entry[0], c.entry_len + 1, false, &probe) then return end
+    c.entry_len <- c.entry_len + 1
+end
+
+-- One key of the calculator; any key after an error starts afresh.
+proc calc_key(c: @Calc, k: u8) in any
+    c.result_ready <- false
+    if c.err != CN_OK then
+        calc_reset(c)
+        if k == CK_CLEAR then return end
+    end
+    if (k >= '0' and k <= '9') or k == '.' then
+        calc_digit(c, k)
+        return
+    end
+    if k == CK_CLEAR then
+        calc_reset(c)
+        return
+    end
+    if k == CK_CLEAR_ENTRY then
+        c.entering <- true
+        c.entry[0] <- '0'
+        c.entry_len <- 1
+        c.entry_neg <- false
+        c.have_operand <- true
+        return
+    end
+    if k == CK_BACK then
+        if c.entering and c.entry_len > 0 then c.entry_len <- c.entry_len - 1 end
+        if c.entering and c.entry_len == 0 then
+            c.entry[0] <- '0'
+            c.entry_len <- 1
+        end
+        return
+    end
+    if k == CK_SIGN then
+        if c.entering then
+            c.entry_neg <- not c.entry_neg
+        else
+            cn_set(&c.shown, not c.shown.neg, c.shown.mag)
+        end
+        c.have_operand <- true
+        return
+    end
+    if k == CK_PERCENT then
+        var x: CalcNum
+        calc_current(c, &x)
+        var hundred: CalcNum
+        cn_int(&hundred, 100)
+        var r: CalcNum
+        var code = cn_div(&r, &x, &hundred)
+        if code == CN_OK and (c.op == '+' or c.op == '-') then
+            var part: CalcNum
+            code <- cn_mul(&part, &c.acc, &r)
+            cn_copy(&r, &part)
+        end
+        if code != CN_OK then
+            c.err <- code
+            return
+        end
+        cn_copy(&c.shown, &r)
+        c.entering <- false
+        c.have_operand <- true
+        return
+    end
+    if k == '+' or k == '-' or k == '*' or k == '/' then
+        if c.have_operand or c.op == 0 then
+            var x: CalcNum
+            calc_current(c, &x)
+            if not calc_apply(c, &x) then return end
+        end
+        c.op <- k
+        c.entering <- false
+        c.have_operand <- false
+        return
+    end
+    if k == CK_EQUALS then
+        var x: CalcNum
+        calc_current(c, &x)
+        if c.op != 0 and not c.have_operand then cn_copy(&x, &c.acc) end
+        if not calc_apply(c, &x) then return end
+        c.op <- 0
+        c.entering <- false
+        c.have_operand <- false
+        c.result_ready <- true
+    end
+end
+
+-- The text of the display into buf, at least CALC_ENTRY_MAX + 2 bytes; its length.
+proc calc_display(c: @Calc, buf: @u8) -> u64 in any
+    if c.err == CN_OVERFLOW then return ui_copy_str(buf, 32, "Overflow") end
+    if c.err == CN_DIV_ZERO then return ui_copy_str(buf, 32, "Cannot divide by 0") end
+    if c.entering then
+        var at: u64 = 0
+        if c.entry_neg then
+            buf[0] <- '-'
+            at <- 1
+        end
+        mem.copy(&buf[at], &c.entry[0], c.entry_len)
+        return at + c.entry_len
+    end
+    return cn_format(&c.shown, buf)
+end
+
+-- The line above the display: the left side and the pending operation, empty without one.
+proc calc_pending(c: @Calc, buf: @u8) -> u64 in any
+    if c.op == 0 or c.err != CN_OK then return 0 end
+    n = cn_format(&c.acc, buf)
+    buf[n] <- ' '
+    buf[n + 1] <- c.op
+    return n + 2
+end
+
+-- The key each button gives, row by row.
+proc calc_button_key(i: u64) -> u8 in any
+    if i == 0 then return CK_CLEAR end
+    if i == 1 then return CK_CLEAR_ENTRY end
+    if i == 2 then return CK_PERCENT end
+    if i == 3 then return '/' end
+    if i == 4 then return '7' end
+    if i == 5 then return '8' end
+    if i == 6 then return '9' end
+    if i == 7 then return '*' end
+    if i == 8 then return '4' end
+    if i == 9 then return '5' end
+    if i == 10 then return '6' end
+    if i == 11 then return '-' end
+    if i == 12 then return '1' end
+    if i == 13 then return '2' end
+    if i == 14 then return '3' end
+    if i == 15 then return '+' end
+    if i == 16 then return CK_SIGN end
+    if i == 17 then return '0' end
+    if i == 18 then return '.' end
+    return CK_EQUALS
+end
+
+proc calc_button_label(i: u64) -> str in any
+    k = calc_button_key(i)
+    if k == CK_CLEAR then return "C" end
+    if k == CK_CLEAR_ENTRY then return "CE" end
+    if k == CK_PERCENT then return "%" end
+    if k == '/' then return "÷" end
+    if k == '*' then return "×" end
+    if k == '-' then return "-" end
+    if k == '+' then return "+" end
+    if k == CK_SIGN then return "±" end
+    if k == '.' then return "." end
+    if k == CK_EQUALS then return "=" end
+    if k == '7' then return "7" end
+    if k == '8' then return "8" end
+    if k == '9' then return "9" end
+    if k == '4' then return "4" end
+    if k == '5' then return "5" end
+    if k == '6' then return "6" end
+    if k == '1' then return "1" end
+    if k == '2' then return "2" end
+    if k == '3' then return "3" end
+    return "0"
+end
+
+-- The button under the point in a grid at gx, gy of buttons bw x bh placed every sx, sy pixels; UI_NONE between and outside them.
+proc calc_button_in(px: u64, py: u64, gx: u64, gy: u64, bw: u64, bh: u64, sx: u64, sy: u64) -> u64 in any
+    if px < gx or py < gy or sx == 0 or sy == 0 then return UI_NONE end
+    col = (px - gx) / sx
+    row = (py - gy) / sy
+    if col >= CALC_COLS or row * CALC_COLS + col >= CALC_BUTTONS then return UI_NONE end
+    if (px - gx) % sx >= bw or (py - gy) % sy >= bh then return UI_NONE end
+    return row * CALC_COLS + col
+end
+
+-- The button under the point in the grid of the start size, UI_NONE between and outside them.
+proc calc_button_at(px: u64, py: u64) -> u64 in any
+    return calc_button_in(px, py, CALC_GRID_X, CALC_GRID_Y, CALC_BUTTON_W, CALC_BUTTON_H, CALC_STEP_X, CALC_STEP_Y)
+end

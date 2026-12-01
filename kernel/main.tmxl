@@ -1,0 +1,929 @@
+-- TamXOs kernel entry: hardware setup, self-test and banner.
+
+use "boot_info.tmxl"
+use "serial.tmxl"
+use "fb.tmxl"
+use "gdt.tmxl"
+use "idt.tmxl"
+use "exceptions.tmxl"
+use "irq_defaults.tmxl"
+use "pic.tmxl"
+use "acpi.tmxl"
+use "intr.tmxl"
+use "pit.tmxl"
+use "pmm.tmxl"
+use "paging.tmxl"
+use "memory.tmxl"
+use "pci.tmxl"
+use "virt.tmxl"
+use "iommu.tmxl"
+use "virtio_blk.tmxl"
+use "fs.tmxl"
+use "install.tmxl"
+use "tamxl/run.tmxl"
+use "selftest.tmxl"
+use "keys.tmxl"
+use "users.tmxl"
+use "net/net.tmxl"
+use "ssh/ssh.tmxl"
+use "net/remote.tmxl"
+use "snd/hda.tmxl"
+use "screenshare.tmxl"
+use "vmfwd.tmxl"
+use "console.tmxl"
+use "deskcore.tmxl"
+use "input.tmxl"
+use "bootlog.tmxl"
+use "power.tmxl"
+use "crypt.tmxl"
+use "unlock.tmxl"
+use "tlskeys.tmxl"
+use "gpt.tmxl"
+use "vfs.tmxl"
+use "blkdev.tmxl"
+use "live.tmxl"
+use "setupblock.tmxl"
+use "setup.tmxl"
+use "progress.tmxl"
+use "efirt.tmxl"
+use "clock.tmxl"
+use "pterm.tmxl"
+use "access.tmxl"
+
+const VERSION: str = "1.2.1"
+
+-- What the boot of the disk inside the domain leaves for the first core (ADR 0070).
+record KernelDisk
+    partition : bool
+    shared    : bool
+    live      : u64
+    setup     : bool
+    encrypt   : bool
+end
+
+-- The answers of kernel_disk_mount: the setup block's ways in to keep in /etc/access, in the low bits.
+const KDISK_ACCESS: u64 = 0x8000000000000000
+
+-- The live stick (M52b, ADR 0068): a USB root with a GPT names its mode in its boot area; a live one puts its TamFS partition into RAM.
+proc kernel_stick_disk(d: @KernelDisk) in fs
+    live_mode <- LIVE_NONE
+    d.live <- LIVE_NONE
+    if blkdev_kind(blkdev_root()) != BLKDEV_USB or blkdev_root_partition() or not gpt_present then return end
+    live_mode <- live_read_mode()
+    d.live <- live_mode
+    if live_mode == LIVE_NONE then return end
+    if live_mode == LIVE_PERSISTENT then
+        fsl_line("kernel: persistent stick")
+        return
+    end
+    lo = fs_base_sector()
+    hi = blk_sectors
+    if live_attach(lo, hi) then
+        shrinklog_use_raw(lo, hi, live_raw_read, live_raw_write, kernel_root_flush)
+        -- A stick that stick live turned back is wiped behind the RAM disk while the session runs.
+        if live_mode == LIVE_WIPE then
+            live_mode <- LIVE_LIVE
+            live_wipe_done <- kernel_wipe_done
+            live_wipe_start()
+            fsl_line("kernel: wiping the stick's TamFS partition")
+        end
+        fsl_str("kernel: live stick, the session lives in RAM, up to ")
+        fsl_dec((blk_sectors - lo) / 2048)
+        fsl_line(" MiB")
+        return
+    end
+    -- Without room for the RAM disk the session has no file system, and the stick stays untouched.
+    fsl_line("kernel: live stick without room for its RAM disk, no file system")
+    blk_sectors <- lo
+end
+
+-- A system installed from a stick keeps /etc/guests-icon, and its desktop then shows the icon that takes guest sets over from the stick (M76b).
+proc kernel_guests_icon() in boot
+    var buf: [u8; 8]
+    if etc_read_full(SETUPBLOCK_GUESTS_ICON, &buf[0], 8) == FS_NONE then return end
+    enter desk do
+        desk_guests_icon <- true
+    end
+end
+
+-- No stick is offered encryption at its first boot or asks for a password at the console, and every stick's desktop shows the installer's icon (M76).
+proc kernel_stick_console(live: u64) in boot
+    if live == LIVE_NONE then return end
+    unlock_choice <- UNLOCK_CHOICE_NEVER
+    enter desk do
+        console_needs_password <- console_never
+        console_free <- trust proc() -> bool in desk kernel_stick_free
+        desk_install_icon <- true
+    end
+end
+
+-- Without a root disk no password could be kept, so the console opens the session without one and every shell says why.
+proc kernel_no_disk_console() in boot
+    serial_line("kernel: no disk, the console opens a session without a password and nothing is kept")
+    unlock_choice <- UNLOCK_CHOICE_NEVER
+    enter desk do
+        console_needs_password <- console_never
+        console_free <- trust proc() -> bool in desk kernel_no_disk_free
+        console_free_line <- "console: session without a password, no disk"
+    end
+    enter fs do
+        shell_no_disk <- true
+    end
+end
+
+-- True while tam has no password, which without a disk only the .env can give.
+proc kernel_no_disk_free() -> bool in any
+    var r = false
+    enter fs do
+        r <- not users_has_password(USERS_TAM)
+    end
+    return r
+end
+
+proc kernel_wipe_done() in fs
+    blkdev_flush(blkdev_root())
+    fsl_line("kernel: the stick's TamFS partition is wiped, the stick is live")
+end
+
+proc kernel_root_flush() -> bool in fs
+    return blkdev_flush(blkdev_root())
+end
+
+-- True on a stick while its admin has no password, so the console opens the session without one.
+proc kernel_stick_free() -> bool in any
+    var r = false
+    enter fs do
+        r <- live_mode != LIVE_NONE and not users_has_password(USERS_TAM)
+    end
+    return r
+end
+
+-- Writes the boot log as a whole file into TamFS.
+proc kernel_bootlog_tamfs(path: @u8, len: u64, data: @u8, n: u64) -> bool in any
+    var r = false
+    enter fs do
+        r <- fs_is_mounted and fs_write(path, len, 0, data, n) and fs_truncate(path, len, n)
+    end
+    return r
+end
+
+-- Sets the root disk up: the copy guard, the hooks, the GPT, the places of a partition or a shared disk, the stick and a setup block.
+proc kernel_disk_boot(d: @KernelDisk) in fs
+    -- The copy guard of install-disk sits right on the root device, below the encryption that unlock_boot attaches.
+    setup_wrap_root()
+    setup_log <- fs_klog
+    fs_clock <- fs_ticks
+    fs_log <- fs_klog
+    gpt_log <- fs_klog
+    gpt_init()
+    -- A partition is never given a GPT of its own; it keeps the window from sector 8192 to its end.
+    if not gpt_present and not blkdev_root_partition() then gpt_setup() end
+    d.partition <- blkdev_root_partition()
+    if d.partition then
+        install_part_base <- blkdev_root_first()
+        install_part_root <- true
+    end
+    -- On a disk shared with another system the loader and the boot log live below /boot/EFI/TamXOs, and the boot sectors are not TamXOs's.
+    d.shared <- gpt_shared
+    if gpt_shared then
+        install_shared <- true
+        install_efi_target <- INSTALL_EFI_SHARED
+    end
+    gpt_window()
+    kernel_stick_disk(d)
+    -- An install from a stick left its setup block in the new TamFS area: the first admin, the choice of encryption and the session's settings.
+    d.setup <- false
+    if live_mode == LIVE_NONE and setupblock_take(fs_base_sector()) then
+        fsl_line("kernel: setup block of the install found")
+        d.setup <- true
+        d.encrypt <- setupblock_encrypt
+    end
+    crypt_tail_free <- fs_tail_free
+    if not gpt_shared and install_marked() then
+        fsl_line("kernel: boot area installed by TamXOs")
+    end
+end
+
+-- Mounts TamFS once unlock_boot opened it, or formats a blank area; then the ESP and the undo logs of shrink.
+proc kernel_disk_mount() -> u64 in fs
+    var r: u64 = 0
+    if crypt_detect() == CRYPT_LOCKED then
+        fsl_line("kernel: file system locked")
+        -- Every shell then knows only unlock and poweroff, and the main loop finishes the boot once unlock succeeds.
+        shell_disk_locked <- true
+    elif fs_mount() then
+        fsl_str("kernel: file system mounted with ")
+        fsl_dec(fs_count())
+        fsl_line(" files")
+    elif not fs_area_blank() then
+        -- Only a blank area is formatted, so an unknown or damaged disk keeps its data.
+        fsl_line("kernel: file system unknown")
+    elif fs_format(crypt_volume_sectors()) then
+        fsl_line("kernel: file system formatted")
+        if setupblock_found then
+            setupblock_apply()
+            r <- KDISK_ACCESS | setupblock_access
+        end
+    else
+        fsl_line("kernel: file system unusable")
+    end
+    esp_init()
+    shrinklog_boot()
+    return r
+end
+
+-- users_init with tam's hash from the .env.
+proc kernel_users_init() in boot
+    p = &keys_password[0]
+    n = keys_password_len
+    enter fs do
+        users_set_env_hash(p, n)
+        users_init()
+    end
+end
+
+-- The domain's part of the main loop: a wipe, a copy or a shrink without its shell, new USB disks; the flags say what goes on.
+const KFS_BUSY: u64 = 1
+const KFS_UNLOCKED: u64 = 2
+const KFS_WIPING: u64 = 4
+
+-- Sound from a program (M70): the viewers' hook and the HD Audio driver both hear every start, piece and stop, and the service asks which destinations will play.
+proc kernel_audio_hook(op: u64, p: @u8, a: u64, b: u64) in any
+    remote_audio_hook(op, p, a, b)
+    hda_audio_hook(op, p, a, b)
+end
+
+proc kernel_audio_can() -> u64 in any
+    var can = PROC_AUDIO_VIEWERS
+    if hda_present() then can <- can | PROC_AUDIO_SPEAKERS end
+    return can
+end
+
+proc kernel_fs_poll() -> u64 in fs
+    fs_cache_poll()
+    live_wipe_poll()
+    setup_poll()
+    shell_shrink_poll()
+    mounts_poll()
+    var r: u64 = 0
+    if live_wiping or setup_state == SETUP_RUNNING or shell_shrink_orphaned then r <- r | KFS_BUSY end
+    if live_wiping then r <- r | KFS_WIPING end
+    if shell_unlock_done then
+        shell_unlock_done <- false
+        r <- r | KFS_UNLOCKED
+    end
+    return r
+end
+
+-- Target of the kernel's own sys_index (ADR 0057): a failed index check in the kernel names its place on the serial port and halts the core.
+proc kernel_index_fault(i: u64, n: u64, line: u64, file: str) in any
+    cpu.cli()
+    serial_puts("kernel: fault: index ")
+    serial_put_dec(i)
+    serial_puts(" out of range ")
+    serial_put_dec(n)
+    serial_puts(" at ")
+    serial_puts(file)
+    serial_putc(':')
+    serial_put_dec(line)
+    serial_line("")
+    loop cpu.hlt() end
+end
+
+static kernel_index_entry : proc(u64, u64, u64, str) = kernel_index_fault
+
+-- The steps of the boot that need the file system, run once a shell's unlock opened the disk (ADR 0058).
+proc kernel_after_unlock() in boot
+    serial_line("disk: unlocked over a shell")
+    enter fs do
+        if fs_mount() then
+            fsl_str("kernel: file system mounted with ")
+            fsl_dec(fs_count())
+            fsl_line(" files")
+        else
+            fsl_line("kernel: file system unknown")
+        end
+        shrinklog_boot()
+    end
+    kernel_guests_icon()
+    keys_load()
+    kernel_users_init()
+    tls_keys_init()
+    kernel_tls_to_net()
+    keymap_load()
+    hostname_load()
+    mem_load()
+    clock_load()
+    enter fs do
+        mounts_boot()
+    end
+    swap_boot()
+    access_start()
+    serial_line("kernel: boot finished after the unlock")
+end
+
+-- Hands the certificate and its key to the domain net, whose TLS sockets serve port 443.
+proc kernel_tls_to_net() in boot
+    if tls_keys_ready() then sock_tls_keys(&tls_keys_cert[0], tls_keys_cert_len, &tls_keys_key[0]) end
+end
+
+proc kmain(info: @BootInfo) in boot
+    -- The index checks of the whole kernel call through sys_index, so it is set before anything else.
+    index_slot = trust @u64 &kernel_index_entry
+    sys_index <- index_slot^
+    domain_boot()
+    -- Every byte of the serial console also goes into the boot log, whether the machine has a serial port or not.
+    serial_tap <- bootlog_put
+    serial_init()
+    serial_line("kernel: entered kmain")
+    if info.magic != BOOT_MAGIC then
+        serial_line("kernel: bad boot magic, halting")
+        loop cpu.hlt() end
+    end
+    machine_uefi <- info.firmware == BOOT_FIRMWARE_UEFI
+    if info.firmware == BOOT_FIRMWARE_UEFI then
+        serial_line("kernel: firmware uefi")
+    else
+        serial_line("kernel: firmware bios")
+    end
+    -- The boot disk GUID is copied out now, since pmm may hand out the BootInfo's page.
+    guid = &info.boot_guid[0]
+    boot_match = info.boot_match as u64
+    enter fs do
+        blkdev_set_boot(boot_match, guid)
+    end
+    efirt_set(info)
+
+    gdt_init()
+    serial_line("kernel: gdt loaded")
+    idt_init()
+    serial_puts("kernel: idt loaded with ")
+    serial_put_dec(idt_count())
+    serial_line(" handlers")
+    if not pmm_init(info, kernel_end) then serial_line("kernel: no room for the frame table") end
+    smp_note_page(info)
+    serial_puts("kernel: pmm has ")
+    serial_put_dec(pmm_free_frames())
+    serial_puts(" of ")
+    serial_put_dec(pmm_total_frames())
+    serial_line(" frames free")
+    serial_puts("kernel: frame table of ")
+    serial_put_dec(pmm_table_bytes() / 1024)
+    serial_puts(" KiB for ")
+    serial_put_dec(pmm_covered_bytes() / 1048576)
+    serial_puts(" MiB, map of ")
+    serial_put_dec(boot_map_count(info))
+    serial_line(" entries")
+    if pmm_unused_bytes() != 0 then
+        serial_puts("kernel: memory beyond the frame table: ")
+        serial_put_dec(pmm_unused_bytes() / 1048576)
+        serial_line(" MiB unused")
+    end
+    paging_init(info)
+    -- ACPI reads the EBDA pointer in page 0, so it runs before that page is unmapped; a MADT with many processors takes frames for their ids.
+    acpi_rsdp_hint <- info.rsdp
+    acpi_ids_alloc <- smp_room
+    acpi_init()
+    -- Without a mapping at page 0 a null pointer access faults, which run reports instead of reading low memory.
+    unmap_page(0)
+    -- Code runs only from the kernel's code and constants, which lie before every string, and later from the run area.
+    code_end = "kernel: code ends before this text"
+    if paging_harden(info, trust u64 &code_end.bytes[0], kernel_end) then
+        serial_line("kernel: data not executable, code read-only")
+    else
+        serial_line("kernel: no NX on this cpu")
+    end
+    serial_line("kernel: paging uses kernel-owned tables")
+    if info.firmware == BOOT_FIRMWARE_UEFI then
+        if efirt_init() then
+            serial_puts("kernel: uefi runtime services at ")
+            serial_put_hex(efirt_runtime_at())
+            serial_line("")
+        else
+            serial_line("kernel: no uefi runtime services")
+        end
+    end
+    if pmm_high_frames() > 0 then
+        serial_puts("kernel: memory above 4 GiB: ")
+        serial_put_dec(pmm_high_frames() * FRAME_SIZE / 1048576)
+        serial_line(" MiB")
+    end
+    -- The APICs, the HPET and ECAM are mapped through the kernel tables, so they come after paging and before interrupts.
+    acpi_print()
+    intr_init()
+    intr_print()
+    timer_init(100)
+    timer_print()
+    cpu.sti()
+    serial_line("kernel: interrupts enabled")
+    -- One slot per 32 MiB of RAM, 16 to 4096, and windows as large as the RAM rounded up to a power of two, 1 to 512 GiB, in the upper half.
+    usable = pmm_total_frames() * FRAME_SIZE
+    var slots = usable / 33554432
+    if slots < 16 then slots <- 16 end
+    if slots > 4096 then slots <- 4096 end
+    var win: u64 = 0x40000000
+    while win < usable and win < 0x8000000000 do win <- win * 2 end
+    if slots + 1 > PROC_WIN_SPAN / win then slots <- PROC_WIN_SPAN / win - 1 end
+    table = smp_room(slots * sizeof(Process))
+    wins = smp_room((slots + 1) * sizeof(WinUse))
+    if table != 0 and wins != 0 then
+        proc_init(trust @Process table, trust @WinUse wins, slots, PROC_WIN_ROOT, win, true)
+        exception_recover <- proc_recover
+        pit_watchdog <- proc_watchdog
+        proc_pshell_open <- pterm_open
+        proc_pshell_input <- pterm_input
+        proc_pshell_draw <- pterm_draw
+        proc_pshell_close <- pterm_close
+        proc_pshell_read <- pterm_read
+        proc_pshell_end <- pterm_end
+        atomic.store(&mem_slots, slots)
+        mem_level_hook <- proc_memory_level
+        heaps = smp_room((slots + 1) * sizeof(WinHeap))
+        if heaps != 0 and win_setup(paging_root, trust @WinHeap heaps, slots + 1, PROC_WIN_ROOT, win, true) then
+            serial_line("kernel: heaps filled on first use")
+        else
+            serial_line("kernel: heaps mapped at once")
+        end
+        fpus = smp_room(slots * FPU_BYTES)
+        if fpus != 0 then
+            proc_fpu_setup(fpus)
+            serial_line("kernel: floating point for programs, a state per process slot")
+        else
+            serial_line("kernel: no memory for the floating-point states")
+        end
+        serial_puts("kernel: ")
+        serial_put_dec(slots)
+        serial_puts(" process slots, windows of ")
+        serial_put_dec(win / 1073741824)
+        serial_puts(" GiB from ")
+        serial_put_hex(PROC_WIN_ROOT)
+        serial_line("")
+    else
+        serial_line("kernel: no memory for the process table")
+    end
+    pci_use_ecam(acpi_mcfg_base, acpi_mcfg_bus_start, acpi_mcfg_bus_end)
+    pci_scan()
+    pci_print()
+    if pci_claim_framebuffer(info.fb_addr) then serial_line("kernel: display claimed by its framebuffer") end
+    virt_init()
+    iommu_init()
+    random_init()
+    if random_source() == 1 then
+        serial_line("kernel: random pool seeded from rdrand")
+    else
+        serial_line("kernel: random pool seeded from timing jitter")
+    end
+    keys_read()
+    -- The framebuffer, the PS/2 keyboard and the USB keyboards come before the disk, so the passphrase prompt can use them.
+    var have_fb = false
+    enter desk do
+        have_fb <- fb_init(info)
+    end
+    if have_fb then bootlog_screen(true) end
+    -- The file cache may grow to the caches' part of the floor less the screen's RAM copy (M56a).
+    var screen: FbInfo
+    fb_info(&screen)
+    var cache_goal = mem_cache_bytes(usable)
+    if cache_goal > screen.shadow then cache_goal <- cache_goal - screen.shadow else cache_goal <- 0 end
+    enter fs do
+        fs_cache_size(cache_goal)
+    end
+    -- One window slot per 256 MiB of RAM, 8 to 32.
+    enter desk do
+        desk_set_windows(usable / 268435456)
+    end
+    ps2_init()
+    -- Mapping and MSI of the controllers are the first core's page tables and PCI state, reached from the domain only at boot.
+    enter usb do
+        xhci_map <- trust proc(u64, u64) -> bool in usb pci_map_uncached
+        xhci_msi <- trust proc(@PciDevice, u8) -> bool in usb xhci_msi_or_msix
+    end
+    input_init()
+    if usb_controllers() == 0 then serial_line("usb: no xhci controller") end
+    if virtio_blk_init() then
+        var sectors: u64 = 0
+        enter fs do
+            sectors <- virtio_blk_sectors()
+        end
+        serial_puts("kernel: virtio-blk with ")
+        serial_put_dec(sectors)
+        serial_line(" sectors")
+    end
+    -- The drivers map their registers and the install adds firmware entries through the first core's tables, only at boot and from the shell on the first core; the test that stops the machine prints on the serial port.
+    enter fs do
+        ahci_map <- trust proc(u64, u64) -> bool in fs pci_map_uncached
+        nvme_map <- trust proc(u64, u64) -> bool in fs pci_map_uncached
+        fs_halt_line <- trust proc(str) in fs serial_line
+    end
+    ahci_init()
+    nvme_init()
+    hda_init()
+    enter fs do
+        blkdev_scan()
+    end
+    -- A USB boot stick can answer a few seconds after the controller started, so the boot disk is awaited for up to 10 s.
+    var waiting = false
+    enter fs do
+        waiting <- blkdev_boot_hinted() and not blkdev_boot_found()
+    end
+    if waiting and usb_controllers() > 0 then
+        serial_line("kernel: waiting for the boot disk")
+        deadline = pit_ticks() + 1000
+        var next_scan = pit_ticks() + 50
+        while waiting and pit_ticks() < deadline do
+            input_poll()
+            if pit_ticks() >= next_scan then
+                enter fs do
+                    blkdev_scan()
+                end
+                next_scan <- pit_ticks() + 50
+            end
+            enter fs do
+                waiting <- not blkdev_boot_found()
+            end
+            cpu.hlt()
+        end
+    end
+    var root = false
+    enter fs do
+        blkdev_choose_root()
+        root <- blkdev_root() != BLKDEV_NONE
+    end
+    if root then
+        var d: KernelDisk
+        enter fs do
+            kernel_disk_boot(&d)
+        end
+        if d.partition then
+            bootlog_write <- kernel_bootlog_tamfs
+            bootlog_path <- BOOTLOG_TAMFS_PATH
+        end
+        if d.shared then bootlog_path <- BOOTLOG_SHARED_PATH end
+        kernel_stick_console(d.live)
+        if d.setup then
+            if d.encrypt then unlock_choice <- UNLOCK_CHOICE_WANTED else unlock_choice <- UNLOCK_CHOICE_NEVER end
+        end
+        -- The passphrase prompt takes the whole screen; the log is repainted after it.
+        bootlog_screen(false)
+        unlock_boot()
+        if have_fb then bootlog_screen(true) end
+        var mounted: u64 = 0
+        enter fs do
+            mounted <- kernel_disk_mount()
+        end
+        if mounted & KDISK_ACCESS != 0 then access_store(mounted & ~KDISK_ACCESS) end
+        kernel_guests_icon()
+    else
+        kernel_no_disk_console()
+    end
+    keys_load()
+    kernel_users_init()
+    tls_keys_init()
+    kernel_tls_to_net()
+    keymap_load()
+    hostname_load()
+    mem_load()
+    clock_load()
+    enter fs do
+        e4w_others <- shell_e4_busy
+        mounts_boot()
+    end
+    swap_boot()
+    -- The cards' drivers map their registers through the first core's tables, only at boot.
+    enter net do
+        e1000_map <- trust proc(u64, u64) -> bool in net pci_map_uncached
+        igb_map <- trust proc(u64, u64) -> bool in net pci_map_uncached
+        rtl_map <- trust proc(u64, u64) -> bool in net pci_map_uncached
+    end
+    if net_init() then
+        serial_line("kernel: network ready")
+    else
+        serial_line("kernel: no network device")
+    end
+    ssh_init()
+    remote_init()
+    proc_audio_hook <- kernel_audio_hook
+    proc_audio_can <- kernel_audio_can
+    -- Which of SSH, the web desktop, the viewer and the echo listen is /etc/access's choice.
+    access_start()
+    enter fs do
+        compile_fallback <- kernel_embed_fallback
+    end
+
+    if have_fb then
+        var fbi: FbInfo
+        fb_info(&fbi)
+        serial_puts("kernel: framebuffer ")
+        serial_put_dec(fbi.width as u64)
+        serial_putc('x')
+        serial_put_dec(fbi.height as u64)
+        serial_puts(" at ")
+        serial_put_hex(info.fb_addr)
+        serial_puts(", scale ")
+        serial_put_dec(fbi.scale as u64)
+        serial_puts(" of ")
+        serial_put_dec(info.fb_width as u64)
+        serial_putc('x')
+        serial_put_dec(info.fb_height as u64)
+        serial_line("")
+        bootlog_screen(false)
+        desktop_init()
+        serial_line("kernel: desktop drawn")
+    else
+        serial_line("kernel: no framebuffer, serial only")
+    end
+    enter desk do
+        console_init()
+    end
+    var cpus = acpi_cpu_ids_count
+    if cpus == 0 then cpus <- 1 end
+    if tss_init(cpus) then
+        serial_puts("kernel: interrupt stacks for page and double faults on ")
+        serial_put_dec(cpus)
+        serial_line(" cpus")
+    end
+    -- SSE for programs; the cores take CR0 and CR4 over from the first core in smp_init.
+    fpu_enable()
+    fpu_init()
+    run_fpu_reset <- fpu_reset
+    smp_init()
+    atomic.store(&mem_cores, smp_online())
+    proc_sched_cores()
+    -- A card's interrupt while the first core runs a program wakes a core to pump the domain net.
+    net_irq_wake <- net_wake_core
+    net_send_wake <- net_wake_idle
+    -- A key or the mouse wakes a core to read it, so the PS/2 rings empty while the first core is busy.
+    ps2_irq_wake <- desk_wake_idle
+
+    selftest_run()
+
+    serial_puts("TamXOs ")
+    serial_puts(VERSION)
+    serial_line(" booted")
+    bootlog_save()
+    -- The domain fs is entered from the main loop every 100 ms, and every round while it has work of its own.
+    var fs_flags: u64 = 0
+    var fs_next = pit_ticks()
+    loop
+        if fs_flags & KFS_BUSY != 0 or pit_ticks() >= fs_next then
+            enter fs do
+                fs_flags <- kernel_fs_poll()
+            end
+            fs_next <- pit_ticks() + 10
+            if fs_flags & KFS_UNLOCKED != 0 then kernel_after_unlock() end
+        end
+        -- Lines that code on the cores or inside a domain logged reach the serial port here.
+        if klog_pending() then serial_flush_log() end
+        proc_note_latency()
+        before = io_progress_now()
+        wakes = irq_wakes
+        delivered = net_pump_first()
+        ssh_poll()
+        remote_poll()
+        hda_poll()
+        screenshare_poll()
+        vmfwd_poll()
+        vm_watch_poll()
+        input_poll()
+        desktop_pump()
+        proc_poll()
+        compile_away_poll()
+        pterm_poll()
+        power_poll()
+        mem_poll()
+        bootlog_poll(pit_ticks())
+        -- Sleep until the next interrupt only when this round neither received frames nor moved bytes to a service, no process could run and no device woke the loop since its polls; the check runs with interrupts off and sti with hlt takes none in between.
+        if delivered == 0 and io_progress_now() == before then
+            cpu.cli()
+            if irq_wakes == wakes and not proc_ready() and fs_flags & KFS_WIPING == 0 then kernel_sleep() else cpu.sti() end
+        end
+    end
+end
+
+-- The libraries programs use (since M78 lib/audio too), the file manager, the editor, the viewer, the calculator, the clock and the stick's installer, served to a compile when the disk has no copy of its own.
+static kernel_sys_lib : str = embed "../lib/sys.tmxl"
+static kernel_ui_lib : str = embed "../lib/ui/ui.tmxl"
+static kernel_ui_keys : str = embed "../lib/ui/keys.tmxl"
+static kernel_ui_widgets : str = embed "../lib/ui/widgets.tmxl"
+static kernel_ui_utf8 : str = embed "../lib/ui/utf8.tmxl"
+static kernel_alloc_lib : str = embed "../lib/alloc.tmxl"
+static kernel_thread_lib : str = embed "../lib/thread.tmxl"
+static kernel_guest_lib : str = embed "../lib/guest.tmxl"
+static kernel_audio_mix : str = embed "../lib/audio/mix.tmxl"
+static kernel_audio_opl : str = embed "../lib/audio/opl.tmxl"
+static kernel_math_lib : str = embed "../lib/math.tmxl"
+static kernel_files_main : str = embed "../programs/files/main.tmxl"
+static kernel_files_pane : str = embed "../programs/files/pane.tmxl"
+static kernel_files_ops : str = embed "../programs/files/ops.tmxl"
+static kernel_tamxl_lexer : str = embed "../lib/tamxl/lexer.tmxl"
+static kernel_edit_main : str = embed "../programs/edit/main.tmxl"
+static kernel_edit_text : str = embed "../programs/edit/text.tmxl"
+static kernel_edit_tree : str = embed "../programs/edit/tree.tmxl"
+static kernel_edit_view : str = embed "../programs/edit/view.tmxl"
+static kernel_edit_panes : str = embed "../programs/edit/panes.tmxl"
+static kernel_view_main : str = embed "../programs/view/main.tmxl"
+static kernel_view_image : str = embed "../programs/view/image.tmxl"
+static kernel_calc_main : str = embed "../programs/calc/main.tmxl"
+static kernel_calc_calc : str = embed "../programs/calc/calc.tmxl"
+static kernel_calc_num : str = embed "../programs/calc/num.tmxl"
+static kernel_clock_main : str = embed "../programs/clock/main.tmxl"
+static kernel_clock_civil : str = embed "../programs/clock/civil.tmxl"
+static kernel_install_main : str = embed "../programs/install/main.tmxl"
+static kernel_install_probe : str = embed "../programs/install/probe.tmxl"
+static kernel_install_text : str = embed "../programs/install/text.tmxl"
+static kernel_guests_main : str = embed "../programs/guests/main.tmxl"
+static kernel_guests_about : str = embed "../programs/guests/about.tmxl"
+
+-- Serves the web client page, the shell guide, the program libraries and the programs of the desktop the kernel embeds from its own copies, so the compiler on TamXOs needs none of the files on the disk.
+proc kernel_embed_fallback(name: @u8, len: u64, buf: @u8, cap: u64) -> u64 in fs
+    var blob: str = ""
+    if str_bytes_equal(name, len, &"clients/web/index.html".bytes[0], 22) then
+        blob <- remote_page
+    elif str_bytes_equal(name, len, &"docs/guide/shell.md".bytes[0], 19) then
+        blob <- shell_guide
+    elif str_bytes_equal(name, len, &"lib/sys.tmxl".bytes[0], 12) then
+        blob <- kernel_sys_lib
+    elif str_bytes_equal(name, len, &"lib/ui/ui.tmxl".bytes[0], 14) then
+        blob <- kernel_ui_lib
+    elif str_bytes_equal(name, len, &"lib/ui/keys.tmxl".bytes[0], 16) then
+        blob <- kernel_ui_keys
+    elif str_bytes_equal(name, len, &"lib/ui/widgets.tmxl".bytes[0], 19) then
+        blob <- kernel_ui_widgets
+    elif str_bytes_equal(name, len, &"lib/ui/utf8.tmxl".bytes[0], 16) then
+        blob <- kernel_ui_utf8
+    elif str_bytes_equal(name, len, &"lib/alloc.tmxl".bytes[0], 14) then
+        blob <- kernel_alloc_lib
+    elif str_bytes_equal(name, len, &"lib/thread.tmxl".bytes[0], 15) then
+        blob <- kernel_thread_lib
+    elif str_bytes_equal(name, len, &"lib/guest.tmxl".bytes[0], 14) then
+        blob <- kernel_guest_lib
+    elif str_bytes_equal(name, len, &"lib/audio/mix.tmxl".bytes[0], 18) then
+        blob <- kernel_audio_mix
+    elif str_bytes_equal(name, len, &"lib/audio/opl.tmxl".bytes[0], 18) then
+        blob <- kernel_audio_opl
+    elif str_bytes_equal(name, len, &"lib/math.tmxl".bytes[0], 13) then
+        blob <- kernel_math_lib
+    elif str_bytes_equal(name, len, &"programs/files/main.tmxl".bytes[0], 24) then
+        blob <- kernel_files_main
+    elif str_bytes_equal(name, len, &"programs/files/pane.tmxl".bytes[0], 24) then
+        blob <- kernel_files_pane
+    elif str_bytes_equal(name, len, &"programs/files/ops.tmxl".bytes[0], 23) then
+        blob <- kernel_files_ops
+    elif str_bytes_equal(name, len, &"lib/tamxl/lexer.tmxl".bytes[0], 20) then
+        blob <- kernel_tamxl_lexer
+    elif str_bytes_equal(name, len, &"programs/edit/main.tmxl".bytes[0], 23) then
+        blob <- kernel_edit_main
+    elif str_bytes_equal(name, len, &"programs/edit/text.tmxl".bytes[0], 23) then
+        blob <- kernel_edit_text
+    elif str_bytes_equal(name, len, &"programs/edit/tree.tmxl".bytes[0], 23) then
+        blob <- kernel_edit_tree
+    elif str_bytes_equal(name, len, &"programs/edit/view.tmxl".bytes[0], 23) then
+        blob <- kernel_edit_view
+    elif str_bytes_equal(name, len, &"programs/edit/panes.tmxl".bytes[0], 24) then
+        blob <- kernel_edit_panes
+    elif str_bytes_equal(name, len, &"programs/view/main.tmxl".bytes[0], 23) then
+        blob <- kernel_view_main
+    elif str_bytes_equal(name, len, &"programs/view/image.tmxl".bytes[0], 24) then
+        blob <- kernel_view_image
+    elif str_bytes_equal(name, len, &"programs/calc/main.tmxl".bytes[0], 23) then
+        blob <- kernel_calc_main
+    elif str_bytes_equal(name, len, &"programs/calc/calc.tmxl".bytes[0], 23) then
+        blob <- kernel_calc_calc
+    elif str_bytes_equal(name, len, &"programs/calc/num.tmxl".bytes[0], 22) then
+        blob <- kernel_calc_num
+    elif str_bytes_equal(name, len, &"programs/clock/main.tmxl".bytes[0], 24) then
+        blob <- kernel_clock_main
+    elif str_bytes_equal(name, len, &"programs/clock/civil.tmxl".bytes[0], 25) then
+        blob <- kernel_clock_civil
+    elif str_bytes_equal(name, len, &"programs/install/main.tmxl".bytes[0], 26) then
+        blob <- kernel_install_main
+    elif str_bytes_equal(name, len, &"programs/install/probe.tmxl".bytes[0], 27) then
+        blob <- kernel_install_probe
+    elif str_bytes_equal(name, len, &"programs/install/text.tmxl".bytes[0], 26) then
+        blob <- kernel_install_text
+    elif str_bytes_equal(name, len, &"programs/guests/main.tmxl".bytes[0], 25) then
+        blob <- kernel_guests_main
+    elif str_bytes_equal(name, len, &"programs/guests/about.tmxl".bytes[0], 26) then
+        blob <- kernel_guests_about
+    else
+        return SRC_NONE
+    end
+    if blob.len > cap then
+        return cap
+    end
+    mem.copy(buf, &blob.bytes[0], blob.len)
+    return blob.len
+end
+
+
+-- Calls the code at addr.
+asm proc nx_call(addr: u64)
+    mov rax, [rsp + 8]
+    call rax
+    ret
+end
+
+-- The address of its own code.
+asm proc nx_here() -> u64
+    call .next
+.next:
+    pop rax
+    ret
+end
+
+-- Enables interrupts and halts in one step, since an interrupt is only taken after the instruction that follows sti.
+asm proc kernel_sleep()
+    sti
+    hlt
+    ret
+end
+
+static nx_data : u64
+
+-- A ret in a fresh frame must fault as data, the kernel's code must be executable and read-only, its data writable and not executable.
+proc nx_selftest() -> bool in boot
+    frame = pmm_alloc()
+    if frame == 0 then return false end
+    p = trust @u8 frame
+    p[0] <- 0xC3
+    exception_probe_hit <- false
+    exception_probe_at <- frame
+    nx_call(frame)
+    exception_probe_at <- 0
+    pmm_free(frame)
+    code = paging_flags_of(nx_here())
+    data = paging_flags_of(trust u64 &nx_data)
+    return exception_probe_hit and code & PAGE_NO_EXEC == 0 and code & PAGE_WRITE == 0 and data & PAGE_NO_EXEC != 0 and data & PAGE_WRITE != 0
+end
+
+proc selftest_run() in boot
+    selftest_check("idt", idt_count() >= 32)
+    selftest_check("acpi", acpi_selftest())
+    trigger_breakpoint()
+    selftest_check("breakpoint", breakpoint_count == 1)
+    selftest_check("pic", pic_selftest())
+    selftest_check("apic", lapic_selftest())
+    if smp_on then
+        selftest_check("smp", proc_smp_selftest())
+    else
+        selftest_skip("smp", smp_why)
+    end
+    selftest_check("hpet", hpet_selftest())
+    selftest_check("pit", pit_selftest())
+    selftest_check("pmm", pmm_selftest())
+    selftest_check("pmm-high", pmm_high_selftest())
+    selftest_check("paging", paging_selftest())
+    if paging_nx_on then selftest_check("nx", nx_selftest()) end
+    selftest_check("pci", pci_selftest())
+    var nic_ok = false
+    enter net do
+        nic_ok <- nic_selftest()
+    end
+    selftest_check("nic", nic_ok)
+    var xhci_ok = false
+    var usb_ok = false
+    enter usb do
+        xhci_ok <- xhci_selftest()
+        usb_ok <- usb_selftest()
+    end
+    selftest_check("xhci", xhci_ok)
+    selftest_check("usb", usb_ok)
+    var disk_ok = false
+    var fs_ok = false
+    enter fs do
+        disk_ok <- blkdev_selftest()
+        fs_ok <- fs_selftest()
+    end
+    selftest_check("disk", disk_ok)
+    selftest_check("fs", fs_ok)
+    -- The gateway checks need a real one, so without an address from DHCP they are skipped instead of failed.
+    var dhcp = false
+    var link_ok = false
+    var icmp_ok = false
+    var tcp_ok = false
+    enter net do
+        dhcp <- net_source == NET_SOURCE_DHCP
+        if dhcp then
+            link_ok <- net_link_test()
+            icmp_ok <- net_icmp_test()
+        end
+        tcp_ok <- tcp_selftest()
+    end
+    if dhcp then
+        selftest_check("link", link_ok)
+        selftest_check("icmp", icmp_ok)
+    else
+        selftest_skip("link", "no address from dhcp")
+        selftest_skip("icmp", "no address from dhcp")
+    end
+    selftest_check("tcp", tcp_ok)
+    selftest_check("random", random_selftest())
+    selftest_check("ssh", ssh_selftest())
+    selftest_check("remote", remote_selftest())
+    enter net do
+        net_print()
+    end
+    serial_flush_log()
+    selftest_report()
+end
+

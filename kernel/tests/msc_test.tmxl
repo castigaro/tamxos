@@ -1,0 +1,491 @@
+-- Host test of msc.tmxl against a model of a stick behind fake bulk endpoints: capacity, read, write, a stall in the data stage, bad status wrappers with the reset recovery, check conditions with REQUEST SENSE, 4096-byte blocks, a disk beyond 2^32 blocks and a pulled device.
+use "../usb/msc.tmxl"
+
+const BIN: u64 = 3
+const BOUT: u64 = 4
+const STORE_SECTORS: u64 = 2048
+const LOG_CAP: u64 = 2048
+
+-- Phases of the model's Bulk-Only Transport.
+const PH_CBW: u64 = 0
+const PH_DATA: u64 = 1
+const PH_CSW: u64 = 2
+
+static store : [u8; 1048576] in fs
+static resp : [u8; 64] in fs
+static resp_len : u64 in fs
+static buf : [u8; 131072] in fs
+static big : [u8; 131072] in fs
+
+-- The model's state: phase, the current command, the endpoint halts and the faults to inject.
+static m_phase : u64 in fs
+static m_tag : u32 in fs
+static m_len : u64 in fs
+static m_in : bool in fs
+static m_cdb : [u8; 16] in fs
+static m_status : u8 in fs
+static m_residue : u64 in fs
+static m_halt_in : bool in fs
+static m_halt_out : bool in fs
+static m_blocks : u64 in fs
+static m_block_size : u64 in fs
+static m_not_ready : u64 in fs
+static m_sense_key : u8 in fs
+static m_stall_data : bool in fs
+static m_bad_csw : bool in fs
+static m_phase_error : bool in fs
+static m_check : bool in fs
+static m_sync_reject : bool in fs
+static m_pulled : bool in fs
+static m_ignore_inquiry : bool in fs
+
+-- Counters of what the driver did.
+static m_bad : u64 in fs
+static m_cbws : u64 in fs
+static m_resets : u64 in fs
+static m_feature_clears : u64 in fs
+static m_host_clears : u64 in fs
+static m_senses : u64 in fs
+static m_turs : u64 in fs
+static m_lun_asks : u64 in fs
+static m_last_op : u8 in fs
+static m_last_lba : u64 in fs
+static m_last_count : u64 in fs
+static m_rc16 : u64 in fs
+static m_syncs : u64 in fs
+
+static clock : u64 in fs
+static log_text : [u8; 2048] in fs
+static log_len : u64 in fs
+static text : [u8; 64] in fs
+
+proc put_be(p: @u8, v: u64, n: u64) in fs
+    for k in 0 .. n do
+        p[k] <- (v >> ((n - 1 - k) * 8)) as u8
+    end
+end
+
+proc get_be(p: @u8, n: u64) -> u64 in fs
+    var v: u64 = 0
+    for k in 0 .. n do
+        v <- v << 8 | p[k] as u64
+    end
+    return v
+end
+
+proc get_le32(p: @u8) -> u32 in fs
+    return p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | (p[3] as u32) << 24
+end
+
+proc put_le32(p: @u8, v: u32) in fs
+    for k in 0 .. 4 do
+        p[k] <- (v >> ((k * 8) as u32)) as u8
+    end
+end
+
+proc put_text(p: @u8, s: str) in fs
+    for k in 0 .. s.len do
+        p[k] <- s.bytes[k]
+    end
+end
+
+-- The byte offset in the store of a block, wrapped so that a huge disk maps onto the small store.
+proc store_at(lba: u64) -> u64 in fs
+    return (lba % STORE_SECTORS) * 512
+end
+
+-- Prepares the answer of the command in m_cdb: resp for data in, m_status for the CSW.
+proc execute() in fs
+    op = m_cdb[0]
+    m_last_op <- op
+    m_status <- 0
+    resp_len <- 0
+    mem.set(&resp[0], 0, 64)
+    if m_check then
+        m_check <- false
+        m_status <- 1
+        m_sense_key <- 6
+        return
+    end
+    if op == 0x12 then
+        resp[0] <- 0
+        resp[1] <- 0x80
+        resp[2] <- 4
+        resp[4] <- 31
+        put_text(&resp[8], "SanDisk ")
+        put_text(&resp[16], "Ultra           ")
+        put_text(&resp[32], "1.00")
+        resp_len <- 36
+    elif op == 0x00 then
+        m_turs <- m_turs + 1
+        if m_not_ready > 0 then
+            m_not_ready <- m_not_ready - 1
+            m_status <- 1
+            m_sense_key <- 2
+        end
+    elif op == 0x03 then
+        m_senses <- m_senses + 1
+        resp[0] <- 0x70
+        resp[2] <- m_sense_key
+        resp[7] <- 10
+        resp[12] <- 0x04
+        resp_len <- 18
+        m_sense_key <- 0
+    elif op == 0x25 then
+        var last = m_blocks - 1
+        if last > 0xFFFFFFFF then last <- 0xFFFFFFFF end
+        put_be(&resp[0], last, 4)
+        put_be(&resp[4], m_block_size, 4)
+        resp_len <- 8
+    elif op == 0x9E and m_cdb[1] == 0x10 then
+        m_rc16 <- m_rc16 + 1
+        put_be(&resp[0], m_blocks - 1, 8)
+        put_be(&resp[8], m_block_size, 4)
+        resp_len <- 32
+    elif op == 0x28 or op == 0x2A then
+        m_last_lba <- get_be(&m_cdb[2], 4)
+        m_last_count <- get_be(&m_cdb[7], 2)
+    elif op == 0x88 or op == 0x8A then
+        m_last_lba <- get_be(&m_cdb[2], 8)
+        m_last_count <- get_be(&m_cdb[10], 4)
+    elif op == 0x35 then
+        m_syncs <- m_syncs + 1
+        if m_sync_reject then
+            m_status <- 1
+            m_sense_key <- 5
+        end
+    else
+        m_status <- 1
+        m_sense_key <- 5
+    end
+end
+
+-- The device side of a CBW: checks it and starts the command.
+proc take_cbw(b: @u8, len: u64) -> i64 in fs
+    m_cbws <- m_cbws + 1
+    if len != 31 or get_le32(&b[0]) != 0x43425355 or b[13] != 0 then
+        m_bad <- m_bad + 1
+        m_halt_in <- true
+        m_halt_out <- true
+        return -1
+    end
+    cdb_len = b[14] as u64
+    m_tag <- get_le32(&b[4])
+    m_len <- get_le32(&b[8]) as u64
+    m_in <- b[12] & 0x80 != 0
+    mem.copy(&m_cdb[0], &b[15], 16)
+    op = m_cdb[0]
+    var want: u64 = 10
+    if op == 0x12 or op == 0x00 or op == 0x03 then want <- 6 end
+    if op == 0x88 or op == 0x8A or op == 0x9E then want <- 16 end
+    if cdb_len != want then m_bad <- m_bad + 1 end
+    if m_ignore_inquiry and op == 0x12 then
+        m_halt_out <- true
+        return -1
+    end
+    execute()
+    m_residue <- m_len
+    if m_len > 0 then m_phase <- PH_DATA else m_phase <- PH_CSW end
+    return 31
+end
+
+proc data_stage(dci: u64, b: @u8, len: u64) -> i64 in fs
+    if (dci == BIN) != m_in or len != m_len then
+        m_bad <- m_bad + 1
+        return -1
+    end
+    if m_stall_data then
+        m_stall_data <- false
+        if m_in then m_halt_in <- true else m_halt_out <- true end
+        m_status <- 1
+        m_sense_key <- 4
+        m_phase <- PH_CSW
+        return -1
+    end
+    op = m_cdb[0]
+    var moved: u64 = 0
+    if op == 0x28 or op == 0x88 then
+        moved <- m_last_count * 512
+        if moved > len then moved <- len end
+        for k in 0 .. moved / 512 do
+            mem.copy(&b[k * 512], &store[store_at(m_last_lba + k)], 512)
+        end
+    elif op == 0x2A or op == 0x8A then
+        moved <- len
+        for k in 0 .. moved / 512 do
+            mem.copy(&store[store_at(m_last_lba + k)], &b[k * 512], 512)
+        end
+    else
+        moved <- resp_len
+        if moved > len then moved <- len end
+        mem.copy(b, &resp[0], moved)
+    end
+    m_residue <- m_len - moved
+    m_phase <- PH_CSW
+    return moved as i64
+end
+
+proc csw_stage(b: @u8, len: u64) -> i64 in fs
+    if len != 13 then m_bad <- m_bad + 1 end
+    put_le32(&b[0], 0x53425355)
+    put_le32(&b[4], m_tag)
+    put_le32(&b[8], m_residue as u32)
+    b[12] <- m_status
+    if m_bad_csw then
+        m_bad_csw <- false
+        b[0] <- 0
+    end
+    if m_phase_error then
+        m_phase_error <- false
+        b[12] <- 2
+    end
+    m_phase <- PH_CBW
+    return 13
+end
+
+proc fake_bulk(c: u64, slot: u64, dci: u64, b: @u8, len: u64) -> i64 in fs
+    if m_pulled then return -1 end
+    if dci != BIN and dci != BOUT then
+        m_bad <- m_bad + 1
+        return -1
+    end
+    if dci == BIN and m_halt_in then return -1 end
+    if dci == BOUT and m_halt_out then return -1 end
+    if m_phase == PH_CBW then
+        if dci != BOUT then
+            m_bad <- m_bad + 1
+            return -1
+        end
+        return take_cbw(b, len)
+    end
+    if m_phase == PH_DATA then return data_stage(dci, b, len) end
+    if dci != BIN then
+        m_bad <- m_bad + 1
+        return -1
+    end
+    return csw_stage(b, len)
+end
+
+proc fake_clear(c: u64, slot: u64, dci: u64) -> bool in fs
+    m_host_clears <- m_host_clears + 1
+    return not m_pulled
+end
+
+proc fake_control(c: u64, slot: u64, rt: u8, req: u8, value: u16, index: u16, b: @u8, len: u64) -> i64 in fs
+    if m_pulled then return -1 end
+    if rt == 0xA1 and req == 0xFE and len == 1 then
+        m_lun_asks <- m_lun_asks + 1
+        b[0] <- 0
+        return 1
+    end
+    if rt == 0x21 and req == 0xFF and index == 0 then
+        m_resets <- m_resets + 1
+        m_phase <- PH_CBW
+        return 0
+    end
+    if rt == 0x02 and req == 1 and value == 0 then
+        m_feature_clears <- m_feature_clears + 1
+        if index == 0x81 then m_halt_in <- false
+        elif index == 0x02 then m_halt_out <- false
+        else m_bad <- m_bad + 1 end
+        return 0
+    end
+    m_bad <- m_bad + 1
+    return -1
+end
+
+proc fake_clock() -> u64 in fs
+    clock <- clock + 1
+    return clock
+end
+
+proc capture(p: @u8, n: u64) in fs
+    for i in 0 .. n do
+        if log_len < LOG_CAP then
+            log_text[log_len] <- p[i]
+            log_len <- log_len + 1
+        end
+    end
+    if log_len < LOG_CAP then
+        log_text[log_len] <- 10
+        log_len <- log_len + 1
+    end
+end
+
+-- True when the captured log holds s as a whole line.
+proc log_has(s: str) -> bool in fs
+    if s.len + 1 > log_len then return false end
+    for at in 0 .. log_len - s.len do
+        var same = true
+        for k in 0 .. s.len do
+            if log_text[at + k] != s.bytes[k] then same <- false end
+        end
+        if same and log_text[at + s.len] == 10 and (at == 0 or log_text[at - 1] == 10) then return true end
+    end
+    return false
+end
+
+proc model_is(m: u64, s: str) -> bool in fs
+    n = msc_model(m, &text[0], 64)
+    if n != s.len then return false end
+    for k in 0 .. n do
+        if text[k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+proc reset_model(blocks: u64, block_size: u64) in fs
+    m_phase <- PH_CBW
+    m_halt_in <- false
+    m_halt_out <- false
+    m_blocks <- blocks
+    m_block_size <- block_size
+    m_not_ready <- 0
+    m_stall_data <- false
+    m_bad_csw <- false
+    m_phase_error <- false
+    m_check <- false
+    m_sync_reject <- false
+    m_pulled <- false
+    m_ignore_inquiry <- false
+end
+
+proc attach(slot: u64) -> u64 in fs
+    return msc_attach(7, 0, slot, 0, BIN, BOUT)
+end
+
+proc same(a: @u8, b: @u8, n: u64) -> bool in fs
+    for k in 0 .. n do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+proc run() -> u64 in fs
+    for k in 0 .. STORE_SECTORS * 512 do store[k] <- (k * 13 + k / 512) as u8 end
+
+    -- 1: a stick that is not ready twice is asked for sense data, then attaches with its model and size.
+    reset_model(STORE_SECTORS, 512)
+    m_not_ready <- 2
+    if msc_count() != 0 or msc_present(0) or msc_read(0, 0, 1, &buf[0]) then return 1 end
+    m = attach(1)
+    if m != 0 or msc_count() != 1 or not msc_present(0) or msc_sectors(0) != STORE_SECTORS then return 2 end
+    if m_turs != 3 or m_senses != 2 or m_lun_asks != 1 or m_bad != 0 or m_resets != 0 then return 3 end
+    if not model_is(0, "SanDisk Ultra") or not log_has("msc: ub0 SanDisk Ultra 2048 sectors") then return 4 end
+    if msc_model(0, &text[0], 7) != 7 or text[6] != 'k' then return 5 end
+
+    -- 2: reads in READ(10) pieces of up to 128 blocks.
+    if not msc_read(0, 10, 4, &buf[0]) or not same(&buf[0], &store[10 * 512], 4 * 512) then return 10 end
+    if m_last_op != 0x28 or m_last_lba != 10 or m_last_count != 4 then return 11 end
+    var cbws = m_cbws
+    if not msc_read(0, 300, 200, &big[0]) or not same(&big[0], &store[300 * 512], 200 * 512) then return 12 end
+    if m_cbws != cbws + 2 or m_last_lba != 428 or m_last_count != 72 then return 13 end
+
+    -- 3: writes reach the store; requests past the end or of no sectors are refused.
+    for k in 0 .. 3 * 512 do buf[k] <- (k * 5 + 1) as u8 end
+    if not msc_write(0, 100, 3, &buf[0]) or not same(&store[100 * 512], &buf[0], 3 * 512) then return 20 end
+    if m_last_op != 0x2A or m_last_count != 3 then return 21 end
+    cbws <- m_cbws
+    if msc_read(0, STORE_SECTORS - 1, 2, &buf[0]) or msc_read(0, 0, 0, &buf[0]) or msc_write(0, STORE_SECTORS, 1, &buf[0]) then return 22 end
+    if msc_read(0, 0xFFFFFFFFFFFFFFFF, 2, &buf[0]) or msc_read(9, 0, 1, &buf[0]) or m_cbws != cbws then return 23 end
+
+    -- 4: SYNCHRONIZE CACHE, also when the stick rejects it.
+    if not msc_flush(0) or m_syncs != 1 or m_last_op != 0x35 then return 30 end
+    m_sync_reject <- true
+    var senses = m_senses
+    if not msc_flush(0) or m_syncs != 2 or m_senses != senses + 1 then return 31 end
+    m_sync_reject <- false
+
+    -- 5: a stall in the data stage clears the halt, still reads the CSW, and the retry succeeds.
+    m_stall_data <- true
+    var feats = m_feature_clears
+    var hosts = m_host_clears
+    senses <- m_senses
+    if not msc_read(0, 5, 2, &buf[0]) or not same(&buf[0], &store[5 * 512], 1024) then return 40 end
+    if m_feature_clears != feats + 1 or m_host_clears != hosts + 1 or m_resets != 0 or m_senses != senses + 1 then return 41 end
+    m_stall_data <- true
+    for k in 0 .. 512 do buf[k] <- 0x77 end
+    if not msc_write(0, 7, 1, &buf[0]) or store[7 * 512 + 3] != 0x77 or m_feature_clears != feats + 2 then return 42 end
+
+    -- 6: a bad CSW signature and a phase error each run the reset recovery, then the retry succeeds.
+    m_bad_csw <- true
+    feats <- m_feature_clears
+    if not msc_read(0, 20, 1, &buf[0]) or not same(&buf[0], &store[20 * 512], 512) then return 50 end
+    if m_resets != 1 or m_feature_clears != feats + 2 then return 51 end
+    m_phase_error <- true
+    if not msc_read(0, 21, 1, &buf[0]) or m_resets != 2 or m_feature_clears != feats + 4 then return 52 end
+    -- A stalled CBW runs the reset recovery too.
+    m_halt_out <- true
+    if not msc_read(0, 22, 1, &buf[0]) or m_resets != 3 then return 53 end
+
+    -- 7: a check condition is followed by REQUEST SENSE with its key, and the retry succeeds.
+    m_check <- true
+    senses <- m_senses
+    if not msc_read(0, 30, 1, &buf[0]) or m_senses != senses + 1 or msc_sense_key != 6 then return 60 end
+    if not same(&buf[0], &store[30 * 512], 512) or m_bad != 0 then return 61 end
+
+    -- 8: a stick with 4096-byte blocks is refused, and its index stays free.
+    reset_model(STORE_SECTORS, 4096)
+    if attach(2) != MSC_NONE or msc_count() != 1 or msc_present(1) then return 70 end
+    if not log_has("msc: ub1 block size 4096 refused") then return 71 end
+
+    -- 9: beyond 2^32 blocks READ CAPACITY(16) gives the size, and READ(16) reaches high blocks.
+    reset_model(0x100000010, 512)
+    m2 = attach(3)
+    if m2 != 1 or msc_count() != 2 or msc_sectors(1) != 0x100000010 or m_rc16 != 1 then return 80 end
+    if not log_has("msc: ub1 SanDisk Ultra 4294967312 sectors") then return 81 end
+    if not msc_read(1, 0xFFFFFFFE, 4, &buf[0]) or m_last_op != 0x88 or m_last_lba != 0xFFFFFFFE or m_last_count != 4 then return 82 end
+    if not same(&buf[0], &store[store_at(0xFFFFFFFE)], 512) then return 83 end
+    if not msc_read(1, 0xFFFFFFF0, 4, &buf[0]) or m_last_op != 0x28 then return 84 end
+    for k in 0 .. 512 do buf[k] <- 0x3C end
+    if not msc_write(1, 0x100000001, 1, &buf[0]) or m_last_op != 0x8A or store[store_at(0x100000001)] != 0x3C then return 85 end
+
+    -- 10: a pulled stick fails every request, and after msc_detach its index is not given out again.
+    m_pulled <- true
+    if msc_read(1, 0, 1, &buf[0]) or msc_write(1, 0, 1, &buf[0]) or msc_flush(1) then return 90 end
+    msc_detach(1)
+    if msc_present(1) or msc_sectors(1) != 0 or msc_read(1, 0, 1, &buf[0]) or msc_flush(1) then return 91 end
+    if not msc_present(0) or msc_count() != 2 then return 92 end
+    if attach(4) != MSC_NONE or not log_has("msc: ub2 does not answer") then return 93 end
+    reset_model(STORE_SECTORS, 512)
+    m3 = attach(5)
+    if m3 != 2 or msc_count() != 3 or not msc_read(2, 0, 1, &buf[0]) then return 94 end
+    if not log_has("msc: ub2 SanDisk Ultra 2048 sectors") then return 95 end
+
+    -- 11: a stick that never answers INQUIRY is not attached.
+    reset_model(STORE_SECTORS, 512)
+    m_ignore_inquiry <- true
+    if attach(6) != MSC_NONE or msc_count() != 3 then return 96 end
+    m_ignore_inquiry <- false
+    reset_model(STORE_SECTORS, 512)
+    if not msc_read(0, 1, 1, &buf[0]) or m_bad != 0 then return 97 end
+    return 0
+end
+
+proc t_main(u: u64) -> u64 in fs
+    msc_bulk <- fake_bulk
+    msc_clear <- fake_clear
+    msc_control <- fake_control
+    msc_clock <- fake_clock
+    msc_log <- capture
+    r = run()
+    msc_bulk <- msc_usb_bulk
+    msc_clear <- msc_usb_clear
+    msc_control <- msc_usb_control
+    msc_clock <- fs_ticks
+    msc_log <- fs_klog
+    for k in 0 .. MSC_MAX do
+        mem.set(trust @u8 &msc_disks[k], 0, sizeof(MscDisk))
+    end
+    msc_n <- 0
+    return r
+end
+
+-- The test runs inside the domain fs.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter fs do
+        r <- t_main(u)
+    end
+    return r
+end

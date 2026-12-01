@@ -1,0 +1,145 @@
+-- Conversion of a UEFI memory map into the E820 entries of the BootInfo, by the rules that boot/uefi.asm follows.
+
+use "boot_info.tmxl"
+
+const EFI_PAGE_SIZE: u64 = 4096
+const EFI_RESERVED_MEMORY: u32 = 0
+const EFI_LOADER_CODE: u32 = 1
+const EFI_LOADER_DATA: u32 = 2
+const EFI_BOOT_SERVICES_CODE: u32 = 3
+const EFI_BOOT_SERVICES_DATA: u32 = 4
+const EFI_CONVENTIONAL_MEMORY: u32 = 7
+const EFI_ACPI_RECLAIM_MEMORY: u32 = 9
+const EFI_ACPI_MEMORY_NVS: u32 = 10
+const EFIMAP_ATTRS: u32 = 1
+
+-- One EFI_MEMORY_DESCRIPTOR; the firmware's descriptor size may be larger, so a map is walked by that size.
+record EfiDesc
+    kind    : u32
+    pad     : u32
+    phys    : u64
+    virt    : u64
+    pages   : u64
+    attr    : u64
+end
+
+-- The E820 kind of a UEFI memory type.
+proc efimap_kind(t: u32) -> u32 in any
+    if t == EFI_CONVENTIONAL_MEMORY or t == EFI_BOOT_SERVICES_CODE or t == EFI_BOOT_SERVICES_DATA then return E820_USABLE end
+    if t == EFI_LOADER_CODE or t == EFI_LOADER_DATA then return E820_USABLE end
+    if t == EFI_ACPI_RECLAIM_MEMORY then return E820_ACPI end
+    if t == EFI_ACPI_MEMORY_NVS then return E820_NVS end
+    return E820_RESERVED
+end
+
+-- True when the loader may overwrite pages of this type with the kernel after ExitBootServices; OVMF keeps S3 data in ACPI NVS at 8 MiB, which TamXOs never resumes from.
+proc efimap_kernel_ok(t: u32) -> bool in any
+    if efimap_kind(t) == E820_USABLE then return true end
+    return t == EFI_ACPI_MEMORY_NVS
+end
+
+proc efimap_desc(map: @u8, desc_size: u64, i: u64) -> @EfiDesc in any
+    return trust @EfiDesc (trust u64 map + i * desc_size)
+end
+
+-- True when every page of [lo, hi) lies in descriptors whose type efimap_kernel_ok accepts.
+proc efimap_covers(map: @u8, map_size: u64, desc_size: u64, lo: u64, hi: u64) -> bool in any
+    n = map_size / desc_size
+    var cur = lo
+    while cur < hi do
+        var next: u64 = 0
+        for i in 0 .. n do
+            d = efimap_desc(map, desc_size, i)
+            e = d.phys + d.pages * EFI_PAGE_SIZE
+            if d.phys <= cur and cur < e and efimap_kernel_ok(d.kind) then next <- e end
+        end
+        if next == 0 then return false end
+        cur <- next
+    end
+    return true
+end
+
+-- Appends one entry to work when [base, stop) is not empty and work has room; returns the new count.
+proc efimap_push(work: @E820Entry, n: u64, cap: u64, base: u64, stop: u64, kind: u32) -> u64 in any
+    if base >= stop or n >= cap then return n end
+    work[n].base <- base
+    work[n].length <- stop - base
+    work[n].kind <- kind
+    work[n].attrs <- EFIMAP_ATTRS
+    return n + 1
+end
+
+-- Converts the map into E820 entries in work, which info.map_addr then points at: descriptors clipped around the reserved ranges [r0, r1) and [s0, s1), which become entries of their own, then sorted and merged.
+proc efimap_convert(map: @u8, map_size: u64, desc_size: u64, r0: u64, r1: u64, s0: u64, s1: u64, work: @E820Entry, cap: u64, info: @BootInfo) in any
+    var a0 = r0
+    var a1 = r1
+    var b0 = s0
+    var b1 = s1
+    if b0 < a0 then
+        a0 <- s0
+        a1 <- s1
+        b0 <- r0
+        b1 <- r1
+    end
+    var n: u64 = 0
+    for i in 0 .. map_size / desc_size do
+        d = efimap_desc(map, desc_size, i)
+        e = d.phys + d.pages * EFI_PAGE_SIZE
+        kind = efimap_kind(d.kind)
+        var a = d.phys
+        if a1 > a and a0 < e then
+            n <- efimap_push(work, n, cap, a, a0, kind)
+            a <- a1
+        end
+        if b1 > a and b0 < e then
+            n <- efimap_push(work, n, cap, a, b0, kind)
+            a <- b1
+        end
+        n <- efimap_push(work, n, cap, a, e, kind)
+    end
+    n <- efimap_push(work, n, cap, a0, a1, E820_RESERVED)
+    n <- efimap_push(work, n, cap, b0, b1, E820_RESERVED)
+    efimap_sort(work, n)
+    n <- efimap_merge(work, n)
+    info.map_addr <- trust u64 work
+    info.map_count <- n
+end
+
+-- Insertion sort of work[0 .. n) by base.
+proc efimap_sort(work: @E820Entry, n: u64) in any
+    for i in 1 .. n do
+        base = work[i].base
+        length = work[i].length
+        kind = work[i].kind
+        attrs = work[i].attrs
+        var j = i
+        while j > 0 and work[j - 1].base > base do
+            work[j].base <- work[j - 1].base
+            work[j].length <- work[j - 1].length
+            work[j].kind <- work[j - 1].kind
+            work[j].attrs <- work[j - 1].attrs
+            j <- j - 1
+        end
+        work[j].base <- base
+        work[j].length <- length
+        work[j].kind <- kind
+        work[j].attrs <- attrs
+    end
+end
+
+-- Joins each entry with the one before it when both have the same kind and touch; returns the new count.
+proc efimap_merge(work: @E820Entry, n: u64) -> u64 in any
+    var m: u64 = 0
+    for i in 0 .. n do
+        if m > 0 and work[m - 1].kind == work[i].kind and work[m - 1].base + work[m - 1].length == work[i].base then
+            work[m - 1].length <- work[m - 1].length + work[i].length
+        else
+            work[m].base <- work[i].base
+            work[m].length <- work[i].length
+            work[m].kind <- work[i].kind
+            work[m].attrs <- work[i].attrs
+            m <- m + 1
+        end
+    end
+    return m
+end

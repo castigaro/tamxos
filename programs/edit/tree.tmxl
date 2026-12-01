@@ -1,0 +1,246 @@
+-- The editor's tree: the opened directory's entries in display order with their depth, directories opened in place, read through sys_dir.
+
+use "/lib/sys.tmxl"
+
+const ET_MAX: u64 = 1024
+const ET_NAME: u64 = 64
+const ET_DIR_BUF: u64 = 16384
+
+-- One row: its depth below the root, file or directory, whether a directory shows its entries, and the name.
+record EtNode
+    depth    : u64
+    dir      : bool
+    open     : bool
+    name_len : u64
+    name     : [u8; 64]
+end
+
+static et_nodes : [EtNode; 1024]
+static et_count : u64
+-- The root as a path from the disk's root with its leading slash.
+static et_root : [u8; 256]
+static et_root_len : u64
+static et_dir_buf : [u8; 16384]
+static et_req : DirReq
+static et_tmp : [EtNode; 256]
+-- Set when a listing was cut because the tree is full.
+static et_full : bool
+
+-- The path of row i into out, from the disk's root; its length.
+proc et_path(i: u64, out: @u8, cap: u64) -> u64 in any
+    var stack: [u64; 32]
+    var depth: u64 = 0
+    var k = i
+    var want = et_nodes[i].depth
+    loop
+        if et_nodes[k].depth == want then
+            if depth < 32 then
+                stack[depth] <- k
+                depth <- depth + 1
+            end
+            if want == 0 then break end
+            want <- want - 1
+        end
+        if k == 0 then break end
+        k <- k - 1
+    end
+    var n = et_root_len
+    if n > cap then n <- cap end
+    mem.copy(out, &et_root[0], n)
+    while depth > 0 do
+        depth <- depth - 1
+        node = &et_nodes[stack[depth]]
+        if n > 0 and out[n - 1] != '/' and n < cap then
+            out[n] <- '/'
+            n <- n + 1
+        end
+        var m = node.name_len
+        if n + m > cap then m <- cap - n end
+        mem.copy(&out[n], &node.name[0], m)
+        n <- n + m
+    end
+    return n
+end
+
+-- The directory row i stands in: the row itself for a directory, else the one above it, UI_NONE for the root.
+proc et_dir_of(i: u64) -> u64 in any
+    if i >= et_count then return UI_NONE end
+    if et_nodes[i].dir then return i end
+    d = et_nodes[i].depth
+    if d == 0 then return UI_NONE end
+    var k = i
+    while k > 0 do
+        k <- k - 1
+        if et_nodes[k].depth == d - 1 then return k end
+    end
+    return UI_NONE
+end
+
+-- Copies one row into another.
+proc et_copy(dst: @EtNode, src: @EtNode) in any
+    dst.depth <- src.depth
+    dst.dir <- src.dir
+    dst.open <- src.open
+    dst.name_len <- src.name_len
+    mem.copy(&dst.name[0], &src.name[0], src.name_len)
+end
+
+-- Directories first, then by name as the file manager sorts.
+proc et_before(a: @EtNode, b: @EtNode) -> bool in any
+    if a.dir != b.dir then return a.dir end
+    return ui_compare(&a.name[0], a.name_len, &b.name[0], b.name_len) < 0
+end
+
+-- Reads the directory at path into et_tmp at depth, sorted; the count, 0 on an error.
+proc et_read(path: @u8, n: u64, depth: u64) -> u64 in any
+    et_req.path <- path
+    et_req.path_len <- n
+    et_req.buf <- &et_dir_buf[0]
+    et_req.cap <- ET_DIR_BUF
+    got = sys_dir(&et_req)
+    if got == SYS_FAIL then return 0 end
+    var count: u64 = 0
+    var at: u64 = 0
+    while at < got and count < 256 do
+        var e = at
+        while e < got and et_dir_buf[e] != 10 do e <- e + 1 end
+        -- "<kind> <size> <stamp> <name>": the name follows the third space.
+        var spaces: u64 = 0
+        var s = at
+        while s < e and spaces < 3 do
+            if et_dir_buf[s] == ' ' then spaces <- spaces + 1 end
+            s <- s + 1
+        end
+        if spaces == 3 and s < e then
+            node = &et_tmp[count]
+            node.depth <- depth
+            node.dir <- et_dir_buf[at] == 'd'
+            node.open <- false
+            var m = e - s
+            if m > ET_NAME then m <- ET_NAME end
+            mem.copy(&node.name[0], &et_dir_buf[s], m)
+            node.name_len <- m
+            count <- count + 1
+        end
+        at <- e + 1
+    end
+    -- Insertion sort, the lists are short.
+    for i in 1 .. count do
+        var j = i
+        while j > 0 and et_before(&et_tmp[j], &et_tmp[j - 1]) do
+            var swap: EtNode
+            et_copy(&swap, &et_tmp[j])
+            et_copy(&et_tmp[j], &et_tmp[j - 1])
+            et_copy(&et_tmp[j - 1], &swap)
+            j <- j - 1
+        end
+    end
+    return count
+end
+
+-- Makes path the root and lists it.
+proc et_open_root(path: @u8, n: u64) in any
+    var m = n
+    if m > 255 then m <- 255 end
+    mem.copy(&et_root[0], path, m)
+    et_root_len <- m
+    et_full <- false
+    count = et_read(&et_root[0], et_root_len, 0)
+    for i in 0 .. count do
+        et_copy(&et_nodes[i], &et_tmp[i])
+    end
+    et_count <- count
+end
+
+-- Inserts count rows from et_tmp after row i.
+proc et_insert_after(i: u64, count: u64) in any
+    var n = count
+    if et_count + n > ET_MAX then
+        n <- ET_MAX - et_count
+        et_full <- true
+    end
+    var k = et_count
+    while k > i + 1 do
+        k <- k - 1
+        et_copy(&et_nodes[k + n], &et_nodes[k])
+    end
+    for j in 0 .. n do
+        et_copy(&et_nodes[i + 1 + j], &et_tmp[j])
+    end
+    et_count <- et_count + n
+end
+
+-- The rows below directory row i that belong to it.
+proc et_children_end(i: u64) -> u64 in any
+    d = et_nodes[i].depth
+    var k = i + 1
+    while k < et_count and et_nodes[k].depth > d do k <- k + 1 end
+    return k
+end
+
+-- Opens or closes directory row i in place.
+proc et_toggle(i: u64) in any
+    if i >= et_count or not et_nodes[i].dir then return end
+    node = &et_nodes[i]
+    if node.open then
+        e = et_children_end(i)
+        gone = e - i - 1
+        for k in e .. et_count do
+            et_copy(&et_nodes[k - gone], &et_nodes[k])
+        end
+        et_count <- et_count - gone
+        node.open <- false
+        return
+    end
+    var path: [u8; 256]
+    n = et_path(i, &path[0], 256)
+    count = et_read(&path[0], n, node.depth + 1)
+    node.open <- true
+    et_insert_after(i, count)
+end
+
+-- Reads the directory row i stands in again, keeping which of its directories were open one level deep; the root for UI_NONE.
+proc et_refresh(i: u64) in any
+    d = et_dir_of(i)
+    if d == UI_NONE then
+        et_open_root(&et_root[0], et_root_len)
+        return
+    end
+    if et_nodes[d].open then et_toggle(d) end
+    et_toggle(d)
+end
+
+-- The row whose path is path, UI_NONE when the tree does not show it.
+proc et_find(path: @u8, n: u64) -> u64 in any
+    var buf: [u8; 256]
+    for i in 0 .. et_count do
+        m = et_path(i, &buf[0], 256)
+        if ui_bytes_equal(&buf[0], m, path, n) then return i end
+    end
+    return UI_NONE
+end
+
+-- The text of row i for the list: indentation by depth, + or - for a directory, then the name.
+proc et_items(id: u64, index: u64, buf: @u8, cap: u64) -> u64 in any
+    if index >= et_count or cap < 4 then return 0 end
+    node = &et_nodes[index]
+    var n: u64 = 0
+    for k in 0 .. node.depth do
+        if n + 2 < cap then
+            buf[n] <- ' '
+            buf[n + 1] <- ' '
+            n <- n + 2
+        end
+    end
+    if node.dir then
+        if node.open then buf[n] <- '-' else buf[n] <- '+' end
+    else
+        buf[n] <- ' '
+    end
+    buf[n + 1] <- ' '
+    n <- n + 2
+    var m = node.name_len
+    if n + m > cap then m <- cap - n end
+    mem.copy(&buf[n], &node.name[0], m)
+    return n + m
+end

@@ -1,0 +1,436 @@
+-- The stepped jobs of the file manager: copy, move and delete of the marked entries, directories walked through sys_dir, files copied in pieces with progress.
+
+use "pane.tmxl"
+
+const OP_NONE: u64 = 0
+const OP_COPY: u64 = 1
+const OP_MOVE: u64 = 2
+const OP_DELETE: u64 = 3
+
+const OP_IDLE: u64 = 0
+const OP_RUNNING: u64 = 1
+const OP_DONE: u64 = 2
+const OP_FAILED: u64 = 3
+const OP_STOPPED: u64 = 4
+
+const OP_PIECE: u64 = 32768
+const OP_DEPTH: u64 = 32
+const OP_LISTING: u64 = 32768
+
+-- A job: its kind and state, the items of the source pane, the walk through directories as a stack of source and target paths with an index each, the file in progress and the progress counters.
+record FmJob
+    kind        : u64
+    state       : u64
+    src_pane    : u64
+    src_dir     : [u8; 256]
+    src_len     : u64
+    dst_dir     : [u8; 256]
+    dst_len     : u64
+    items       : [u64; 1024]
+    item_count  : u64
+    item_at     : u64
+    deleting    : bool
+    depth       : u64
+    stack_src   : [u8; 8192]
+    stack_dst   : [u8; 8192]
+    stack_slen  : [u64; 32]
+    stack_dlen  : [u64; 32]
+    stack_index : [u64; 32]
+    file_active : bool
+    file_src    : [u8; 256]
+    file_slen   : u64
+    file_dst    : [u8; 256]
+    file_dlen   : u64
+    file_size   : u64
+    file_off    : u64
+    piece       : [u8; 32768]
+    listing     : [u8; 32768]
+    done_files  : u64
+    done_bytes  : u64
+    err         : u64
+    cur_name    : [u8; 64]
+    cur_len     : u64
+end
+
+static fm_job : FmJob
+static fm_op_stat : Stat
+
+proc fm_job_running() -> bool in any
+    return fm_job.state == OP_RUNNING
+end
+
+-- Starts a job of the kind on the marked entries of the source pane, or on the entry under its cursor, into the directory; false with nothing to do.
+proc fm_job_start(kind: u64, src: @FmPane, dst: @u8, dlen: u64) -> bool in any
+    j = &fm_job
+    j.kind <- kind
+    j.src_pane <- src.id
+    j.src_len <- src.path_len
+    mem.copy(&j.src_dir[0], &src.path[0], src.path_len)
+    j.dst_len <- dlen
+    if dlen > 256 then return false end
+    mem.copy(&j.dst_dir[0], dst, dlen)
+    j.item_count <- 0
+    for i in 0 .. src.shown do
+        if src.all[src.order[i]].marked then
+            j.items[j.item_count] <- i
+            j.item_count <- j.item_count + 1
+        end
+    end
+    if j.item_count == 0 then
+        if src.list.cursor >= src.shown then return false end
+        j.items[0] <- src.list.cursor
+        j.item_count <- 1
+    end
+    j.item_at <- 0
+    j.deleting <- false
+    j.depth <- 0
+    j.file_active <- false
+    j.done_files <- 0
+    j.done_bytes <- 0
+    j.err <- 0
+    j.cur_len <- 0
+    j.state <- OP_RUNNING
+    return true
+end
+
+proc fm_job_fail(j: @FmJob) in any
+    j.err <- sys_errno()
+    if j.file_active then
+        sys_stream_end(false)
+        j.file_active <- false
+    end
+    j.state <- OP_FAILED
+end
+
+-- Stops the job between two pieces; a file half written goes.
+proc fm_job_stop() in any
+    j = &fm_job
+    if j.state != OP_RUNNING then return end
+    if j.file_active then
+        sys_stream_end(false)
+        j.file_active <- false
+    end
+    j.state <- OP_STOPPED
+end
+
+-- Notes the name the progress line shows.
+proc fm_job_note(j: @FmJob, name: @u8, n: u64) in any
+    var count = n
+    if count > 64 then count <- 64 end
+    mem.copy(&j.cur_name[0], name, count)
+    j.cur_len <- count
+end
+
+-- Pushes a directory to walk: its source path and, for a copy, its target path.
+proc fm_job_push(j: @FmJob, src: @u8, sn: u64, dst: @u8, dn: u64) -> bool in any
+    if j.depth >= OP_DEPTH or sn > 256 or dn > 256 then return false end
+    d = j.depth
+    mem.copy(&j.stack_src[d * 256], src, sn)
+    j.stack_slen[d] <- sn
+    mem.copy(&j.stack_dst[d * 256], dst, dn)
+    j.stack_dlen[d] <- dn
+    j.stack_index[d] <- 0
+    j.depth <- d + 1
+    return true
+end
+
+-- Lists a directory into the job's buffer and gives entry k of it: its kind, size and name; false past the end.
+proc fm_job_nth(j: @FmJob, dir: @u8, dn: u64, k: u64, kind: @u64, size: @u64, name: @u8, nlen: @u64) -> bool in any
+    var r: DirReq
+    r.path <- dir
+    r.path_len <- dn
+    r.buf <- &j.listing[0]
+    r.cap <- OP_LISTING
+    n = sys_dir(&r)
+    if n == SYS_FAIL then return false end
+    var at: u64 = 0
+    var index: u64 = 0
+    while at < n do
+        var e = at
+        while e < n and j.listing[e] != 10 do e <- e + 1 end
+        if e > at + 6 then
+            if index == k then
+                c = j.listing[at]
+                kind^ <- FILE_KIND_OTHER
+                if c == 'f' then kind^ <- FILE_KIND_FILE end
+                if c == 'd' then kind^ <- FILE_KIND_DIR end
+                if c == 'l' then kind^ <- FILE_KIND_LINK end
+                var i = at + 2
+                var sz: u64 = 0
+                while i < e and j.listing[i] != ' ' do
+                    sz <- sz * 10 + (j.listing[i] - '0') as u64
+                    i <- i + 1
+                end
+                i <- i + 1
+                while i < e and j.listing[i] != ' ' do i <- i + 1 end
+                i <- i + 1
+                size^ <- sz
+                var count = e - i
+                if count > 255 then count <- 255 end
+                mem.copy(name, &j.listing[i], count)
+                nlen^ <- count
+                return true
+            end
+            index <- index + 1
+        end
+        at <- e + 1
+    end
+    return false
+end
+
+-- Starts the copy of one file: its size from stat, the target as a stream.
+proc fm_job_file_begin(j: @FmJob, src: @u8, sn: u64, dst: @u8, dn: u64) -> bool in any
+    var sr: StatReq
+    sr.path <- src
+    sr.path_len <- sn
+    sr.out <- &fm_op_stat
+    if not sys_stat(&sr) then return false end
+    if not sys_stream_begin(dst, dn, fm_op_stat.size) then return false end
+    mem.copy(&j.file_src[0], src, sn)
+    j.file_slen <- sn
+    mem.copy(&j.file_dst[0], dst, dn)
+    j.file_dlen <- dn
+    j.file_size <- fm_op_stat.size
+    j.file_off <- 0
+    j.file_active <- true
+    fm_job_note(j, src, sn)
+    return true
+end
+
+-- Copies the next piece of the file in progress; false when the file is done or failed.
+proc fm_job_file_step(j: @FmJob) -> bool in any
+    if j.file_off >= j.file_size then
+        j.file_active <- false
+        if not sys_stream_end(true) then
+            j.err <- sys_errno()
+            j.state <- OP_FAILED
+            return false
+        end
+        j.done_files <- j.done_files + 1
+        return false
+    end
+    var r: FileReq
+    r.path <- &j.file_src[0]
+    r.path_len <- j.file_slen
+    r.offset <- j.file_off
+    r.buf <- &j.piece[0]
+    r.len <- OP_PIECE
+    if j.file_size - j.file_off < OP_PIECE then r.len <- j.file_size - j.file_off end
+    got = sys_read(&r)
+    if got == SYS_FAIL or got == 0 then
+        if got == 0 then j.file_size <- j.file_off end
+        if got == SYS_FAIL then
+            fm_job_fail(j)
+            return false
+        end
+        return true
+    end
+    if not sys_stream_put(&j.piece[0], got) then
+        fm_job_fail(j)
+        return false
+    end
+    j.file_off <- j.file_off + got
+    j.done_bytes <- j.done_bytes + got
+    return true
+end
+
+-- Removes one path; a missing one counts as removed.
+proc fm_job_remove(j: @FmJob, path: @u8, n: u64) -> bool in any
+    fm_job_note(j, path, n)
+    if sys_remove(path, n) then
+        j.done_files <- j.done_files + 1
+        return true
+    end
+    if sys_errno() == SYS_E_NOT_FOUND then return true end
+    fm_job_fail(j)
+    return false
+end
+
+-- One step of the walk inside a directory on the stack; false when the job ended.
+proc fm_job_walk(j: @FmJob) -> bool in any
+    d = j.depth - 1
+    src = &j.stack_src[d * 256]
+    sn = j.stack_slen[d]
+    dst = &j.stack_dst[d * 256]
+    dn = j.stack_dlen[d]
+    var kind: u64 = 0
+    var size: u64 = 0
+    var name: [u8; 256]
+    var nlen: u64 = 0
+    deleting = j.kind == OP_DELETE or j.deleting
+    var index = j.stack_index[d]
+    if deleting then index <- 0 end
+    if not fm_job_nth(j, src, sn, index, &kind, &size, &name[0], &nlen) then
+        if sys_errno() != 0 and sys_errno() != SYS_E_NO_SPACE then
+            fm_job_fail(j)
+            return false
+        end
+        -- The directory is done: a deletion removes it now, a copy just leaves it.
+        j.depth <- d
+        if deleting then return fm_job_remove(j, src, sn) end
+        return true
+    end
+    j.stack_index[d] <- index + 1
+    var child: [u8; 256]
+    cn = fm_join(src, sn, &name[0], nlen, &child[0], 256)
+    if cn == 0 then
+        j.err <- SYS_E_NAME
+        j.state <- OP_FAILED
+        return false
+    end
+    if deleting then
+        if kind == FILE_KIND_DIR then
+            if not fm_job_push(j, &child[0], cn, &child[0], 0) then
+                j.err <- SYS_E_NO_SPACE
+                j.state <- OP_FAILED
+                return false
+            end
+            return true
+        end
+        return fm_job_remove(j, &child[0], cn)
+    end
+    var target: [u8; 256]
+    tn = fm_join(dst, dn, &name[0], nlen, &target[0], 256)
+    if tn == 0 then
+        j.err <- SYS_E_NAME
+        j.state <- OP_FAILED
+        return false
+    end
+    if kind == FILE_KIND_DIR then
+        if not sys_mkdir(&target[0], tn) and sys_errno() != SYS_E_EXISTS then
+            fm_job_fail(j)
+            return false
+        end
+        if not fm_job_push(j, &child[0], cn, &target[0], tn) then
+            j.err <- SYS_E_NO_SPACE
+            j.state <- OP_FAILED
+            return false
+        end
+        return true
+    end
+    if kind != FILE_KIND_FILE then return true end
+    if not fm_job_file_begin(j, &child[0], cn, &target[0], tn) then
+        fm_job_fail(j)
+        return false
+    end
+    return true
+end
+
+-- Takes the next item of the source pane: a rename for a move on the same volume, else a copy or a delete that may walk a directory.
+proc fm_job_next_item(j: @FmJob) -> bool in any
+    if j.item_at >= j.item_count then
+        j.state <- OP_DONE
+        return false
+    end
+    p = fm_pane(j.src_pane)
+    index = j.items[j.item_at]
+    if index >= p.shown then
+        j.item_at <- j.item_at + 1
+        return true
+    end
+    e = fm_pane_entry(p, index)
+    sn = fm_join(&j.src_dir[0], j.src_len, &p.raw[e.off], e.nlen, &j.file_src[0], 256)
+    dn = fm_join(&j.dst_dir[0], j.dst_len, &p.raw[e.off], e.nlen, &j.file_dst[0], 256)
+    if sn == 0 or dn == 0 then
+        j.err <- SYS_E_NAME
+        j.state <- OP_FAILED
+        return false
+    end
+    fm_job_note(j, &p.raw[e.off], e.nlen)
+    if j.kind == OP_DELETE then
+        j.item_at <- j.item_at + 1
+        if e.kind == FILE_KIND_DIR then
+            if not fm_job_push(j, &j.file_src[0], sn, &j.file_src[0], 0) then
+                j.err <- SYS_E_NO_SPACE
+                j.state <- OP_FAILED
+                return false
+            end
+            return true
+        end
+        return fm_job_remove(j, &j.file_src[0], sn)
+    end
+    if j.kind == OP_MOVE then
+        var rr: RenameReq
+        rr.old <- &j.file_src[0]
+        rr.old_len <- sn
+        rr.new <- &j.file_dst[0]
+        rr.new_len <- dn
+        if sys_rename(&rr) then
+            j.done_files <- j.done_files + 1
+            j.item_at <- j.item_at + 1
+            return true
+        end
+        if sys_errno() != SYS_E_CROSS then
+            fm_job_fail(j)
+            return false
+        end
+    end
+    if e.kind == FILE_KIND_DIR then
+        if not sys_mkdir(&j.file_dst[0], dn) and sys_errno() != SYS_E_EXISTS then
+            fm_job_fail(j)
+            return false
+        end
+        if not fm_job_push(j, &j.file_src[0], sn, &j.file_dst[0], dn) then
+            j.err <- SYS_E_NO_SPACE
+            j.state <- OP_FAILED
+            return false
+        end
+        if j.kind != OP_MOVE then j.item_at <- j.item_at + 1 end
+        return true
+    end
+    if e.kind != FILE_KIND_FILE then
+        j.item_at <- j.item_at + 1
+        return true
+    end
+    if not fm_job_file_begin(j, &j.file_src[0], sn, &j.file_dst[0], dn) then
+        fm_job_fail(j)
+        return false
+    end
+    if j.kind != OP_MOVE then j.item_at <- j.item_at + 1 end
+    return true
+end
+
+-- Does one share of the job: a piece of a file, one entry of a directory, or the next item; true while the job runs on.
+proc fm_job_step() -> bool in any
+    j = &fm_job
+    if j.state != OP_RUNNING then return false end
+    if j.file_active then
+        if fm_job_file_step(j) then return true end
+        if j.state != OP_RUNNING then return false end
+        -- A moved file across volumes is removed from the source once it arrived.
+        if j.kind == OP_MOVE and j.depth == 0 then
+            removed = fm_job_remove(j, &j.file_src[0], j.file_slen)
+            j.item_at <- j.item_at + 1
+            return removed
+        end
+        return true
+    end
+    if j.depth > 0 then
+        if not fm_job_walk(j) then return false end
+        -- A moved directory across volumes is deleted once its copy is complete.
+        if j.depth == 0 and j.kind == OP_MOVE and not j.deleting then
+            j.deleting <- true
+            return true
+        end
+        if j.depth == 0 and j.kind == OP_MOVE and j.deleting then
+            j.deleting <- false
+            j.item_at <- j.item_at + 1
+        end
+        return true
+    end
+    if j.kind == OP_MOVE and j.deleting then
+        -- The copy of the item is complete; walk it again to delete the source.
+        p = fm_pane(j.src_pane)
+        index = j.items[j.item_at]
+        e = fm_pane_entry(p, index)
+        var src: [u8; 256]
+        sn = fm_join(&j.src_dir[0], j.src_len, &p.raw[e.off], e.nlen, &src[0], 256)
+        if not fm_job_push(j, &src[0], sn, &src[0], 0) then
+            j.err <- SYS_E_NO_SPACE
+            j.state <- OP_FAILED
+            return false
+        end
+        return true
+    end
+    return fm_job_next_item(j)
+end

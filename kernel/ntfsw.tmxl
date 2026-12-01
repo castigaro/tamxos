@@ -1,0 +1,1742 @@
+-- Writing NTFS as a rescue system: directories are made and removed, files written whole or in pieces, renamed and removed; each change writes the index of every directory it touches anew, and $LogFile is emptied before the first one as ntfs-3g does.
+
+use "ntfs.tmxl"
+use "rtc.tmxl"
+
+const NTW_OK: u64 = 0
+const NTW_RO_HIBER: u64 = 101
+const NTW_RO_DIRTY: u64 = 102
+const NTW_RO_FORMAT: u64 = 103
+
+const NTW_A_SI: u64 = 0x10
+const NTW_A_BITMAP: u64 = 0xB0
+const NTW_FIRST_FREE: u64 = 24
+const NTW_ENTS_CAP: u64 = 1048576
+const NTW_ENT_MAX: u64 = 16384
+const NTW_FRAGS: u64 = 256
+const NTW_TIME_BASE: u64 = 11644473600
+const NTW_SI_ARCHIVE: u64 = 0x20
+const NTW_FN_DIR: u64 = 0x10000000
+const NTW_POSIX: u64 = 0
+const NTW_DOS: u64 = 2
+const NTW_SEC_DEFAULT: u64 = 0x100
+const NTW_EXTEND: u64 = 11
+const NTW_A_OBJID: u64 = 0x40
+const NTW_IX_I30: u64 = 0
+const NTW_IX_R: u64 = 1
+const NTW_IX_O: u64 = 2
+
+-- The clock, a hook so that host tests run without the CMOS ports.
+static ntw_clock : proc() -> u64 in fs in fs = fs_unix
+
+-- The mount the maps below belong to, the up-case table, and whether $LogFile was emptied.
+static ntw_gen : u64 in fs
+static ntw_up : [u8; 131072] in fs
+static ntw_log_done : bool in fs
+static ntw_bmp : NtfsRuns in fs
+static ntw_mbmp : NtfsRuns in fs
+static ntw_lruns : NtfsRuns in fs
+static ntw_truns : NtfsRuns in fs
+static ntw_fruns : NtfsRuns in fs
+static ntw_hint : u64 in fs
+
+-- Two chunks of 4 KiB in cache, of $Bitmap (0) and of the bitmap of $MFT (1).
+static ntw_bc : [u8; 8192] in fs
+static ntw_bc_at : [u64; 2] in fs
+static ntw_bc_dirty : [bool; 2] in fs
+
+-- The runs ntw_alloc took.
+static ntw_al_lcn : [u64; 256] in fs
+static ntw_al_len : [u64; 256] in fs
+static ntw_al_n : u64 in fs
+
+static ntw_cbuf : [u8; 65536] in fs
+static ntw_out : [u8; 4096] in fs
+static ntw_tail : [u8; 4096] in fs
+static ntw_abuf : [u8; 4096] in fs
+static ntw_blk : [u8; 4096] in fs
+static ntw_ibmp : [u8; 4096] in fs
+static ntw_drec : [u8; 4096] in fs
+static ntw_frec : [u8; 4096] in fs
+static ntw_vrec : [u8; 4096] in fs
+static ntw_srec : [u8; 4096] in fs
+static ntw_mrec : [u8; 4096] in fs
+static ntw_fn : [u8; 1024] in fs
+static ntw_fn_len : u64 in fs
+
+-- The index being changed: a directory's $I30, or $R of $Reparse or $O of $ObjId.
+static ntw_ix : u64 in fs
+
+-- The entries of the index being changed: their bytes without child pointers, and their offsets in collation order.
+static ntw_ents : [u8; 1048576] in fs
+static ntw_ent_used : u64 in fs
+static ntw_ent_at : [u32; 16384] in fs
+static ntw_ent_n : u64 in fs
+static ntw_sort_tmp : [u32; 16384] in fs
+
+-- One level of the index being built: its entries and the child of each gap, and the level above.
+static ntw_lvl_e : [u32; 16384] in fs
+static ntw_lvl_c : [u64; 16385] in fs
+static ntw_lvl_n : u64 in fs
+static ntw_nxt_e : [u32; 16384] in fs
+static ntw_nxt_c : [u64; 16385] in fs
+static ntw_nxt_n : u64 in fs
+static ntw_blk_next : u64 in fs
+static ntw_top : u64 in fs
+
+-- The name of the change, in UTF-16, and its parent directory.
+static ntw_name : [u8; 512] in fs
+static ntw_name_n : u64 in fs
+static ntw_pno : u64 in fs
+static ntw_pseq : u64 in fs
+static ntw_psec : u64 in fs
+
+-- The file written in pieces.
+static ntw_st_on : bool in fs
+static ntw_st_path : [u8; 1024] in fs
+static ntw_st_len : u64 in fs
+static ntw_st_size : u64 in fs
+static ntw_st_pos : u64 in fs
+
+-- Bytes
+
+proc ntw_w16(p: @u8, at: u64, v: u64) in fs
+    p[at] <- (v & 0xFF) as u8
+    p[at + 1] <- (v >> 8 & 0xFF) as u8
+end
+
+proc ntw_w32(p: @u8, at: u64, v: u64) in fs
+    ntw_w16(p, at, v & 0xFFFF)
+    ntw_w16(p, at + 2, v >> 16 & 0xFFFF)
+end
+
+proc ntw_w64(p: @u8, at: u64, v: u64) in fs
+    ntw_w32(p, at, v & 0xFFFFFFFF)
+    ntw_w32(p, at + 4, v >> 32)
+end
+
+proc ntw_align8(v: u64) -> u64 in fs
+    return (v + 7) & (NTFS_NONE << 3)
+end
+
+proc ntw_now() -> u64 in fs
+    return (ntw_clock() + NTW_TIME_BASE) * 10000000
+end
+
+-- Streams
+
+-- Writes n bytes of buf to the non-resident stream r at offset, whole sectors straight and parts of sectors through the cluster.
+proc ntw_stream_write(r: @NtfsRuns, offset: u64, buf: @u8, n: u64) -> bool in fs
+    if r.resident then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    var done: u64 = 0
+    var k: u64 = 0
+    while done < n do
+        pos = offset + done
+        vcn = pos / ntfs_cluster
+        off = pos % ntfs_cluster
+        if k >= r.n or vcn < r.vcn[k] or vcn >= r.vcn[k] + r.len[k] then
+            k <- 0
+            while k < r.n and not (vcn >= r.vcn[k] and vcn < r.vcn[k] + r.len[k]) do k <- k + 1 end
+        end
+        if k == r.n or r.lcn[k] == NTFS_SPARSE then return ntfs_fail(FAT_E_DAMAGED) end
+        lcn = r.lcn[k] + vcn - r.vcn[k]
+        left = (r.vcn[k] + r.len[k] - vcn) * ntfs_cluster - off
+        var part = n - done
+        if part > left then part <- left end
+        if lcn + (off + part + ntfs_cluster - 1) / ntfs_cluster > ntfs_clusters then return ntfs_fail(FAT_E_DAMAGED) end
+        sector = ntfs_first + lcn * ntfs_cluster / BLK_SECTOR
+        if off % BLK_SECTOR == 0 and part % BLK_SECTOR == 0 then
+            if not blkdev_write(ntfs_dev, sector + off / BLK_SECTOR, part / BLK_SECTOR, &buf[done]) then return ntfs_fail(FAT_E_IO) end
+        else
+            -- A part of a sector: the cluster is read, changed and written back.
+            var piece = ntfs_cluster - off
+            if piece > part then piece <- part end
+            part <- piece
+            spc = ntfs_cluster / BLK_SECTOR
+            if not blkdev_read(ntfs_dev, sector, spc, &ntw_cbuf[0]) then return ntfs_fail(FAT_E_IO) end
+            mem.copy(&ntw_cbuf[off], &buf[done], part)
+            if not blkdev_write(ntfs_dev, sector, spc, &ntw_cbuf[0]) then return ntfs_fail(FAT_E_IO) end
+        end
+        done <- done + part
+    end
+    return true
+end
+
+-- Bitmaps
+
+proc ntw_bmap(id: u64) -> @NtfsRuns in fs
+    if id == 0 then return &ntw_bmp end
+    return &ntw_mbmp
+end
+
+proc ntw_bits_flush(id: u64) -> bool in fs
+    if not ntw_bc_dirty[id] then return true end
+    r = ntw_bmap(id)
+    at = ntw_bc_at[id]
+    var n = r.size - at
+    if n > 4096 then n <- 4096 end
+    if not ntw_stream_write(r, at, &ntw_bc[id * 4096], n) then return false end
+    ntw_bc_dirty[id] <- false
+    return true
+end
+
+-- Brings the chunk of bitmap id that holds byte into the cache.
+proc ntw_bits_at(id: u64, byte: u64) -> bool in fs
+    chunk = byte - byte % 4096
+    if ntw_bc_at[id] == chunk then return true end
+    if not ntw_bits_flush(id) then return false end
+    r = ntw_bmap(id)
+    if chunk >= r.size then return ntfs_fail(FAT_E_DAMAGED) end
+    var n = r.size - chunk
+    if n > 4096 then n <- 4096 end
+    mem.set(&ntw_bc[id * 4096], 0xFF, 4096)
+    ntw_bc_at[id] <- NTFS_NONE
+    if not ntfs_stream_read(r, chunk, &ntw_bc[id * 4096], n) then return false end
+    ntw_bc_at[id] <- chunk
+    return true
+end
+
+-- The byte of bitmap id that holds bit i; 0xFF past its end or on an error.
+proc ntw_bits_byte(id: u64, i: u64) -> u64 in fs
+    if not ntw_bits_at(id, i / 8) then return 0xFF end
+    return ntw_bc[id * 4096 + (i / 8) % 4096] as u64
+end
+
+proc ntw_bit(id: u64, i: u64) -> bool in fs
+    return ntw_bits_byte(id, i) >> (i % 8) & 1 != 0
+end
+
+proc ntw_bit_set(id: u64, i: u64, v: bool) -> bool in fs
+    if not ntw_bits_at(id, i / 8) then return false end
+    at = id * 4096 + (i / 8) % 4096
+    m = (1 << (i % 8)) as u8
+    if v then ntw_bc[at] <- ntw_bc[at] | m else ntw_bc[at] <- ntw_bc[at] & ~m end
+    ntw_bc_dirty[id] <- true
+    return true
+end
+
+proc ntw_free_run(lcn: u64, len: u64) -> bool in fs
+    for c in 0 .. len do
+        if lcn + c < ntfs_clusters and not ntw_bit_set(0, lcn + c, false) then return false end
+    end
+    return true
+end
+
+-- True when the n clusters from lcn are all free.
+proc ntw_free_at(lcn: u64, n: u64) -> bool in fs
+    if lcn + n > ntfs_clusters then return false end
+    for c in 0 .. n do
+        if ntw_bit(0, lcn + c) then return false end
+    end
+    return true
+end
+
+-- The first cluster of a free run of count clusters, searched once around the volume from the hint; NTFS_NONE when there is none.
+proc ntw_find_run(count: u64) -> u64 in fs
+    var c = ntw_hint
+    var seen: u64 = 0
+    var start: u64 = 0
+    var run: u64 = 0
+    while seen < ntfs_clusters + count do
+        if c >= ntfs_clusters then
+            c <- 0
+            run <- 0
+        end
+        if run == 0 and c % 8 == 0 and c + 8 <= ntfs_clusters and ntw_bits_byte(0, c) == 0xFF then
+            c <- c + 8
+            seen <- seen + 8
+            continue
+        end
+        if ntw_bit(0, c) then
+            run <- 0
+        else
+            if run == 0 then start <- c end
+            run <- run + 1
+            if run == count then return start end
+        end
+        c <- c + 1
+        seen <- seen + 1
+    end
+    return NTFS_NONE
+end
+
+-- Takes the count clusters from start as one run.
+proc ntw_take(start: u64, count: u64) -> bool in fs
+    ntw_al_lcn[0] <- start
+    ntw_al_len[0] <- count
+    ntw_al_n <- 1
+    for j in 0 .. count do
+        if not ntw_bit_set(0, start + j, true) then return false end
+    end
+    ntw_hint <- start + count
+    return true
+end
+
+-- Takes count free clusters into ntw_al_* and marks them: right after near when they are free there, else in one run, else in at most NTW_FRAGS runs; false when the volume has too few.
+proc ntw_alloc(count: u64, near: u64) -> bool in fs
+    ntw_al_n <- 0
+    if count == 0 then return true end
+    if near != NTFS_NONE and ntw_free_at(near, count) then return ntw_take(near, count) end
+    s = ntw_find_run(count)
+    if s != NTFS_NONE then return ntw_take(s, count) end
+    var need = count
+    var c = ntw_hint
+    var seen: u64 = 0
+    while need > 0 and seen < ntfs_clusters do
+        if c >= ntfs_clusters then c <- 0 end
+        if c % 8 == 0 and c + 8 <= ntfs_clusters and ntw_bits_byte(0, c) == 0xFF then
+            c <- c + 8
+            seen <- seen + 8
+            continue
+        end
+        if ntw_bit(0, c) then
+            c <- c + 1
+            seen <- seen + 1
+            continue
+        end
+        start = c
+        var run: u64 = 0
+        while c < ntfs_clusters and run < need and not ntw_bit(0, c) do
+            run <- run + 1
+            c <- c + 1
+        end
+        seen <- seen + run
+        if ntw_al_n == NTW_FRAGS then return ntfs_fail(FAT_E_NO_SPACE) end
+        ntw_al_lcn[ntw_al_n] <- start
+        ntw_al_len[ntw_al_n] <- run
+        ntw_al_n <- ntw_al_n + 1
+        need <- need - run
+    end
+    if need > 0 then return ntfs_fail(FAT_E_NO_SPACE) end
+    for k in 0 .. ntw_al_n do
+        for j in 0 .. ntw_al_len[k] do
+            if not ntw_bit_set(0, ntw_al_lcn[k] + j, true) then return false end
+        end
+    end
+    ntw_hint <- c
+    return true
+end
+
+proc ntw_unalloc() in fs
+    for k in 0 .. ntw_al_n do ntw_free_run(ntw_al_lcn[k], ntw_al_len[k]) end
+    ntw_al_n <- 0
+end
+
+-- The cluster after the last run of r, where it would best grow; NTFS_NONE when it has none.
+proc ntw_end_of(r: @NtfsRuns) -> u64 in fs
+    if r.n == 0 or r.lcn[r.n - 1] == NTFS_SPARSE then return NTFS_NONE end
+    return r.lcn[r.n - 1] + r.len[r.n - 1]
+end
+
+-- Appends the runs ntw_alloc took to r, after its last cluster.
+proc ntw_runs_append(r: @NtfsRuns) -> bool in fs
+    var v: u64 = 0
+    if r.n > 0 then v <- r.vcn[r.n - 1] + r.len[r.n - 1] end
+    for k in 0 .. ntw_al_n do
+        -- A run that goes on where the last one ends makes it longer.
+        if r.n > 0 and r.lcn[r.n - 1] != NTFS_SPARSE and r.lcn[r.n - 1] + r.len[r.n - 1] == ntw_al_lcn[k] then
+            r.len[r.n - 1] <- r.len[r.n - 1] + ntw_al_len[k]
+            v <- v + ntw_al_len[k]
+            continue
+        end
+        if r.n == r.cap then return ntfs_fail(FAT_E_UNSUPPORTED) end
+        r.vcn[r.n] <- v
+        r.lcn[r.n] <- ntw_al_lcn[k]
+        r.len[r.n] <- ntw_al_len[k]
+        r.n <- r.n + 1
+        v <- v + ntw_al_len[k]
+    end
+    return true
+end
+
+-- Frees the clusters of the non-resident attributes of the record at p.
+proc ntw_free_attrs(p: @u8) -> bool in fs
+    var at = ntfs_r16(p, 0x14)
+    used = ntfs_r32(p, 0x18)
+    while at + 16 <= used do
+        ty = ntfs_r32(p, at)
+        if ty == NTFS_A_END then return true end
+        len = ntfs_r32(p, at + 4)
+        if len < 16 or at + len > used then return ntfs_fail(FAT_E_DAMAGED) end
+        if p[at + 8] != 0 then
+            ntfs_runs_clear(&ntw_truns)
+            ntw_truns.cap <- NTFS_DATA_RUNS
+            ro = ntfs_r16(p, at + 0x20)
+            if ro >= len or not ntfs_runs_decode(&ntw_truns, &p[at + ro], len - ro, ntfs_r64(p, at + 0x10)) then return false end
+            for k in 0 .. ntw_truns.n do
+                if ntw_truns.lcn[k] != NTFS_SPARSE and not ntw_free_run(ntw_truns.lcn[k], ntw_truns.len[k]) then return false end
+            end
+        end
+        at <- at + len
+    end
+    return true
+end
+
+-- Records
+
+-- Protects the record or index block of size bytes at p with the next update sequence number.
+proc ntw_protect(p: @u8, size: u64) in fs
+    at = ntfs_r16(p, 4)
+    count = ntfs_r16(p, 6)
+    var usn = ntfs_r16(p, at) + 1
+    if usn == 0 or usn >= 0xFFFF then usn <- 1 end
+    ntw_w16(p, at, usn)
+    for i in 1 .. count do
+        e = i * BLK_SECTOR - 2
+        p[at + 2 * i] <- p[e]
+        p[at + 2 * i + 1] <- p[e + 1]
+        ntw_w16(p, e, usn)
+    end
+end
+
+-- Writes the record at p (its fixups undone) as record no; records 0 to 3 go to $MFTMirr too.
+proc ntw_rec_write(no: u64, p: @u8) -> bool in fs
+    ntw_protect(p, ntfs_rec_size)
+    mem.copy(&ntw_out[0], p, ntfs_rec_size)
+    -- The working copy keeps its sector ends, as a read with ntfs_fixup gives them.
+    at = ntfs_r16(p, 4)
+    count = ntfs_r16(p, 6)
+    for i in 1 .. count do
+        e = i * BLK_SECTOR - 2
+        p[e] <- p[at + 2 * i]
+        p[e + 1] <- p[at + 2 * i + 1]
+    end
+    if not ntw_stream_write(&ntfs_mft, no * ntfs_rec_size, &ntw_out[0], ntfs_rec_size) then return false end
+    if no < 4 then
+        mirr = ntfs_r64(&ntfs_boot[0], 0x38)
+        if mirr >= ntfs_clusters then return ntfs_fail(FAT_E_DAMAGED) end
+        sector = ntfs_first + (mirr * ntfs_cluster + no * ntfs_rec_size) / BLK_SECTOR
+        if not blkdev_write(ntfs_dev, sector, ntfs_rec_size / BLK_SECTOR, &ntw_out[0]) then return ntfs_fail(FAT_E_IO) end
+    end
+    return true
+end
+
+-- Removes the attribute at offset at from the record at p.
+proc ntw_attr_cut(p: @u8, at: u64) in fs
+    len = ntfs_r32(p, at + 4)
+    used = ntfs_r32(p, 0x18)
+    mem.copy(&p[at], &p[at + len], used - at - len)
+    mem.set(&p[used - len], 0, len)
+    ntw_w32(p, 0x18, used - len)
+end
+
+-- Inserts the attribute of len bytes at a into the record at p after those of its type or lower, with a new instance number; false when it has no room.
+proc ntw_attr_put(p: @u8, a: @u8, len: u64) -> bool in fs
+    used = ntfs_r32(p, 0x18)
+    if used + len > ntfs_rec_size then return ntfs_fail(FAT_E_NO_SPACE) end
+    t = ntfs_r32(a, 0)
+    var at = ntfs_r16(p, 0x14)
+    while at < used do
+        ty = ntfs_r32(p, at)
+        if ty == NTFS_A_END or ty > t then break end
+        at <- at + ntfs_r32(p, at + 4)
+    end
+    tail = used - at
+    mem.copy(&ntw_tail[0], &p[at], tail)
+    mem.copy(&p[at], a, len)
+    mem.copy(&p[at + len], &ntw_tail[0], tail)
+    id = ntfs_r16(p, 0x28)
+    ntw_w16(p, at + 0x0E, id)
+    ntw_w16(p, 0x28, id + 1)
+    ntw_w32(p, 0x18, used + len)
+    return true
+end
+
+-- Builds a resident attribute of type t with the ASCII name name and the vlen bytes at v into out; its length.
+proc ntw_res_attr(out: @u8, t: u64, name: str, v: @u8, vlen: u64, rflags: u64) -> u64 in fs
+    nl = name.len
+    vo = ntw_align8(0x18 + 2 * nl)
+    len = ntw_align8(vo + vlen)
+    mem.set(out, 0, len)
+    ntw_w32(out, 0, t)
+    ntw_w32(out, 4, len)
+    out[9] <- nl as u8
+    ntw_w16(out, 0x0A, 0x18)
+    ntw_w32(out, 0x10, vlen)
+    ntw_w16(out, 0x14, vo)
+    out[0x16] <- rflags as u8
+    for k in 0 .. nl do out[0x18 + 2 * k] <- name.bytes[k] end
+    if vlen > 0 then mem.copy(&out[vo], v, vlen) end
+    return len
+end
+
+-- The bytes a signed value v needs in a run list.
+proc ntw_sbytes(v: u64) -> u64 in fs
+    for n in 1 .. 8 do
+        s = 8 * n
+        lo = v & ((1 << s) - 1)
+        var x = lo
+        if lo & (1 << (s - 1)) != 0 then x <- lo | (NTFS_NONE << s) end
+        if x == v then return n end
+    end
+    return 8
+end
+
+-- Encodes the runs of r into out; the length with the closing zero, or 0 when cap is too small.
+proc ntw_runs_encode(r: @NtfsRuns, out: @u8, cap: u64) -> u64 in fs
+    var at: u64 = 0
+    var prev: u64 = 0
+    for k in 0 .. r.n do
+        nl = ntw_sbytes(r.len[k])
+        var no: u64 = 0
+        var d: u64 = 0
+        if r.lcn[k] != NTFS_SPARSE then
+            d <- r.lcn[k] - prev
+            no <- ntw_sbytes(d)
+            prev <- r.lcn[k]
+        end
+        if at + 1 + nl + no + 1 > cap then return 0 end
+        out[at] <- (nl | (no << 4)) as u8
+        for j in 0 .. nl do out[at + 1 + j] <- (r.len[k] >> (8 * j) & 0xFF) as u8 end
+        for j in 0 .. no do out[at + 1 + nl + j] <- (d >> (8 * j) & 0xFF) as u8 end
+        at <- at + 1 + nl + no
+    end
+    out[at] <- 0
+    return at + 1
+end
+
+-- Builds a non-resident attribute of type t named name over the runs of r with the given sizes into out; its length, or 0 when the runs do not fit.
+proc ntw_nonres_attr(out: @u8, t: u64, name: str, r: @NtfsRuns, alloc: u64, size: u64, init: u64) -> u64 in fs
+    nl = name.len
+    ro = ntw_align8(0x40 + 2 * nl)
+    mem.set(out, 0, ro)
+    rl = ntw_runs_encode(r, &out[ro], 4096 - ro - 8)
+    if rl == 0 then return 0 end
+    len = ntw_align8(ro + rl)
+    mem.set(&out[ro + rl], 0, len - ro - rl)
+    ntw_w32(out, 0, t)
+    ntw_w32(out, 4, len)
+    out[8] <- 1
+    out[9] <- nl as u8
+    ntw_w16(out, 0x0A, 0x40)
+    var last: u64 = 0
+    if r.n > 0 then last <- r.vcn[r.n - 1] + r.len[r.n - 1] - 1 end
+    ntw_w64(out, 0x18, last)
+    ntw_w16(out, 0x20, ro)
+    ntw_w64(out, 0x28, alloc)
+    ntw_w64(out, 0x30, size)
+    ntw_w64(out, 0x38, init)
+    for k in 0 .. nl do out[0x40 + 2 * k] <- name.bytes[k] end
+    return len
+end
+
+-- Starts an empty record numbered no with sequence seq and the flags (1 in use, 2 directory) at p.
+proc ntw_rec_init(p: @u8, no: u64, seq: u64, flags: u64) in fs
+    mem.set(p, 0, ntfs_rec_size)
+    p[0] <- 'F'
+    p[1] <- 'I'
+    p[2] <- 'L'
+    p[3] <- 'E'
+    count = ntfs_rec_size / BLK_SECTOR + 1
+    ntw_w16(p, 4, 0x30)
+    ntw_w16(p, 6, count)
+    ntw_w16(p, 0x10, seq)
+    ntw_w16(p, 0x12, 1)
+    ao = ntw_align8(0x30 + 2 * count)
+    ntw_w16(p, 0x14, ao)
+    ntw_w16(p, 0x16, flags)
+    ntw_w32(p, 0x18, ao + 8)
+    ntw_w32(p, 0x1C, ntfs_rec_size)
+    ntw_w32(p, 0x2C, no)
+    ntw_w32(p, ao, NTFS_A_END)
+end
+
+-- The number of names of the record at p that are hard links, its DOS names left out.
+proc ntw_links(p: @u8) -> u64 in fs
+    var n: u64 = 0
+    var at = ntfs_r16(p, 0x14)
+    used = ntfs_r32(p, 0x18)
+    while at + 16 <= used do
+        ty = ntfs_r32(p, at)
+        if ty == NTFS_A_END then return n end
+        if ty == NTFS_A_NAME and p[at + 8] == 0 then
+            v = at + ntfs_r16(p, at + 0x14)
+            if p[v + 0x41] as u64 != NTW_DOS then n <- n + 1 end
+        end
+        at <- at + ntfs_r32(p, at + 4)
+    end
+    return n
+end
+
+-- The MFT
+
+-- Takes a free record of the initialized MFT and gives its number, with its next sequence number in ntw_new_seq; NTFS_NONE when there is none.
+static ntw_new_seq : u64 in fs
+
+proc ntw_mft_alloc() -> u64 in fs
+    total = ntfs_mft.init / ntfs_rec_size
+    var i = NTW_FIRST_FREE
+    while i < total do
+        if i % 8 == 0 and i + 8 <= total and ntw_bits_byte(1, i) == 0xFF then
+            i <- i + 8
+            continue
+        end
+        if not ntw_bit(1, i) then
+            if not ntfs_stream_read(&ntfs_mft, i * ntfs_rec_size, &ntw_out[0], ntfs_rec_size) then return NTFS_NONE end
+            var seq: u64 = 1
+            if ntw_out[0] == 'F' and ntw_out[1] == 'I' and ntw_out[2] == 'L' and ntw_out[3] == 'E' then
+                if ntfs_r16(&ntw_out[0], 0x16) & 1 != 0 then
+                    -- The bitmap says free but the record is in use; it is left alone.
+                    i <- i + 1
+                    continue
+                end
+                seq <- ntfs_r16(&ntw_out[0], 0x10)
+                if seq == 0 then seq <- 1 end
+            end
+            if not ntw_bit_set(1, i, true) then return NTFS_NONE end
+            ntw_new_seq <- seq
+            return i
+        end
+        i <- i + 1
+    end
+    if not ntw_mft_grow() then return NTFS_NONE end
+    return ntw_mft_alloc()
+end
+
+-- Grows $MFT by NTW_GROW records, formatted as free ones, and its bitmap with it; both attributes in record 0 and its mirror change.
+const NTW_GROW: u64 = 64
+
+proc ntw_mft_grow() -> bool in fs
+    old = ntfs_mft.init / ntfs_rec_size
+    total = old + NTW_GROW
+    if total > 0xFFFFFFFF or ntfs_mft.init != ntfs_mft.size then return ntfs_fail(FAT_E_NO_SPACE) end
+    -- The new records lie in clusters past the end of the table's runs.
+    have = ntfs_mft.vcn[ntfs_mft.n - 1] + ntfs_mft.len[ntfs_mft.n - 1]
+    need = (total * ntfs_rec_size + ntfs_cluster - 1) / ntfs_cluster
+    if need > have then
+        if not ntw_alloc(need - have, ntw_end_of(&ntfs_mft)) then return false end
+        if not ntw_runs_append(&ntfs_mft) then
+            ntw_unalloc()
+            return false
+        end
+    end
+    p = &ntw_frec[0]
+    for i in old .. total do
+        ntw_rec_init(p, i, 1, 0)
+        ntw_protect(p, ntfs_rec_size)
+        if not ntw_stream_write(&ntfs_mft, i * ntfs_rec_size, p, ntfs_rec_size) then return false end
+    end
+    -- The bitmap grows within its clusters, or by one more.
+    if not ntw_bits_flush(1) then return false end
+    bytes = ntw_align8((total + 7) / 8)
+    oldbytes = ntw_mbmp.size
+    if bytes > oldbytes then
+        var room = (ntw_mbmp.vcn[ntw_mbmp.n - 1] + ntw_mbmp.len[ntw_mbmp.n - 1]) * ntfs_cluster
+        if bytes > room then
+            if not ntw_alloc(1, ntw_end_of(&ntw_mbmp)) or not ntw_runs_append(&ntw_mbmp) then return false end
+            room <- room + ntfs_cluster
+        end
+        mem.set(&ntw_blk[0], 0, bytes - oldbytes)
+        ntw_mbmp.size <- bytes
+        ntw_mbmp.init <- bytes
+        if not ntw_stream_write(&ntw_mbmp, oldbytes, &ntw_blk[0], bytes - oldbytes) then return false end
+        ntw_bc_at[1] <- NTFS_NONE
+    end
+    ntfs_mft.size <- total * ntfs_rec_size
+    ntfs_mft.init <- ntfs_mft.size
+    r = &ntw_mrec[0]
+    if not ntfs_record(0, r) then return false end
+    a = &ntw_abuf[0]
+    da = ntfs_attr(r, NTFS_A_DATA, "", NTFS_NONE)
+    if da == 0 then return ntfs_fail(FAT_E_DAMAGED) end
+    ntw_attr_cut(r, da)
+    clusters = ntfs_mft.vcn[ntfs_mft.n - 1] + ntfs_mft.len[ntfs_mft.n - 1]
+    var len = ntw_nonres_attr(a, NTFS_A_DATA, "", &ntfs_mft, clusters * ntfs_cluster, ntfs_mft.size, ntfs_mft.size)
+    if len == 0 or not ntw_attr_put(r, a, len) then return ntfs_fail(FAT_E_NO_SPACE) end
+    ba = ntfs_attr(r, NTW_A_BITMAP, "", NTFS_NONE)
+    if ba == 0 then return ntfs_fail(FAT_E_DAMAGED) end
+    ntw_attr_cut(r, ba)
+    bclusters = ntw_mbmp.vcn[ntw_mbmp.n - 1] + ntw_mbmp.len[ntw_mbmp.n - 1]
+    len <- ntw_nonres_attr(a, NTW_A_BITMAP, "", &ntw_mbmp, bclusters * ntfs_cluster, ntw_mbmp.size, ntw_mbmp.size)
+    if len == 0 or not ntw_attr_put(r, a, len) then return ntfs_fail(FAT_E_NO_SPACE) end
+    return ntw_rec_write(0, r)
+end
+
+-- Gives record no back: not in use, the next sequence number, its bit cleared.
+proc ntw_mft_free(no: u64, p: @u8) -> bool in fs
+    ntw_w16(p, 0x16, ntfs_r16(p, 0x16) & 0xFFFE)
+    var seq = ntfs_r16(p, 0x10) + 1
+    if seq > 0xFFFF then seq <- 1 end
+    ntw_w16(p, 0x10, seq)
+    if not ntw_rec_write(no, p) then return false end
+    return ntw_bit_set(1, no, false)
+end
+
+-- The volume
+
+-- Maps $Bitmap, the bitmap of $MFT, $LogFile and the up-case table once per mount; false when the volume has a layout the writer does not handle.
+proc ntw_maps() -> bool in fs
+    if ntw_gen == ntfs_gen then return true end
+    ntw_log_done <- false
+    ntw_bc_at[0] <- NTFS_NONE
+    ntw_bc_at[1] <- NTFS_NONE
+    ntw_bc_dirty[0] <- false
+    ntw_bc_dirty[1] <- false
+    ntw_hint <- 0
+    ntw_bmp.cap <- NTFS_DATA_RUNS
+    ntw_mbmp.cap <- NTFS_DATA_RUNS
+    ntw_lruns.cap <- NTFS_DATA_RUNS
+    ntw_fruns.cap <- NTFS_DATA_RUNS
+    ntw_truns.cap <- NTFS_DATA_RUNS
+    if not ntfs_record(0, &ntw_mrec[0]) or ntfs_attr(&ntw_mrec[0], NTFS_A_LIST, "", NTFS_NONE) != 0 then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    if not ntfs_stream(0, &ntw_mrec[0], NTW_A_BITMAP, "", &ntw_mbmp) or ntw_mbmp.resident then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    if not ntfs_record(6, &ntw_mrec[0]) or not ntfs_stream(6, &ntw_mrec[0], NTFS_A_DATA, "", &ntw_bmp) or ntw_bmp.resident then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    if ntw_bmp.size * 8 < ntfs_clusters then return ntfs_fail(FAT_E_DAMAGED) end
+    if not ntfs_record(2, &ntw_mrec[0]) or not ntfs_stream(2, &ntw_mrec[0], NTFS_A_DATA, "", &ntw_lruns) or ntw_lruns.resident then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    if not ntfs_record(10, &ntw_mrec[0]) or not ntfs_stream(10, &ntw_mrec[0], NTFS_A_DATA, "", &ntw_truns) or ntw_truns.size != 131072 then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    if not ntfs_stream_read(&ntw_truns, 0, &ntw_up[0], 131072) then return false end
+    ntw_gen <- ntfs_gen
+    return true
+end
+
+-- True when $LogFile is empty or says the volume was left clean.
+proc ntw_log_clean() -> bool in fs
+    if not ntfs_stream_read(&ntw_lruns, 0, &ntw_blk[0], 4096) then return false end
+    var empty = true
+    for k in 0 .. 4096 do
+        if ntw_blk[k] != 0xFF then empty <- false end
+    end
+    if empty then return true end
+    if ntw_blk[0] != 'R' or ntw_blk[1] != 'S' or ntw_blk[2] != 'T' or ntw_blk[3] != 'R' then return false end
+    ra = ntfs_r16(&ntw_blk[0], 0x18)
+    if ra + 16 > 4096 then return false end
+    return ntfs_r16(&ntw_blk[0], ra + 0x0C) == 0xFFFF or ntfs_r16(&ntw_blk[0], ra + 0x0E) & 2 != 0
+end
+
+-- Fills $LogFile with 0xFF, which Windows takes as an empty log and starts afresh.
+proc ntw_log_reset() -> bool in fs
+    if ntw_log_done then return true end
+    mem.set(&ntw_cbuf[0], 0xFF, 65536)
+    var at: u64 = 0
+    while at < ntw_lruns.size do
+        var n = ntw_lruns.size - at
+        if n > 65536 then n <- 65536 end
+        if not ntw_stream_write(&ntw_lruns, at, &ntw_cbuf[0], n) then return false end
+        at <- at + n
+    end
+    ntw_log_done <- true
+    return true
+end
+
+-- Sets or clears the dirty flag of $Volume, in the MFT and its mirror.
+proc ntw_mark(dirty: bool) -> bool in fs
+    p = &ntw_mrec[0]
+    if not ntfs_record(NTFS_VOLUME, p) then return false end
+    a = ntfs_attr(p, NTFS_A_VOLINFO, "", NTFS_NONE)
+    if a == 0 or p[a + 8] != 0 then return ntfs_fail(FAT_E_DAMAGED) end
+    v = a + ntfs_r16(p, a + 0x14)
+    var f = ntfs_r16(p, v + 0x0A)
+    if dirty then f <- f | 1 else f <- f & 0xFFFE end
+    ntw_w16(p, v + 0x0A, f)
+    return ntw_rec_write(NTFS_VOLUME, p)
+end
+
+-- Whether the mounted volume may be written: NTW_OK, or why not.
+proc ntfsw_probe() -> u64 in fs
+    if ntfs_hibernated then return NTW_RO_HIBER end
+    if ntfs_dirty then return NTW_RO_DIRTY end
+    if ntfs_cluster > ntfs_idx_size or ntfs_cluster > 4096 then return NTW_RO_FORMAT end
+    p = &ntw_vrec[0]
+    if not ntfs_record(NTFS_VOLUME, p) then return NTW_RO_FORMAT end
+    a = ntfs_attr(p, NTFS_A_VOLINFO, "", NTFS_NONE)
+    if a == 0 or p[a + 8] != 0 then return NTW_RO_FORMAT end
+    v = a + ntfs_r16(p, a + 0x14)
+    if p[v + 8] != 3 or p[v + 9] != 1 then return NTW_RO_FORMAT end
+    if not ntw_maps() then return NTW_RO_FORMAT end
+    if not ntw_log_clean() then return NTW_RO_DIRTY end
+    return NTW_OK
+end
+
+proc ntfsw_stream_active() -> bool in fs
+    return ntw_st_on
+end
+
+-- Starts a change: the maps, the emptied log and the dirty flag.
+proc ntw_begin() -> bool in fs
+    if not ntfs_ready() then return false end
+    if ntw_st_on then return ntfs_fail(FAT_E_BUSY) end
+    if not ntw_maps() or not ntw_log_reset() then return false end
+    return ntw_mark(true)
+end
+
+-- Ends a change: the bitmaps go out, the reader forgets what it cached, and the dirty flag clears unless the disk failed.
+proc ntw_end(ok: bool) -> bool in fs
+    code = fat_error()
+    var good = ntw_bits_flush(0) and ntw_bits_flush(1)
+    ntfs_last_len <- 0
+    ntfs_data_rec <- NTFS_NONE
+    ntfs_walk_on <- false
+    if good and code != FAT_E_IO and code != FAT_E_DAMAGED then good <- ntw_mark(false) end
+    blkdev_flush(ntfs_dev)
+    if not ok then
+        if code == FAT_E_NONE then return ntfs_fail(FAT_E_IO) end
+        return ntfs_fail(code)
+    end
+    return good
+end
+
+-- Names
+
+proc ntw_up16(c: u64) -> u64 in fs
+    return ntfs_r16(&ntw_up[0], 2 * c)
+end
+
+-- Compares the names of a chars at a and b chars at b as the index sorts them, in upper case through $UpCase and exactly when equal so; 0 less, 1 equal, 2 greater.
+proc ntw_cmp(a: @u8, an: u64, b: @u8, bn: u64) -> u64 in fs
+    var n = an
+    if bn < n then n <- bn end
+    for k in 0 .. n do
+        x = ntw_up16(ntfs_r16(a, 2 * k))
+        y = ntw_up16(ntfs_r16(b, 2 * k))
+        if x < y then return 0 end
+        if x > y then return 2 end
+    end
+    if an < bn then return 0 end
+    if an > bn then return 2 end
+    for k in 0 .. n do
+        x = ntfs_r16(a, 2 * k)
+        y = ntfs_r16(b, 2 * k)
+        if x < y then return 0 end
+        if x > y then return 2 end
+    end
+    return 1
+end
+
+-- True when the names match in upper case, as Windows looks names up.
+proc ntw_same(a: @u8, an: u64, b: @u8, bn: u64) -> bool in fs
+    if an != bn then return false end
+    for k in 0 .. an do
+        if ntw_up16(ntfs_r16(a, 2 * k)) != ntw_up16(ntfs_r16(b, 2 * k)) then return false end
+    end
+    return true
+end
+
+proc ntw_upper_ascii(c: u8) -> u8 in fs
+    if c >= 'a' and c <= 'z' then return c - 32 end
+    return c
+end
+
+-- True when the n bytes at p, before any dot, are a device name of Windows such as CON or COM1.
+proc ntw_device(p: @u8, n: u64) -> bool in fs
+    var b: u64 = 0
+    while b < n and p[b] != '.' do b <- b + 1 end
+    if b != 3 and b != 4 then return false end
+    var w: [u8; 4]
+    for k in 0 .. b do w[k] <- ntw_upper_ascii(p[k]) end
+    if b == 3 then
+        three = "CONPRNAUXNUL"
+        for k in 0 .. 4 do
+            if w[0] == three.bytes[3 * k] and w[1] == three.bytes[3 * k + 1] and w[2] == three.bytes[3 * k + 2] then return true end
+        end
+        return false
+    end
+    return ((w[0] == 'C' and w[1] == 'O' and w[2] == 'M') or (w[0] == 'L' and w[1] == 'P' and w[2] == 'T')) and w[3] >= '1' and w[3] <= '9'
+end
+
+-- Takes the UTF-8 name of n bytes at p into ntw_name as UTF-16; false with FAT_E_NAME when Windows would not accept it.
+proc ntw_set_name(p: @u8, n: u64) -> bool in fs
+    ntw_name_n <- 0
+    if n == 0 or ntw_device(p, n) then return ntfs_fail(FAT_E_NAME) end
+    var i: u64 = 0
+    while i < n do
+        c0 = p[i] as u64
+        var c = c0
+        var more: u64 = 0
+        if c0 >= 0xF0 and c0 < 0xF8 then
+            c <- c0 & 7
+            more <- 3
+        elif c0 >= 0xE0 then
+            c <- c0 & 15
+            more <- 2
+        elif c0 >= 0xC0 then
+            c <- c0 & 31
+            more <- 1
+        elif c0 >= 0x80 then
+            return ntfs_fail(FAT_E_NAME)
+        end
+        if i + more >= n then return ntfs_fail(FAT_E_NAME) end
+        for k in 1 .. more + 1 do
+            b = p[i + k] as u64
+            if b & 0xC0 != 0x80 then return ntfs_fail(FAT_E_NAME) end
+            c <- (c << 6) | (b & 0x3F)
+        end
+        i <- i + more + 1
+        if c < 0x20 or c == 0x22 or c == '*' or c == '/' or c == ':' or c == '<' or c == '>' or c == '?' or c == 0x5C or c == '|' then return ntfs_fail(FAT_E_NAME) end
+        if c >= 0x10000 then
+            if ntw_name_n + 2 > 255 then return ntfs_fail(FAT_E_NAME) end
+            d = c - 0x10000
+            ntw_w16(&ntw_name[0], 2 * ntw_name_n, 0xD800 + (d >> 10))
+            ntw_w16(&ntw_name[0], 2 * ntw_name_n + 2, 0xDC00 + (d & 0x3FF))
+            ntw_name_n <- ntw_name_n + 2
+        else
+            if ntw_name_n + 1 > 255 then return ntfs_fail(FAT_E_NAME) end
+            ntw_w16(&ntw_name[0], 2 * ntw_name_n, c)
+            ntw_name_n <- ntw_name_n + 1
+        end
+    end
+    last = ntfs_r16(&ntw_name[0], 2 * (ntw_name_n - 1))
+    if last == ' ' or last == '.' then return ntfs_fail(FAT_E_NAME) end
+    return true
+end
+
+-- Directory entries
+
+proc ntw_ent(i: u64) -> @u8 in fs
+    return &ntw_ents[ntw_ent_at[i] as u64]
+end
+
+-- The name of the entry at e, and its length in characters.
+proc ntw_ent_name(e: @u8) -> @u8 in fs
+    return &e[16 + 0x42]
+end
+
+proc ntw_ent_chars(e: @u8) -> u64 in fs
+    return e[16 + 0x40] as u64
+end
+
+-- The attribute name of the index being changed.
+proc ntw_ix_name() -> str in fs
+    if ntw_ix == NTW_IX_R then return "$R" end
+    if ntw_ix == NTW_IX_O then return "$O" end
+    return "$I30"
+end
+
+-- 0 when entry a sorts before entry b, 1 when they are equal, 2 when after; $R and $O keys compare as runs of 32-bit numbers.
+proc ntw_ent_cmp(a: @u8, b: @u8) -> u64 in fs
+    if ntw_ix == NTW_IX_I30 then return ntw_cmp(ntw_ent_name(a), ntw_ent_chars(a), ntw_ent_name(b), ntw_ent_chars(b)) end
+    ka = ntfs_r16(a, 10) / 4
+    kb = ntfs_r16(b, 10) / 4
+    var i: u64 = 0
+    while i < ka and i < kb do
+        x = ntfs_r32(a, 16 + 4 * i)
+        y = ntfs_r32(b, 16 + 4 * i)
+        if x < y then return 0 end
+        if x > y then return 2 end
+        i <- i + 1
+    end
+    if ka < kb then return 0 end
+    if ka > kb then return 2 end
+    return 1
+end
+
+-- Copies the entry at e, without its child pointer, to the list; false when the list is full.
+proc ntw_ent_keep(e: @u8) -> bool in fs
+    kl = ntfs_r16(e, 10)
+    var body = 16 + kl
+    if ntw_ix == NTW_IX_I30 then
+        if kl < 0x42 or 0x42 + 2 * (e[16 + 0x40] as u64) > kl then return ntfs_fail(FAT_E_DAMAGED) end
+    else
+        -- A view index entry carries its data after the key.
+        body <- ntfs_r16(e, 8)
+        if ntfs_r16(e, 12) & 1 != 0 then body <- body - 8 end
+        if kl == 0 or kl % 4 != 0 or 16 + kl > body or ntfs_r16(e, 0) + ntfs_r16(e, 2) > body then return ntfs_fail(FAT_E_DAMAGED) end
+    end
+    len = ntw_align8(body)
+    if ntw_ent_n == NTW_ENT_MAX or ntw_ent_used + len > NTW_ENTS_CAP then return ntfs_fail(FAT_E_TOO_BIG) end
+    d = &ntw_ents[ntw_ent_used]
+    mem.set(d, 0, len)
+    mem.copy(d, e, body)
+    ntw_w16(d, 8, len)
+    ntw_w16(d, 12, 0)
+    ntw_ent_at[ntw_ent_n] <- ntw_ent_used as u32
+    ntw_ent_n <- ntw_ent_n + 1
+    ntw_ent_used <- ntw_ent_used + len
+    return true
+end
+
+-- Keeps the entries of the node at b whose index header is at ih.
+proc ntw_node_keep(b: @u8, ih: u64, limit: u64) -> bool in fs
+    var o = ih + ntfs_r32(b, ih)
+    total = ih + ntfs_r32(b, ih + 4)
+    if total > limit then return ntfs_fail(FAT_E_DAMAGED) end
+    while o + 16 <= total do
+        len = ntfs_r16(b, o + 8)
+        flags = ntfs_r16(b, o + 12)
+        if len < 16 or o + len > total then return ntfs_fail(FAT_E_DAMAGED) end
+        if flags & 2 != 0 then return true end
+        if not ntw_ent_keep(&b[o]) then return false end
+        o <- o + len
+    end
+    return ntfs_fail(FAT_E_DAMAGED)
+end
+
+-- Sorts the list in collation order, merging runs of growing length.
+proc ntw_sort() in fs
+    var w: u64 = 1
+    while w < ntw_ent_n do
+        var lo: u64 = 0
+        while lo < ntw_ent_n do
+            var mid = lo + w
+            if mid > ntw_ent_n then mid <- ntw_ent_n end
+            var hi = lo + 2 * w
+            if hi > ntw_ent_n then hi <- ntw_ent_n end
+            var i = lo
+            var j = mid
+            var k = lo
+            while k < hi do
+                if j >= hi or (i < mid and ntw_ent_cmp(ntw_ent(i), ntw_ent(j)) != 2) then
+                    ntw_sort_tmp[k] <- ntw_ent_at[i]
+                    i <- i + 1
+                else
+                    ntw_sort_tmp[k] <- ntw_ent_at[j]
+                    j <- j + 1
+                end
+                k <- k + 1
+            end
+            lo <- hi
+        end
+        for k in 0 .. ntw_ent_n do ntw_ent_at[k] <- ntw_sort_tmp[k] end
+        w <- w * 2
+    end
+end
+
+-- Reads every entry of directory record dno into the list, its record into ntw_drec; false when it is no directory or cannot be changed.
+proc ntw_collect(dno: u64) -> bool in fs
+    ntw_ent_n <- 0
+    ntw_ent_used <- 0
+    p = &ntw_drec[0]
+    if not ntfs_record(dno, p) then return false end
+    if ntw_ix == NTW_IX_I30 and ntfs_r16(p, 0x16) & 2 == 0 then return ntfs_fail(FAT_E_NOT_DIR) end
+    if ntfs_attr(p, NTFS_A_LIST, "", NTFS_NONE) != 0 then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    ra = ntfs_attr(p, NTFS_A_ROOT, ntw_ix_name(), NTFS_NONE)
+    if ra == 0 or p[ra + 8] != 0 then return ntfs_fail(FAT_E_DAMAGED) end
+    rv = ra + ntfs_r16(p, ra + 0x14)
+    if not ntw_node_keep(p, rv + 0x10, ra + ntfs_r32(p, ra + 4)) then return false end
+    aa = ntfs_attr(p, NTFS_A_ALLOC, ntw_ix_name(), NTFS_NONE)
+    if aa != 0 then
+        ntfs_runs_clear(&ntfs_dir)
+        ntfs_dir.cap <- NTFS_DIR_RUNS
+        if p[aa + 8] == 0 or not ntfs_take_attr(&ntfs_dir, &p[aa]) then return ntfs_fail(FAT_E_DAMAGED) end
+        if not ntw_ibmp_load(p) then return false end
+        blocks = ntfs_dir.size / ntfs_idx_size
+        for i in 0 .. blocks do
+            if i / 8 < 4096 and ntw_ibmp[i / 8] >> (i % 8) & 1 != 0 then
+                b = &ntw_blk[0]
+                if not ntfs_stream_read(&ntfs_dir, i * ntfs_idx_size, b, ntfs_idx_size) then return false end
+                if b[0] != 'I' or b[1] != 'N' or b[2] != 'D' or b[3] != 'X' or not ntfs_fixup(b, ntfs_idx_size) then return ntfs_fail(FAT_E_DAMAGED) end
+                if not ntw_node_keep(b, 0x18, ntfs_idx_size) then return false end
+            end
+        end
+    end
+    ntw_sort()
+    return true
+end
+
+-- Reads the $I30 bitmap of the directory record at p into ntw_ibmp.
+proc ntw_ibmp_load(p: @u8) -> bool in fs
+    mem.set(&ntw_ibmp[0], 0, 4096)
+    ba = ntfs_attr(p, NTW_A_BITMAP, ntw_ix_name(), NTFS_NONE)
+    if ba == 0 then return ntfs_fail(FAT_E_DAMAGED) end
+    if p[ba + 8] == 0 then
+        vl = ntfs_r32(p, ba + 0x10)
+        if vl > 4096 then return ntfs_fail(FAT_E_UNSUPPORTED) end
+        mem.copy(&ntw_ibmp[0], &p[ba + ntfs_r16(p, ba + 0x14)], vl)
+        return true
+    end
+    ntfs_runs_clear(&ntw_truns)
+    ntw_truns.cap <- NTFS_DATA_RUNS
+    if not ntfs_take_attr(&ntw_truns, &p[ba]) or ntw_truns.size > 4096 then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    return ntfs_stream_read(&ntw_truns, 0, &ntw_ibmp[0], ntw_truns.size)
+end
+
+-- The index of the entry named like ntw_name in upper case, NTFS_NONE when there is none.
+proc ntw_find() -> u64 in fs
+    for i in 0 .. ntw_ent_n do
+        e = ntw_ent(i)
+        if ntw_same(ntw_ent_name(e), ntw_ent_chars(e), &ntw_name[0], ntw_name_n) then return i end
+    end
+    return NTFS_NONE
+end
+
+-- The record an entry of the index being changed belongs to: the reference of $I30, the key of $R, the data of $O.
+proc ntw_ent_ref(e: @u8) -> u64 in fs
+    if ntw_ix == NTW_IX_R then return ntfs_r64(e, 20) & NTFS_MASK48 end
+    if ntw_ix == NTW_IX_O then return ntfs_r64(e, ntfs_r16(e, 0)) & NTFS_MASK48 end
+    return ntfs_r64(e, 0) & NTFS_MASK48
+end
+
+-- Drops every entry of record no, its DOS name too.
+proc ntw_drop(no: u64) in fs
+    var k: u64 = 0
+    for i in 0 .. ntw_ent_n do
+        if ntw_ent_ref(ntw_ent(i)) != no then
+            ntw_ent_at[k] <- ntw_ent_at[i]
+            k <- k + 1
+        end
+    end
+    ntw_ent_n <- k
+end
+
+-- Adds an entry for record no with sequence seq and the name value in ntw_fn, in its place.
+proc ntw_add(no: u64, seq: u64) -> bool in fs
+    len = ntw_align8(16 + ntw_fn_len)
+    if ntw_ent_n == NTW_ENT_MAX or ntw_ent_used + len > NTW_ENTS_CAP then return ntfs_fail(FAT_E_TOO_BIG) end
+    d = &ntw_ents[ntw_ent_used]
+    mem.set(d, 0, len)
+    ntw_w64(d, 0, no | (seq << 48))
+    ntw_w16(d, 8, len)
+    ntw_w16(d, 10, ntw_fn_len)
+    mem.copy(&d[16], &ntw_fn[0], ntw_fn_len)
+    var at = ntw_ent_n
+    while at > 0 and ntw_ent_cmp(ntw_ent(at - 1), d) == 2 do
+        ntw_ent_at[at] <- ntw_ent_at[at - 1]
+        at <- at - 1
+    end
+    ntw_ent_at[at] <- ntw_ent_used as u32
+    ntw_ent_n <- ntw_ent_n + 1
+    ntw_ent_used <- ntw_ent_used + len
+    return true
+end
+
+-- Writing an index
+
+-- The offset of the entries in an index block, after its header and update sequence.
+proc ntw_blk_first() -> u64 in fs
+    return ntw_align8(0x28 + 2 * (ntfs_idx_size / BLK_SECTOR + 1))
+end
+
+-- Writes entries [a, b) of the level as index block blk, with their children when children, and the end entry pointing to endchild.
+proc ntw_node_write(blk: u64, children: bool, a: u64, b: u64, endchild: u64) -> bool in fs
+    p = &ntw_blk[0]
+    mem.set(p, 0, ntfs_idx_size)
+    p[0] <- 'I'
+    p[1] <- 'N'
+    p[2] <- 'D'
+    p[3] <- 'X'
+    count = ntfs_idx_size / BLK_SECTOR + 1
+    ntw_w16(p, 4, 0x28)
+    ntw_w16(p, 6, count)
+    ntw_w64(p, 0x10, (blk * ntfs_idx_size) >> ntfs_vcn_shift)
+    first = ntw_blk_first()
+    var at = first
+    for i in a .. b do
+        e = &ntw_ents[ntw_lvl_e[i] as u64]
+        len = ntfs_r16(e, 8)
+        mem.copy(&p[at], e, len)
+        if children then
+            ntw_w16(p, at + 8, len + 8)
+            ntw_w16(p, at + 12, 1)
+            ntw_w64(p, at + len, (ntw_lvl_c[i] * ntfs_idx_size) >> ntfs_vcn_shift)
+            at <- at + len + 8
+        else
+            at <- at + len
+        end
+    end
+    if children then
+        ntw_w16(p, at + 8, 24)
+        ntw_w16(p, at + 12, 3)
+        ntw_w64(p, at + 16, (endchild * ntfs_idx_size) >> ntfs_vcn_shift)
+        at <- at + 24
+    else
+        ntw_w16(p, at + 8, 16)
+        ntw_w16(p, at + 12, 2)
+        at <- at + 16
+    end
+    ntw_w32(p, 0x18, first - 0x18)
+    ntw_w32(p, 0x1C, at - 0x18)
+    ntw_w32(p, 0x20, ntfs_idx_size - 0x18)
+    if children then ntw_w32(p, 0x24, 1) end
+    ntw_protect(p, ntfs_idx_size)
+    return ntw_stream_write(&ntfs_dir, blk * ntfs_idx_size, p, ntfs_idx_size)
+end
+
+-- Packs the level into index blocks, numbered from ntw_blk_next, and leaves the entries between them with the blocks as children as the level above; writes them when write.
+proc ntw_pack(children: bool, write: bool) -> bool in fs
+    cap = ntfs_idx_size - ntw_blk_first()
+    var extra: u64 = 0
+    var endsz: u64 = 16
+    if children then
+        extra <- 8
+        endsz <- 24
+    end
+    n = ntw_lvl_n
+    var a: u64 = 0
+    var k: u64 = 0
+    loop
+        var b = a
+        var size: u64 = 0
+        while b < n and size + ntfs_r16(&ntw_ents[ntw_lvl_e[b] as u64], 8) + extra + endsz <= cap do
+            size <- size + ntfs_r16(&ntw_ents[ntw_lvl_e[b] as u64], 8) + extra
+            b <- b + 1
+        end
+        blk = ntw_blk_next
+        ntw_blk_next <- ntw_blk_next + 1
+        if b == n then
+            if write and not ntw_node_write(blk, children, a, n, ntw_lvl_c[n]) then return false end
+            ntw_nxt_c[k] <- blk
+            break
+        end
+        if b == a then return ntfs_fail(FAT_E_DAMAGED) end
+        -- The last block keeps at least one entry.
+        if b + 1 == n and b > a + 1 then b <- b - 1 end
+        if write and not ntw_node_write(blk, children, a, b, ntw_lvl_c[b]) then return false end
+        ntw_nxt_e[k] <- ntw_lvl_e[b]
+        ntw_nxt_c[k] <- blk
+        k <- k + 1
+        a <- b + 1
+    end
+    ntw_nxt_n <- k
+    return true
+end
+
+-- Builds the whole tree of the list from the leaves up; ntw_top is the block at its top, ntw_blk_next the number of blocks.
+proc ntw_tree(write: bool) -> bool in fs
+    ntw_blk_next <- 0
+    for i in 0 .. ntw_ent_n do ntw_lvl_e[i] <- ntw_ent_at[i] end
+    ntw_lvl_n <- ntw_ent_n
+    var children = false
+    loop
+        if not ntw_pack(children, write) then return false end
+        if ntw_nxt_n == 0 then
+            ntw_top <- ntw_nxt_c[0]
+            return true
+        end
+        for i in 0 .. ntw_nxt_n do ntw_lvl_e[i] <- ntw_nxt_e[i] end
+        for i in 0 .. ntw_nxt_n + 1 do ntw_lvl_c[i] <- ntw_nxt_c[i] end
+        ntw_lvl_n <- ntw_nxt_n
+        children <- true
+    end
+    return true
+end
+
+-- Builds the index root value into ntw_abuf from the root header at h: the entries of the list when small, else the end entry pointing to ntw_top; its length.
+proc ntw_root_value(h: @u8, small: bool) -> u64 in fs
+    v = &ntw_abuf[2048]
+    mem.copy(v, h, 16)
+    var at: u64 = 0x20
+    if small then
+        for i in 0 .. ntw_ent_n do
+            e = ntw_ent(i)
+            len = ntfs_r16(e, 8)
+            mem.copy(&v[at], e, len)
+            at <- at + len
+        end
+        mem.set(&v[at], 0, 16)
+        ntw_w16(v, at + 8, 16)
+        ntw_w16(v, at + 12, 2)
+        at <- at + 16
+    else
+        mem.set(&v[at], 0, 24)
+        ntw_w16(v, at + 8, 24)
+        ntw_w16(v, at + 12, 3)
+        ntw_w64(v, at + 16, (ntw_top * ntfs_idx_size) >> ntfs_vcn_shift)
+        at <- at + 24
+    end
+    ntw_w32(v, 0x10, 0x10)
+    ntw_w32(v, 0x14, at - 0x10)
+    ntw_w32(v, 0x18, at - 0x10)
+    var f: u64 = 0
+    if not small then f <- 1 end
+    ntw_w32(v, 0x1C, f)
+    return at
+end
+
+-- Replaces the index root of the record at p by the value of vlen bytes at ntw_abuf[2048].
+proc ntw_root_put(p: @u8, vlen: u64) -> bool in fs
+    ra = ntfs_attr(p, NTFS_A_ROOT, ntw_ix_name(), NTFS_NONE)
+    if ra == 0 then return ntfs_fail(FAT_E_DAMAGED) end
+    ntw_attr_cut(p, ra)
+    len = ntw_res_attr(&ntw_abuf[0], NTFS_A_ROOT, ntw_ix_name(), &ntw_abuf[2048], vlen, 0)
+    return ntw_attr_put(p, &ntw_abuf[0], len)
+end
+
+-- Writes the list as the index of directory record dno, whose record ntw_collect left in ntw_drec: in the root while it fits there and the directory has no blocks, else in blocks under it.
+proc ntw_dir_write(dno: u64) -> bool in fs
+    p = &ntw_drec[0]
+    ra = ntfs_attr(p, NTFS_A_ROOT, ntw_ix_name(), NTFS_NONE)
+    if ra == 0 then return ntfs_fail(FAT_E_DAMAGED) end
+    var h: [u8; 16]
+    mem.copy(&h[0], &p[ra + ntfs_r16(p, ra + 0x14)], 16)
+    aa = ntfs_attr(p, NTFS_A_ALLOC, ntw_ix_name(), NTFS_NONE)
+    if aa == 0 then
+        var total: u64 = 0
+        for i in 0 .. ntw_ent_n do total <- total + ntfs_r16(ntw_ent(i), 8) end
+        room = ntfs_rec_size - ntfs_r32(p, 0x18) + ntfs_r32(p, ra + 4)
+        if ntw_align8(0x20 + 0x20 + total + 16) <= room then
+            if not ntw_root_put(p, ntw_root_value(&h[0], true)) then return false end
+            return ntw_rec_write(dno, p)
+        end
+        ntfs_runs_clear(&ntfs_dir)
+        ntfs_dir.cap <- NTFS_DIR_RUNS
+    end
+    var existing: u64 = 0
+    if aa != 0 then existing <- ntfs_dir.size / ntfs_idx_size end
+    if not ntw_tree(false) then return false end
+    need = ntw_blk_next
+    var blocks = existing
+    ntw_al_n <- 0
+    if need > existing then
+        if not ntw_alloc((need - existing) * ntfs_idx_size / ntfs_cluster, ntw_end_of(&ntfs_dir)) then return false end
+        if not ntw_runs_append(&ntfs_dir) then
+            ntw_unalloc()
+            return false
+        end
+        blocks <- need
+    end
+    -- The attributes change in the working record first, so that a record without room fails before any block is written.
+    var ok = ntw_root_put(p, ntw_root_value(&h[0], false))
+    if aa != 0 then ntw_attr_cut(p, ntfs_attr(p, NTFS_A_ALLOC, ntw_ix_name(), NTFS_NONE)) end
+    bytes = blocks * ntfs_idx_size
+    len = ntw_nonres_attr(&ntw_abuf[0], NTFS_A_ALLOC, ntw_ix_name(), &ntfs_dir, bytes, bytes, bytes)
+    ok <- ok and len != 0 and ntw_attr_put(p, &ntw_abuf[0], len)
+    ba = ntfs_attr(p, NTW_A_BITMAP, ntw_ix_name(), NTFS_NONE)
+    blen = ntw_align8((blocks + 7) / 8)
+    mem.set(&ntw_ibmp[0], 0, 4096)
+    for i in 0 .. need do ntw_ibmp[i / 8] <- ntw_ibmp[i / 8] | (1 << (i % 8)) as u8 end
+    var bitmap_runs = false
+    if ok then
+        if ba != 0 and p[ba + 8] != 0 then
+            ntfs_runs_clear(&ntw_truns)
+            ntw_truns.cap <- NTFS_DATA_RUNS
+            ok <- ntfs_take_attr(&ntw_truns, &p[ba]) and blen <= ntw_truns.size
+            bitmap_runs <- true
+        else
+            if ba != 0 then ntw_attr_cut(p, ba) end
+            blen2 = ntw_res_attr(&ntw_abuf[0], NTW_A_BITMAP, ntw_ix_name(), &ntw_ibmp[0], blen, 0)
+            ok <- ntw_attr_put(p, &ntw_abuf[0], blen2)
+        end
+    end
+    if ok then ok <- ntw_tree(true) end
+    if ok and bitmap_runs then ok <- ntw_stream_write(&ntw_truns, 0, &ntw_ibmp[0], ntw_truns.size) end
+    if not ok then
+        ntw_unalloc()
+        if fat_error() == FAT_E_NONE then return ntfs_fail(FAT_E_NO_SPACE) end
+        return false
+    end
+    -- A directory that just got blocks is marked so in its record and in its index root.
+    return ntw_rec_write(dno, p)
+end
+
+-- Records of new files
+
+-- Builds the name value of ntw_name in ntw_fn: parent, four times, sizes, flags.
+proc ntw_fn_build(parent: u64, pseq: u64, t: u64, alloc: u64, size: u64, flags: u64) in fs
+    f = &ntw_fn[0]
+    mem.set(f, 0, 0x42 + 2 * ntw_name_n)
+    ntw_w64(f, 0, parent | (pseq << 48))
+    ntw_w64(f, 0x08, t)
+    ntw_w64(f, 0x10, t)
+    ntw_w64(f, 0x18, t)
+    ntw_w64(f, 0x20, t)
+    ntw_w64(f, 0x28, alloc)
+    ntw_w64(f, 0x30, size)
+    ntw_w32(f, 0x38, flags)
+    f[0x40] <- ntw_name_n as u8
+    f[0x41] <- NTW_POSIX as u8
+    mem.copy(&f[0x42], &ntw_name[0], 2 * ntw_name_n)
+    ntw_fn_len <- 0x42 + 2 * ntw_name_n
+end
+
+-- Builds record no in ntw_frec for a directory when dir, else for a file of size bytes over ntw_fruns, named by ntw_fn.
+proc ntw_build(no: u64, dir: bool, size: u64, t: u64) -> bool in fs
+    p = &ntw_frec[0]
+    var flags: u64 = 1
+    if dir then flags <- 3 end
+    ntw_rec_init(p, no, ntw_new_seq, flags)
+    var si: [u8; 72]
+    mem.set(&si[0], 0, 72)
+    ntw_w64(&si[0], 0, t)
+    ntw_w64(&si[0], 8, t)
+    ntw_w64(&si[0], 16, t)
+    ntw_w64(&si[0], 24, t)
+    if not dir then ntw_w32(&si[0], 0x20, NTW_SI_ARCHIVE) end
+    ntw_w32(&si[0], 0x34, ntw_psec)
+    a = &ntw_abuf[0]
+    var len = ntw_res_attr(a, NTW_A_SI, "", &si[0], 72, 0)
+    if not ntw_attr_put(p, a, len) then return false end
+    len <- ntw_res_attr(a, NTFS_A_NAME, "", &ntw_fn[0], ntw_fn_len, 1)
+    if not ntw_attr_put(p, a, len) then return false end
+    if dir then
+        v = &ntw_abuf[2048]
+        mem.set(v, 0, 0x30)
+        mem.copy(v, &ntw_rhdr[0], 16)
+        ntw_w32(v, 0x10, 0x10)
+        ntw_w32(v, 0x14, 0x20)
+        ntw_w32(v, 0x18, 0x20)
+        ntw_w16(v, 0x28, 16)
+        ntw_w16(v, 0x2C, 2)
+        len <- ntw_res_attr(a, NTFS_A_ROOT, "$I30", v, 0x30, 0)
+    elif size == 0 then
+        len <- ntw_res_attr(a, NTFS_A_DATA, "", a, 0, 0)
+    else
+        clusters = (size + ntfs_cluster - 1) / ntfs_cluster
+        len <- ntw_nonres_attr(a, NTFS_A_DATA, "", &ntw_fruns, clusters * ntfs_cluster, size, size)
+        if len == 0 then return ntfs_fail(FAT_E_NO_SPACE) end
+    end
+    return ntw_attr_put(p, a, len)
+end
+
+-- The root header of the parent, which a new directory copies.
+static ntw_rhdr : [u8; 16] in fs
+
+-- Looks up the parent of the path below the mount and takes the last part as the name; false when the parent is missing or no directory.
+proc ntw_parent(path: @u8, n: u64) -> bool in fs
+    var e = n
+    while e > 0 and path[e - 1] == '/' do e <- e - 1 end
+    var s = e
+    while s > 0 and path[s - 1] != '/' do s <- s - 1 end
+    if s == e then return ntfs_fail(FAT_E_DENIED) end
+    if not ntw_set_name(&path[s], e - s) then return false end
+    if not ntfs_lookup(path, s) then return false end
+    p = &ntfs_rec[0]
+    if ntfs_r16(p, 0x16) & 2 == 0 then return ntfs_fail(FAT_E_NOT_DIR) end
+    ntw_pno <- ntfs_found_ref
+    ntw_pseq <- ntfs_r16(p, 0x10)
+    ntw_psec <- 0
+    a = ntfs_attr(p, NTW_A_SI, "", NTFS_NONE)
+    if a != 0 and p[a + 8] == 0 and ntfs_r32(p, a + 0x10) >= 0x48 then ntw_psec <- ntfs_r32(p, a + ntfs_r16(p, a + 0x14) + 0x34) end
+    ra = ntfs_attr(p, NTFS_A_ROOT, "$I30", NTFS_NONE)
+    if ra == 0 then return ntfs_fail(FAT_E_DAMAGED) end
+    mem.copy(&ntw_rhdr[0], &p[ra + ntfs_r16(p, ra + 0x14)], 16)
+    return true
+end
+
+-- Removes record no, whose record is at p: its clusters and the record.
+proc ntw_kill(no: u64, p: @u8) -> bool in fs
+    if ntfs_attr(p, NTFS_A_REPARSE, "", NTFS_NONE) != 0 and not ntw_view_drop(NTW_IX_R, "$Reparse", no) then return false end
+    if ntfs_attr(p, NTW_A_OBJID, "", NTFS_NONE) != 0 and not ntw_view_drop(NTW_IX_O, "$ObjId", no) then return false end
+    return ntw_free_attrs(p) and ntw_mft_free(no, p)
+end
+
+-- Drops the entries of record no from the view index ix of the file named name in $Extend.
+proc ntw_view_drop(ix: u64, name: str, no: u64) -> bool in fs
+    file = ntw_extend_ref(name)
+    if file == NTFS_NONE then return ntfs_fail(FAT_E_DAMAGED) end
+    ntw_ix <- ix
+    var ok = ntw_collect(file)
+    if ok then
+        n = ntw_ent_n
+        ntw_drop(no)
+        if ntw_ent_n != n then ok <- ntw_dir_write(file) end
+    end
+    ntw_ix <- NTW_IX_I30
+    return ok
+end
+
+-- The record of the file named name in $Extend, NTFS_NONE when there is none.
+proc ntw_extend_ref(name: str) -> u64 in fs
+    if not ntw_collect(NTW_EXTEND) then return NTFS_NONE end
+    for i in 0 .. ntw_ent_n do
+        e = ntw_ent(i)
+        if ntw_ent_chars(e) == name.len then
+            var same = true
+            for k in 0 .. name.len do
+                if ntfs_r16(ntw_ent_name(e), 2 * k) != name.bytes[k] as u64 then same <- false end
+            end
+            if same then return ntfs_r64(e, 0) & NTFS_MASK48 end
+        end
+    end
+    return NTFS_NONE
+end
+
+-- The security id for a new record in the directory whose list was just collected: a sibling's of the same kind, else the directory's own, else a sibling's of the other kind, else the first one of $Secure.
+proc ntw_sec_pick(dir: bool) -> u64 in fs
+    var other: u64 = 0
+    var tries: u64 = 0
+    var i: u64 = 0
+    while i < ntw_ent_n and tries < 8 do
+        e = ntw_ent(i)
+        no = ntfs_r64(e, 0) & NTFS_MASK48
+        c = ntfs_r16(ntw_ent_name(e), 0)
+        -- Metadata and System Volume Information keep descriptors for the system alone.
+        if no >= NTW_FIRST_FREE and c != '$' and not (c == 'S' and ntw_ent_chars(e) == 25) and e[16 + 0x41] as u64 != NTW_DOS then
+            tries <- tries + 1
+            if ntfs_record(no, &ntw_srec[0]) then
+                p = &ntw_srec[0]
+                a = ntfs_attr(p, NTW_A_SI, "", NTFS_NONE)
+                if a != 0 and p[a + 8] == 0 and ntfs_r32(p, a + 0x10) >= 0x48 then
+                    id = ntfs_r32(p, a + ntfs_r16(p, a + 0x14) + 0x34)
+                    isdir = ntfs_r16(p, 0x16) & 2 != 0
+                    if id != 0 and isdir == dir then return id end
+                    if id != 0 and other == 0 then other <- id end
+                end
+            end
+        end
+        i <- i + 1
+    end
+    if ntw_psec != 0 then return ntw_psec end
+    if other != 0 then return other end
+    return NTW_SEC_DEFAULT
+end
+
+-- Fills the times, sizes, flags and reparse tag of the name value at f from the record at p, as an index entry of it must carry them.
+proc ntw_dup(p: @u8, f: @u8) in fs
+    mem.set(&f[8], 0, 0x38)
+    a = ntfs_attr(p, NTW_A_SI, "", NTFS_NONE)
+    var flags: u64 = 0
+    if a != 0 and p[a + 8] == 0 then
+        v = a + ntfs_r16(p, a + 0x14)
+        mem.copy(&f[8], &p[v], 32)
+        flags <- ntfs_r32(p, v + 0x20)
+    end
+    if ntfs_r16(p, 0x16) & 2 != 0 then
+        flags <- flags | NTW_FN_DIR
+    else
+        d = ntfs_attr(p, NTFS_A_DATA, "", NTFS_NONE)
+        if d != 0 and p[d + 8] == 0 then
+            vl = ntfs_r32(p, d + 0x10)
+            ntw_w64(f, 0x28, ntw_align8(vl))
+            ntw_w64(f, 0x30, vl)
+        elif d != 0 then
+            -- Compressed and sparse streams count the clusters they hold.
+            if ntfs_r16(p, d + 0x0C) & 0x8001 != 0 then
+                ntw_w64(f, 0x28, ntfs_r64(p, d + 0x40))
+            else
+                ntw_w64(f, 0x28, ntfs_r64(p, d + 0x28))
+            end
+            ntw_w64(f, 0x30, ntfs_r64(p, d + 0x30))
+        end
+    end
+    ntw_w32(f, 0x38, flags)
+    r = ntfs_attr(p, NTFS_A_REPARSE, "", NTFS_NONE)
+    if r != 0 and p[r + 8] == 0 then ntw_w32(f, 0x3C, ntfs_r32(p, r + ntfs_r16(p, r + 0x14))) end
+end
+
+-- True when the record at p can be removed or replaced: one name, no attribute list.
+proc ntw_plain(p: @u8) -> bool in fs
+    if ntfs_attr(p, NTFS_A_LIST, "", NTFS_NONE) != 0 or ntw_links(p) != 1 then return ntfs_fail(FAT_E_UNSUPPORTED) end
+    return true
+end
+
+-- The changes of the path layer
+
+proc ntfsw_mkdir(path: @u8, n: u64) -> bool in fs
+    if not ntw_begin() then return false end
+    var ok = ntw_parent(path, n) and ntw_collect(ntw_pno)
+    if ok and ntw_find() != NTFS_NONE then ok <- ntfs_fail(FAT_E_EXISTS) end
+    if not ok then return ntw_end(false) end
+    ntw_psec <- ntw_sec_pick(true)
+    no = ntw_mft_alloc()
+    if no == NTFS_NONE then return ntw_end(false) end
+    t = ntw_now()
+    ntw_fn_build(ntw_pno, ntw_pseq, t, 0, 0, NTW_FN_DIR)
+    ok <- ntw_build(no, true, 0, t) and ntw_rec_write(no, &ntw_frec[0])
+    if ok then ok <- ntw_add(no, ntw_new_seq) and ntw_dir_write(ntw_pno) end
+    if not ok then
+        ntw_mft_free(no, &ntw_frec[0])
+        return ntw_end(false)
+    end
+    return ntw_end(true)
+end
+
+proc ntfsw_remove(path: @u8, n: u64) -> bool in fs
+    if not ntw_begin() then return false end
+    var ok = ntfs_lookup(path, n)
+    no = ntfs_found_ref
+    if ok and no < NTW_FIRST_FREE then ok <- ntfs_fail(FAT_E_DENIED) end
+    if ok then
+        mem.copy(&ntw_vrec[0], &ntfs_rec[0], ntfs_rec_size)
+        ok <- ntw_plain(&ntw_vrec[0])
+    end
+    if ok and ntfs_r16(&ntw_vrec[0], 0x16) & 2 != 0 then
+        ok <- ntw_collect(no)
+        if ok and ntw_ent_n != 0 then ok <- ntfs_fail(FAT_E_NOT_EMPTY) end
+    end
+    if ok then ok <- ntw_parent(path, n) and ntw_collect(ntw_pno) end
+    if not ok then return ntw_end(false) end
+    ntw_drop(no)
+    ok <- ntw_dir_write(ntw_pno) and ntw_kill(no, &ntw_vrec[0])
+    return ntw_end(ok)
+end
+
+-- Starts a file of size bytes at path, replacing a file of that name at the end; its clusters are taken now.
+proc ntfsw_stream_begin(path: @u8, n: u64, size: u64) -> bool in fs
+    if n > 1024 then return ntfs_fail(FAT_E_NAME) end
+    if not ntw_begin() then return false end
+    var ok = ntw_parent(path, n) and ntw_collect(ntw_pno)
+    if ok then
+        i = ntw_find()
+        if i != NTFS_NONE then
+            old = ntfs_r64(ntw_ent(i), 0) & NTFS_MASK48
+            ok <- ntfs_record(old, &ntw_vrec[0])
+            if ok and ntfs_r16(&ntw_vrec[0], 0x16) & 2 != 0 then ok <- ntfs_fail(FAT_E_IS_DIR) end
+            if ok and old < NTW_FIRST_FREE then ok <- ntfs_fail(FAT_E_DENIED) end
+            if ok then ok <- ntw_plain(&ntw_vrec[0]) end
+        end
+    end
+    ntfs_runs_clear(&ntw_fruns)
+    ntw_fruns.cap <- NTFS_DATA_RUNS
+    if ok and size > 0 then
+        ok <- ntw_alloc((size + ntfs_cluster - 1) / ntfs_cluster, NTFS_NONE) and ntw_runs_append(&ntw_fruns)
+        if not ok then ntw_unalloc() end
+    end
+    if not ok then return ntw_end(false) end
+    mem.copy(&ntw_st_path[0], path, n)
+    ntw_st_len <- n
+    ntw_st_size <- size
+    ntw_st_pos <- 0
+    ntw_st_on <- true
+    return true
+end
+
+proc ntfsw_stream_put(data: @u8, n: u64) -> bool in fs
+    if not ntw_st_on then return ntfs_fail(FAT_E_IO) end
+    if ntw_st_pos + n > ntw_st_size or (n % BLK_SECTOR != 0 and ntw_st_pos + n != ntw_st_size) then return ntfs_fail(FAT_E_IO) end
+    var whole = n - n % BLK_SECTOR
+    if whole > 0 and not ntw_stream_write(&ntw_fruns, ntw_st_pos, data, whole) then return false end
+    if whole < n then
+        -- The last piece goes out padded to its sector.
+        mem.set(&ntw_cbuf[0], 0, BLK_SECTOR)
+        mem.copy(&ntw_cbuf[0], &data[whole], n - whole)
+        mem.copy(&ntw_out[0], &ntw_cbuf[0], BLK_SECTOR)
+        if not ntw_stream_write(&ntw_fruns, ntw_st_pos + whole, &ntw_out[0], BLK_SECTOR) then return false end
+    end
+    ntw_st_pos <- ntw_st_pos + n
+    return true
+end
+
+-- Ends the file: with ok and every byte written it gets its record and its entry, and a file it replaces goes; otherwise its clusters are given back.
+proc ntfsw_stream_end(ok: bool) -> bool in fs
+    if not ntw_st_on then return false end
+    ntw_st_on <- false
+    var good = ok and ntw_st_pos == ntw_st_size
+    if not good then
+        ntw_free_fruns()
+        return ntw_end(false)
+    end
+    good <- ntw_parent(&ntw_st_path[0], ntw_st_len) and ntw_collect(ntw_pno)
+    var old = NTFS_NONE
+    if good then
+        i = ntw_find()
+        if i != NTFS_NONE then
+            old <- ntfs_r64(ntw_ent(i), 0) & NTFS_MASK48
+            good <- ntfs_record(old, &ntw_vrec[0]) and ntw_plain(&ntw_vrec[0])
+        end
+    end
+    var no = NTFS_NONE
+    if good then
+        ntw_psec <- ntw_sec_pick(false)
+        no <- ntw_mft_alloc()
+        good <- no != NTFS_NONE
+    end
+    if good then
+        t = ntw_now()
+        clusters = (ntw_st_size + ntfs_cluster - 1) / ntfs_cluster
+        ntw_fn_build(ntw_pno, ntw_pseq, t, clusters * ntfs_cluster, ntw_st_size, NTW_SI_ARCHIVE)
+        good <- ntw_build(no, false, ntw_st_size, t) and ntw_rec_write(no, &ntw_frec[0])
+        if good then
+            if old != NTFS_NONE then ntw_drop(old) end
+            good <- ntw_add(no, ntw_new_seq) and ntw_dir_write(ntw_pno)
+            if not good then ntw_mft_free(no, &ntw_frec[0]) end
+        elif no != NTFS_NONE then
+            ntw_bit_set(1, no, false)
+        end
+    end
+    if not good then
+        ntw_free_fruns()
+        return ntw_end(false)
+    end
+    if old != NTFS_NONE then good <- ntw_kill(old, &ntw_vrec[0]) end
+    return ntw_end(good)
+end
+
+proc ntw_free_fruns() in fs
+    for k in 0 .. ntw_fruns.n do ntw_free_run(ntw_fruns.lcn[k], ntw_fruns.len[k]) end
+    ntw_fruns.n <- 0
+end
+
+proc ntfsw_write_file(path: @u8, n: u64, data: @u8, len: u64) -> bool in fs
+    if not ntfsw_stream_begin(path, n, len) then return false end
+    -- The last piece may be shorter than a sector; the pieces before are whole sectors.
+    whole = len - len % BLK_SECTOR
+    if whole > 0 and not ntfsw_stream_put(data, whole) then
+        ntfsw_stream_end(false)
+        return false
+    end
+    if len > whole and not ntfsw_stream_put(&data[whole], len - whole) then
+        ntfsw_stream_end(false)
+        return false
+    end
+    return ntfsw_stream_end(true)
+end
+
+-- Moves or renames within the volume: the record gets one new name and the entries move; a file of the new name is replaced.
+proc ntfsw_rename(old: @u8, on: u64, new: @u8, nn: u64) -> bool in fs
+    if not ntw_begin() then return false end
+    var ok = ntfs_lookup(old, on)
+    no = ntfs_found_ref
+    if ok and no < NTW_FIRST_FREE then ok <- ntfs_fail(FAT_E_DENIED) end
+    if ok then
+        mem.copy(&ntw_frec[0], &ntfs_rec[0], ntfs_rec_size)
+        ok <- ntw_plain(&ntw_frec[0])
+    end
+    p = &ntw_frec[0]
+    isdir = ntfs_r16(p, 0x16) & 2 != 0
+    -- A directory cannot go into itself or below it.
+    if ok and isdir and nn > on and new[on] == '/' then
+        var inside = true
+        for k in 0 .. on do
+            if fat_upper(old[k]) != fat_upper(new[k]) then inside <- false end
+        end
+        if inside then ok <- ntfs_fail(FAT_E_DENIED) end
+    end
+    -- The record must have a long name to give up.
+    var fa: u64 = 0
+    if ok then
+        fa <- ntfs_attr(p, NTFS_A_NAME, "", NTFS_NONE)
+        while fa != 0 and p[fa + ntfs_r16(p, fa + 0x14) + 0x41] as u64 == NTW_DOS do
+            fa <- ntw_next_name(p, fa)
+        end
+        if fa == 0 then ok <- ntfs_fail(FAT_E_DAMAGED) end
+    end
+    if ok then ok <- ntw_parent(new, nn) and ntw_collect(ntw_pno) end
+    var target = NTFS_NONE
+    if ok then
+        i = ntw_find()
+        if i != NTFS_NONE then
+            t = ntfs_r64(ntw_ent(i), 0) & NTFS_MASK48
+            if t != no then
+                ok <- ntfs_record(t, &ntw_vrec[0])
+                if ok and (isdir or ntfs_r16(&ntw_vrec[0], 0x16) & 2 != 0) then ok <- ntfs_fail(FAT_E_EXISTS) end
+                if ok and t < NTW_FIRST_FREE then ok <- ntfs_fail(FAT_E_DENIED) end
+                if ok then ok <- ntw_plain(&ntw_vrec[0]) end
+                target <- t
+            end
+        end
+    end
+    if not ok then return ntw_end(false) end
+    seq = ntfs_r16(p, 0x10)
+    npno = ntw_pno
+    sa = ntfs_attr(p, NTW_A_SI, "", NTFS_NONE)
+    if sa != 0 and p[sa + 8] == 0 then ntw_w64(p, sa + ntfs_r16(p, sa + 0x14) + 0x10, ntw_now()) end
+    ntw_fn_build(ntw_pno, ntw_pseq, 0, 0, 0, 0)
+    ntw_dup(p, &ntw_fn[0])
+    -- The record loses all its names and gets the new one.
+    var a = ntfs_attr(p, NTFS_A_NAME, "", NTFS_NONE)
+    while a != 0 do
+        ntw_attr_cut(p, a)
+        a <- ntfs_attr(p, NTFS_A_NAME, "", NTFS_NONE)
+    end
+    len = ntw_res_attr(&ntw_abuf[0], NTFS_A_NAME, "", &ntw_fn[0], ntw_fn_len, 1)
+    ntw_w16(p, 0x12, 1)
+    ok <- ntw_attr_put(p, &ntw_abuf[0], len) and ntw_rec_write(no, p)
+    -- The entries: out of the old directory, into the new one.
+    if ok then
+        ntw_drop(no)
+        if target != NTFS_NONE then ntw_drop(target) end
+        ok <- ntw_add(no, seq) and ntw_dir_write(npno)
+    end
+    if ok and not ntw_parent(old, on) then ok <- false end
+    if ok and ntw_pno != npno then
+        ok <- ntw_collect(ntw_pno)
+        if ok then
+            ntw_drop(no)
+            ok <- ntw_dir_write(ntw_pno)
+        end
+    end
+    if ok and target != NTFS_NONE then ok <- ntw_kill(target, &ntw_vrec[0]) end
+    return ntw_end(ok)
+end
+
+-- The offset of the next name attribute after the one at fa in the record at p, 0 when there is none.
+proc ntw_next_name(p: @u8, fa: u64) -> u64 in fs
+    var at = fa + ntfs_r32(p, fa + 4)
+    used = ntfs_r32(p, 0x18)
+    while at + 16 <= used do
+        ty = ntfs_r32(p, at)
+        if ty == NTFS_A_END or ty > NTFS_A_NAME then return 0 end
+        if ty == NTFS_A_NAME then return at end
+        at <- at + ntfs_r32(p, at + 4)
+    end
+    return 0
+end
