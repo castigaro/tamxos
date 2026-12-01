@@ -94,7 +94,7 @@ lists them with their files and tests.
   `view/`, `calc/`, `clock/`, and on a stick `install/` (the installer)
   and `guests/` (guest sets from the stick). Started from the disk:
   `hello`, `pixels`, `keys`, `fm`, `mouse`, `floats`, `par`, `ask`,
-  `stream`, `tone` and the load programs of the tests. The upload
+  `stream`, `tone`, `fingers` and the load programs of the tests. The upload
   scripts copy every directory under `programs/`, its `*.tmxl` and the
   pictures for shortcuts (`*.ppm`). Games and apps beyond the system,
   such as the chat and the video player, live in the repository
@@ -331,9 +331,10 @@ Rules that a change in one place can break somewhere else:
   formats nothing but cannot read it; publish a new bootstrap release
   before a change of the disk format, and never deploy an older bootstrap
   image to an instance whose disk was upgraded.
-- **Only `fb_pixel` and `fb_read` touch `fb_base`.** The screen's release
-  to a guest, the RAM copy, phone mode and the local login screen all rely
-  on it.
+- **Only `fb_pixel`, `fb_row` and `fb_read` touch `fb_base`.** The
+  screen's release to a guest, the RAM copy, phone mode and the local
+  login screen all rely on it; `fb_row` writes a run exactly as that many
+  calls of `fb_pixel` would (M82).
 - **Record layouts used by assembly:** the order of the first fields of
   `Core`, of `ProcCtx` and of the `SmpBoot` block at `0x8F00` is used by
   `asm` procedures and the trampoline; fields of shared records such as

@@ -1,4 +1,4 @@
--- Host test of remote.tmxl: the desktop login (challenge, proof, fake challenge from the host seed, failure limit, input gate, session policy, the end of the session after logout) over both transports, the page and the WebSocket upgrade.
+-- Host test of remote.tmxl: the desktop login (challenge, proof, fake challenge from the host seed, failure limit, input gate, session policy, the end of the session after logout) over both transports, the page, the WebSocket upgrade and the bundled tiles.
 
 use "../remote.tmxl"
 use "../../tests/desk_outside.tmxl"
@@ -19,6 +19,8 @@ static t_cap_px : [u32; 256]
 static t_hash : [u8; 32]
 static t_msg : [u8; 128]
 static t_msg_len : u64
+-- Where the payload of the message t_take found starts in the viewer's output.
+static t_msg_at : u64
 static t_last : [u8; 37]
 
 -- Stand-in user table: tam is 1 and an admin, ann 2, bob 3, nopw 4 without a password; the three with a password share T_PASSWORD.
@@ -80,10 +82,11 @@ proc t_take(v: @RemoteViewer, at: u64) -> u64 in any
     if n > 128 then n <- 128 end
     mem.copy(&t_msg[0], &v.out[at + head], n)
     t_msg_len <- len
+    t_msg_at <- at + head
     return at + head + len
 end
 
--- Counts the TILE messages in the viewer's output.
+-- Counts the tiles in the viewer's output, alone or in TILES messages; a TILES message whose lengths do not end with it gives 0xFFFF.
 proc t_tiles(v: @RemoteViewer) -> u64 in any
     var count: u64 = 0
     var at: u64 = 0
@@ -91,6 +94,29 @@ proc t_tiles(v: @RemoteViewer) -> u64 in any
         next = t_take(v, at)
         if next == 0 then break end
         if t_msg[0] == REMOTE_MSG_TILE then count <- count + 1 end
+        if t_msg[0] == REMOTE_MSG_TILES then
+            var p = t_msg_at + 1
+            while p + 2 <= next do
+                n = v.out[p] as u64 << 8 | v.out[p + 1] as u64
+                if n < 9 or p + 2 + n > next or v.out[p + 2] != REMOTE_MSG_TILE then return 0xFFFF end
+                count <- count + 1
+                p <- p + 2 + n
+            end
+            if p != next then return 0xFFFF end
+        end
+        at <- next
+    end
+    return count
+end
+
+-- Counts the messages of one kind in the viewer's output.
+proc t_count(v: @RemoteViewer, kind: u8) -> u64 in any
+    var count: u64 = 0
+    var at: u64 = 0
+    loop
+        next = t_take(v, at)
+        if next == 0 then break end
+        if t_msg[0] == kind then count <- count + 1 end
         at <- next
     end
     return count
@@ -298,6 +324,29 @@ proc kmain(u: u64) -> u64 in boot
     a.out_len <- 0
     remote_serve(a)
     if not t_find_msg(a, REMOTE_MSG_CAPTURE) or t_msg[1] != 0 or a.capture or remote_captures_sent != 2 then return 4 end
+    -- 4e: a finger from a logged-in viewer counts (M83), a short one does not; a window taking fingers sends TOUCH_WANTED 1 once, letting them go TOUCH_WANTED 0.
+    var touch: [u8; 7]
+    touch[0] <- REMOTE_MSG_TOUCH
+    touch[1] <- 0
+    touch[2] <- 1
+    touch[3] <- 0
+    touch[4] <- 5
+    touch[5] <- 0
+    touch[6] <- 6
+    t_send(a, &touch[0], 7)
+    t_send(a, &touch[0], 6)
+    if remote_touches != 1 then return 4 end
+    desk_test_touch_raw(w4, true)
+    a.out_len <- 0
+    remote_serve(a)
+    if not t_find_msg(a, REMOTE_MSG_TOUCH_WANTED) or t_msg_len != 2 or t_msg[1] != 1 or not a.touch then return 4 end
+    a.out_len <- 0
+    remote_serve(a)
+    if t_find_msg(a, REMOTE_MSG_TOUCH_WANTED) then return 4 end
+    desk_test_touch_raw(w4, false)
+    a.out_len <- 0
+    remote_serve(a)
+    if not t_find_msg(a, REMOTE_MSG_TOUCH_WANTED) or t_msg[1] != 0 or a.touch or remote_touch_sent != 2 then return 4 end
     desk_test_close(w4)
     a.out_len <- 0
     a.out_len <- 0
@@ -520,6 +569,26 @@ proc kmain(u: u64) -> u64 in boot
     remote_release(b)
     remote_attach(b, 0, REMOTE_STATE_WS)
     if b.tiles_n != 0 or b.tiles_held != 0 or b.audio_n != 0 or b.audio_held != 0 or b.audio_skips != 0 or b.audio_behind_max != 0 then return 16 end
+
+    -- 17: a WebSocket viewer gets its tiles in TILES messages of TILE messages behind their lengths (1.4.1): the whole screen in one; a screen of noise, 5129 bytes a tile, splits at REMOTE_BATCH_CAP, holds the tile that finds no room and sends the rest in the next round.
+    if t_login(b, "ann") != REMOTE_MSG_LOGIN_OK then return 17 end
+    if t_tiles(b) != 4 or t_count(b, REMOTE_MSG_TILES) != 1 or t_count(b, REMOTE_MSG_TILE) != 0 or b.tiles_n != 4 then return 17 end
+    for py in 0 .. 64 do
+        for px in 0 .. 64 do
+            desk_test_pixel(px as u32, py as u32, ((px * 7919 + py * 104729) & 0xFFFFFF) as u32)
+        end
+    end
+    b.out_len <- 0
+    tiles_held0 = b.tiles_held
+    remote_serve(b)
+    if t_tiles(b) != 2 or t_count(b, REMOTE_MSG_TILES) != 2 or b.tiles_held != tiles_held0 + 1 then return 17 end
+    if t_msg_len != 1 + 2 + 9 + 5120 then return 17 end
+    b.out_len <- 0
+    remote_serve(b)
+    if t_tiles(b) != 2 or t_count(b, REMOTE_MSG_TILES) != 2 or b.tiles_n != 8 then return 17 end
+    b.out_len <- 0
+    remote_serve(b)
+    if t_tiles(b) != 0 or t_count(b, REMOTE_MSG_TILES) != 0 then return 17 end
     remote_release(a)
     remote_release(b)
     remote_release(c)

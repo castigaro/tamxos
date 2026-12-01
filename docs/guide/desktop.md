@@ -137,7 +137,7 @@ anew, such as Files and Edit, also has the maximize button: it fills
 the screen below the status bar, however large the screen is (M56b),
 and a second click puts it back (M46). Since 0.58.0 every program of
 the system can (M66), in the shape the screen has: a program may take
-any size whose area its pixels hold. Other programs keep the size of their pixels. The keys of the window in front, the mouse
+any size whose area its pixels hold. Since 1.3.0 such a program may also take the whole screen without frame and status bar, as TamX Invaders does on F11 (M82); Alt+Tab or another window on top ends it. Other programs keep the size of their pixels. The keys of the window in front, the mouse
 in its body (presses, motion, releases and the wheel) and the change of
 focus reach the program as events. The close button and Alt+F4 send it
 the close event; a program that does not end on its own is ended a

@@ -55,6 +55,13 @@ const REMOTE_MSG_KEYCODE: u8 = 0x1C
 -- M79: a locked pointer's travel from the viewer (dx and dy as big-endian i16, the buttons), and whether a program has the mouse, to the viewer (one byte).
 const REMOTE_MSG_MOUSE_REL: u8 = 0x1D
 const REMOTE_MSG_CAPTURE: u8 = 0x1E
+-- M83: a viewer's finger (its number, the phase 1 down, 2 moved, 3 up, x and y as big-endian u16), and whether the window on top takes fingers, to the viewer (one byte).
+const REMOTE_MSG_TOUCH: u8 = 0x1F
+const REMOTE_MSG_TOUCH_WANTED: u8 = 0x20
+-- 1.4.1: a WebSocket viewer gets its tiles bundled, TILE messages each behind its length as a big-endian u16, since a browser handles every message as a task of its own.
+const REMOTE_MSG_TILES: u8 = 0x21
+-- The most bytes of one TILES message, so that its frame fits remote_frame.
+const REMOTE_BATCH_CAP: u64 = 8188
 const REMOTE_AUDIO_CAP: u64 = 262144
 const REMOTE_AUDIO_PIECE: u64 = 4096
 const REMOTE_AUDIO_NONE: u64 = 0xFFFFFFFFFFFFFFFF
@@ -126,12 +133,15 @@ record RemoteViewer
     audio_behind_max : u64
     -- Appended (M79): whether the viewer was told that a program has the mouse.
     capture : bool
+    -- Appended (M83): whether the viewer was told that the window on top takes fingers.
+    touch : bool
 end
 
 static remote_page : str = embed "../../clients/web/index.html"
 static remote_slots : [RemoteViewer; 4]
 static remote_tile : [u8; 6144]
 static remote_frame : [u8; 8192]
+static remote_batch : [u8; 8188]
 static remote_viewers : u64
 static remote_requests : u64
 static remote_tiles_sent : u64
@@ -148,6 +158,9 @@ static remote_pastes : u64
 static remote_keycodes : u64
 static remote_mouse_rels : u64
 static remote_captures_sent : u64
+-- Fingers taken from viewers and the TOUCH_WANTED messages sent (M83).
+static remote_touches : u64
+static remote_touch_sent : u64
 -- The sound for the WebSocket viewers (0.60.0): the last bytes by position, the bytes written in all, the count of starts and stops, whether it plays, its rate and channels, and the pieces sent.
 static remote_audio : [u8; 262144]
 static remote_audio_msg : [u8; 4097]
@@ -596,7 +609,12 @@ proc remote_encode_tile(t: @u8, tx: u64, ty: u64) -> u64 in desk
     return pos
 end
 
--- Sends the tiles whose generation differs from what the viewer has, while its output buffer has room, continuing round-robin across polls.
+-- Queues the TILES message gathered in remote_batch; should it not fit after all, the viewer gets every tile again rather than missing these.
+proc remote_send_batch(v: @RemoteViewer, len: u64) in any
+    if not remote_send_ws(v, WS_OP_BINARY, &remote_batch[0], len) then remote_reset_sent(v) end
+end
+
+-- Sends the tiles whose generation differs from what the viewer has, while its output buffer has room, continuing round-robin across polls; a WebSocket viewer gets them gathered into TILES messages.
 proc remote_send_tiles(v: @RemoteViewer) in any
     var tiles_x: u64 = 0
     var tiles_y: u64 = 0
@@ -606,7 +624,9 @@ proc remote_send_tiles(v: @RemoteViewer) in any
     end
     tiles = tiles_x * tiles_y
     if tiles == 0 then return end
+    ws = v.state == REMOTE_STATE_WS
     t = &remote_tile[0]
+    var batch: u64 = 0
     var budget: u64 = 48
     var visited: u64 = 0
     while visited < tiles and budget > 0 do
@@ -619,16 +639,32 @@ proc remote_send_tiles(v: @RemoteViewer) in any
             gen <- fb_tile_gen(tx, ty)
         end
         if slot < REMOTE_TILE_SLOTS and v.sent[slot] != gen then
-            if v.out_len + 6200 > REMOTE_OUT_CAP then
+            -- The room counts the bundle gathered so far, which is queued only at the end.
+            if v.out_len + batch + 6200 > REMOTE_OUT_CAP then
                 v.tiles_held <- v.tiles_held + 1
-                return
+                break
             end
             var n: u64 = 0
             enter desk do
                 gen <- fb_tile_gen(tx, ty)
                 n <- remote_encode_tile(t, tx, ty)
             end
-            if not remote_send_message(v, t, n) then return end
+            if ws then
+                if batch + 2 + n > REMOTE_BATCH_CAP then
+                    remote_send_batch(v, batch)
+                    batch <- 0
+                end
+                if batch == 0 then
+                    remote_batch[0] <- REMOTE_MSG_TILES
+                    batch <- 1
+                end
+                remote_batch[batch] <- (n >> 8) as u8
+                remote_batch[batch + 1] <- n as u8
+                mem.copy(&remote_batch[batch + 2], t, n)
+                batch <- batch + 2 + n
+            elif not remote_send_message(v, t, n) then
+                return
+            end
             v.sent[slot] <- gen
             v.tiles_n <- v.tiles_n + 1
             remote_tiles_sent <- remote_tiles_sent + 1
@@ -637,6 +673,7 @@ proc remote_send_tiles(v: @RemoteViewer) in any
         v.next_tile <- v.next_tile + 1
         visited <- visited + 1
     end
+    if batch > 0 then remote_send_batch(v, batch) end
 end
 
 -- Handles one client message; before LOGIN_OK only the two login messages are looked at.
@@ -665,6 +702,11 @@ proc remote_handle_message(v: @RemoteViewer, payload: @u8, len: u64) in thread
         if dy >= 32768 then dy <- dy - 65536 end
         desk_remote_mouse_rel(dx, dy, payload[5])
         remote_mouse_rels <- remote_mouse_rels + 1
+    elif kind == REMOTE_MSG_TOUCH and len >= 7 then
+        x = payload[3] as u32 << 8 | payload[4] as u32
+        y = payload[5] as u32 << 8 | payload[6] as u32
+        desk_remote_touch(payload[1] as u64, payload[2] as u64, x, y)
+        remote_touches <- remote_touches + 1
     elif kind == REMOTE_MSG_MOUSE and len >= 6 then
         x = payload[1] as u32 << 8 | payload[2] as u32
         y = payload[3] as u32 << 8 | payload[4] as u32
@@ -830,6 +872,7 @@ proc remote_attach(v: @RemoteViewer, conn: u64, state: u64) in any
     -- A viewer gets the clipboard's changes from its login on, not what was copied before.
     v.clip_sent <- remote_clip_gen
     v.capture <- false
+    v.touch <- false
     v.deadline <- pit_ticks() + REMOTE_LOGIN_TICKS
     v.ping_at <- pit_ticks() + REMOTE_PING_TICKS
     remote_auth_reset(v)
@@ -880,9 +923,22 @@ proc remote_serve(v: @RemoteViewer) in thread
     if (v.state == REMOTE_STATE_WS or v.state == REMOTE_STATE_RAW) and v.auth == REMOTE_AUTH_OK then
         var g: u64 = 0
         var captured = false
+        var touch = false
         enter desk do
             g <- fb_geom()
             captured <- desktop_captured()
+            touch <- desktop_touch_wanted()
+        end
+        -- The window on top took the fingers or let them go: the page sends its fingers or makes the mouse of them again.
+        if touch != v.touch then
+            var tmsg: [u8; 2]
+            tmsg[0] <- REMOTE_MSG_TOUCH_WANTED
+            tmsg[1] <- 0
+            if touch then tmsg[1] <- 1 end
+            if remote_send_message(v, &tmsg[0], 2) then
+                v.touch <- touch
+                remote_touch_sent <- remote_touch_sent + 1
+            end
         end
         -- A program took the mouse or let it go: the page locks or frees its pointer.
         if captured != v.capture then

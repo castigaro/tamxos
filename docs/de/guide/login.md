@@ -175,29 +175,31 @@ Titel „TamXOs desktop“, den Feldern user und password und dem Knopf
   ein Knopf `copy` in der Leiste.
 - Auf einem Handy oder Tablet (M66, 0.58.0) nimmt der Desktop nach der
   Anmeldung die Form des Handys an: Die Seite nennt TamXOs ihre Größe,
-  und der Desktop wird für sie gezeichnet, sodass er den Bildschirm
-  ohne Zoomen und Schieben füllt, jedes Fenster bildschirmfüllend
-  ([desktop.md](desktop.md#auf-einem-handy)). Ein Drehen des Handys
-  oder das Öffnen seiner Tastatur gibt dem Desktop die neue Form. Ein
-  Tippen klickt und öffnet ein Symbol, ein Wischen nach oben oder unten
-  rollt wie das Rad. Unter dem Bild hält eine Leiste die Tasten, die
-  dem Handy fehlen: `⌨` öffnet die Tastatur des Handys, `drag` lässt
-  Berührungen die linke Taste drücken und ziehen, um ein Fenster zu
-  bewegen oder Text zu wählen, `zoom` ändert die Größe der Schrift
-  (Skala 1,5, 2 und 1, vom Browser behalten), dann Esc, Tab, Strg für
-  den nächsten Buchstaben und die Pfeile; `Fn` fügt Pos1, Ende, Bild
-  auf, Bild ab, Entf, Umschalt+Einfg und F1 bis F10 hinzu. `keys` in
-  der Statusleiste blendet die Leiste auf jedem Gerät ein oder aus. Die
-  Seite spielt den Ton, den ein Programm schickt, etwa den eines Videos
-  (0.60.0), sobald die Seite berührt, angeklickt oder getippt wurde;
-  `stats` in der Statusleiste legt drei Zeilen über das Bild, jede
-  Sekunde erneuert (0.62.0): Rate und Stücke des Tons, den kleinsten
-  Vorlauf, den der eingeplante Ton beim Eintreffen eines Stücks hatte,
-  die längste Lücke zwischen Stücken und die Leerläufe, die Rate der
-  Kacheln und den Zustand des Audiokontexts, mit `viewers` in der Shell
-  als TamXOs' Seite davon ([shell.md](shell.md#viewers)).
-  Solange das Handy den Desktop hat, zeigt ein Browser auf einem PC die
-  Form des Handys und der Monitor den Anmeldebildschirm (0.67.0,
+  und der Desktop wird für sie gezeichnet, sodass er den Bildschirm ohne
+  Zoomen und Schieben füllt, jedes Fenster bildschirmfüllend
+  ([desktop.md](desktop.md#auf-einem-handy)). Ein Drehen des Handys oder
+  das Öffnen seiner Tastatur gibt dem Desktop die neue Form. Ein Tippen
+  klickt und öffnet ein Symbol, ein Wischen nach oben oder unten rollt
+  wie das Rad. Unter dem Bild hält eine Leiste die Tasten, die dem Handy
+  fehlen: `⌨` öffnet die Tastatur des Handys, `drag` lässt Berührungen
+  die linke Taste drücken und ziehen, um ein Fenster zu bewegen oder
+  Text zu wählen, `zoom` ändert die Größe der Schrift (Skala 1,5, 2 und
+  1, vom Browser behalten), dann Esc, Tab, Strg für den nächsten
+  Buchstaben und die Pfeile; `Fn` fügt Pos1, Ende, Bild auf, Bild ab,
+  Entf, Umschalt+Einfg und F1 bis F11 hinzu; seit 1.4.2 erreichen die
+  Tasten der Leiste auch ein Programm mit Rohtasten, etwa ein Spiel.
+  `keys` in der Statusleiste blendet die Leiste auf jedem Gerät ein oder
+  aus. Die Seite spielt den Ton, den ein Programm schickt, etwa den
+  eines Videos (0.60.0), sobald die Seite berührt, angeklickt oder
+  getippt wurde; `stats` in der Statusleiste legt drei Zeilen über das
+  Bild, jede Sekunde erneuert (0.62.0): Rate und Stücke des Tons, den
+  kleinsten Vorlauf, den der eingeplante Ton beim Eintreffen eines
+  Stücks hatte, die längste Lücke zwischen Stücken und die Leerläufe,
+  die Rate der Kacheln und die Nachrichten, die sie tragen (1.4.1), und
+  den Zustand des Audiokontexts, mit `viewers` in der Shell als TamXOs'
+  Seite davon ([shell.md](shell.md#viewers)). Solange das Handy den
+  Desktop hat, zeigt ein Browser auf einem PC die Form des Handys und
+  der Monitor den Anmeldebildschirm (0.67.0,
   [desktop.md](desktop.md#ein-ort-zugleich)); meldet das Handy sich ab
   oder ein Browser mit Maus sich an, kehrt die Form des Monitors zurück.
 

@@ -148,6 +148,7 @@ That is what a game needs, where a key is held. The codes are places on
 the keyboard, not characters; Alt+Tab, Alt+F4 and F12 stay the
 desktop's. They come from the local keyboard, the web desktop and the
 native viewer alike; a native viewer from before 0.71.0 sends no codes.
+Since 1.4.2 the keys of the web desktop's bar send codes too.
 `programs/keys.tmxl` logs every code it gets as `keys: <code> down|up`.
 
 Since 0.73.0 a program can take the mouse (ADR 0110):
@@ -184,6 +185,32 @@ the shortest text that reads back the same, `math_fmt_fixed` and
 `math_print` prints one into the program's log. `start
 /programs/floats.tmxl` lets sixteen threads add series under the four
 rounding modes and logs whether every sum came out right.
+
+Since 1.3.0 a resizable window can go full screen (ADR 0116):
+`sys_fullscreen(true)`, or `sys_fullscreen_toggle()` as TamX Invaders
+does on F11, puts it on the whole screen without frame and status bar.
+The desktop sends `EV_RESIZE` with the size to take, as for maximize;
+`sys_screen_size` names it, so a program can reserve its pixels, and a
+smaller picture sits in the middle on black. Full screen ends with
+`sys_fullscreen(false)`, and by itself when another window comes on
+top (Alt+Tab, a dialog), the window is minimized or the screen
+changes; the desktop's keys stay. `sys_place` says where the session
+is shown: `SYS_PLACE_LOCAL` for the machine's own screen,
+`SYS_PLACE_VIEWERS` for the web desktop or the native viewer, with
+`SYS_PLACE_PHONE` in phone mode, so a program can send its sound
+there. Since 1.3.0 the desktop also copies a window's pixels to the
+screen a row at a time, which makes a big window's flush faster.
+
+Since 1.4.0 a program can take the web desktop's fingers (ADR 0117):
+`sys_touch_raw(true)` after `sys_window` makes every finger's press,
+moves and release come as `EV_TOUCH` while the window is on top: the
+finger's number 0 to 9 in the low byte of `a` and the phase above it
+(`TOUCH_DOWN`, `TOUCH_MOVE`, `TOUCH_UP`), the place relative to the
+window's pixels in `b` and `c`. Two thumbs at once work, as a game's
+stick and buttons need. Meanwhile the page makes neither clicks nor
+the wheel of the fingers; the keybar stays. Another window on top
+gives the fingers back to the desktop. `programs/fingers.tmxl` draws a
+square under each finger and logs `fingers: <n> down|up <x> <y>`.
 
 The kernel always keeps a reserve for itself and a share for admins
 (`mem` in the shell shows both): when plain users' programs have taken

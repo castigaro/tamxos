@@ -229,6 +229,9 @@ const MSG_AUDIO = 0x1B;
 const MSG_KEYCODE = 0x1C;
 const MSG_MOUSE_REL = 0x1D;
 const MSG_CAPTURE = 0x1E;
+const MSG_TOUCH = 0x1F;
+const MSG_TOUCH_WANTED = 0x20;
+const MSG_TILES = 0x21;
 const SCANCODES = {
   Escape: 0x01, Digit1: 0x02, Digit2: 0x03, Digit3: 0x04, Digit4: 0x05, Digit5: 0x06, Digit6: 0x07,
   Digit7: 0x08, Digit8: 0x09, Digit9: 0x0A, Digit0: 0x0B, Minus: 0x0C, Equal: 0x0D, Backspace: 0x0E,
@@ -284,7 +287,7 @@ let audioLeft = null;
 let audioSources = [];
 let statsOn = false;
 let statsTimer = null;
-const stats = { at: 0, tiles: 0, tileBytes: 0, pieces: 0, soundBytes: 0, lead: Infinity, gap: 0, lastPiece: 0, dry: 0, dryAll: 0, other: 0 };
+const stats = { at: 0, tiles: 0, tileMsgs: 0, tileBytes: 0, pieces: 0, soundBytes: 0, lead: Infinity, gap: 0, lastPiece: 0, dry: 0, dryAll: 0, other: 0 };
 let lastTouch = 0;
 const loginEl = document.getElementById("login");
 const formEl = document.getElementById("form");
@@ -294,11 +297,19 @@ const submitEl = document.getElementById("submit");
 const errorEl = document.getElementById("error");
 let socket = null;
 let image = null;
+let dirtyX0 = 0;
+let dirtyY0 = 0;
+let dirtyX1 = 0;
+let dirtyY1 = 0;
+let paintPending = false;
 let cursorX = 0;
 let cursorY = 0;
 let buttons = 0;
 let lastMove = 0;
 let captureWanted = false;
+let touchWanted = false;
+const touchSlots = new Map();
+const touchSent = [];
 let relX = 0;
 let relY = 0;
 let lastRel = 0;
@@ -427,6 +438,7 @@ function onAudio(view) {
 function statsReset() {
   stats.at = performance.now();
   stats.tiles = 0;
+  stats.tileMsgs = 0;
   stats.tileBytes = 0;
   stats.pieces = 0;
   stats.soundBytes = 0;
@@ -437,8 +449,9 @@ function statsReset() {
 }
 
 function statsCount(kind, bytes) {
-  if (kind === MSG_TILE) {
-    stats.tiles++;
+  if (kind === MSG_TILE || kind === MSG_TILES) {
+    if (kind === MSG_TILE) stats.tiles++;
+    stats.tileMsgs++;
     stats.tileBytes += bytes;
   } else if (kind === MSG_AUDIO) {
     const now = performance.now();
@@ -455,7 +468,7 @@ function statsShow() {
   const dt = Math.max(0.2, (performance.now() - stats.at) / 1000);
   const rate = function (v) { return (v / 1024 / dt).toFixed(0) + " kB/s"; };
   let text = "sound " + rate(stats.soundBytes) + " " + Math.round(stats.pieces / dt) + " pieces/s, lead " + (stats.lead === Infinity ? "-" : stats.lead.toFixed(2) + " s") + ", gap " + stats.gap.toFixed(0) + " ms, dry " + stats.dry + " (" + stats.dryAll + " in all)";
-  text += "\ntiles " + rate(stats.tileBytes) + " " + Math.round(stats.tiles / dt) + "/s, other " + rate(stats.other);
+  text += "\ntiles " + rate(stats.tileBytes) + " " + Math.round(stats.tiles / dt) + "/s in " + Math.round(stats.tileMsgs / dt) + " messages/s, other " + rate(stats.other);
   if (actx) text += "\nctx " + actx.state + " " + actx.sampleRate + " Hz" + (actx.outputLatency ? ", out " + (actx.outputLatency * 1000).toFixed(0) + " ms" : "") + ", scheduled " + audioSources.length;
   statsEl.textContent = text;
   console.log("stats: " + text.split("\n").join("; "));
@@ -494,7 +507,7 @@ function focusKeys() {
 
 function setDragMode(on) {
   dragMode = on;
-  canvas.classList.toggle("drag", on);
+  canvas.classList.toggle("drag", on || touchWanted);
   const b = keybarEl.querySelector("[data-key=drag]");
   if (b) b.classList.toggle("on", on);
 }
@@ -523,24 +536,62 @@ function decodeTile(view) {
   const h = view.getUint16(7);
   const data = image.data;
   const stride = image.width;
-  const total = w * h;
+  if (w === 0 || h === 0 || x + w > stride || y + h > image.height) return;
   let pos = 9;
-  let index = 0;
-  while (index < total && pos + 5 <= view.byteLength) {
-    const count = view.getUint16(pos);
+  let row = 0;
+  let col = 0;
+  let o = (y * stride + x) * 4;
+  while (row < h && pos + 5 <= view.byteLength) {
+    let count = view.getUint16(pos);
     const r = view.getUint8(pos + 2);
     const g = view.getUint8(pos + 3);
     const b = view.getUint8(pos + 4);
     pos += 5;
-    for (let i = 0; i < count && index < total; i++, index++) {
-      const o = ((y + Math.floor(index / w)) * stride + x + (index % w)) * 4;
+    while (count > 0 && row < h) {
       data[o] = r;
       data[o + 1] = g;
       data[o + 2] = b;
       data[o + 3] = 255;
+      o += 4;
+      count--;
+      if (++col === w) {
+        col = 0;
+        row++;
+        o += (stride - w) * 4;
+      }
     }
   }
-  ctx.putImageData(image, 0, 0, x, y, w, h);
+  if (!paintPending) {
+    dirtyX0 = x;
+    dirtyY0 = y;
+    dirtyX1 = x + w;
+    dirtyY1 = y + h;
+    paintPending = true;
+    requestAnimationFrame(paint);
+  } else {
+    if (x < dirtyX0) dirtyX0 = x;
+    if (y < dirtyY0) dirtyY0 = y;
+    if (x + w > dirtyX1) dirtyX1 = x + w;
+    if (y + h > dirtyY1) dirtyY1 = y + h;
+  }
+}
+
+function decodeTiles(view) {
+  const len = view.byteLength;
+  let off = 1;
+  while (off + 2 <= len) {
+    const n = view.getUint16(off);
+    off += 2;
+    if (n < 9 || off + n > len) return;
+    decodeTile(new DataView(view.buffer, view.byteOffset + off, n));
+    if (statsOn) stats.tiles++;
+    off += n;
+  }
+}
+
+function paint() {
+  paintPending = false;
+  if (image && dirtyX1 > dirtyX0 && dirtyY1 > dirtyY0) ctx.putImageData(image, 0, 0, dirtyX0, dirtyY0, dirtyX1 - dirtyX0, dirtyY1 - dirtyY0);
 }
 
 function message(kind, body) {
@@ -635,6 +686,7 @@ function onMessage(event) {
     canvas.width = view.getUint16(1);
     canvas.height = view.getUint16(3);
     image = ctx.createImageData(canvas.width, canvas.height);
+    paintPending = false;
     fit();
     if (loggedIn) return;
     ready = true;
@@ -648,6 +700,8 @@ function onMessage(event) {
     }
   } else if (kind === MSG_TILE && image && view.byteLength >= 9) {
     decodeTile(view);
+  } else if (kind === MSG_TILES && image) {
+    decodeTiles(view);
   } else if (kind === MSG_CURSOR && view.byteLength >= 5) {
     cursorX = view.getUint16(1);
     cursorY = view.getUint16(3);
@@ -668,6 +722,10 @@ function onMessage(event) {
   } else if (kind === MSG_CAPTURE && view.byteLength >= 2) {
     captureWanted = view.getUint8(1) !== 0;
     if (!captureWanted && document.pointerLockElement === canvas) document.exitPointerLock();
+  } else if (kind === MSG_TOUCH_WANTED && view.byteLength >= 2) {
+    touchWanted = view.getUint8(1) !== 0;
+    canvas.classList.toggle("drag", touchWanted || dragMode);
+    if (!touchWanted) touchSlots.clear();
   }
 }
 
@@ -691,8 +749,8 @@ function sendKey(code) {
   send([MSG_KEY, code]);
 }
 
-function sendKeycode(event, down) {
-  const sc = SCANCODES[event.code];
+function sendScancode(code, down) {
+  const sc = SCANCODES[code];
   if (sc === undefined) return;
   send([MSG_KEYCODE, sc >> 8, sc & 0xFF, down ? 1 : 0]);
 }
@@ -760,6 +818,39 @@ document.addEventListener("paste", function (event) {
   event.preventDefault();
   sendPaste(text);
 });
+
+function touchSlot(t, add) {
+  if (touchSlots.has(t.identifier)) return touchSlots.get(t.identifier);
+  if (!add) return -1;
+  const used = new Set(touchSlots.values());
+  for (let s = 0; s < 10; s++) {
+    if (!used.has(s)) {
+      touchSlots.set(t.identifier, s);
+      return s;
+    }
+  }
+  return -1;
+}
+
+function sendTouch(slot, phase, clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const x = Math.max(0, Math.min(canvas.width - 1, Math.round((clientX - rect.left) * canvas.width / rect.width)));
+  const y = Math.max(0, Math.min(canvas.height - 1, Math.round((clientY - rect.top) * canvas.height / rect.height)));
+  send([MSG_TOUCH, slot, phase, x >> 8, x & 255, y >> 8, y & 255]);
+}
+
+function touchRaw(event, phase) {
+  event.preventDefault();
+  const now = performance.now();
+  for (const t of event.changedTouches) {
+    const slot = touchSlot(t, phase === 1);
+    if (slot < 0) continue;
+    if (phase === 2 && now - (touchSent[slot] || 0) < 1000 / 60) continue;
+    touchSent[slot] = now;
+    sendTouch(slot, phase, t.clientX, t.clientY);
+    if (phase === 3) touchSlots.delete(t.identifier);
+  }
+}
 
 function sendMouseAt(clientX, clientY) {
   const rect = canvas.getBoundingClientRect();
@@ -913,7 +1004,7 @@ function sendNamed(key, shift, ctrl) {
 document.addEventListener("keydown", function (event) {
   if (!loggedIn || event.metaKey) return;
   if (event.target !== canvas && event.target !== keysEl) return;
-  sendKeycode(event, true);
+  sendScancode(event.code, true);
   const key = event.key;
   if (key === "Unidentified" || event.keyCode === 229) return;
   if (key === "F9" && event.ctrlKey && event.altKey) {
@@ -936,7 +1027,7 @@ document.addEventListener("keydown", function (event) {
 document.addEventListener("keyup", function (event) {
   if (!loggedIn || event.metaKey) return;
   if (event.target !== canvas && event.target !== keysEl) return;
-  sendKeycode(event, false);
+  sendScancode(event.code, false);
 });
 
 keysEl.addEventListener("beforeinput", function (event) {
@@ -968,7 +1059,7 @@ keysEl.addEventListener("input", function () {
 const MORE = ["Home", "End", "PageUp", "PageDown", "Delete", "shift-insert"];
 const KEYBAR = [["⌨", "keyboard"], ["drag", "drag"], ["zoom", "zoom"], ["Esc", "Escape"], ["Tab", "Tab"], ["Ctrl", "ctrl"], ["↑", "ArrowUp"], ["↓", "ArrowDown"], ["←", "ArrowLeft"], ["→", "ArrowRight"],
   ["Home", "Home"], ["End", "End"], ["PgUp", "PageUp"], ["PgDn", "PageDown"], ["Del", "Delete"], ["S-Ins", "shift-insert"], ["Fn", "fn"],
-  ["F1", "F1"], ["F2", "F2"], ["F3", "F3"], ["F4", "F4"], ["F5", "F5"], ["F6", "F6"], ["F7", "F7"], ["F8", "F8"], ["F9", "F9"], ["F10", "F10"]];
+  ["F1", "F1"], ["F2", "F2"], ["F3", "F3"], ["F4", "F4"], ["F5", "F5"], ["F6", "F6"], ["F7", "F7"], ["F8", "F8"], ["F9", "F9"], ["F10", "F10"], ["F11", "F11"]];
 
 for (const [label, key] of KEYBAR) {
   const b = document.createElement("button");
@@ -988,9 +1079,14 @@ for (const [label, key] of KEYBAR) {
     if (key === "zoom") { if (coarse) nextScale(); return; }
     if (key === "fn") { b.classList.toggle("on", keybarEl.classList.toggle("fn")); onResize(); return; }
     if (!loggedIn) return;
-    if (key === "ctrl") setSticky(!stickyCtrl);
-    else if (key === "shift-insert") sendNamed("Insert", true, false);
-    else sendNamed(key, false, false);
+    if (key === "ctrl") { setSticky(!stickyCtrl); return; }
+    const shift = key === "shift-insert";
+    const code = shift ? "Insert" : key;
+    if (shift) sendScancode("ShiftLeft", true);
+    sendScancode(code, true);
+    sendScancode(code, false);
+    if (shift) sendScancode("ShiftLeft", false);
+    sendNamed(code, shift, false);
   });
   keybarEl.appendChild(b);
 }
@@ -1008,6 +1104,10 @@ statsBtn.addEventListener("click", function () {
 canvas.addEventListener("touchstart", function (event) {
   lastTouch = Date.now();
   hintEl.style.display = "none";
+  if (touchWanted && loggedIn) {
+    touchRaw(event, 1);
+    return;
+  }
   swipeY = event.changedTouches[0].clientY;
   if (!dragMode) return;
   event.preventDefault();
@@ -1018,6 +1118,10 @@ canvas.addEventListener("touchstart", function (event) {
 
 canvas.addEventListener("touchmove", function (event) {
   lastTouch = Date.now();
+  if (touchWanted && loggedIn) {
+    touchRaw(event, 2);
+    return;
+  }
   if (!dragMode) {
     if (!coarse || swipeY === null) return;
     event.preventDefault();
@@ -1037,6 +1141,10 @@ canvas.addEventListener("touchmove", function (event) {
 
 function touchEnd(event) {
   lastTouch = Date.now();
+  if (touchWanted && loggedIn) {
+    touchRaw(event, 3);
+    return;
+  }
   if (!dragMode) return;
   event.preventDefault();
   const t = event.changedTouches[0];

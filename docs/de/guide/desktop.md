@@ -149,7 +149,9 @@ Maximieren-Knopf: Er füllt den Bildschirm unter der Statusleiste, wie
 groß er auch ist (M56b), und ein zweiter Klick stellt es zurück (M46). Seit
 0.58.0 kann das jedes Programm des Systems (M66), in der Form, die der
 Bildschirm hat: Ein Programm darf jede Größe annehmen, deren Fläche
-seine Pixel fassen. Andere
+seine Pixel fassen. Seit 1.3.0 darf ein solches Programm auch den ganzen
+Bildschirm ohne Rahmen und Statusleiste nehmen, wie TamX Invaders auf
+F11 (M82); Alt+Tab oder ein anderes Fenster davor beendet es. Andere
 Programme behalten die Größe ihrer Pixel.
 Die Tasten des vorderen Fensters, die Maus in seinem Inhalt (Drücken,
 Bewegen, Loslassen und das Rad) und der Wechsel des Fokus erreichen das

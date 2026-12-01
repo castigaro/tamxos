@@ -199,6 +199,62 @@ Test: tier 1 on `tamxos-next` with `desktop-test` and `tls-test`.
 
 Reached on 2026-12-01 (ADR 0048).
 
+## M82 – Full screen, a row copy and where the session is shown, version 1.3.0 (reached)
+
+For TamX Invaders (tamxos-apps): a resizable program window can cover
+the whole screen without frame and status bar (`SYS_FULLSCREEN`, the
+game asks on F11), the desktop copies a window's pixels a row at a
+time through the new `fb_row`, and `SYS_PLACE` tells a program whether
+the session is on the machine's own screen, with viewers or in phone
+mode, so it can send its sound there.
+
+Test: `fb_row_test`, `desktop_test` 64, 65 and 82; on `tamxos-next`
+tier 1 with `desktop-test`, `console-test`, `files-test`, `edit-test`,
+`apps-test`, `native-test`, `usb-test`, `desk-load-test` and
+`pass-test`.
+
+Reached on 2026-12-01 (ADR 0116, `docs/kernel/m82-design.md`).
+
+## M83 – Fingers for programs, version 1.4.0 (reached)
+
+So that TamX Invaders can be played on a phone: a program takes the
+web desktop's fingers with `SYS_TOUCH_RAW` and gets `EV_TOUCH` for each
+finger, the page sends `TOUCH` while the server says `TOUCH_WANTED`,
+and in full screen presses and pointer events count from the picture
+instead of a title bar the window no longer has.
+
+Test: `desktop_test` 83, `remote_test` 4e; on `tamxos-next` tier 1
+with `desktop-test` (with `programs/fingers.tmxl`), `console-test`,
+`files-test`, `edit-test`, `apps-test`, `native-test`, `tls-test` and
+`pass-test`.
+
+Reached on 2026-12-01 (ADR 0117, `docs/kernel/m83-design.md`).
+
+## Tiles in bundles for the web desktop, version 1.4.1 (reached)
+
+A fix: on a phone the web desktop fell behind the fingers by up to a
+second, since every changed tile came as a message of its own and the
+browser handles each message as a task. The server now sends a
+WebSocket viewer a round's tiles in one `TILES` message, and the page
+draws once per animation frame.
+
+Test: `remote_test` 17; on `tamxos-next` tier 1 with `desktop-test`,
+`tls-test` and `native-test`.
+
+Reached on 2026-12-01 (ADR 0118, `docs/kernel/m67-design.md`).
+
+## The key bar for programs with raw keys, version 1.4.2 (reached)
+
+A fix: the keys of the web desktop's bar sent only key bytes, so a game
+with raw keys got none of them, and TamX Invaders on a phone could not
+reach F11 for full screen. Each key now sends its key code too, and F11
+joins the F keys.
+
+Test: by hand in Edge's phone emulation; on `tamxos-next` tier 1 with
+`desktop-test` and `tls-test`.
+
+Reached on 2026-12-01 (`docs/kernel/m83-design.md`).
+
 ## How the rounds run
 
 As in roadmap 6: one milestone is one round and one pull request, with

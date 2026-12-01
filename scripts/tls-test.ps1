@@ -158,9 +158,18 @@ if challenge and challenge[0] == 4 and len(challenge) == 37:
     tiles = 0
     deadline = time.time() + 5
     while time.time() < deadline:
-        if message({2}, deadline - time.time()) is None:
+        m = message({2, 0x21}, deadline - time.time())
+        if m is None:
             break
-        tiles += 1
+        if m[0] == 2:
+            tiles += 1
+            continue
+        at = 1
+        while at + 2 <= len(m):
+            at += 2 + struct.unpack(">H", m[at:at + 2])[0]
+            if at > len(m):
+                break
+            tiles += 1
     print("tiles", tiles)
 else:
     print("challenge none" if not challenge else "challenge kind %d" % challenge[0])

@@ -97,9 +97,10 @@ and status line 80 pixels higher); the file manager's 760×500 fits.
 - Rule: `kernel/utf8.tmxl` and its copy `lib/ui/utf8.tmxl` stay alike;
   the terminal, the line editor, `UiKeys`, `UiField` and the editor
   keep byte offsets at a character's start.
-- Rule: only `fb_pixel` and `fb_read` touch `fb_base`. The release of
-  the screen to a guest (M63), the phone mode (M66) and the desktop in
-  RAM for viewers (M69) rely on it.
+- Rule: only `fb_pixel` and `fb_read` touch `fb_base`, and since M82
+  `fb_row`, which writes a run exactly as `fb_pixel` would. The release
+  of the screen to a guest (M63), the phone mode (M66) and the desktop
+  in RAM for viewers (M69) rely on it.
 - The boot line `kernel: framebuffer <W>x<H>` names the size drawn,
   which the tests scale the tablet to. `keymap_translate` sends the
   German tables' Latin-1 bytes as UTF-8.

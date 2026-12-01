@@ -217,6 +217,65 @@ Test: Stufe 1 auf `tamxos-next` mit `desktop-test` und `tls-test`.
 
 Erreicht am 2026-12-01 (ADR 0048).
 
+## M82 – Vollbild, eine Zeilenkopie und wo die Sitzung gezeigt wird, Version 1.3.0 (erreicht)
+
+Für TamX Invaders (tamxos-apps): Ein Programmfenster mit veränderbarer
+Größe kann ohne Rahmen und Statusleiste den ganzen Bildschirm
+bedecken (`SYS_FULLSCREEN`, das Spiel fragt auf F11), der Desktop
+kopiert die Pixel eines Fensters zeilenweise über das neue `fb_row`,
+und `SYS_PLACE` sagt einem Programm, ob die Sitzung auf dem eigenen
+Bildschirm der Maschine, bei Viewern oder im Handy-Modus läuft, sodass
+es seinen Ton dorthin schicken kann.
+
+Test: `fb_row_test`, `desktop_test` 64, 65 und 82; auf `tamxos-next`
+Stufe 1 mit `desktop-test`, `console-test`, `files-test`, `edit-test`,
+`apps-test`, `native-test`, `usb-test`, `desk-load-test` und
+`pass-test`.
+
+Erreicht am 2026-12-01 (ADR 0116, `docs/kernel/m82-design.md`).
+
+## M83 – Finger für Programme, Version 1.4.0 (erreicht)
+
+Damit TamX Invaders auf einem Handy spielbar wird: Ein Programm nimmt
+mit `SYS_TOUCH_RAW` die Finger des Web-Desktops und bekommt für jeden
+Finger `EV_TOUCH`, die Seite schickt `TOUCH`, solange der Server
+`TOUCH_WANTED` sagt, und im Vollbild zählen Drücken und
+Zeiger-Ereignisse ab dem Bild statt ab einer Titelleiste, die das
+Fenster nicht mehr hat.
+
+Test: `desktop_test` 83, `remote_test` 4e; auf `tamxos-next` Stufe 1
+mit `desktop-test` (mit `programs/fingers.tmxl`), `console-test`,
+`files-test`, `edit-test`, `apps-test`, `native-test`, `tls-test` und
+`pass-test`.
+
+Erreicht am 2026-12-01 (ADR 0117, `docs/kernel/m83-design.md`).
+
+## Kacheln im Bündel für den Web-Desktop, Version 1.4.1 (erreicht)
+
+Eine Korrektur: Auf einem Handy hinkte der Web-Desktop den Fingern bis
+zu einer Sekunde hinterher, denn jede geänderte Kachel kam als eigene
+Nachricht, und der Browser behandelt jede Nachricht als eigene Aufgabe.
+Der Server schickt einem WebSocket-Viewer die Kacheln einer Runde nun
+in einer `TILES`-Nachricht, und die Seite zeichnet einmal je
+Animationsbild.
+
+Test: `remote_test` 17; auf `tamxos-next` Stufe 1 mit `desktop-test`,
+`tls-test` und `native-test`.
+
+Erreicht am 2026-12-01 (ADR 0118, `docs/kernel/m67-design.md`).
+
+## Die Tastenleiste für Programme mit Rohtasten, Version 1.4.2 (erreicht)
+
+Eine Korrektur: Die Tasten der Leiste des Web-Desktops schickten nur
+Tastenbytes, so dass ein Spiel mit Rohtasten keine davon bekam und TamX
+Invaders auf einem Handy F11 für das Vollbild nicht erreichte. Jede
+Taste schickt nun auch ihren Tastencode, und F11 kommt zu den F-Tasten.
+
+Test: von Hand in der Handy-Emulation von Edge; auf `tamxos-next`
+Stufe 1 mit `desktop-test` und `tls-test`.
+
+Erreicht am 2026-12-01 (`docs/kernel/m83-design.md`).
+
 ## Wie die Runden laufen
 
 Wie in Roadmap 6: Ein Meilenstein ist eine Runde und ein Pull Request,

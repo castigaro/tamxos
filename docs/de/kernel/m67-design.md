@@ -69,8 +69,9 @@ zwischen AUDIO-Nachrichten, `onAudio` behält den kleinsten Vorlauf
 Leerläufe (ein Stück, das `audioNext` in der Vergangenheit findet), und
 `statsShow` schreibt jede Sekunde drei Zeilen und dasselbe in die
 Konsole: `sound <kB/s> <Stücke/s>, lead <s>, gap <ms>, dry <n> (<n> in
-all)`, `tiles <kB/s> <n>/s, other <kB/s>`, `ctx <Zustand> <Rate> Hz,
-out <ms>, scheduled <Quellen>`. Die Zähler beginnen jede Sekunde neu,
+all)`, `tiles <kB/s> <n>/s in <n> messages/s, other <kB/s>` (die
+Nachrichten seit 1.4.1), `ctx <Zustand> <Rate> Hz, out <ms>, scheduled
+<Quellen>`. Die Zähler beginnen jede Sekunde neu,
 außer `dry … in all`.
 
 ## Ablesen
@@ -102,3 +103,36 @@ Merge auf dem Handy ausprobiert.
 - `scripts/tls-test.ps1` holt die Seite über HTTPS,
   `scripts/desktop-test.ps1` fährt das Protokoll wie zuvor; das Handy
   selbst liest der Nutzer ab.
+
+## Später: Kacheln im Bündel (1.4.1)
+
+Auf dem Handy des Nutzers kamen die Finger von TamX Invaders spät an.
+In der Handy-Emulation von Edge mit sechsfach gebremster CPU war der
+Haupt-Thread der Seite zu etwa 90 % beschäftigt, zwei Drittel davon
+mit einer WebSocket-Nachricht je Kachel, etwa 2000 in der Sekunde.
+ADR 0118 bündelt sie:
+
+- `remote_send_tiles` sammelt die Kacheln eines WebSocket-Viewers in
+  `remote_batch` als `TILES`-Nachricht (0x21): TILE-Nachrichten, jede
+  hinter ihrer Länge als Big-Endian-u16, höchstens `REMOTE_BATCH_CAP`
+  (8188) Bytes. Eine Kachel kommt hinein, solange `out_len` plus das
+  bisherige Bündel plus 6200 passt. Das Bündel geht am Ende der Runde
+  in den Puffer, oder vor einer Kachel, die es überlaufen ließe.
+  `remote_send_batch` reiht es ein; passt es wider Erwarten nicht, lässt
+  `remote_reset_sent` alle Kacheln neu senden, statt diese zu verlieren.
+  Der rohe Transport behält eine TILE je Nachricht.
+- `decodeTiles` der Seite gibt jede TILE an `decodeTile`, das die Pixel
+  in die `ImageData` schreibt und einen schmutzigen Rahmen erweitert.
+  `paint` zeichnet diesen Rahmen einmal je Animationsbild.
+- `stats` zeigt `tiles <kB/s> <n>/s in <n> messages/s`.
+
+Gemessen in derselben Emulation mit dem Spiel, sank die Verzögerung der
+Seite von 404 ms im Mittel und höchstens 819 ms auf 19 bis 23 ms im
+Mittel und höchstens 70 ms, während die Seite etwa 13 000 statt 2000
+Kacheln in der Sekunde annahm. Auf dem Handy des Nutzers folgt das Spiel
+seitdem den Fingern, und der Ton eines Videos spielt durch: Der
+Haupt-Thread war die Ursache von beidem.
+
+Test: `remote_test` 17. Der ganze Bildschirm von 64 × 64 kommt in
+einer TILES-Nachricht. Ein Bildschirm aus Rauschen teilt sich an
+`REMOTE_BATCH_CAP`; eine Kachel wartet und geht in der nächsten Runde.

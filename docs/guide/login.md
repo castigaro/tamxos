@@ -166,25 +166,26 @@ desktop" with the fields user and password and the button "log in".
   ([desktop.md](desktop.md#windows)). Over `http://` the browser lets
   the page copy only after a click, so a `copy` button appears in the
   bar then.
-- On a phone or tablet (M66, 0.58.0) the desktop takes the phone's
-  shape after the login: the page tells TamXOs its size, and the
-  desktop is drawn for it, so it fills the screen without zooming or
-  panning, every window full screen
-  ([desktop.md](desktop.md#on-a-phone)). Turning the phone or opening
-  its keyboard gives the desktop the new shape. A tap clicks and opens
-  an icon, a swipe up or down scrolls like the wheel. Below the picture
-  a bar holds the keys the phone lacks: `⌨` opens the phone's keyboard,
-  `drag` makes touches press the left button and drag, for moving a
-  window or selecting text, `zoom` changes the size of the text (scale
-  1.5, 2 and 1, kept by the browser), then Esc, Tab, Ctrl for the next
-  letter and the arrows; `Fn` adds Home, End, PageUp, PageDown, Delete,
-  Shift+Insert and F1 to F10. `keys` in the status bar hides or shows
-  the bar on any device. The page plays the sound a program sends, such
-  as a video's (0.60.0), once the page was touched, clicked or typed
-  in; `stats` in the status bar lays three lines over the picture,
-  refreshed every second (0.62.0): the sound's rate and pieces, the
-  smallest lead the scheduled sound had when a piece came, the longest
-  gap between pieces and the dry runs, the tiles' rate, and the audio
+- On a phone or tablet (M66, 0.58.0) the desktop takes the phone's shape
+  after the login: the page tells TamXOs its size, and the desktop is
+  drawn for it, so it fills the screen without zooming or panning, every
+  window full screen ([desktop.md](desktop.md#on-a-phone)). Turning the
+  phone or opening its keyboard gives the desktop the new shape. A tap
+  clicks and opens an icon, a swipe up or down scrolls like the wheel.
+  Below the picture a bar holds the keys the phone lacks: `⌨` opens the
+  phone's keyboard, `drag` makes touches press the left button and drag,
+  for moving a window or selecting text, `zoom` changes the size of the
+  text (scale 1.5, 2 and 1, kept by the browser), then Esc, Tab, Ctrl
+  for the next letter and the arrows; `Fn` adds Home, End, PageUp,
+  PageDown, Delete, Shift+Insert and F1 to F11; since 1.4.2 the bar's
+  keys reach a program with raw keys too, such as a game. `keys` in the
+  status bar hides or shows the bar on any device. The page plays the
+  sound a program sends, such as a video's (0.60.0), once the page was
+  touched, clicked or typed in; `stats` in the status bar lays three
+  lines over the picture, refreshed every second (0.62.0): the sound's
+  rate and pieces, the smallest lead the scheduled sound had when a
+  piece came, the longest gap between pieces and the dry runs, the
+  tiles' rate and the messages that carry them (1.4.1), and the audio
   context's state, with `viewers` in the shell as TamXOs' side of it
   ([shell.md](shell.md#viewers)). While the phone has the desktop, a
   browser on a PC shows the phone's shape and the monitor the login

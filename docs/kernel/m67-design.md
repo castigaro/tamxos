@@ -65,8 +65,9 @@ message by kind and keeps the longest gap between AUDIO messages,
 piece arrives) and counts the dry runs (a piece that finds `audioNext`
 in the past), and `statsShow` writes three lines every second and the
 same to the console: `sound <kB/s> <pieces/s>, lead <s>, gap <ms>,
-dry <n> (<n> in all)`, `tiles <kB/s> <n>/s, other <kB/s>`, `ctx
-<state> <rate> Hz, out <ms>, scheduled <sources>`. Counters restart
+dry <n> (<n> in all)`, `tiles <kB/s> <n>/s in <n> messages/s, other
+<kB/s>` (the messages since 1.4.1), `ctx <state> <rate> Hz, out <ms>,
+scheduled <sources>`. Counters restart
 every second except `dry … in all`.
 
 ## Reading it
@@ -97,3 +98,35 @@ before its merge.
 - `scripts/tls-test.ps1` fetches the page over HTTPS,
   `scripts/desktop-test.ps1` runs the protocol as before; the phone
   itself is read by the user.
+
+## Later: tiles in bundles (1.4.1)
+
+On the user's phone the fingers of TamX Invaders arrived late. In
+Edge's phone emulation with the CPU six times slower, the page's main
+thread was busy about 90 % of the time, two thirds of it on handling
+one WebSocket message per tile, about 2000 a second. ADR 0118 bundles
+them:
+
+- `remote_send_tiles` gathers a WebSocket viewer's tiles in
+  `remote_batch` as a `TILES` message (0x21): TILE messages, each
+  behind its length as a big-endian u16, at most `REMOTE_BATCH_CAP`
+  (8188) bytes. A tile enters while `out_len` plus the bundle so far
+  plus 6200 fits. The bundle is queued at the end of the round, or
+  before a tile that would overflow it. `remote_send_batch` queues it;
+  should it not fit after all, `remote_reset_sent` has every tile sent
+  again rather than losing these. The raw transport keeps one TILE per
+  message.
+- The page's `decodeTiles` hands each TILE to `decodeTile`, which
+  writes the pixels into the `ImageData` and widens a dirty box.
+  `paint` draws that box once per animation frame.
+- `stats` shows `tiles <kB/s> <n>/s in <n> messages/s`.
+
+Measured in the same emulation with the game, the page's delay fell
+from 404 ms on average and 819 ms at most to 19 to 23 ms on average
+and 70 ms at most, while the page took about 13 000 tiles a second
+instead of 2000. On the user's phone the game follows the fingers since,
+and a video's sound plays whole: the main thread was the cause of both.
+
+Test: `remote_test` 17. The whole 64 × 64 screen comes in one TILES
+message. A screen of noise splits at `REMOTE_BATCH_CAP`; one tile is
+held and goes in the next round.

@@ -151,11 +151,12 @@ Seit 0.71.0 kann ein Programm um Rohtasten bitten (ADR 0108):
 `EV_KEYCODE` bekommen, den Scancode von Satz 1 (0x100 für die Tasten mit
 E0-Präfix wie die Pfeile) in `a` und 1 für Drücken oder 0 für Loslassen
 in `b`, auch Strg, Umschalt und Alt allein, statt der Tastenbytes. Das
-braucht ein Spiel, in dem eine Taste gehalten wird. Die Codes sind
-Lagen auf der Tastatur, keine Zeichen; Alt+Tab, Alt+F4 und F12 bleiben
-beim Desktop. Sie kommen von der eigenen Tastatur, vom Web-Desktop und
-vom nativen Viewer gleichermaßen; ein nativer Viewer von vor 0.71.0
-sendet keine Codes. `programs/keys.tmxl` schreibt jeden Code, den es
+braucht ein Spiel, in dem eine Taste gehalten wird. Die Codes sind Lagen
+auf der Tastatur, keine Zeichen; Alt+Tab, Alt+F4 und F12 bleiben beim
+Desktop. Sie kommen von der eigenen Tastatur, vom Web-Desktop und vom
+nativen Viewer gleichermaßen; ein nativer Viewer von vor 0.71.0 sendet
+keine Codes. Seit 1.4.2 senden auch die Tasten der Leiste des
+Web-Desktops Codes. `programs/keys.tmxl` schreibt jeden Code, den es
 bekommt, als `keys: <Code> down|up` ins Log.
 
 Seit 0.73.0 kann ein Programm die Maus nehmen (ADR 0110):
@@ -195,6 +196,36 @@ Nachkommastellen, `math_parse` liest einen ein, und `math_print` gibt
 einen ins Log des Programms aus. `start /programs/floats.tmxl` lässt
 sechzehn Threads Reihen unter den vier Rundungsarten addieren und
 schreibt ins Log, ob jede Summe stimmt.
+
+Seit 1.3.0 kann ein Fenster mit veränderbarer Größe ins Vollbild
+(ADR 0116): `sys_fullscreen(true)` oder, wie TamX Invaders auf F11,
+`sys_fullscreen_toggle()` legt es ohne Rahmen und Statusleiste über
+den ganzen Bildschirm. Der Desktop schickt `EV_RESIZE` mit der Größe,
+die es annehmen soll, wie beim Maximieren; `sys_screen_size` nennt
+sie, damit ein Programm seine Pixel reservieren kann, und ein
+kleineres Bild liegt in der Mitte auf Schwarz. Das Vollbild endet mit
+`sys_fullscreen(false)` und von selbst, wenn ein anderes Fenster nach
+vorn kommt (Alt+Tab, ein Dialog), das Fenster minimiert wird oder sich
+der Bildschirm ändert; die Tasten des Desktops bleiben. `sys_place`
+sagt, wo die Sitzung gezeigt wird: `SYS_PLACE_LOCAL` für den eigenen
+Bildschirm der Maschine, `SYS_PLACE_VIEWERS` für den Web-Desktop oder
+den nativen Viewer, im Handy-Modus mit `SYS_PLACE_PHONE`, sodass ein
+Programm seinen Ton dorthin schicken kann. Seit 1.3.0 kopiert der
+Desktop die Pixel eines Fensters außerdem zeilenweise auf den
+Bildschirm, was das Übertragen großer Fenster schneller macht.
+
+Seit 1.4.0 kann ein Programm die Finger des Web-Desktops nehmen
+(ADR 0117): `sys_touch_raw(true)` nach `sys_window` lässt Drücken,
+Bewegen und Loslassen jedes Fingers als `EV_TOUCH` kommen, solange das
+Fenster vorn ist: die Nummer des Fingers 0 bis 9 im unteren Byte von
+`a` und die Phase darüber (`TOUCH_DOWN`, `TOUCH_MOVE`, `TOUCH_UP`), der
+Ort relativ zu den Pixeln des Fensters in `b` und `c`. Zwei Daumen
+zugleich gehen, wie es Joystick und Knöpfe eines Spiels brauchen.
+Solange macht die Seite aus den Fingern weder Klicks noch das
+Mausrad; die Tastenleiste bleibt. Ein anderes Fenster davor gibt die
+Finger dem Desktop zurück. `programs/fingers.tmxl` zeichnet unter
+jeden Finger ein Quadrat und schreibt `fingers: <n> down|up <x> <y>`
+ins Log.
 
 Der Kernel hält immer eine Reserve für sich und einen Anteil für Admins
 zurück (`mem` in der Shell zeigt beide): Haben die Programme normaler

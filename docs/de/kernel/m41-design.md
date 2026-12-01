@@ -101,9 +101,10 @@ Dateimanagers passen.
 - Regel: `kernel/utf8.tmxl` und seine Kopie `lib/ui/utf8.tmxl` bleiben
   gleich; das Terminal, der Zeileneditor, `UiKeys`, `UiField` und der
   Editor halten Byte-Offsets am Beginn eines Zeichens.
-- Regel: Nur `fb_pixel` und `fb_read` greifen auf `fb_base` zu. Die
-  Abgabe des Bildschirms an einen Gast (M63), der Telefonmodus (M66) und
-  der Desktop im RAM für Viewer (M69) beruhen darauf.
+- Regel: Nur `fb_pixel` und `fb_read` greifen auf `fb_base` zu, seit
+  M82 auch `fb_row`, das einen Lauf genau so schreibt wie `fb_pixel`.
+  Die Abgabe des Bildschirms an einen Gast (M63), der Telefonmodus (M66)
+  und der Desktop im RAM für Viewer (M69) beruhen darauf.
 - Die Boot-Zeile `kernel: framebuffer <W>x<H>` nennt die gezeichnete
   Größe, auf die die Tests das Tablet skalieren. `keymap_translate`
   sendet die Latin-1-Bytes der deutschen Tabellen als UTF-8.

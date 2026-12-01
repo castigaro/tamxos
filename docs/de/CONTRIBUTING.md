@@ -106,7 +106,7 @@ sie mit ihren Dateien und Tests.
   `view/`, `calc/`, `clock/`, und auf einem Stick `install/` (der
   Installer) und `guests/` (Gast-Sätze vom Stick). Von der Platte
   gestartet: `hello`, `pixels`, `keys`, `fm`, `mouse`, `floats`, `par`,
-  `ask`, `stream`, `tone` und die Lastprogramme der Tests. Die
+  `ask`, `stream`, `tone`, `fingers` und die Lastprogramme der Tests. Die
   Upload-Skripte kopieren jeden Ordner unter `programs/`, seine `*.tmxl`
   und die Bilder für Verknüpfungen (`*.ppm`). Spiele und Anwendungen
   über das System hinaus, etwa der Chat und der Videoplayer, liegen im
@@ -365,9 +365,11 @@ Regeln, die eine Änderung an einer Stelle anderswo brechen kann:
   einer Änderung des Plattenformats kommt ein neues Bootstrap-Release,
   und ein älteres Bootstrap-Image wird nie auf eine Instanz ausgerollt,
   deren Platte aufgerüstet wurde.
-- **Nur `fb_pixel` und `fb_read` berühren `fb_base`.** Die Freigabe des
-  Bildschirms an einen Gast, die Kopie im RAM, der Telefonmodus und der
-  lokale Anmeldebildschirm verlassen sich darauf.
+- **Nur `fb_pixel`, `fb_row` und `fb_read` berühren `fb_base`.** Die
+  Freigabe des Bildschirms an einen Gast, die Kopie im RAM, der
+  Telefonmodus und der lokale Anmeldebildschirm verlassen sich darauf;
+  `fb_row` schreibt einen Lauf genau so, wie es ebenso viele Aufrufe von
+  `fb_pixel` täten (M82).
 - **Satzlayouts, die Assembler nutzt:** Die Reihenfolge der ersten Felder
   von `Core`, von `ProcCtx` und des Blocks `SmpBoot` bei `0x8F00` nutzen
   `asm`-Prozeduren und das Trampolin; Felder geteilter Sätze wie `Guest`,

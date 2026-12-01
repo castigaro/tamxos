@@ -95,6 +95,10 @@ des Seeds), Live-Skripte sind `scripts/<name>.ps1`.
 | M80 | Gleitkommazahlen | `kernel/fpu.tmxl`, `kernel/tamxl/float.tmxl`, `seed/src/lang/float.rs`, `lib/math.tmxl` | [m80-design.md](m80-design.md) | 0111 | `float_tests.rs`, `float_test`, `float2_test`, `gen_test`, `proc_test`, `math_test` | `threads-test`, `guest-test` |
 | M81 | Verknüpfungen wie auf anderen Desktops | `kernel/ppm.tmxl`, `kernel/shortcuts.tmxl`, `kernel/deskshort.tmxl`, `kernel/desktop.tmxl`, `kernel/deskcore.tmxl`, `kernel/shell.tmxl` | [m81-design.md](m81-design.md) | 0113 | `shell_test`, `desktop_test` | `desktop-test` |
 | 1.2.0 | Nur, was ein Betriebssystem braucht: Chat, Video und der Satz der Grafikkarte ziehen nach tamxos-apps | `docker/guest/make-guest.sh`, `programs/tone.tmxl`, `scripts/snd-test.ps1` | [m58-design.md](m58-design.md) | 0114 | `apps_test` | `snd-test`, `guest-test` |
+| M82 | Vollbild, eine Zeilenkopie für das Übertragen, wo die Sitzung gezeigt wird | `kernel/fb.tmxl`, `kernel/desktop.tmxl`, `kernel/deskcore.tmxl`, `kernel/proc.tmxl`, `lib/sys.tmxl` | [m82-design.md](m82-design.md) | 0116 | `fb_row_test`, `desktop_test` | `desktop-test`, `pass-test` |
+| M83 | Finger für Programme | `kernel/desktop.tmxl`, `kernel/net/remote.tmxl`, `clients/web/index.html`, `lib/sys.tmxl`, `programs/fingers.tmxl` | [m83-design.md](m83-design.md) | 0117 | `desktop_test`, `remote_test` | `desktop-test` |
+| 1.4.1 | Kacheln im Bündel für den Web-Desktop | `kernel/net/remote.tmxl`, `clients/web/index.html` | [m67-design.md](m67-design.md) | 0118 | `remote_test` | `desktop-test`, `tls-test` |
+| 1.4.2 | Die Tastenleiste des Web-Desktops für Programme mit Rohtasten | `clients/web/index.html` | [m83-design.md](m83-design.md) | – | – | `desktop-test` |
 
 ## Frühere Meilensteine
 

@@ -137,6 +137,21 @@ function Receive-Kind($viewer, [int[]]$kinds, [int]$milliseconds) {
     }
 }
 
+# Counts the tiles of one message: a TILE is one, a TILES message (1.4.1) holds TILE messages behind their lengths as big-endian u16.
+function Count-Tiles([byte[]]$message) {
+    if ($message.Length -eq 0) { return 0 }
+    if ($message[0] -eq 2) { return 1 }
+    if ($message[0] -ne 0x21) { return 0 }
+    $count = 0
+    $at = 1
+    while ($at + 2 -le $message.Length) {
+        $at += 2 + [int]$message[$at] * 256 + [int]$message[$at + 1]
+        if ($at -gt $message.Length) { break }
+        $count++
+    }
+    return $count
+}
+
 function Collect-Tiles($viewer, [int]$seconds) {
     $tiles = 0
     $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
@@ -145,7 +160,7 @@ function Collect-Tiles($viewer, [int]$seconds) {
         if ($left -le 0) { break }
         $message = Receive-Message $viewer $left
         if ($null -eq $message) { break }
-        if ($message.Length -gt 0 -and $message[0] -eq 2) { $tiles++ }
+        $tiles += Count-Tiles $message
     }
     return $tiles
 }
@@ -432,6 +447,26 @@ try {
         $end = Get-Geometry
         if ($end.X -eq 16 -and $end.Y -eq 32 -and $end.Cols -eq 80 -and $end.Rows -eq 24) { Pass "the window is back at 16,32 size 80x24" }
         else { Fail "the window stayed at $($end.X),$($end.Y) size $($end.Cols)x$($end.Rows)" }
+
+        # Fingers (M83): a program that takes them makes the server send TOUCH_WANTED 1, a press, a move and a release over TOUCH reach it, and its end sends TOUCH_WANTED 0.
+        $scpOptions = @("-O", "-P", "$SshPort") + $sshOptions[2..($sshOptions.Count - 1)]
+        & scp @scpOptions (Join-Path (Split-Path $PSScriptRoot -Parent) "programs\fingers.tmxl") "tam@${ServerHost}:$owned/fingers.tmxl" 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { Pass "scp uploaded fingers.tmxl" } else { Fail "scp of fingers.tmxl failed" }
+        Send-Text $viewer "start fingers.tmxl"
+        $wanted = Receive-Kind $viewer @(0x20) 10000
+        if ($null -ne $wanted -and $wanted.Length -ge 2 -and $wanted[1] -eq 1) { Pass "a program taking fingers made the server send TOUCH_WANTED 1" } else { Fail "no TOUCH_WANTED 1 after fingers.tmxl started" }
+        Send-Bytes $viewer ([byte[]]@(0x1F, 0, 1, 1, 144, 0, 200))
+        Send-Bytes $viewer ([byte[]]@(0x1F, 0, 2, 1, 154, 0, 205))
+        Send-Bytes $viewer ([byte[]]@(0x1F, 0, 3, 1, 164, 0, 210))
+        Start-Sleep -Milliseconds 800
+        $fingersLine = (Invoke-Tam "ps") -split "`n" | Where-Object { $_ -match "fingers" } | Select-Object -First 1
+        $fingersId = if ($fingersLine) { ($fingersLine.Trim() -split '\s+')[0] } else { "" }
+        $fingersLog = if ($fingersId) { Invoke-Tam "log $fingersId" } else { "" }
+        if ($fingersLog -match "fingers: taken" -and $fingersLog -match "fingers: 0 down -?\d+ -?\d+" -and $fingersLog -match "fingers: 0 up -?\d+ -?\d+ moves 1") { Pass "fingers.tmxl logged the press, one move and the release" } else { Fail "the fingers' log: $fingersLog" }
+        if ($fingersId) { Invoke-Tam "kill $fingersId" | Out-Null }
+        $released = Receive-Kind $viewer @(0x20) 10000
+        if ($null -ne $released -and $released.Length -ge 2 -and $released[1] -eq 0) { Pass "the program's end sent TOUCH_WANTED 0" } else { Fail "no TOUCH_WANTED 0 after fingers.tmxl ended" }
+        Invoke-Tam "rm $owned/fingers.tmxl" | Out-Null
 
         Close-Viewer $viewer
         Pass "WebSocket closed normally"
