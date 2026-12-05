@@ -12,6 +12,12 @@ Editor-Unterstützung.
 
 ## tamxlc auf dem Entwicklungsrechner
 
+Jedes Release seit 1.19.0 führt `tamxlc` fertig: `tamxlc-windows.zip` und
+`tamxlc-linux.zip` enthalten das Programm, `lib/` und die Beispiele des
+Kurses. Man startet es aus diesem Ordner, weil ein `use`-Pfad mit
+führendem Schrägstrich im Arbeitsverzeichnis beginnt: `tamxlc run
+examples/01-first-program.tmxl`.
+
 `tamxlc` liegt in `seed/` und braucht nur Rust (Standardbibliothek, keine
 Crates). Aus `seed/` über cargo oder als `seed/target/release/tamxlc`
 aufrufen:
@@ -326,7 +332,9 @@ der eingeschränkte Modus von `run` abweist. Auf dem Entwicklungsrechner ist
 ## Editor-Unterstützung
 
 `editors/vscode/` enthält eine VS-Code-Erweiterung für TamXL, schlichtes
-JavaScript ohne npm-Abhängigkeiten und ohne Build-Schritt:
+JavaScript ohne npm-Abhängigkeiten und ohne Build-Schritt. Ein Release
+seit 1.19.0 führt sie als `tamxl-vscode.vsix` für `code
+--install-extension tamxl-vscode.vsix`:
 
 - Hervorhebung von TamXL und von `asm proc`-Rümpfen sowie das Farbschema
   „TamXOs Dark“ in den Farben der Kursvideos;

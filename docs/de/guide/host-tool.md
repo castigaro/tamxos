@@ -10,6 +10,10 @@ Standardbibliothek geschrieben (ADR 0043).
 
 ## Bauen
 
+Jedes Release seit 1.19.0 führt das Programm fertig: `tamfs-windows.zip`
+mit `tamfs.exe` und `tamfs-linux.zip` mit `tamfs`, einem statischen
+Linux-Programm. Selbst bauen:
+
 ```
 cd tools/tamfs
 cargo build --release

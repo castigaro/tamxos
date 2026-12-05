@@ -184,6 +184,28 @@ M96b on 2026-12-05 with 1.17.1: the AArch64 emitter of both compilers keeps the 
 
 Reached on 2026-12-05 with M96c (ADR 0146, [m96-design.md](kernel/m96-design.md)): the instance `tamxos-arm` runs the seed's ARM kernel in `qemu-system-aarch64` on the home server only while tests run; `smoke`, `ssh-test`, `sftp-test`, `dev-test`, `selfhost-test` and `cross-selfhost-test` pass on it, and it builds every image byte for byte as the seed.
 
+## M97 – Images for download (1.19.0)
+
+Ready images for download, which Raspberry Pi Imager, balenaEtcher,
+Rufus or `dd` write: the Pi's card for the whole Pi 4 family (Pi 4 Model
+B and Pi 400; on real hardware tested only on the Pi 400) and the PC's
+live stick, without keys and without a password. The user decided on
+2026-12-05 that the Pi has no password until someone sets one through
+the shell, and that the downloads may carry the Pi's firmware with its
+licence.
+
+1.19.0 on 2026-12-05 (ADR 0147, [m97-design.md](kernel/m97-design.md)):
+- A marked card's blank TamFS partition grows to the card's end at the
+  first start, and a TamXOs disk's backup GPT moves to the medium's end.
+- The Pi seeds its random pool, and with it the host key drawn at the
+  first start, from the BCM2711's RNG200.
+- `scripts/release-assets.ps1` builds `tamxos-pi4-sd.zip`,
+  `tamxos-pc-stick.zip`, the tools for Windows and Linux, the VS Code
+  extension and `SHA256SUMS`, whose names stay from release to
+  release.
+- The guide for the Pi covers the way from the download to remote
+  access.
+
 ## How the rounds run
 
 As in roadmap 7: one milestone is one round and one pull request, with

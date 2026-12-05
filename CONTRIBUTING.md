@@ -24,7 +24,9 @@ lists them with their files and tests.
   outside the repository, and the Raspberry Pi's boot firmware and
   bootloader at pinned releases, fetched by `scripts/pi-firmware.ps1`
   and `scripts/pi-eeprom.ps1` and never in the repository (ADR 0139,
-  ADR 0141); foreign drivers run only inside such guests.
+  ADR 0141), though the Pi's downloadable card image carries the boot
+  firmware with its licence (ADR 0147); foreign drivers run only inside
+  such guests.
   Undocumented hardware of a vendor may be learned from Linux's sources,
   never copied, and the design page names them (ADR 0119).
 - **Novelty lives in the type checker**, never in the code generator. A
@@ -454,7 +456,9 @@ Rules that a change in one place can break somewhere else:
 - **Disks are never formatted unless blank:** TamXOs formats only a blank
   file-system area (its first and last 4 KiB block all zero); a disk that
   does not mount is left alone. A blank SATA or NVMe disk is never set up
-  or written on its own.
+  or written on its own. Only a marked card's blank TamFS partition at
+  the end of its MBR grows to the card's end first, and only a TamXOs
+  disk's backup GPT moves to the medium's end (ADR 0147).
 - **Disk formats and bootstraps:** a kernel older than a disk's format
   formats nothing but cannot read it; publish a new bootstrap release
   before a change of the disk format, and never deploy an older bootstrap

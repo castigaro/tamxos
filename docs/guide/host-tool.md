@@ -10,6 +10,10 @@ Rust with the standard library only (ADR 0043).
 
 ## Building it
 
+Each release since 1.19.0 carries the program ready: `tamfs-windows.zip`
+with `tamfs.exe` and `tamfs-linux.zip` with `tamfs`, a static Linux
+program. To build it yourself:
+
 ```
 cd tools/tamfs
 cargo build --release

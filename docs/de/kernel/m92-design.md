@@ -96,6 +96,11 @@ der Karte, und sein leerer Bereich wäre als Wurzel formatiert worden
 bleibt, und `gpt_window` setzt das Fenster. `esp_init` hängt `/boot`
 ohne die Sperre einer geteilten Platte ein.
 
+Seit 1.19.0 lässt `blkdev_use_card` zuerst eine leere TamFS-Partition am
+Ende des MBR bis zum Ende der Karte wachsen, für ein Image, das
+Raspberry Pi Imager, balenaEtcher oder `dd` kopierten, wie es ist (M97,
+ADR 0147, [m97-design.md](m97-design.md)).
+
 ## Der Setup-Block
 
 Mit `--keys <.env>` bekommt die Karte den Block von M52b, den der erste

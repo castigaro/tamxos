@@ -299,7 +299,8 @@ Seite unter `http://<host>:8080/` zeigt in ihrer Statusleiste einen Link
 ## Der native Viewer
 
 `tamxos-view.exe` ist ein Viewer für Windows (`clients/native`, gebaut mit
-`cargo build --release`). Er zeigt denselben Desktop über Port 5900.
+`cargo build --release`, oder fertig in `tamxos-view-windows.zip` eines
+Releases seit 1.19.0). Er zeigt denselben Desktop über Port 5900.
 
 Der native Viewer benutzt kein TLS: Seine Bilder und Tastenanschläge
 überqueren das Netz im Klartext, nur der Anmeldenachweis nicht. Benutzen Sie ihn nur in

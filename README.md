@@ -13,12 +13,17 @@ firmware and a browser as the remote-desktop client.
 The X in the names stands for cross, as in cross-platform or cross
 compiler: TamXOs is a cross operating system, and TamXL, the TamX
 Language, the language it is written in. It runs on x86-64 PCs and on
-the Raspberry Pi 400 (aarch64), and each builds the images of both
-byte for byte as the seed compiler does.
+the Raspberry Pi 4 family (Pi 4 Model B and Pi 400, aarch64; on real
+hardware tested so far only on the Pi 400), and each builds the images
+of both byte for byte as the seed compiler does.
 
 It ships as a Docker container that boots the kernel in QEMU, and it
 installs on a PC from a USB stick, alone or next to Linux or Windows,
-and on a Raspberry Pi 400 from an SD card ([docs/guide/pi.md](docs/guide/pi.md)).
+and on a Pi of the Pi 4 family from an SD card ([docs/guide/pi.md](docs/guide/pi.md)).
+Each release carries ready images for both, `tamxos-pi4-sd.zip` and
+`tamxos-pc-stick.zip`, which Raspberry Pi Imager, balenaEtcher, Rufus or
+`dd` write; they hold no keys and no password, and TamXOs takes the
+whole card at its first start.
 Remote access is the kernel's own job: an SSH-compatible server and a
 browser desktop over HTTP and WebSocket run on the kernel's own network
 stack.
@@ -26,7 +31,7 @@ stack.
 ## What TamXOs can do
 
 TamXOs runs in a Docker container, on PCs, alone or next to Linux and
-Windows, and on the Raspberry Pi 400 with its keyboard, USB, Ethernet
+Windows, and on the Raspberry Pi 4 family with the Pi 400's keyboard, USB, Ethernet
 and a USB sound card. In short:
 
 - **Kernel in TamXL** with interrupts, paging over all RAM, a frame table

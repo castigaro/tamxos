@@ -151,6 +151,12 @@ Select it with Ctrl+K Ctrl+T ("Preferences: Color Theme").
 
 ## Install
 
+From a release since 1.19.0, with its `tamxl-vscode.vsix`:
+
+```
+code --install-extension tamxl-vscode.vsix
+```
+
 From the repository, in PowerShell:
 
 ```

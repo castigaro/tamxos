@@ -156,8 +156,10 @@ Hash-Vergleich, `scp -r` eines kleinen Baums ohne `-O` und ein `sftp -b`-Batch
   `random_selftest()`; die Befehle stammen aus einer `asm proc` mit `cpuid`
   und `rdrand` (mit `db` kodiert, falls der Encoder sie nicht kennt), die
   `rdrand` höchstens 10-mal wiederholt, bis das Carry-Flag gesetzt ist.
-  `main.tmxl` protokolliert `kernel: random pool seeded from rdrand` (oder
-  `from timing jitter`) und ergänzt den Selbsttest `random`.
+  `main.tmxl` protokolliert `kernel: random pool seeded from the hardware
+  source` (oder `from timing jitter`; seit 1.19.0, als der RNG200 des Pi
+  als zweite Quelle dazukam, nennt die Zeile nicht mehr `rdrand`) und
+  ergänzt den Selbsttest `random`.
 - Tests: `kernel/net/tests/base64_test.tmxl` (neu oder erweitert: RFC-4648-Vektoren,
   Padding, ungültige Eingabe), ein kex-Host-Test für den
   `authorized_keys`-Parser auf einer RAM-Platte (gültige Zeile, Kommentar,

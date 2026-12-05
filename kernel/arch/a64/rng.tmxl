@@ -1,0 +1,73 @@
+-- The aarch64 side of arch_entropy (M97, ADR 0147): the BCM2711's random number generator RNG200 that the device tree names, its registers learned from Linux's drivers/char/hw_random/iproc-rng200.c; without it the pool takes timing jitter.
+
+-- The registers as 32-bit words: control, the two soft resets, the interrupt state, the FIFO's data and its count.
+const RNG_CTRL: u64 = 0
+const RNG_SOFT_RESET: u64 = 1
+const RBG_SOFT_RESET: u64 = 2
+const RNG_INT_STATUS: u64 = 6
+const RNG_FIFO_DATA: u64 = 8
+const RNG_FIFO_COUNT: u64 = 9
+-- The control field that runs the generator, its value for on, the failures of the interrupt state and the count's field.
+const RNG_CTRL_RBGEN_MASK: u32 = 0x1FFF
+const RNG_CTRL_RBGEN_ON: u32 = 1
+const RNG_INT_FAILED: u32 = 0x80000020
+const RNG_FIFO_COUNT_MASK: u32 = 0xFF
+-- The first words after a start, which the generator makes before it has gathered enough noise, are thrown away.
+const RNG_WARMUP_WORDS: u64 = 64
+
+-- The generator's registers once its first words came, 0 for none; shared, since the domain rand reads it.
+static rng_base : u64 shared
+
+-- Stops the generator, clears its failures, resets both halves and starts it again.
+proc a64_rng_restart(regs: mmio@u32) in any
+    regs[RNG_CTRL] <- regs[RNG_CTRL] & ~RNG_CTRL_RBGEN_MASK
+    regs[RNG_INT_STATUS] <- 0xFFFFFFFF
+    regs[RNG_SOFT_RESET] <- 1
+    regs[RNG_SOFT_RESET] <- 0
+    regs[RBG_SOFT_RESET] <- 1
+    regs[RBG_SOFT_RESET] <- 0
+    regs[RNG_CTRL] <- (regs[RNG_CTRL] & ~RNG_CTRL_RBGEN_MASK) | RNG_CTRL_RBGEN_ON
+end
+
+-- One word from the FIFO within us microseconds of the counter, read directly since the domain rand calls it; false on a failure, which restarts the generator, or when none comes.
+proc a64_rng_word(regs: mmio@u32, us: u64, out: @u32) -> bool in any
+    start = a64_cntvct()
+    span = a64_cntfrq() / 1000 * (us / 1000)
+    while regs[RNG_FIFO_COUNT] & RNG_FIFO_COUNT_MASK == 0 do
+        if regs[RNG_INT_STATUS] & RNG_INT_FAILED != 0 then
+            a64_rng_restart(regs)
+            return false
+        end
+        if a64_cntvct() - start > span then return false end
+    end
+    out[0] <- regs[RNG_FIFO_DATA]
+    return true
+end
+
+-- Starts the generator at base, throws its first words away and offers it to arch_entropy; false when no words come within a second.
+proc a64_rng_set(base: u64) -> bool in boot
+    regs = trust mmio@u32 base
+    a64_rng_restart(regs)
+    var w: u32 = 0
+    for i in 0 .. RNG_WARMUP_WORDS do
+        if not a64_rng_word(regs, 1000000, &w) then return false end
+    end
+    atomic.store(&rng_base, base)
+    return true
+end
+
+proc arch_entropy_has() -> bool in any
+    return atomic.load(&rng_base) != 0
+end
+
+-- 64 bits from two words of the generator; false without one or when it fails or stays empty for 10 ms.
+proc arch_entropy(out: @u64) -> bool in any
+    base = atomic.load(&rng_base)
+    if base == 0 then return false end
+    regs = trust mmio@u32 base
+    var lo: u32 = 0
+    var hi: u32 = 0
+    if not a64_rng_word(regs, 10000, &lo) or not a64_rng_word(regs, 10000, &hi) then return false end
+    out[0] <- (hi as u64 << 32) | lo as u64
+    return true
+end

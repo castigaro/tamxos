@@ -1,4 +1,4 @@
-//! The `sdcard` command: writes the Raspberry Pi 400's SD card, an MBR with a FAT32 boot partition holding the Pi's firmware, `config.txt` and the kernel image, and a blank TamFS partition of type 0x7F after it (M91a, ADR 0139), marked as the card's in its first sector and, with `--keys`, with a setup block for the first boot (M92, ADR 0140).
+//! The `sdcard` command: writes the SD card of the Raspberry Pi 4 family (Pi 4 Model B, Pi 400), an MBR with a FAT32 boot partition holding the Pi's firmware, `config.txt` and the kernel image, and a blank TamFS partition of type 0x7F after it (M91a, ADR 0139), marked as the card's in its first sector and, with `--keys`, with a setup block for the first boot (M92, ADR 0140).
 
 use std::path::{Path, PathBuf};
 
@@ -49,7 +49,7 @@ pub const FIRMWARE: [&str; 6] = ["start4.elf", "fixup4.dat", "bcm2711-rpi-400.dt
 /// The firmware's configuration: the kernel in 64-bit mode at RAM + 2 MiB, the device tree at 1 MiB below it, out of the way of the kernel's bss, the PL011 on the header's pins 8 and 10 at 115200 baud, no overscan, and HDMI even when the display was off at power on.
 pub fn config_txt(kernel: &str) -> String {
     format!(
-        "# TamXOs on the Raspberry Pi 400, written by tamxlc sdcard.\n\
+        "# TamXOs on the Raspberry Pi 4 family (Pi 4 Model B, Pi 400), written by tamxlc sdcard.\n\
          arm_64bit=1\n\
          kernel={}\n\
          kernel_address=0x200000\n\
