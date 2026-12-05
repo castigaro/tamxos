@@ -150,7 +150,9 @@ output.
   `random_selftest()`; the instructions come from an `asm proc` with
   `cpuid` and `rdrand` (encoded with `db` if the encoder lacks it), retrying
   `rdrand` until the carry flag is set, at most 10 times. `main.tmxl` logs
-  `kernel: random pool seeded from rdrand` (or `from timing jitter`) and
+  `kernel: random pool seeded from the hardware source` (or `from timing
+  jitter`; since 1.19.0, when the Pi's RNG200 came as a second source,
+  the line no longer names `rdrand`) and
   adds the self-test `random`.
 - Tests: `kernel/net/tests/base64_test.tmxl` (new or extended: RFC 4648
   vectors, padding, invalid input), a kex host test for the

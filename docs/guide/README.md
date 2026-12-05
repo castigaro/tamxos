@@ -22,7 +22,7 @@ system disagree, the system is right.
 | [files.md](files.md) | TamFS 3: directories, paths, permission bits, `scp` and `sftp`, limits, the upgrade from TamFS 1 |
 | [disk.md](disk.md) | the encrypted disk: when it is chosen, `TAMXOS_DISK_PASSPHRASE`, the boot prompt, `disk`, `disk check`, `encrypt`, `diskpass`, what is protected, the journal and power loss, the partitions and the EFI system partition, the SATA and NVMe disks, `disks` and `install-disk` |
 | [install.md](install.md) | from the sources to a PC: supported hardware and disks, building, the stick, trying, installing on a whole disk or next to Linux, updating, removing, fixes |
-| [pi.md](pi.md) | TamXOs on the Raspberry Pi 400: what works, writing the SD card with the firmware, starting the Pi, the serial console, fixes |
+| [pi.md](pi.md) | TamXOs on the Raspberry Pi 4 family (Pi 4 Model B and Pi 400): what you need, the download, writing the card with Raspberry Pi Imager, balenaEtcher or dd, the first start without a password, users, remote access, the serial console, updates, building the card yourself, fixes |
 | [stick.md](stick.md) | the live and the persistent stick for a real PC: building and writing it, booting from it, the first start, the `stick` command, `BOOTLOG.TXT` |
 | [dualboot.md](dualboot.md) | TamXOs next to Linux or Windows on an MBR or a GPT disk: `parts`, `ext4 info` or `ntfs info`, `shrink`, `install-part`, the GRUB or firmware entry, what TamXOs touches |
 | [host-tool.md](host-tool.md) | `tamfs` on Windows or Linux: building it, a disk image or a drive, the passphrase of an encrypted disk, `info`, `ls`, `cat`, `get`, `check`, and `mount` through FUSE on Linux |

@@ -1,4 +1,4 @@
-﻿# Builds tamxos-pi.toml and the SD card with the seed, its setup block holding a password drawn for this run, and boots the Pi's image in QEMU's raspi4b machine on the developer machine with the card attached and the device tree of the Pi's firmware; checks the boot lines up to the login on the mini UART, the bus addresses translated through the device tree's ranges, the card as the root disk with TamFS and /boot, the four cores of the spin table, the TamFS partition that write-stick.ps1 grows to a card of 2 GiB, the watchdog, the screen of the firmware's mailbox, a program on a core, the picture QEMU shows, and a reboot through the watchdog that keeps the files (M91a, M92, ADR 0139, ADR 0140).
+﻿# Builds tamxos-pi.toml and the SD card with the seed, its setup block holding a password drawn for this run, and boots the Pi's image in QEMU's raspi4b machine on the developer machine with the card attached and the device tree of the Pi's firmware; checks the boot lines up to the login on the mini UART, the bus addresses translated through the device tree's ranges, the card as the root disk with TamFS and /boot, the four cores of the spin table, the TamFS partition that write-stick.ps1 grows to a card of 2 GiB, the watchdog, the screen of the firmware's mailbox, a program on a core, the picture QEMU shows, and a reboot through the watchdog that keeps the files; then a card without keys copied as it is, which grows to the card's end at its first start and opens tam's session without a password (M91a, M92, M97, ADR 0139, ADR 0140, ADR 0147).
 param(
     [string]$Tamxlc = "",
     [int]$TimeoutSeconds = 60
@@ -231,6 +231,36 @@ try {
         Stop-Pi $s
     }
     if ($failed -eq 0) { Write-Output "OK: TamXOs boots on QEMU's raspi4b with the firmware's device tree from its card, with four cores, the firmware's screen and its files kept" }
+
+    # A card without keys copied as it is, as Raspberry Pi Imager, balenaEtcher or dd write it: the first start grows TamFS to the card's end, tam has no password and every way in stays closed (M97).
+    $plainDir = Join-Path $work "plain"
+    $plain = & $Tamxlc sdcard tamxos-pi.toml --firmware $firmware --out $plainDir 2>&1 | Out-String
+    $plainImg = Join-Path $plainDir "tamxos-sd.img"
+    Check ($plain -match "TamFS 1056768-2097151\)" -and $plain -notmatch "setup block" -and (Test-Path $plainImg)) "tamxlc sdcard without --keys writes a card without a setup block" $plain
+    $copied = Join-Path $work "card-copied.img"
+    Copy-Item $plainImg $copied
+    $f = [IO.File]::Open($copied, "Open", "ReadWrite")
+    $f.SetLength(2GB)
+    $f.Close()
+    $what = "on a copied card without keys"
+    $s = Start-Pi $image $copied $qmpPort
+    if (-not $s) { Check $false "QEMU starts with its serial port $what" ""; exit 1 }
+    try {
+        $booted = Read-Until $s "\n$prompt|login: $|halting|halted|SELFTEST FAIL" ($TimeoutSeconds * 2)
+        $log = Get-Since $s
+        Check ($log -match "(?m)^kernel: card's TamFS partition grown from 1040384 to 3137536 sectors, the card's end$" -and $log -match "(?m)^kernel: root disk mmc0 \(mmc card, TamFS 1064960-4194303, boot partition 8192\+1048576\)$" -and $log -match "(?m)^kernel: file system formatted$") "the first start grows the copied card's TamFS partition to the card's end and formats it $what" $log
+        Check ($log -match "(?m)^keys: no fw_cfg device, new host key, 0 authorized keys, password off$" -and $log -match "(?m)^access: none$" -and $log -notmatch "setup block of the install found") "the host key is drawn at the first start, tam has no password and every way in stays closed $what" $log
+        Check ($booted -and $log -match "\n$prompt") "the serial console opens tam's session without a password $what" $log
+        $answer = Invoke-Pi $s "access"
+        Check ($answer -eq "access ssh off, web off, viewer off, echo off") "access names every way closed $what" $answer
+        $answer = Invoke-Pi $s "df"
+        Check ($answer -match "^\d+ of 391155 blocks free") "TamFS spans the whole card of 2 GiB $what" $answer
+        $answer = Invoke-Pi $s "ls /etc/ssh"
+        Check ($answer -match "(?m)^/etc/ssh/host_key +32$") "the drawn host key is kept on the card $what" $answer
+    } finally {
+        Stop-Pi $s
+    }
+    if ($failed -eq 0) { Write-Output "OK: a card without keys, copied as it is, grows to the card's end and opens tam's session without a password" }
 } finally {
     Pop-Location
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

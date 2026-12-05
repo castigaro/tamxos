@@ -1,7 +1,8 @@
 # From the sources to a PC
 
 This page is the reference for putting TamXOs on a real PC: what the PC
-needs, how the image is built and written to a USB stick, how to try it,
+needs, how the image is downloaded or built and written to a USB stick,
+how to try it,
 how to install it on a whole disk or next to another system, how to
 update and remove it, and what to do when something goes wrong. The
 [introduction](../intro/README.md) walks the same way step by step; the
@@ -30,7 +31,8 @@ anything on the PC ([stick.md](stick.md)).
 | disks | SATA through AHCI, NVMe, USB sticks with 512-byte blocks | a SATA SSD, USB sticks |
 | network card | Intel 8254x, 82574L, 82579, I217/I218/I219 (e1000); Intel 82575/82576 to I350, I210/I211, I225/I226 (igb); Realtek RTL8111/8168, RTL8125 (rtl) | Realtek RTL8168G; the Intel cards only as QEMU's models |
 | keyboard and mouse | PS/2, and USB through xHCI, also behind hubs | USB keyboards and mice |
-| not supported | Wi-Fi, sound, Bluetooth, graphics acceleration, USB 2-only controllers (EHCI), more than one network card at a time | |
+| sound | Intel HD Audio with its codec's speaker, line out or headphone pin; USB sound cards of the audio class ([shell.md](shell.md#snd)); the browser desktop and the viewer play it too ([login.md](login.md)) | the ThinkCentre's HD Audio (Realtek ALC662), locally and through the browser desktop; a USB sound card on the Pi 400 |
+| not supported | Wi-Fi, Bluetooth, graphics acceleration, USB 2-only controllers (EHCI), more than one network card at a time | |
 
 Without a supported network card TamXOs runs all the same, only without
 SSH and the browser desktop. The [shell guide](shell.md#network-cards)
@@ -49,6 +51,28 @@ lists the cards with their chips.
 | an empty disk, or one whose contents you give up | `install-disk` puts TamXOs onto it | in the container, on QEMU's SATA and NVMe disks |
 
 ## The way in commands
+
+### Without building: the ready stick image
+
+Each release on GitHub carries `tamxos-pc-stick.zip`, a live stick of
+1 GiB without keys, users or password, and `SHA256SUMS` with its
+checksum (`Get-FileHash tamxos-pc-stick.zip` on Windows, `sha256sum` on
+Linux). A stick of 2 GB or more takes it; everything on the stick is
+lost:
+
+- **balenaEtcher:** *Flash from file* with the ZIP, *Select target*
+  with the stick, *Flash!*.
+- **Rufus:** pick the image unzipped, `tamxos-<version>-pc-stick.img`;
+  Rufus writes it in DD mode.
+- **dd** on Linux, with the stick's device (`lsblk`):
+  `sudo dd if=tamxos-<version>-pc-stick.img of=/dev/sdX bs=4M conv=fsync status=progress`.
+
+These tools copy the image as it is, so its backup partition table lies
+after 1 GiB, not at the stick's end. TamXOs moves it to the end at its
+first start (1.19.0). Until then some UEFI firmware offers the stick
+only as a legacy device. Start it that way once, or run `sudo sgdisk -e
+/dev/sdX` on Linux. The stick's TamFS stays at about 1 GiB; an install
+lays out the target disk at its full size. Then go on with step 3.
 
 ### 1. Build on the developer machine
 
@@ -105,8 +129,8 @@ sudo sgdisk -e /dev/sdX
 ```
 
 `sgdisk -e` moves the backup partition table to the end, as the script
-does; without it UEFI firmware may offer the stick only as a legacy
-device.
+does. Without it, UEFI firmware may offer the stick only as a legacy
+device until TamXOs has moved the table itself at its first start.
 
 ### 3. Boot the stick and try it
 

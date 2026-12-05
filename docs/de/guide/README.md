@@ -25,7 +25,7 @@ voneinander abweichen, hat das System recht.
 | [files.md](files.md) | TamFS 3: Verzeichnisse, Pfade, Rechte-Bits, `scp` und `sftp`, Grenzen, das Upgrade von TamFS 1 |
 | [disk.md](disk.md) | die verschlüsselte Platte: wann sie gewählt wird, `TAMXOS_DISK_PASSPHRASE`, die Boot-Abfrage, `disk`, `disk check`, `encrypt`, `diskpass`, was geschützt ist, das Journal und Stromausfall, die Partitionen und die EFI-Systempartition, die SATA- und NVMe-Platten, `disks` und `install-disk` |
 | [install.md](install.md) | von den Quellen auf den PC: unterstützte Hardware und Platten, bauen, der Stick, ausprobieren, auf eine ganze Platte oder neben Linux installieren, aktualisieren, entfernen, Lösungen |
-| [pi.md](pi.md) | TamXOs auf dem Raspberry Pi 400: was geht, die SD-Karte mit der Firmware schreiben, den Pi starten, die serielle Konsole, Lösungen |
+| [pi.md](pi.md) | TamXOs auf der Raspberry-Pi-4-Familie (Pi 4 Model B und Pi 400): was man braucht, der Download, die Karte mit Raspberry Pi Imager, balenaEtcher oder dd schreiben, der erste Start ohne Passwort, Benutzer, Zugang über das Netz, die serielle Konsole, Updates, die Karte selbst bauen, Lösungen |
 | [stick.md](stick.md) | der Live- und der beständige Stick für einen echten PC: bauen und schreiben, davon starten, der erste Start, der Befehl `stick`, `BOOTLOG.TXT` |
 | [dualboot.md](dualboot.md) | TamXOs neben Linux oder Windows auf einer MBR- oder GPT-Platte: `parts`, `ext4 info` oder `ntfs info`, `shrink`, `install-part`, der GRUB- oder Firmware-Eintrag, was TamXOs anfasst |
 | [host-tool.md](host-tool.md) | `tamfs` unter Windows oder Linux: bauen, ein Plattenabbild oder ein Laufwerk, die Passphrase einer verschlüsselten Platte, `info`, `ls`, `cat`, `get`, `check` und `mount` über FUSE unter Linux |

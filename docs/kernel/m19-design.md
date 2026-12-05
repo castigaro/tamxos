@@ -310,7 +310,10 @@ Common rules:
   - fix the protective size;
   - clear `gpt_pending`;
   - log `gpt: backup written, esp ready`.
-  - A device grown beyond that keeps its layout; the slack stays unused.
+  - A device grown beyond that keeps its partitions. Since 1.19.0 its
+    backup moves to the device's end (`gpt_move_backup`, M97, ADR
+    0147), as for an image copied onto a larger stick; the slack
+    stays unused.
 - **`install`** (`install.tmxl`):
   - `install_image` writes the boot area by the rules of "Disk layout"
     (sector 0 except 0x1B8–0x1FD, then from LBA 34) and refuses an

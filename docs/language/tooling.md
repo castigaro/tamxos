@@ -9,6 +9,12 @@ the build manifest `tamxos.toml`, the host tests and the editor support.
 
 ## tamxlc on the developer machine
 
+Each release since 1.19.0 carries `tamxlc` ready: `tamxlc-windows.zip`
+and `tamxlc-linux.zip` hold the program, `lib/` and the course's
+examples. Run it from that folder, since a `use` path with a leading
+slash starts at the working directory: `tamxlc run
+examples/01-first-program.tmxl`.
+
 `tamxlc` lives in `seed/` and needs only Rust (standard library, no crates).
 Run it from `seed/` through cargo or as `seed/target/release/tamxlc`:
 
@@ -304,7 +310,9 @@ without `--restricted` is the counterpart of `test`.
 ## Editor support
 
 `editors/vscode/` holds a VS Code extension for TamXL, plain JavaScript
-without npm dependencies or a build step:
+without npm dependencies or a build step. A release since 1.19.0
+carries it as `tamxl-vscode.vsix` for `code --install-extension
+tamxl-vscode.vsix`:
 
 - highlighting of TamXL and of `asm proc` bodies, and the theme
   "TamXOs Dark" in the colours of the course videos;

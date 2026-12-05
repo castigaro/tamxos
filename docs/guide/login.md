@@ -284,7 +284,8 @@ shows a link "switch to HTTPS" in its status bar that leads there.
 ## The native viewer
 
 `tamxos-view.exe` is a viewer for Windows (`clients/native`, built with
-`cargo build --release`). It shows the same desktop over port 5900.
+`cargo build --release`, or ready in `tamxos-view-windows.zip` of a
+release since 1.19.0). It shows the same desktop over port 5900.
 
 The native viewer does not use TLS: its pictures and keystrokes cross the
 network in clear, only the login proof does not. Use it only on a network you

@@ -28,8 +28,10 @@ sie mit ihren Dateien und Tests.
   mit Treiber und Firmware eines Herstellers, ADR 0081), außerhalb des
   Repositorys gebaut, und Boot-Firmware und Bootloader des Raspberry Pi
   in fester Version, geholt von `scripts/pi-firmware.ps1` und
-  `scripts/pi-eeprom.ps1` und nie im Repository (ADR 0139, ADR 0141);
-  fremde Treiber laufen nur in solchen Gästen.
+  `scripts/pi-eeprom.ps1` und nie im Repository (ADR 0139, ADR 0141),
+  wobei das herunterladbare Karten-Image des Pi die Boot-Firmware mit
+  ihrer Lizenz enthält (ADR 0147); fremde Treiber laufen nur in solchen
+  Gästen.
   Undokumentierte Hardware eines Herstellers darf aus den Quellen von
   Linux verstanden, nie kopiert werden, und die Designseite nennt sie
   (ADR 0119).
@@ -491,7 +493,10 @@ Regeln, die eine Änderung an einer Stelle anderswo brechen kann:
   formatiert nur einen leeren Dateisystembereich (erster und letzter
   4-KiB-Block ganz null); eine Platte, die sich nicht einbinden lässt,
   bleibt unberührt. Eine leere SATA- oder NVMe-Platte wird nie von selbst
-  eingerichtet oder beschrieben.
+  eingerichtet oder beschrieben. Nur die leere TamFS-Partition einer
+  markierten Karte am Ende ihres MBR wächst vorher bis zum Ende der
+  Karte, und nur die GPT-Sicherung einer TamXOs-Platte zieht ans Ende des
+  Mediums (ADR 0147).
 - **Plattenformate und Bootstraps:** Ein Kernel, der älter ist als das
   Format einer Platte, formatiert nichts, kann sie aber nicht lesen; vor
   einer Änderung des Plattenformats kommt ein neues Bootstrap-Release,

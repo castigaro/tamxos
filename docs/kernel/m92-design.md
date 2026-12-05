@@ -92,6 +92,11 @@ root (M93).
 stays, and `gpt_window` sets the window. `esp_init` mounts `/boot`
 without the jail of a shared disk.
 
+Since 1.19.0 `blkdev_use_card` first grows a blank TamFS partition at
+the end of the MBR to the card's end, for an image that Raspberry Pi
+Imager, balenaEtcher or `dd` copied as it is (M97, ADR 0147,
+[m97-design.md](m97-design.md)).
+
 ## The setup block
 
 With `--keys <.env>` the card gets the block of M52b, read and wiped by

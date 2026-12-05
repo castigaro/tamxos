@@ -190,6 +190,29 @@ M96b am 05.12.2026 mit 1.17.1: Der AArch64-Emitter beider Compiler hält die Spi
 
 Erreicht am 05.12.2026 mit M96c (ADR 0146, [m96-design.md](kernel/m96-design.md)): Die Instanz `tamxos-arm` führt den ARM-Kernel des Seeds in `qemu-system-aarch64` auf dem Heimserver nur aus, während Tests laufen; `smoke`, `ssh-test`, `sftp-test`, `dev-test`, `selfhost-test` und `cross-selfhost-test` bestehen dort, und sie baut jedes Image Byte für Byte wie der Seed.
 
+## M97 – Images zum Herunterladen (1.19.0)
+
+Fertige Images zum Herunterladen, die Raspberry Pi Imager, balenaEtcher,
+Rufus oder `dd` schreiben: die Karte des Pi für die ganze Pi-4-Familie
+(Pi 4 Model B und Pi 400; auf echter Hardware nur am Pi 400 getestet)
+und der Live-Stick für PCs, ohne Schlüssel und ohne Passwort. Der
+Nutzer entschied am 05.12.2026, dass der Pi kein Passwort hat, bis
+jemand eines über die Shell setzt, und dass die Downloads die Firmware
+des Pi mit ihrer Lizenz enthalten dürfen.
+
+1.19.0 am 05.12.2026 (ADR 0147, [m97-design.md](kernel/m97-design.md)):
+- Die leere TamFS-Partition einer markierten Karte wächst beim ersten
+  Start bis zum Ende der Karte, und die GPT-Sicherung einer
+  TamXOs-Platte zieht ans Ende des Mediums.
+- Der Pi füllt seinen Zufallspool, und damit den beim ersten Start
+  gezogenen Hostschlüssel, aus dem RNG200 des BCM2711.
+- `scripts/release-assets.ps1` baut `tamxos-pi4-sd.zip`,
+  `tamxos-pc-stick.zip`, die Werkzeuge für Windows und Linux, die
+  VS-Code-Erweiterung und `SHA256SUMS`, deren Namen von Release zu
+  Release bleiben.
+- Die Anleitung für den Pi führt vom Download bis zum Zugang über das
+  Netz.
+
 ## Wie die Runden laufen
 
 Wie in Roadmap 7: ein Meilenstein ist eine Runde und ein Pull Request,

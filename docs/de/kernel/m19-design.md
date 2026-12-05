@@ -326,8 +326,10 @@ Gemeinsame Regeln:
   - die schützende Größe korrigieren;
   - `gpt_pending` löschen;
   - Meldung `gpt: backup written, esp ready`.
-  - Ein darüber hinaus gewachsenes Gerät behält sein Layout; der Rest
-    bleibt ungenutzt.
+  - Ein darüber hinaus gewachsenes Gerät behält seine Partitionen. Seit
+    1.19.0 zieht seine Sicherung ans Ende des Geräts (`gpt_move_backup`,
+    M97, ADR 0147), wie bei einem Image, das auf einen größeren Stick
+    kopiert wurde; der Rest bleibt ungenutzt.
 - **`install`** (`install.tmxl`):
   - `install_image` schreibt den Boot-Bereich nach den Regeln aus
     „Plattenlayout" (Sektor 0 ohne 0x1B8–0x1FD, dann ab LBA 34) und

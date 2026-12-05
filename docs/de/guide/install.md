@@ -1,8 +1,8 @@
 # Von den Quellen auf den PC
 
 Diese Seite ist das Nachschlagewerk dafür, TamXOs auf einen echten PC zu
-bringen: was der PC braucht, wie das Image gebaut und auf einen USB-Stick
-geschrieben wird, wie man es ausprobiert, wie man es auf eine ganze
+bringen: was der PC braucht, wie das Image heruntergeladen oder gebaut
+und auf einen USB-Stick geschrieben wird, wie man es ausprobiert, wie man es auf eine ganze
 Platte oder neben ein anderes System installiert, wie man es
 aktualisiert und wieder entfernt, und was hilft, wenn etwas schiefgeht.
 Die [Einführung](../intro/README.md) geht denselben Weg Schritt für
@@ -31,7 +31,8 @@ zu ändern ([stick.md](stick.md)).
 | Platten | SATA über AHCI, NVMe, USB-Sticks mit 512-Byte-Blöcken | eine SATA-SSD, USB-Sticks |
 | Netzwerkkarte | Intel 8254x, 82574L, 82579, I217/I218/I219 (e1000); Intel 82575/82576 bis I350, I210/I211, I225/I226 (igb); Realtek RTL8111/8168, RTL8125 (rtl) | Realtek RTL8168G; die Intel-Karten nur als Modelle von QEMU |
 | Tastatur und Maus | PS/2, und USB über xHCI, auch hinter Hubs | USB-Tastaturen und -Mäuse |
-| nicht unterstützt | WLAN, Ton, Bluetooth, Grafikbeschleunigung, Controller nur für USB 2 (EHCI), mehr als eine Netzwerkkarte zugleich | |
+| Ton | Intel HD Audio mit dem Lautsprecher-, Line-out- oder Kopfhörer-Pin seines Codecs; USB-Soundkarten der Audio-Klasse ([shell.md](shell.md#snd)); der Browser-Desktop und der Viewer spielen ihn ebenfalls ([login.md](login.md)) | HD Audio des ThinkCentre (Realtek ALC662), lokal und über den Browser-Desktop; eine USB-Soundkarte am Pi 400 |
+| nicht unterstützt | WLAN, Bluetooth, Grafikbeschleunigung, Controller nur für USB 2 (EHCI), mehr als eine Netzwerkkarte zugleich | |
 
 Ohne unterstützte Netzwerkkarte läuft TamXOs trotzdem, nur ohne SSH und
 den Desktop im Browser. Das [Shell-Handbuch](shell.md#netzwerkkarten)
@@ -50,6 +51,29 @@ führt die Karten mit ihren Chips auf.
 | eine leere Platte, oder eine, deren Inhalt du aufgibst | `install-disk` bringt TamXOs darauf | im Container, auf den SATA- und NVMe-Platten von QEMU |
 
 ## Der Weg in Befehlen
+
+### Ohne Bauen: das fertige Stick-Image
+
+Jedes Release auf GitHub führt `tamxos-pc-stick.zip`, einen Live-Stick
+von 1 GiB ohne Schlüssel, Benutzer oder Passwort, und `SHA256SUMS` mit
+seiner Prüfsumme (`Get-FileHash tamxos-pc-stick.zip` unter Windows,
+`sha256sum` unter Linux). Ein Stick ab 2 GB fasst es; alles auf dem
+Stick geht verloren:
+
+- **balenaEtcher:** *Flash from file* mit dem ZIP, *Select target* mit
+  dem Stick, *Flash!*.
+- **Rufus:** das entpackte Image `tamxos-<Version>-pc-stick.img` wählen;
+  Rufus schreibt es im DD-Modus.
+- **dd** unter Linux, mit dem Gerät des Sticks (`lsblk`):
+  `sudo dd if=tamxos-<Version>-pc-stick.img of=/dev/sdX bs=4M conv=fsync status=progress`.
+
+Diese Werkzeuge kopieren das Image, wie es ist, also liegt seine
+Sicherungskopie der Partitionstabelle hinter 1 GiB, nicht am Ende des
+Sticks. TamXOs verschiebt sie beim ersten Start ans Ende (1.19.0). Bis
+dahin bietet manche UEFI-Firmware den Stick nur als Legacy-Gerät an.
+Dann ihn einmal so starten oder unter Linux `sudo sgdisk -e /dev/sdX`
+ausführen. Das TamFS des Sticks bleibt bei etwa 1 GiB; eine Installation
+legt die Zielplatte in ihrer vollen Größe an. Dann weiter mit Schritt 3.
 
 ### 1. Auf dem Entwicklerrechner bauen
 
@@ -107,8 +131,9 @@ sudo sgdisk -e /dev/sdX
 ```
 
 `sgdisk -e` verschiebt die Sicherungskopie der Partitionstabelle ans
-Ende, wie es das Skript tut; ohne das bietet eine UEFI-Firmware den Stick
-womöglich nur als Legacy-Gerät an.
+Ende, wie es das Skript tut. Ohne das bietet eine UEFI-Firmware den Stick
+womöglich nur als Legacy-Gerät an, bis TamXOs die Tabelle beim ersten
+Start selbst verschoben hat.
 
 ### 3. Den Stick starten und ausprobieren
 
