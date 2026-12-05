@@ -31,13 +31,13 @@ Mitschriften den neuen Prompt zeigen.
 
 `kernel/clock.tmxl` baut auf `rtc.tmxl` und dem Dateisystem auf:
 
-- `clock_source` ist ein Hook mit `rtc_unix` als Vorgabe; Host-Tests
+- `clock_source` ist ein Hook mit `arch_clock_read` als Vorgabe; Host-Tests
   setzen einen Ersatz ein, weil Port-I/O auf dem Host einen Fehler
   auslöst. `clock_local` addiert den Versatz aus `/etc/timezone` und
   antwortet 0, solange die RTC kein Datum zeigt oder der Versatz unter
   1970 führen würde.
 - `clock_civil` macht aus Sekunden seit 1970 Jahr, Monat, Tag, Stunde,
-  Minute und Sekunde mit der Umkehrung von `rtc_days` (dem Algorithmus
+  Minute und Sekunde mit der Umkehrung von `civil_days` (dem Algorithmus
   civil-from-days); `clock_format_hm` und `clock_format_date` drucken
   `HH:MM` und `YYYY-MM-DD HH:MM:SS`, `clock_format_tz` den Versatz.
 - `clock_format_uptime` druckt `up 37 s`, `up 12 min`, `up 3 h 12 min`
@@ -102,7 +102,7 @@ schlichtes Bild auf von der Shell verschluckt wird wie zuvor.
 
 Das Rad sind vorzeichenbehaftete Rasten, positiv zum Nutzer hin:
 
-- `ps2_init` schickt nach den Voreinstellungen die IntelliMouse-Probe:
+- `ps2_init` (seit M85c `arch_input_init`) schickt nach den Voreinstellungen die IntelliMouse-Probe:
   die Abtastraten 200, 100 und 80, dann die ID; 3 bedeutet
   Vier-Byte-Pakete. `ps2_mouse_wheel` sagt es `console_init`, das
   `mouse_set_wheel` ruft, und `mouse_feed` liest das vierte Byte als
@@ -126,7 +126,7 @@ Das Rad sind vorzeichenbehaftete Rasten, positiv zum Nutzer hin:
 
 ## Tests
 
-- `kernel/tests/clock_test.tmxl`: der Kalender gegen `rtc_days` an der
+- `kernel/tests/clock_test.tmxl`: der Kalender gegen `civil_days` an der
   Epoche, an Schalttagen und am Jahrhundert, die Formate, die Worte der
   Uptime, die Versätze, die der Parser nimmt und ablehnt, die Ortszeit
   aus einer Ersatzuhr und `/etc/timezone` auf einer RAM-Platte.

@@ -1,0 +1,119 @@
+-- The generic timer of aarch64 (M88c, ADR 0134): the virtual counter as arch_cycles and arch_us, and the virtual timer, whose ten steps make the tick behind arch_ticks, so that a program's slice can end after a step, as on x86 (M89b, ADR 0136).
+
+const A64_TIMER_STEPS: u64 = 10
+
+-- The loader sets CNTVOFF_EL2 to 0 when it enters at EL2, so the virtual counter equals the physical one.
+static a64_cnt_freq : u64 in core
+static a64_ticks : u64 shared
+static a64_tick_hz : u64 shared
+static a64_tick_step : u64
+static a64_tick_next : u64
+static a64_step_count : u64
+static a64_tick_irq : u64
+
+asm proc a64_cntfrq() -> u64
+    mrs x0, cntfrq_el0
+    ret
+end
+
+-- The virtual count, read after the instructions before it.
+asm proc a64_cntvct() -> u64
+    isb
+    mrs x0, cntvct_el0
+    ret
+end
+
+-- Stops the virtual timer of this core.
+asm proc a64_cntv_stop()
+    msr cntv_ctl_el0, xzr
+    isb
+    ret
+end
+
+-- Arms the virtual timer for the count cval, unmasked.
+asm proc a64_cntv_arm(cval: u64)
+    ldr x0, [sp]
+    msr cntv_cval_el0, x0
+    mov x0, #1
+    msr cntv_ctl_el0, x0
+    isb
+    ret
+end
+
+-- Reads the counter's frequency; false when the firmware left it 0.
+proc a64_timer_init() -> bool in boot
+    a64_cnt_freq <- a64_cntfrq()
+    return a64_cnt_freq != 0
+end
+
+proc a64_timer_freq() -> u64 in any
+    return a64_cnt_freq
+end
+
+proc a64_timer_irq() -> u64 in any
+    return a64_tick_irq
+end
+
+-- A step: counts every step whose deadline passed, also those an emulator delivered late, and every tenth as a tick; arms the timer for the next deadline after now, so the ticks keep the counter's time.
+proc a64_timer_tick() in irq
+    now = a64_cntvct()
+    var next = a64_tick_next
+    var steps: u64 = 0
+    if now >= next then
+        steps <- (now - next) / a64_tick_step + 1
+        next <- next + steps * a64_tick_step
+    end
+    a64_step_count <- a64_step_count + steps
+    if a64_step_count >= A64_TIMER_STEPS then
+        atomic.store(&a64_ticks, atomic.load(&a64_ticks) + a64_step_count / A64_TIMER_STEPS)
+        a64_step_count <- a64_step_count % A64_TIMER_STEPS
+    end
+    a64_tick_next <- next
+    a64_cntv_arm(next)
+end
+
+-- Starts the tick at hz through GIC interrupt intid, the virtual timer's PPI.
+proc a64_timer_start(intid: u64, hz: u64) -> bool in boot
+    if a64_cnt_freq == 0 or hz == 0 or a64_cnt_freq / (hz * A64_TIMER_STEPS) == 0 then return false end
+    if not a64_gic_attach(intid, a64_timer_tick) then return false end
+    a64_tick_irq <- intid
+    a64_tick_step <- a64_cnt_freq / (hz * A64_TIMER_STEPS)
+    a64_tick_next <- a64_cntvct() + a64_tick_step
+    a64_cntv_arm(a64_tick_next)
+    a64_gic_enable(intid, false)
+    atomic.store(&a64_tick_hz, hz)
+    return true
+end
+
+proc arch_ticks() -> u64 in any
+    return atomic.load(&a64_ticks)
+end
+
+-- Ticks per second as the timer was started; 0 before.
+proc arch_tick_hz() -> u64 in any
+    return atomic.load(&a64_tick_hz)
+end
+
+proc arch_cycles() -> u64 in any
+    return a64_cntvct()
+end
+
+proc arch_cycles_per_ms() -> u64 in any
+    return a64_cnt_freq / 1000
+end
+
+-- Microseconds since the counter started; 0 without its frequency.
+proc arch_us() -> u64 in any
+    f = a64_cnt_freq
+    if f == 0 then return 0 end
+    t = a64_cntvct()
+    return t / f * 1000000 + t % f * 1000000 / f
+end
+
+-- Microseconds since start, an arch_us value, at most one second.
+proc arch_since(start: u64) -> u64 in any
+    now = arch_us()
+    if now < start then return 0 end
+    if now - start > 1000000 then return 1000000 end
+    return now - start
+end

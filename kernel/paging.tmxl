@@ -1,17 +1,9 @@
--- Kernel page tables: four-level paging with an identity map of the first 4 GiB and of all RAM above it, in 1 GiB pages where the processor has them, and 4 KiB mappings on demand.
+-- Kernel page tables: four-level paging with an identity map of the first 4 GiB and of all RAM above it, in 1 GiB pages where the processor has them, and 4 KiB mappings on demand; entries go through the arch_pte_* procedures (M88b, ADR 0133).
 
 use "pmm.tmxl"
+use "page_flags.tmxl"
 
-const PAGE_PRESENT: u64 = 0x1
-const PAGE_WRITE: u64 = 0x2
-const PAGE_USER: u64 = 0x4
-const PAGE_WRITE_THROUGH: u64 = 0x8
-const PAGE_NO_CACHE: u64 = 0x10
-const PAGE_HUGE: u64 = 0x80
--- A page the TLB keeps across loads of cr3: the kernel's identity map, while the windows of programs are flushed with every load (M49).
-const PAGE_GLOBAL: u64 = 0x100
-const PAGE_NO_EXEC: u64 = 1 << 63
-
+-- The x86 entry format, which the host tests' stand-ins share: the address masks.
 const PAGE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000
 const PAGE_HUGE_ADDR_MASK: u64 = 0x000FFFFFFFE00000
 const PAGE_SIZE: u64 = 0x1000
@@ -23,7 +15,7 @@ const PAGING_IDENTITY_PDS: u64 = 4
 const PAGING_SELFTEST_VIRT: u64 = 0x7F0000001000
 const PAGING_SELFTEST_PATTERN: u64 = 0x54616D5850414745
 
--- When true, cr3 and invlpg are skipped so the table logic runs on the host.
+-- When true, the processor's tables and TLB are left alone so the table logic runs on the host.
 static paging_dry_run: bool
 -- Physical address of the kernel PML4, 0 until paging_init succeeded.
 static paging_root: u64
@@ -36,7 +28,7 @@ static paging_giant: bool
 static paging_high_alloc: proc() -> u64 = pmm_alloc_high
 static paging_high_free: proc(u64) = pmm_free
 
--- Builds the kernel tables with 2 MiB identity pages for 0-4 GiB and pages for the usable RAM above, and loads them into cr3.
+-- Builds the kernel tables with 2 MiB identity pages for 0-4 GiB and pages for the usable RAM above, and loads them.
 proc paging_init(info: @BootInfo) in boot
     var frames: [u64; 6]
     var ok = true
@@ -50,16 +42,21 @@ proc paging_init(info: @BootInfo) in boot
         end
         return
     end
-    if not paging_dry_run then paging_giant <- paging_cpu_has_giant() != 0 end
+    if not paging_dry_run then paging_giant <- arch_mmu_has_giant() end
     pml4 = frames[0]
     pdpt = frames[1]
-    paging_table(pml4)[0] <- pdpt | PAGE_PRESENT | PAGE_WRITE
+    -- Where the architecture has no other source of memory types, what is not RAM below 4 GiB is device memory that never executes.
+    device = arch_mmu_device_unless_ram()
+    paging_table(pml4)[0] <- arch_pte_table(pdpt, 0)
     for g in 0 .. PAGING_IDENTITY_PDS do
         pd = frames[2 + g]
-        paging_table(pdpt)[g] <- pd | PAGE_PRESENT | PAGE_WRITE
+        paging_table(pdpt)[g] <- arch_pte_table(pd, 0)
         entries = paging_table(pd)
         for i in 0 .. PAGE_TABLE_ENTRIES do
-            entries[i] <- (g * PAGE_TABLE_ENTRIES + i) * PAGE_HUGE_SIZE | PAGE_PRESENT | PAGE_WRITE | PAGE_HUGE | PAGE_GLOBAL
+            addr = (g * PAGE_TABLE_ENTRIES + i) * PAGE_HUGE_SIZE
+            var flags = PAGE_WRITE | PAGE_GLOBAL
+            if device and not paging_is_ram(info, addr, addr + PAGE_HUGE_SIZE) then flags <- PAGE_WRITE | PAGE_NO_CACHE | PAGE_NO_EXEC end
+            entries[i] <- arch_pte_leaf(addr, flags, true)
         end
     end
     var high_ok = true
@@ -70,27 +67,18 @@ proc paging_init(info: @BootInfo) in boot
     if not high_ok then pmm_withdraw_high() end
     paging_root <- pml4
     if not paging_dry_run then
-        cpu.set_cr3(pml4)
-        paging_set_pge()
+        arch_mmu_load(pml4)
+        arch_mmu_global_on()
     end
 end
 
--- Sets CR4.PGE, so that global pages stay in the TLB across loads of cr3.
-asm proc paging_set_pge()
-    mov rax, cr4
-    or rax, 0x80
-    mov cr4, rax
-    ret
-end
-
--- Drops every TLB entry, the global ones too, by turning CR4.PGE off and on.
-asm proc paging_flush_global()
-    mov rax, cr4
-    mov rcx, rax
-    and rcx, -129
-    mov cr4, rcx
-    mov cr4, rax
-    ret
+-- True when [lo, hi) overlaps usable RAM of the boot map.
+proc paging_is_ram(info: @BootInfo, lo: u64, hi: u64) -> bool in boot
+    for i in 0 .. boot_map_count(info) do
+        e = boot_map_at(info, i)
+        if e.kind == E820_USABLE and e.base < hi and pmm_entry_end(e) > lo then return true end
+    end
+    return false
 end
 
 -- Identity-maps the part of [lo, hi) between 4 GiB and PMM_LIMIT: whole GiBs in 1 GiB pages when paging_giant, the rest in 2 MiB pages, adding tables as needed; false when a table cannot be had.
@@ -102,64 +90,42 @@ proc paging_map_high(pml4: u64, lo: u64, hi: u64) -> bool in boot
     while addr < limit do
         roots = paging_table(pml4)
         r = paging_index(addr, 39)
-        if roots[r] & PAGE_PRESENT == 0 then
+        if not arch_pte_present(roots[r]) then
             fresh = paging_new_table()
             if fresh == 0 then return false end
-            roots[r] <- fresh | PAGE_PRESENT | PAGE_WRITE
+            roots[r] <- arch_pte_table(fresh, 0)
         end
-        dirs = paging_table(roots[r] & PAGE_ADDR_MASK)
+        dirs = paging_table(arch_pte_addr(roots[r]))
         g = paging_index(addr, 30)
-        if dirs[g] & PAGE_PRESENT != 0 and dirs[g] & PAGE_HUGE != 0 then
+        if arch_pte_big(dirs[g]) then
             addr <- (addr & ~(PAGE_GIANT_SIZE - 1)) + PAGE_GIANT_SIZE
             continue
         end
-        if paging_giant and addr & (PAGE_GIANT_SIZE - 1) == 0 and addr + PAGE_GIANT_SIZE <= limit and dirs[g] & PAGE_PRESENT == 0 then
-            dirs[g] <- addr | PAGE_PRESENT | PAGE_WRITE | PAGE_HUGE | PAGE_GLOBAL
+        if paging_giant and addr & (PAGE_GIANT_SIZE - 1) == 0 and addr + PAGE_GIANT_SIZE <= limit and not arch_pte_present(dirs[g]) then
+            dirs[g] <- arch_pte_leaf(addr, PAGE_WRITE | PAGE_GLOBAL, true)
             addr <- addr + PAGE_GIANT_SIZE
             continue
         end
-        if dirs[g] & PAGE_PRESENT == 0 then
+        if not arch_pte_present(dirs[g]) then
             fresh = paging_new_table()
             if fresh == 0 then return false end
-            dirs[g] <- fresh | PAGE_PRESENT | PAGE_WRITE
+            dirs[g] <- arch_pte_table(fresh, 0)
         end
-        entries = paging_table(dirs[g] & PAGE_ADDR_MASK)
+        entries = paging_table(arch_pte_addr(dirs[g]))
         i = paging_index(addr, 21)
-        if entries[i] & PAGE_PRESENT == 0 then
-            entries[i] <- addr | PAGE_PRESENT | PAGE_WRITE | PAGE_HUGE | PAGE_GLOBAL
+        if not arch_pte_present(entries[i]) then
+            entries[i] <- arch_pte_leaf(addr, PAGE_WRITE | PAGE_GLOBAL, true)
         end
         addr <- addr + PAGE_HUGE_SIZE
     end
     return true
 end
 
--- Bit 26 of EDX of CPUID leaf 0x80000001, set when the processor has 1 GiB pages.
-asm proc paging_cpu_has_giant() -> u64
-    push rbx
-    mov eax, 0x80000000
-    cpuid
-    cmp eax, 0x80000001
-    jb .none
-    mov eax, 0x80000001
-    xor ecx, ecx
-    cpuid
-    mov rax, rdx
-    shr rax, 26
-    and rax, 1
-    pop rbx
-    ret
-.none:
-    xor eax, eax
-    pop rbx
-    ret
-end
-
 -- Maps the 4 KiB page at virt to phys, creating tables and splitting a 2 MiB page as needed; false when that fails.
 proc map_page(virt: u64, phys: u64, flags: u64) -> bool in any
     pt = paging_find_pt(virt, true, flags & PAGE_USER)
     if pt == 0 then return false end
-    leaf = (phys & PAGE_ADDR_MASK) | (flags & ~PAGE_ADDR_MASK & ~PAGE_HUGE) | PAGE_PRESENT
-    paging_table(pt)[paging_index(virt, 12)] <- leaf
+    paging_table(pt)[paging_index(virt, 12)] <- arch_pte_leaf(phys, flags, false)
     paging_flush(virt)
     return true
 end
@@ -187,20 +153,20 @@ end
 proc virt_to_phys(virt: u64) -> u64 in any
     if paging_root == 0 or not paging_canonical(virt) then return 0 end
     pml4e = paging_table(paging_root)[paging_index(virt, 39)]
-    if pml4e & PAGE_PRESENT == 0 then return 0 end
-    pdpte = paging_table(pml4e & PAGE_ADDR_MASK)[paging_index(virt, 30)]
-    if pdpte & PAGE_PRESENT == 0 then return 0 end
-    if pdpte & PAGE_HUGE != 0 then
-        return (pdpte & PAGE_ADDR_MASK & ~0x3FFFFFFF) | (virt & 0x3FFFFFFF)
+    if not arch_pte_present(pml4e) then return 0 end
+    pdpte = paging_table(arch_pte_addr(pml4e))[paging_index(virt, 30)]
+    if not arch_pte_present(pdpte) then return 0 end
+    if arch_pte_big(pdpte) then
+        return (arch_pte_addr(pdpte) & ~(PAGE_GIANT_SIZE - 1)) | (virt & (PAGE_GIANT_SIZE - 1))
     end
-    pde = paging_table(pdpte & PAGE_ADDR_MASK)[paging_index(virt, 21)]
-    if pde & PAGE_PRESENT == 0 then return 0 end
-    if pde & PAGE_HUGE != 0 then
-        return (pde & PAGE_HUGE_ADDR_MASK) | (virt & (PAGE_HUGE_SIZE - 1))
+    pde = paging_table(arch_pte_addr(pdpte))[paging_index(virt, 21)]
+    if not arch_pte_present(pde) then return 0 end
+    if arch_pte_big(pde) then
+        return (arch_pte_addr(pde) & ~(PAGE_HUGE_SIZE - 1)) | (virt & (PAGE_HUGE_SIZE - 1))
     end
-    pte = paging_table(pde & PAGE_ADDR_MASK)[paging_index(virt, 12)]
-    if pte & PAGE_PRESENT == 0 then return 0 end
-    return (pte & PAGE_ADDR_MASK) | (virt & (PAGE_SIZE - 1))
+    pte = paging_table(arch_pte_addr(pde))[paging_index(virt, 12)]
+    if not arch_pte_present(pte) then return 0 end
+    return arch_pte_addr(pte) | (virt & (PAGE_SIZE - 1))
 end
 
 -- Maps a fresh frame outside the identity map, writes through it and unmaps it, then checks the identity map below and above 4 GiB.
@@ -211,7 +177,8 @@ proc paging_selftest() -> bool in any
     if virt_to_phys(virt) != 0 then return false end
     frame = paging_frame_alloc()
     if frame == 0 then return false end
-    var ok = map_page(virt, frame, PAGE_WRITE | PAGE_NO_CACHE)
+    -- The page takes the identity map's normal memory type: on ARM a device alias of cached RAM reads stale lines (M92).
+    var ok = map_page(virt, frame, PAGE_WRITE)
     if ok then ok <- virt_to_phys(virt + 0x123) == frame + 0x123 end
     if ok and not paging_dry_run then
         through_virt = trust @u64 virt
@@ -252,8 +219,7 @@ proc paging_find_pt(virt: u64, create: bool, user: u64) -> u64 in any
     pd = paging_descend(pdpt, paging_index(virt, 30), create, user)
     if pd == 0 then return 0 end
     index = paging_index(virt, 21)
-    pde = paging_table(pd)[index]
-    if pde & PAGE_PRESENT != 0 and pde & PAGE_HUGE != 0 then
+    if arch_pte_big(paging_table(pd)[index]) then
         if not paging_split(pd, index) then return 0 end
     end
     return paging_descend(pd, index, create, user)
@@ -263,15 +229,16 @@ end
 proc paging_descend(table: u64, index: u64, create: bool, user: u64) -> u64 in any
     entries = paging_table(table)
     entry = entries[index]
-    if entry & PAGE_PRESENT != 0 then
-        if entry & PAGE_HUGE != 0 then return 0 end
-        if entry & user != user then entries[index] <- entry | user end
-        return entry & PAGE_ADDR_MASK
+    if arch_pte_present(entry) then
+        if arch_pte_big(entry) then return 0 end
+        opened = arch_pte_open(entry, user)
+        if opened != entry then entries[index] <- opened end
+        return arch_pte_addr(entry)
     end
     if not create then return 0 end
     next = paging_new_table()
     if next != 0 then
-        entries[index] <- next | PAGE_PRESENT | PAGE_WRITE | user
+        entries[index] <- arch_pte_table(next, user)
     end
     return next
 end
@@ -282,13 +249,13 @@ proc paging_split(pd: u64, index: u64) -> bool in any
     huge = entries[index]
     pt = paging_new_table()
     if pt == 0 then return false end
-    base = huge & PAGE_HUGE_ADDR_MASK
-    flags = huge & ~PAGE_ADDR_MASK & ~PAGE_HUGE
+    base = arch_pte_addr(huge) & ~(PAGE_HUGE_SIZE - 1)
+    flags = arch_pte_flags(huge)
     small = paging_table(pt)
     for i in 0 .. PAGE_TABLE_ENTRIES do
-        small[i] <- (base + i * PAGE_SIZE) | flags
+        small[i] <- arch_pte_leaf(base + i * PAGE_SIZE, flags, false)
     end
-    entries[index] <- pt | PAGE_PRESENT | PAGE_WRITE | (huge & PAGE_USER)
+    entries[index] <- arch_pte_table(pt, flags & PAGE_USER)
     return true
 end
 
@@ -296,16 +263,16 @@ end
 proc paging_split_giant(pdpt: u64, index: u64) -> bool in any
     entries = paging_table(pdpt)
     giant = entries[index]
-    if giant & PAGE_PRESENT == 0 or giant & PAGE_HUGE == 0 then return true end
+    if not arch_pte_big(giant) then return true end
     pd = paging_new_table()
     if pd == 0 then return false end
-    base = giant & PAGE_GIANT_ADDR_MASK
-    flags = giant & ~PAGE_ADDR_MASK
+    base = arch_pte_addr(giant) & ~(PAGE_GIANT_SIZE - 1)
+    flags = arch_pte_flags(giant)
     dirs = paging_table(pd)
     for i in 0 .. PAGE_TABLE_ENTRIES do
-        dirs[i] <- (base + i * PAGE_HUGE_SIZE) | flags
+        dirs[i] <- arch_pte_leaf(base + i * PAGE_HUGE_SIZE, flags, true)
     end
-    entries[index] <- pd | PAGE_PRESENT | PAGE_WRITE | (giant & PAGE_USER)
+    entries[index] <- arch_pte_table(pd, flags & PAGE_USER)
     return true
 end
 
@@ -334,42 +301,13 @@ end
 
 -- Drops the TLB entry for virt unless running on the host.
 proc paging_flush(virt: u64) in any
-    if not paging_dry_run then cpu.invlpg(virt) end
+    if not paging_dry_run then arch_tlb_flush_page(virt) end
 end
 
 -- Hardening: no code from data
 
 -- True once usable RAM outside the kernel's code and the run area cannot be executed and the code cannot be written.
 static paging_nx_on : bool
-
--- Bit 20 of EDX of CPUID leaf 0x80000001, set when pages can be marked not executable.
-asm proc paging_cpu_has_nx() -> u64
-    push rbx
-    mov eax, 0x80000000
-    cpuid
-    cmp eax, 0x80000001
-    jb .none
-    mov eax, 0x80000001
-    xor ecx, ecx
-    cpuid
-    mov rax, rdx
-    shr rax, 20
-    and rax, 1
-    pop rbx
-    ret
-.none:
-    xor eax, eax
-    pop rbx
-    ret
-end
-
--- Sets CR0.WP, so that a write of the kernel to a read-only page faults too.
-asm proc paging_set_wp()
-    mov rax, cr0
-    or rax, 0x10000
-    mov cr0, rax
-    ret
-end
 
 -- Gives back the page directories and tables under the 1 GiB entries of [lo, hi), both multiples of 1 GiB, whose pages are all unmapped; maps there create them again. Returns the tables freed.
 proc paging_release(lo: u64, hi: u64) -> u64 in any
@@ -380,13 +318,13 @@ proc paging_release(lo: u64, hi: u64) -> u64 in any
         if pdpt != 0 then
             k = paging_index(at, 30)
             pdpte = paging_table(pdpt)[k]
-            if pdpte & PAGE_PRESENT != 0 and pdpte & PAGE_HUGE == 0 then
-                pd = pdpte & PAGE_ADDR_MASK
+            if arch_pte_present(pdpte) and not arch_pte_big(pdpte) then
+                pd = arch_pte_addr(pdpte)
                 dirs = paging_table(pd)
                 for i in 0 .. PAGE_TABLE_ENTRIES do
                     pde = dirs[i]
-                    if pde & PAGE_PRESENT != 0 and pde & PAGE_HUGE == 0 then
-                        paging_frame_free(pde & PAGE_ADDR_MASK)
+                    if arch_pte_present(pde) and not arch_pte_big(pde) then
+                        paging_frame_free(arch_pte_addr(pde))
                         freed <- freed + 1
                     end
                     dirs[i] <- 0
@@ -423,10 +361,10 @@ proc paging_flags(lo: u64, hi: u64, set: u64, clear: u64) -> bool in any
         if pdpt != 0 then
             gi = paging_index(a, 30)
             ge = paging_table(pdpt)[gi]
-            if ge & PAGE_PRESENT != 0 and ge & PAGE_HUGE != 0 then
+            if arch_pte_big(ge) then
                 gstart = a & ~(PAGE_GIANT_SIZE - 1)
                 if a == gstart and hi >= gstart + PAGE_GIANT_SIZE then
-                    paging_table(pdpt)[gi] <- (ge | set) & ~clear
+                    paging_table(pdpt)[gi] <- arch_pte_change(ge, set, clear)
                     a <- gstart + PAGE_GIANT_SIZE
                     continue
                 end
@@ -442,21 +380,21 @@ proc paging_flags(lo: u64, hi: u64, set: u64, clear: u64) -> bool in any
         end
         i = paging_index(a, 21)
         e = paging_table(pd)[i]
-        if e & PAGE_PRESENT == 0 then
+        if not arch_pte_present(e) then
             a <- stop
             continue
         end
-        if e & PAGE_HUGE != 0 and a == start and hi >= stop then
-            paging_table(pd)[i] <- (e | set) & ~clear
+        if arch_pte_big(e) and a == start and hi >= stop then
+            paging_table(pd)[i] <- arch_pte_change(e, set, clear)
             a <- stop
             continue
         end
-        if e & PAGE_HUGE != 0 and not paging_split(pd, i) then return false end
-        pt = paging_table(paging_table(pd)[i] & PAGE_ADDR_MASK)
+        if arch_pte_big(e) and not paging_split(pd, i) then return false end
+        pt = paging_table(arch_pte_addr(paging_table(pd)[i]))
         if stop > hi then stop <- hi end
         while a < stop do
             k = paging_index(a, 12)
-            if pt[k] & PAGE_PRESENT != 0 then pt[k] <- (pt[k] | set) & ~clear end
+            if arch_pte_present(pt[k]) then pt[k] <- arch_pte_change(pt[k], set, clear) end
             a <- a + PAGE_SIZE
         end
     end
@@ -466,10 +404,7 @@ end
 -- Marks usable RAM and the kernel's data up to image_end not executable, then its pages up to code_end, its code and its constants, executable and those wholly below it read-only; false on a CPU without NX.
 proc paging_harden(info: @BootInfo, code_end: u64, image_end: u64) -> bool in boot
     if paging_root == 0 then return false end
-    if not paging_dry_run then
-        if paging_cpu_has_nx() == 0 then return false end
-        cpu.wrmsr(0xC0000080, cpu.rdmsr(0xC0000080) | 0x800)
-    end
+    if not paging_dry_run and not arch_mmu_no_exec() then return false end
     top = (code_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
     ro = code_end & ~(PAGE_SIZE - 1)
     -- The code that runs now is never marked, not even for a moment, since its next fetch would fault with the handlers.
@@ -490,8 +425,8 @@ proc paging_harden(info: @BootInfo, code_end: u64, image_end: u64) -> bool in bo
     if not paging_flags(KERNEL_LOAD, top, 0, PAGE_NO_EXEC) then return false end
     if ro > KERNEL_LOAD and not paging_flags(KERNEL_LOAD, ro, 0, PAGE_WRITE) then return false end
     if not paging_dry_run then
-        paging_set_wp()
-        paging_flush_global()
+        arch_mmu_write_protect()
+        arch_tlb_flush_global()
     end
     paging_nx_on <- true
     return true
@@ -501,21 +436,23 @@ end
 proc paging_allow_exec(lo: u64, hi: u64) -> bool in any
     if not paging_nx_on then return true end
     if not paging_flags(lo, hi, 0, PAGE_NO_EXEC) then return false end
-    if not paging_dry_run then paging_flush_global() end
+    if not paging_dry_run then arch_tlb_flush_global() end
     return true
 end
 
--- The flags of the 4 KiB, 2 MiB or 1 GiB page that maps virt, 0 when it is unmapped.
+-- The portable flags of the 4 KiB, 2 MiB or 1 GiB page that maps virt, 0 when it is unmapped.
 proc paging_flags_of(virt: u64) -> u64 in any
     pdpt = paging_pdpt_of(virt)
     if pdpt != 0 then
         ge = paging_table(pdpt)[paging_index(virt, 30)]
-        if ge & PAGE_PRESENT != 0 and ge & PAGE_HUGE != 0 then return ge & ~PAGE_GIANT_ADDR_MASK end
+        if arch_pte_big(ge) then return arch_pte_flags(ge) | PAGE_HUGE end
     end
     pd = paging_pd_of(virt)
     if pd == 0 then return 0 end
     e = paging_table(pd)[paging_index(virt, 21)]
-    if e & PAGE_PRESENT == 0 then return 0 end
-    if e & PAGE_HUGE != 0 then return e & ~PAGE_HUGE_ADDR_MASK end
-    return paging_table(e & PAGE_ADDR_MASK)[paging_index(virt, 12)] & ~PAGE_ADDR_MASK
+    if not arch_pte_present(e) then return 0 end
+    if arch_pte_big(e) then return arch_pte_flags(e) | PAGE_HUGE end
+    leaf = paging_table(arch_pte_addr(e))[paging_index(virt, 12)]
+    if not arch_pte_present(leaf) then return 0 end
+    return arch_pte_flags(leaf)
 end

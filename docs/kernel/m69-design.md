@@ -6,7 +6,7 @@ built.
 
 ## The job
 
-`kernel/screenshare.tmxl` has no domain: the first core steps it from
+`kernel/virt/screenshare.tmxl` has no domain: the first core steps it from
 the main loop (`screenshare_poll`), and it reaches the screen's state
 through `enter desk`. `vm_pass_give` calls `screenshare_start(k)` once
 the display went to the guest in slot k, `vm_end`
@@ -143,7 +143,7 @@ since a region may be free later.
 
 ## Tests
 
-- `kernel/tests/screenshare_test.tmxl`: a released screen of 320x200
+- `kernel/virt/tests/screenshare_test.tmxl`: a released screen of 320x200
   publishes into a region of static pages: the header, every tile at
   first with the whole picture as the rectangle and the cells as the
   screen holds them, nothing when nothing changed, one pixel's tile

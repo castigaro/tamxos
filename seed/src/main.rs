@@ -17,6 +17,20 @@ fn main() {
                 1
             }
         },
+        Some("sdcard") => match tamxlc::sdcard::run_sdcard(&args[1..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
+        },
+        Some("netboot") => match tamxlc::sdcard::run_netboot(&args[1..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
+        },
         Some(cmd @ ("check" | "run")) => match tamxlc::build::run_host(&args[1..], cmd == "run") {
             Ok(code) => code,
             Err(e) => {
@@ -27,6 +41,8 @@ fn main() {
         _ => {
             eprintln!("usage: tamxlc build <manifest.toml> [--out <dir>] [--no-kernel]");
             eprintln!("       tamxlc stick <manifest.toml> [--size <MiB>] [--out <dir>] [--no-kernel] [--active]   write the USB stick image tamxos-stick.img, default 1024 MiB; --active marks the MBR entry active for picky BIOSes");
+            eprintln!("       tamxlc sdcard <manifest.toml> [--firmware <dir>] [--size <MiB>] [--keys <.env>] [--timezone <zone>] [--out <dir>]   write the Raspberry Pi's SD card image tamxos-sd.img, default 1024 MiB, with the firmware of build/pi-firmware");
+            eprintln!("       tamxlc netboot <manifest.toml> [--firmware <dir>] [--out <dir>]   write the Pi's boot files into build/pi-boot for its start over the network");
             eprintln!("       tamxlc check [--restricted] <file.tmxl>...   compile for the host without running");
             eprintln!("       tamxlc run [--restricted] <file.tmxl>...     compile for the host, run kmain, print the result");
             2

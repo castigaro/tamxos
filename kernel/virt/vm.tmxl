@@ -1,0 +1,867 @@
+-- A guest's life (M58, ADR 0083): the first guest is made from the frames of ept_build and a VMCS, scheduled as a process entry of proc.tmxl that only a core beyond the first takes, and taken apart when that entry ends.
+
+use "guest.tmxl"
+use "../snd/hda.tmxl"
+use "screenshare.tmxl"
+use "vmfwd.tmxl"
+use "vmx.tmxl"
+use "ept.tmxl"
+use "vmexit.tmxl"
+use "vmserial.tmxl"
+use "vmpic.tmxl"
+use "vmboot.tmxl"
+use "vmpci.tmxl"
+use "vmshm.tmxl"
+use "vmvsock.tmxl"
+use "../proc.tmxl"
+use "../clock.tmxl"
+use "../net/config.tmxl"
+use "../net/vmtap.tmxl"
+use "vmpass.tmxl"
+use "iommu.tmxl"
+use "../nvme.tmxl"
+use "../fb.tmxl"
+use "../klog.tmxl"
+
+-- How a start ends: started, the processor cannot run guests, no core beyond the first takes them, no guest slot, no process entry, not enough memory.
+const VM_START_OK: u64 = 0
+const VM_START_NO_VMX: u64 = 1
+const VM_START_NO_CORE: u64 = 2
+const VM_START_FULL: u64 = 3
+const VM_START_PROCS: u64 = 4
+const VM_START_MEM: u64 = 5
+-- M59a: no file /vm/<name>/kernel, a file that is no Linux kernel, a kernel or initrd larger than the guest's memory.
+const VM_START_NO_KERNEL: u64 = 6
+const VM_START_BAD_KERNEL: u64 = 7
+const VM_START_TOO_BIG: u64 = 8
+-- M60b: no free tap for the guest's network card.
+const VM_START_NO_TAP: u64 = 9
+-- M62: a named device that is not on the bus, one another owner holds (TamXOs' driver, which only an NVMe controller's gives up, or another guest), no IOMMU unit for it, the device model refused it (vmpass_why says why), the IOMMU refused it, it has neither an MSI nor an MSI-X capability.
+const VM_START_NO_DEVICE: u64 = 10
+const VM_START_DEVICE_BUSY: u64 = 11
+const VM_START_NO_IOMMU: u64 = 12
+const VM_START_DEVICE: u64 = 13
+const VM_START_IOMMU: u64 = 14
+const VM_START_NO_MSI: u64 = 15
+-- A forwarded port that TamXOs or another guest listens on (M74).
+const VM_START_PORT_TAKEN: u64 = 16
+-- Pages a guest needs beside its memory: its four tables and its VMCS, with room to spare.
+const VM_HELLO_EXTRA: u64 = 8
+-- The memory of a Linux guest in MiB: the default and the bounds vm start takes (up to 16 GiB since M64a, beyond 3 GiB from 4 GiB on).
+const VM_LINUX_MIB: u64 = 256
+const VM_LINUX_MIB_MIN: u64 = 64
+const VM_LINUX_MIB_MAX: u64 = 16384
+const VM_MIB: u64 = 1048576
+
+-- The devices vm start hands to a Linux guest (M62): how many, each as bus << 16 | dev << 8 | func, the index of the one a refused start names, and (M64b) the shared memory's MiB (0 for VM_SHM_MIB) with whether the shell's parse refused its size; fields are only appended.
+-- The ports a guest may forward (M74).
+const VM_FWD_MAX: u64 = 4
+
+record VmStartDevs
+    n       : u64
+    bdf     : [u64; 3]
+    failed  : u64
+    shm_mib : u64
+    shm_bad : bool
+    -- Appended (M74): the TCP ports of TamXOs forwarded into the guest, and how many.
+    fwd     : [u64; 4]
+    fwd_n   : u64
+end
+
+-- The process id and user of the last guest in each slot (M59a), kept after it ended so that its console stays readable until the slot is used again.
+static vm_pids : [u64; 4] in core
+static vm_uids : [u32; 4] in core
+
+-- Notes the process id and user of the guest just started in slot k.
+proc vm_note(k: u64, uid: u32, out: @u64) in any
+    vm_pids[k % VM_SLOTS] <- out^
+    vm_uids[k % VM_SLOTS] <- uid
+end
+
+-- The slot whose last guest had process id pid, VM_NONE for none.
+proc vm_slot_of(pid: u64) -> u64 in any
+    if pid == 0 then return VM_NONE end
+    for k in 0 .. VM_SLOTS do
+        if vm_pids[k] == pid then return k end
+    end
+    return VM_NONE
+end
+
+-- Starts the first guest as a process of the user: its memory with the tables, the hello program at VM_HELLO_LOAD, its VMCS and the entry that schedules it; out receives the id.
+proc vm_start_hello(uid: u32, admin: bool, out: @u64) -> u64 in thread
+    if not vmx_ready() then return VM_START_NO_VMX end
+    if not smp_on or smp_online() < 2 or sched_nq < 2 then return VM_START_NO_CORE end
+    if not vmx_prepare() then return VM_START_NO_VMX end
+    k = vm_take()
+    if k == VM_NONE then return VM_START_FULL end
+    vm_reset(k)
+    vm_pids[k % VM_SLOTS] <- 0
+    g = &vm_guests[k % VM_SLOTS]
+    if proc_mem_avail(admin) < VM_HELLO_MEM + VM_HELLO_EXTRA * VM_PAGE then return VM_START_MEM end
+    g.ept <- ept_build(VM_HELLO_MEM, &g.frames)
+    if g.ept == 0 then return VM_START_MEM end
+    g.mem <- VM_HELLO_MEM
+    code = ept_host_frame(g.ept, VM_HELLO_LOAD) + (VM_HELLO_LOAD & (VM_PAGE - 1))
+    mem.copy(trust @u8 code, trust @u8 vm_hello_code(), VM_HELLO_SIZE)
+    g.kind <- VM_KIND_HELLO
+    g.boot.mode <- VM_MODE_REAL
+    g.boot.rip <- VM_HELLO_LOAD
+    g.boot.rsp <- VM_HELLO_STACK
+    vmserial_init(g)
+    vmpic_reset(g)
+    if not vmx_vcpu_make(g) then
+        vm_end(k)
+        return VM_START_MEM
+    end
+    g.used <- true
+    if proc_start_guest(&"vm hello".bytes[0], 8, uid, admin, k, out) != PROC_START_OK then
+        vm_end(k)
+        return VM_START_PROCS
+    end
+    vm_note(k, uid, out)
+    return VM_START_OK
+end
+
+-- The frames a guest of mib MiB needs beside its memory: its EPT tables (page tables, directories, the PDPT and the PML4), VM_HELLO_EXTRA for the VMCS and the state, the devices' MSI-X pages with the tables that map them (M60a), and the shared memory's pages of shm_mib MiB with their tables (M61, M64b).
+proc vm_linux_extra(mib: u64, shm_mib: u64) -> u64 in any
+    return mib * 256 / 512 + mib / 512 + 3 + VM_HELLO_EXTRA + 2 + VM_PCI_DEVS + shm_mib * 256 + shm_mib / 2 + 2
+end
+
+-- Attaches /vm/<name>/disk as the guest's disk when the user may read it (M60a): its sectors and its path; a guest without one keeps no disk.
+proc vm_disk_attach(g: @Guest, name: @u8, n: u64) in fs
+    g.blk.sectors <- 0
+    g.blk.path_len <- 0
+    len = vmboot_path(&g.blk.path[0], name, n, "disk")
+    if not fs_exists(&g.blk.path[0], len) then return end
+    size = fs_size(&g.blk.path[0], len)
+    if size == FS_NONE or size < 512 then return end
+    g.blk.sectors <- size / 512
+    g.blk.path_len <- len
+end
+
+-- Starts a Linux guest of mib MiB from /vm/<name>/ as a process of the user, read with the user's rights: its memory with the tables, the kernel, initrd and command line by the 32-bit boot protocol, its VMCS and the entry named vm <name>; out receives the id.
+proc vm_start_linux(name: @u8, n: u64, mib: u64, uid: u32, admin: bool, devs: @VmStartDevs, out: @u64) -> u64 in thread
+    if not vmx_ready() then return VM_START_NO_VMX end
+    if not smp_on or smp_online() < 2 or sched_nq < 2 then return VM_START_NO_CORE end
+    if not vmx_prepare() then return VM_START_NO_VMX end
+    if mib < VM_LINUX_MIB_MIN or mib > VM_LINUX_MIB_MAX then return VM_START_MEM end
+    var shm_mib = VM_SHM_MIB
+    if trust u64 devs != 0 and devs.shm_mib != 0 then shm_mib <- devs.shm_mib end
+    if not vmshm_mib_ok(shm_mib) then return VM_START_MEM end
+    -- A forwarded port that something listens on refuses the start before any change.
+    if trust u64 devs != 0 then
+        for i in 0 .. devs.fwd_n do
+            if i < VM_FWD_MAX and not vmfwd_free(devs.fwd[i % VM_FWD_MAX]) then
+                devs.failed <- i
+                return VM_START_PORT_TAKEN
+            end
+        end
+    end
+    k = vm_take()
+    if k == VM_NONE then return VM_START_FULL end
+    vm_reset(k)
+    vm_pids[k % VM_SLOTS] <- 0
+    g = &vm_guests[k % VM_SLOTS]
+    bytes = mib * VM_MIB
+    if proc_mem_avail(admin) < bytes + vm_linux_extra(mib, shm_mib) * VM_PAGE then return VM_START_MEM end
+    g.used <- true
+    g.ept <- ept_build(bytes, &g.frames)
+    if g.ept == 0 then
+        vm_end(k)
+        return VM_START_MEM
+    end
+    g.mem <- bytes
+    g.uid <- uid
+    g.admin <- admin
+    var rc: u64 = VMBOOT_NO_KERNEL
+    enter fs do
+        users_enter(uid, admin)
+        rc <- vmboot_load(g, name, n)
+        if rc == VMBOOT_OK then vm_disk_attach(g, name, n) end
+        users_leave()
+    end
+    if rc != VMBOOT_OK then
+        vm_end(k)
+        if rc == VMBOOT_NOT_LINUX then return VM_START_BAD_KERNEL end
+        if rc == VMBOOT_TOO_BIG then return VM_START_TOO_BIG end
+        return VM_START_NO_KERNEL
+    end
+    if not vmboot_mp(g) then
+        vm_end(k)
+        return VM_START_TOO_BIG
+    end
+    var nn = n
+    if nn > VMBOOT_NAME_MAX then nn <- VMBOOT_NAME_MAX end
+    mem.copy(&g.name[0], name, nn)
+    g.name_len <- nn
+    vm_net_mac(k, &g.net.mac[0])
+    t = vmtap_open(&g.net.mac[0])
+    if t == VMTAP_NONE then
+        vm_end(k)
+        return VM_START_NO_TAP
+    end
+    g.net.tap <- t + 1
+    g.vsock.cid <- VM_VSOCK_HOST_CID + 1 + k % VM_SLOTS
+    if not vmpci_setup(g) then
+        vm_end(k)
+        return VM_START_MEM
+    end
+    if not vmshm_make(g, shm_mib) then
+        vm_end(k)
+        return VM_START_MEM
+    end
+    if trust u64 devs != 0 then
+        devs.failed <- 0
+        for i in 0 .. devs.n do
+            if i < VM_PASS_MAX then
+                rc_dev = vm_pass_give(g, k, i, devs.bdf[i])
+                if rc_dev != VM_START_OK then
+                    devs.failed <- i
+                    vm_end(k)
+                    return rc_dev
+                end
+            end
+        end
+    end
+    g.kind <- VM_KIND_LINUX
+    g.tsc_hz <- timer_tsc_ms * 1000
+    g.rtc_unix <- clock_unix()
+    g.rtc_tsc <- cpu.rdtsc()
+    vmserial_init(g)
+    vmpic_reset(g)
+    if not vmx_vcpu_make(g) then
+        vm_end(k)
+        return VM_START_MEM
+    end
+    if trust u64 devs != 0 then
+        for i in 0 .. devs.fwd_n do
+            if i < VM_FWD_MAX and vmfwd_open(k, devs.fwd[i % VM_FWD_MAX]) != VMFWD_OK then
+                devs.failed <- i
+                vm_end(k)
+                return VM_START_PORT_TAKEN
+            end
+        end
+    end
+    var pname: [u8; 24]
+    pname[0] <- 'v'
+    pname[1] <- 'm'
+    pname[2] <- ' '
+    var pn = n
+    if pn > PROC_NAME_MAX - 3 then pn <- PROC_NAME_MAX - 3 end
+    mem.copy(&pname[3], name, pn)
+    if proc_start_guest(&pname[0], pn + 3, uid, admin, k, out) != PROC_START_OK then
+        vm_end(k)
+        return VM_START_PROCS
+    end
+    vm_note(k, uid, out)
+    vmfwd_note_pid(k, out^)
+    return VM_START_OK
+end
+
+-- The MAC of the guest in slot k (M60b): 02:54:58, then TamXOs' fourth and fifth byte and its sixth plus one plus the slot, locally administered and unique per slot.
+proc vm_net_mac(k: u64, out: @u8) in any
+    var own: [u8; 6]
+    net_mac_copy(&own[0])
+    out[0] <- 0x02
+    out[1] <- 0x54
+    out[2] <- 0x58
+    out[3] <- own[3]
+    out[4] <- own[4]
+    out[5] <- (own[5] as u64 + 1 + k % VM_SLOTS) as u8
+end
+
+-- The index in pci_devices of the function bdf (bus << 16 | dev << 8 | func), VM_NONE when the scan found none.
+proc vm_pci_index(bdf: u64) -> u64 in any
+    for i in 0 .. pci_count() do
+        d = pci_device(i)
+        if d.bus as u64 == (bdf >> 16) & 0xFF and d.dev as u64 == (bdf >> 8) & 0x1F and d.func as u64 == bdf & 7 then return i end
+    end
+    return VM_NONE
+end
+
+-- The slot of the guest's bus that holds the device given as pass_host h, VM_NONE when none does.
+proc vm_pass_slot_of(g: @Guest, h: u64) -> u64 in any
+    for n in 1 .. VM_PCI_DEVS do
+        dv = &g.pci.devs[n]
+        if dv.present and dv.kind == VM_PCI_PASS and dv.host == h then return n end
+    end
+    return VM_NONE
+end
+
+-- Gives TamXOs' screen up before its display function goes to a guest (0.50.0); host tests replace it.
+static vm_display_release : proc() -> bool = vm_display_release_real
+
+-- Moves the desktop's picture into RAM through fb_release inside desk, called only outside desk, and logs the release once.
+proc vm_display_release_real() -> bool in any
+    var ok = false
+    var was = false
+    enter desk do
+        was <- fb_released
+        ok <- fb_release()
+    end
+    if ok and not was then klog_line("desk: screen released to a guest, the desktop continues in memory") end
+    return ok
+end
+
+-- Hands the function bdf to the guest in slot k as its i-th device: checked first (on the bus, free or TamXOs' NVMe controller or display, an IOMMU unit, an MSI or MSI-X capability or no interrupt pin), then the screen's release for the display (since 0.50.0; the display stays free afterwards), the NVMe driver's release, the device model, the IOMMU's domain and the owner; whatever was done for this device is undone when a later step fails, and the device is noted for vm_end once it is the guest's.
+proc vm_pass_give(g: @Guest, k: u64, i: u64, bdf: u64) -> u64 in thread
+    x = vm_pci_index(bdf)
+    if x == VM_NONE then return VM_START_NO_DEVICE end
+    d = pci_device(x)
+    nvme = d.class == NVME_CLASS and d.subclass == NVME_SUBCLASS
+    display = x + 1 == pci_display_index
+    snd = hda_owns(d)
+    if d.owner != PCI_OWNER_FREE and not ((nvme or display or snd) and d.owner == PCI_OWNER_TAMXOS) then return VM_START_DEVICE_BUSY end
+    if not iommu_ready() or iommu_unit_for(d) == VIRT_NONE then return VM_START_NO_IOMMU end
+    if pci_cap_find(d, PCI_CAP_MSI) == 0 and pci_cap_find(d, PCI_CAP_MSIX) == 0 and pci_read8(d.bus, d.dev, d.func, 0x3D) != 0 then return VM_START_NO_MSI end
+    n = vmpass_free_slot(g)
+    if n >= VM_PCI_DEVS then return VM_START_DEVICE end
+    if display and d.owner == PCI_OWNER_TAMXOS then
+        if not vm_display_release() then return VM_START_DEVICE_BUSY end
+        pci_set_owner(d, PCI_OWNER_FREE)
+    end
+    released = d.owner == PCI_OWNER_TAMXOS
+    if released and snd and not hda_release(d) then return VM_START_DEVICE_BUSY end
+    if released and not snd and not nvme_release(d) then return VM_START_DEVICE_BUSY end
+    if not vmpass_attach(g, n, d) then
+        if released then vm_pass_reclaim(d) end
+        return VM_START_DEVICE
+    end
+    if not iommu_give(d, g.ept, IOMMU_DID_GUEST + k % VM_SLOTS) then
+        vmpass_detach(g, n)
+        vm_pass_iommu_back(d)
+        if released then vm_pass_reclaim(d) end
+        return VM_START_IOMMU
+    end
+    pci_set_owner(d, (PCI_OWNER_GUEST as u64 + k % VM_SLOTS) as u8)
+    g.pass_host[i % VM_PASS_MAX] <- x + 1
+    g.pass_was_nvme[i % VM_PASS_MAX] <- released
+    if display then screenshare_start(k) end
+    return VM_START_OK
+end
+
+-- Puts the device back into the IOMMU's pass-through; a refusal is logged by iommu.tmxl, and the device's bus master is off by then.
+proc vm_pass_iommu_back(d: @PciDevice) in any
+    if not iommu_take(d) then return end
+end
+
+-- Lets TamXOs' HD Audio or NVMe driver take its controller back; a failure is logged by the driver and leaves the device away.
+proc vm_pass_reclaim(d: @PciDevice) in any
+    if hda_reclaim(d) then return end
+    if not nvme_reclaim(d) then return end
+end
+
+-- Gives the guest's i-th device back: the device model lets it go (bus master off, its MSI off, a reset), the IOMMU puts it back into pass-through, the owner is free again, and TamXOs' NVMe driver takes its controller back.
+proc vm_pass_back(g: @Guest, i: u64) in any
+    h = g.pass_host[i % VM_PASS_MAX]
+    if h == 0 then return end
+    d = pci_device(h - 1)
+    n = vm_pass_slot_of(g, h)
+    if n != VM_NONE then vmpass_detach(g, n) end
+    vm_pass_iommu_back(d)
+    pci_set_owner(d, PCI_OWNER_FREE)
+    if g.pass_was_nvme[i % VM_PASS_MAX] then vm_pass_reclaim(d) end
+    g.pass_host[i % VM_PASS_MAX] <- 0
+    g.pass_was_nvme[i % VM_PASS_MAX] <- false
+end
+
+-- Takes the guest in slot k apart: its handed-over devices in the reverse order (M62), before the memory their DMA reached goes, its tap, its share, its VMCS frame, its memory with the tables, and the slot; copes with a guest that has none of them.
+proc vm_end(k: u64) in any
+    screenshare_stop(k)
+    vmfwd_close_guest(k)
+    g = &vm_guests[k % VM_SLOTS]
+    for j in 0 .. VM_PASS_MAX do
+        vm_pass_back(g, VM_PASS_MAX - 1 - j)
+    end
+    if g.net.tap != 0 then vmtap_close(g.net.tap - 1) end
+    g.net.tap <- 0
+    vmshm_free(g)
+    vmx_vcpu_free(g)
+    if g.ept != 0 then ept_free(g.ept) end
+    g.ept <- 0
+    g.mem <- 0
+    g.frames <- 0
+    g.used <- false
+    g.entry <- VM_NONE
+end
+
+-- The watch on guests (0.68.1): a guest on a core that made no exit for VM_STALL_TICKS gets the wake IPI, which ends its slice, and its core's timer state goes into the log.
+const VM_STALL_TICKS: u64 = 100
+
+proc vm_put_hex(buf: @u8, at: u64, v: u64) -> u64 in any
+    hex = "0123456789abcdef"
+    var n = at
+    for i in 0 .. 8 do
+        if n < 160 then buf[n % 160] <- hex.bytes[(v >> (28 - i * 4)) & 15] end
+        n <- n + 1
+    end
+    return n
+end
+
+proc vm_put_text(buf: @u8, at: u64, s: str) -> u64 in any
+    var n = at
+    for i in 0 .. s.len do
+        if n < 160 then buf[n % 160] <- s.bytes[i] end
+        n <- n + 1
+    end
+    return n
+end
+
+proc vm_put_num(buf: @u8, at: u64, v: u64) -> u64 in any
+    var d: [u8; 20]
+    var k: u64 = 0
+    var x = v
+    loop
+        d[k % 20] <- ('0' as u64 + x % 10) as u8
+        k <- k + 1
+        x <- x / 10
+        if x == 0 or k >= 20 then break end
+    end
+    var n = at
+    for i in 0 .. k do
+        if n < 160 then buf[n % 160] <- d[(k - 1 - i) % 20] end
+        n <- n + 1
+    end
+    return n
+end
+
+-- Steps the watch from the main loop: wakes a guest that stalls on its core, and logs what its core found once it answers.
+proc vm_watch_poll() in any
+    now = arch_ticks()
+    for k in 0 .. VM_SLOTS do
+        g = &vm_guests[k]
+        if g.used and g.kind == VM_KIND_LINUX and g.entry < proc_slots then
+            p = &procs[g.entry]
+            e = g.exits
+            on_core = atomic.load(&p.own) == SCHED_OWN_CORE and p.core >= 1 and p.core <= smp_count
+            if vmx_stalled(on_core, e, g.watch_exits, now, g.watch_tick, VM_STALL_TICKS) then
+                g.kicks <- g.kicks + 1
+                atomic.store(&g.kick_ask, 1)
+                smp_wake(p.core - 1)
+                g.watch_tick <- now
+                var line: [u8; 160]
+                var n = vm_put_text(&line[0], 0, "vm: guest ")
+                n <- vm_put_num(&line[0], n, p.pid)
+                n <- vm_put_text(&line[0], n, " made no exit for 1 s on cpu")
+                n <- vm_put_num(&line[0], n, p.core)
+                n <- vm_put_text(&line[0], n, ", woken")
+                if n > 160 then n <- 160 end
+                klog_bytes(&line[0], n)
+            elif e != g.watch_exits or not on_core then
+                g.watch_exits <- e
+                g.watch_tick <- now
+            end
+            if atomic.load(&g.kick_seen) != 0 then
+                atomic.store(&g.kick_seen, 0)
+                var line2: [u8; 160]
+                var m = vm_put_text(&line2[0], 0, "vm: its core had timer count ")
+                m <- vm_put_hex(&line2[0], m, g.kick_count)
+                m <- vm_put_text(&line2[0], m, " lvt ")
+                m <- vm_put_hex(&line2[0], m, g.kick_lvt)
+                m <- vm_put_text(&line2[0], m, " isr ")
+                m <- vm_put_hex(&line2[0], m, g.kick_isr)
+                m <- vm_put_text(&line2[0], m, " irr ")
+                m <- vm_put_hex(&line2[0], m, g.kick_irr)
+                m <- vm_put_text(&line2[0], m, " ppr ")
+                m <- vm_put_hex(&line2[0], m, g.kick_ppr)
+                if m > 160 then m <- 160 end
+                klog_bytes(&line2[0], m)
+            end
+        end
+    end
+end
+
+-- The guest connector (M61, ADR 0088): the daemon's port, how long each wait of a request lasts, the largest request and the largest answer the shell takes.
+const VM_ASK_PORT: u64 = 5000
+const VM_ASK_MS: u64 = 2000
+const VM_ASK_MAX: u64 = 65532
+const VM_ASK_ANSWER_MAX: u64 = 65536
+-- How a request ends, the codes of lib/guest.tmxl: answered, no such guest of the user, no daemon, no answer in time, too big, no free connection, a buffer outside the program.
+const VM_ASK_OK: u64 = 0
+const VM_ASK_NO_GUEST: u64 = 1
+const VM_ASK_NO_DAEMON: u64 = 2
+const VM_ASK_TIMEOUT: u64 = 3
+const VM_ASK_TOO_BIG: u64 = 4
+const VM_ASK_BUSY: u64 = 5
+const VM_ASK_ARG: u64 = 6
+-- The steps of a request: waiting for the connection, for room to send, for the answer's length, for its bytes, and done.
+const VM_ASK_CONNECT: u64 = 0
+const VM_ASK_SEND: u64 = 1
+const VM_ASK_LEN: u64 = 2
+const VM_ASK_BODY: u64 = 3
+const VM_ASK_DONE: u64 = 4
+
+-- One request to a guest's daemon as its asker steps it: the guest's slot and process id, the connection, the step, the tick its wait ends, the answer's length, the bytes of it taken, its length's bytes so far, the largest answer the asker takes, whether the last step moved, and the code once done; appended (M72): the bytes of the framed request sent so far.
+record VmAsk
+    k        : u64
+    pid      : u64
+    conn     : u64
+    phase    : u64
+    deadline : u64
+    len      : u64
+    got      : u64
+    hn       : u64
+    hdr      : [u8; 4]
+    cap      : u64
+    moved    : bool
+    code     : u64
+    sent     : u64
+end
+
+-- True while slot k holds the guest with process id pid and its entry has not ended.
+proc vm_guest_alive(k: u64, pid: u64) -> bool in any
+    if pid == 0 or vm_pids[k % VM_SLOTS] != pid then return false end
+    g = &vm_guests[k % VM_SLOTS]
+    if not g.used or g.entry >= proc_slots then return false end
+    p = &procs[g.entry]
+    return p.pid == pid and p.state != PROC_DONE
+end
+
+-- The slot of the live guest with process id pid that the user may reach (its owner or an admin), VM_NONE for none.
+proc vm_guest_of(pid: u64, uid: u32, admin: bool) -> u64 in any
+    k = vm_slot_of(pid)
+    if k == VM_NONE or not vm_guest_alive(k, pid) then return VM_NONE end
+    if vm_uids[k % VM_SLOTS] != uid and not admin then return VM_NONE end
+    return k
+end
+
+-- Opens a request to the daemon of the guest with process id pid for the user, taking answers up to cap bytes; false with a.code set when it cannot start.
+proc vm_ask_begin(a: @VmAsk, pid: u64, uid: u32, admin: bool, cap: u64) -> bool in any
+    a.pid <- pid
+    a.cap <- cap
+    a.len <- 0
+    a.got <- 0
+    a.hn <- 0
+    a.sent <- 0
+    a.moved <- false
+    a.conn <- VM_VSOCK_CONNS
+    a.phase <- VM_ASK_DONE
+    a.code <- VM_ASK_NO_GUEST
+    k = vm_guest_of(pid, uid, admin)
+    if k == VM_NONE then return false end
+    a.k <- k
+    if vm_guests[k % VM_SLOTS].vsock.cid == 0 then
+        a.code <- VM_ASK_NO_DAEMON
+        return false
+    end
+    c = vmvsock_connect(k, VM_ASK_PORT)
+    if c == VM_VSOCK_CONNS then
+        a.code <- VM_ASK_BUSY
+        return false
+    end
+    a.conn <- c
+    a.phase <- VM_ASK_CONNECT
+    a.deadline <- arch_ticks() + VM_ASK_MS / PROC_TICK_MS
+    return true
+end
+
+-- Ends a request with code: its connection is closed.
+proc vm_ask_end(a: @VmAsk, code: u64) in any
+    if a.phase == VM_ASK_DONE then return end
+    vmvsock_close(a.k, a.conn)
+    a.phase <- VM_ASK_DONE
+    a.code <- code
+    a.moved <- true
+end
+
+-- One step of a request: connects, sends the n bytes at msg (the framed request) in pieces as the connection's buffer empties (M72), takes the answer's length and then its bytes into buf, at most max; the answer's bytes put into buf, which are none while the answer is too big for a.cap and is drained.
+proc vm_ask_step(a: @VmAsk, msg: @u8, n: u64, buf: @u8, max: u64) -> u64 in any
+    a.moved <- false
+    if a.phase == VM_ASK_DONE then return 0 end
+    if not vm_guest_alive(a.k, a.pid) then
+        vm_ask_end(a, VM_ASK_NO_DAEMON)
+        return 0
+    end
+    st = vmvsock_state(a.k, a.conn)
+    late = arch_ticks() >= a.deadline
+    if a.phase == VM_ASK_CONNECT then
+        if st == VM_VSOCK_OPEN then
+            a.phase <- VM_ASK_SEND
+            a.moved <- true
+        elif st != VM_VSOCK_CONNECTING then
+            vm_ask_end(a, VM_ASK_NO_DAEMON)
+        elif late then
+            vm_ask_end(a, VM_ASK_TIMEOUT)
+        end
+        return 0
+    end
+    if a.phase == VM_ASK_SEND then
+        var sw: u64 = 0
+        if a.sent < n then sw <- vmvsock_send(a.k, a.conn, &msg[a.sent], n - a.sent) end
+        if sw != 0 then
+            a.sent <- a.sent + sw
+            a.deadline <- arch_ticks() + VM_ASK_MS / PROC_TICK_MS
+            a.moved <- true
+            if a.sent >= n then a.phase <- VM_ASK_LEN end
+        elif st != VM_VSOCK_OPEN then
+            vm_ask_end(a, VM_ASK_NO_DAEMON)
+        elif late then
+            vm_ask_end(a, VM_ASK_TIMEOUT)
+        end
+        return 0
+    end
+    if a.phase == VM_ASK_LEN then
+        w = vmvsock_recv(a.k, a.conn, &a.hdr[a.hn % 4], 4 - a.hn % 4)
+        if w != 0 then
+            a.moved <- true
+            a.hn <- a.hn + w
+            if a.hn < 4 then return 0 end
+            a.len <- a.hdr[0] as u64 | (a.hdr[1] as u64 << 8) | (a.hdr[2] as u64 << 16) | (a.hdr[3] as u64 << 24)
+            a.phase <- VM_ASK_BODY
+            if a.len == 0 then vm_ask_end(a, VM_ASK_OK) end
+            return 0
+        end
+    elif a.phase == VM_ASK_BODY then
+        var want = a.len - a.got
+        if want > max then want <- max end
+        w = vmvsock_recv(a.k, a.conn, buf, want)
+        if w != 0 then
+            a.moved <- true
+            a.got <- a.got + w
+            big = a.len > a.cap
+            if a.got == a.len then
+                if big then vm_ask_end(a, VM_ASK_TOO_BIG) else vm_ask_end(a, VM_ASK_OK) end
+            end
+            if big then return 0 end
+            return w
+        end
+    end
+    if st != VM_VSOCK_OPEN and vmvsock_waiting(a.k, a.conn) == 0 then
+        vm_ask_end(a, VM_ASK_NO_DAEMON)
+    elif late then
+        vm_ask_end(a, VM_ASK_TIMEOUT)
+    end
+    return 0
+end
+
+-- Frames the n bytes at req as a request to the daemon at out: a 4-byte little-endian length, then the bytes; the framed length.
+proc vm_ask_frame(out: @u8, req: @u8, n: u64) -> u64 in any
+    out[0] <- (n & 0xFF) as u8
+    out[1] <- ((n >> 8) & 0xFF) as u8
+    out[2] <- ((n >> 16) & 0xFF) as u8
+    out[3] <- ((n >> 24) & 0xFF) as u8
+    if n != 0 then mem.copy(&out[4], req, n) end
+    return n + 4
+end
+
+-- Wakes and queues a halted guest of slot k that has something to take, for an asker that waits on the first core without returning to the main loop.
+proc vm_ask_nudge(k: u64) in thread
+    g = &vm_guests[k % VM_SLOTS]
+    if not g.used or g.entry >= proc_slots then return end
+    p = &procs[g.entry]
+    if p.used and p.own == SCHED_OWN_KERNEL and p.state == PROC_HALT and proc_halt_wakes(p) then
+        p.state <- PROC_READY
+        proc_queue(g.entry)
+    end
+end
+
+-- Streams through the connector (M64a): how many there are in all, how long the first frame and each later one may take, the code for no free stream or a handle that is not the caller's, the answer of vm_stream_read while no frame is complete, and the owner of a stream a shell holds.
+const VM_STREAMS: u64 = 8
+const VM_STREAM_FIRST_MS: u64 = 120000
+const VM_STREAM_IDLE_MS: u64 = 30000
+const VM_ASK_NO_STREAM: u64 = 7
+const VM_STREAM_WAIT: u64 = 0xFF
+const VM_STREAM_SHELL: u64 = 0
+
+-- One stream to a guest's daemon: whether it is taken, the process id of the program that owns it (VM_STREAM_SHELL for a shell), the request engine with its connection, the framed request, the frames taken, the bytes of the current frame in the reader's buffer, whether that frame is too big for it and drained, whether the last step ended a frame, and whether the last read moved.
+record VmStream
+    used      : bool
+    owner     : u64
+    a         : VmAsk
+    msg       : [u8; 65536]
+    msg_n     : u64
+    frames    : u64
+    fgot      : u64
+    big       : bool
+    frame_end : bool
+    moved     : bool
+end
+
+static vm_streams : [VmStream; 8]
+
+-- Opens a stream for owner to the daemon of the guest with process id pid that the user may reach, sending the n bytes at req as one framed request; the code, with the stream's index at out when VM_ASK_OK.
+proc vm_stream_open(owner: u64, pid: u64, uid: u32, admin: bool, req: @u8, n: u64, out: @u64) -> u64 in any
+    out^ <- 0
+    if n > VM_ASK_MAX then return VM_ASK_TOO_BIG end
+    var s = VM_STREAMS
+    for i in 0 .. VM_STREAMS do
+        if s == VM_STREAMS and not vm_streams[i].used then s <- i end
+    end
+    if s == VM_STREAMS then return VM_ASK_NO_STREAM end
+    st = &vm_streams[s % VM_STREAMS]
+    st.msg_n <- vm_ask_frame(&st.msg[0], req, n)
+    if not vm_ask_begin(&st.a, pid, uid, admin, VM_ASK_ANSWER_MAX) then return st.a.code end
+    st.used <- true
+    st.owner <- owner
+    st.frames <- 0
+    st.fgot <- 0
+    st.big <- false
+    st.frame_end <- false
+    st.moved <- false
+    out^ <- s
+    return VM_ASK_OK
+end
+
+-- The stream with index s, taken modulo VM_STREAMS.
+proc vm_stream_at(s: u64) -> @VmStream in any
+    return &vm_streams[s % VM_STREAMS]
+end
+
+-- True when stream s is taken and belongs to owner.
+proc vm_stream_owned(s: u64, owner: u64) -> bool in any
+    return s < VM_STREAMS and vm_streams[s % VM_STREAMS].used and vm_streams[s % VM_STREAMS].owner == owner
+end
+
+-- One step of a stream: connects and sends the request as vm_ask_step does, then takes each frame's length and its bytes into buf, at most max; the frame's bytes put into buf. A frame of length 0 ends it with VM_ASK_OK, so does the daemon closing the connection between frames after at least one; frame_end tells that the step completed a frame.
+proc vm_stream_step(st: @VmStream, buf: @u8, max: u64) -> u64 in any
+    a = &st.a
+    st.frame_end <- false
+    if a.phase == VM_ASK_CONNECT or a.phase == VM_ASK_SEND then
+        if vm_ask_step(a, &st.msg[0], st.msg_n, buf, 0) != 0 then return 0 end
+        if a.phase == VM_ASK_LEN then
+            a.hn <- 0
+            a.deadline <- arch_ticks() + VM_STREAM_FIRST_MS / PROC_TICK_MS
+        end
+        return 0
+    end
+    a.moved <- false
+    if a.phase == VM_ASK_DONE then return 0 end
+    if not vm_guest_alive(a.k, a.pid) then
+        vm_ask_end(a, VM_ASK_NO_DAEMON)
+        return 0
+    end
+    state = vmvsock_state(a.k, a.conn)
+    late = arch_ticks() >= a.deadline
+    if a.phase == VM_ASK_LEN then
+        w = vmvsock_recv(a.k, a.conn, &a.hdr[a.hn % 4], 4 - a.hn % 4)
+        if w != 0 then
+            a.moved <- true
+            a.hn <- a.hn + w
+            a.deadline <- arch_ticks() + VM_STREAM_IDLE_MS / PROC_TICK_MS
+            if a.hn < 4 then return 0 end
+            a.len <- a.hdr[0] as u64 | (a.hdr[1] as u64 << 8) | (a.hdr[2] as u64 << 16) | (a.hdr[3] as u64 << 24)
+            a.hn <- 0
+            a.got <- 0
+            if a.len == 0 then
+                vm_ask_end(a, VM_ASK_OK)
+            elif a.len > a.cap then
+                vm_ask_end(a, VM_ASK_TOO_BIG)
+            else
+                a.phase <- VM_ASK_BODY
+            end
+            return 0
+        end
+    elif a.phase == VM_ASK_BODY and max != 0 then
+        var want = a.len - a.got
+        if want > max then want <- max end
+        w = vmvsock_recv(a.k, a.conn, buf, want)
+        if w != 0 then
+            a.moved <- true
+            a.got <- a.got + w
+            a.deadline <- arch_ticks() + VM_STREAM_IDLE_MS / PROC_TICK_MS
+            if a.got == a.len then
+                st.frames <- st.frames + 1
+                st.frame_end <- true
+                a.phase <- VM_ASK_LEN
+            end
+            return w
+        end
+    end
+    if state != VM_VSOCK_OPEN and vmvsock_waiting(a.k, a.conn) == 0 then
+        if a.phase == VM_ASK_LEN and a.hn == 0 and st.frames > 0 then vm_ask_end(a, VM_ASK_OK) else vm_ask_end(a, VM_ASK_NO_DAEMON) end
+    elif late then
+        vm_ask_end(a, VM_ASK_TIMEOUT)
+    end
+    return 0
+end
+
+-- Steps stream s until its request went out: VM_STREAM_WAIT while it connects or sends, VM_ASK_OK once it waits for frames, else the code it ended with; moved tells whether a step moved.
+proc vm_stream_sent(s: u64) -> u64 in any
+    if s >= VM_STREAMS or not vm_streams[s % VM_STREAMS].used then return VM_ASK_NO_STREAM end
+    st = vm_stream_at(s)
+    a = &st.a
+    st.moved <- false
+    var none: u8 = 0
+    while a.phase == VM_ASK_CONNECT or a.phase == VM_ASK_SEND do
+        vm_stream_step(st, &none, 0)
+        if not a.moved then break end
+        st.moved <- true
+    end
+    if a.phase == VM_ASK_CONNECT or a.phase == VM_ASK_SEND then return VM_STREAM_WAIT end
+    if a.phase == VM_ASK_DONE then return a.code end
+    return VM_ASK_OK
+end
+
+-- Takes the next whole frame of stream s into buf, which holds cap bytes and stays the same until a frame is complete, since a frame is gathered there across calls: VM_ASK_OK with its length in got^, VM_ASK_OK with got^ 0 once the stream ended, VM_ASK_TOO_BIG for a frame larger than cap (drained, the stream goes on), VM_STREAM_WAIT while no frame is complete, or the code the stream ended with; moved tells whether anything arrived.
+proc vm_stream_read(s: u64, buf: @u8, cap: u64, got: @u64) -> u64 in any
+    got^ <- 0
+    if s >= VM_STREAMS or not vm_streams[s % VM_STREAMS].used then return VM_ASK_NO_STREAM end
+    st = vm_stream_at(s)
+    a = &st.a
+    st.moved <- false
+    loop
+        if a.phase == VM_ASK_DONE then return a.code end
+        if a.phase == VM_ASK_BODY and (st.big or a.len > cap) then
+            st.big <- true
+            var sink: [u8; 512]
+            vm_stream_step(st, &sink[0], 512)
+        elif a.phase == VM_ASK_BODY then
+            m = vm_stream_step(st, &buf[st.fgot], cap - st.fgot)
+            st.fgot <- st.fgot + m
+        else
+            vm_stream_step(st, buf, 0)
+        end
+        if a.moved then st.moved <- true end
+        if st.frame_end then
+            n = st.fgot
+            big = st.big
+            st.fgot <- 0
+            st.big <- false
+            if big then return VM_ASK_TOO_BIG end
+            got^ <- n
+            return VM_ASK_OK
+        end
+        if not a.moved then return VM_STREAM_WAIT end
+    end
+    return VM_STREAM_WAIT
+end
+
+-- Ends stream s with code while it stays taken, so that its reader learns why; its connection is closed.
+proc vm_stream_fail(s: u64, code: u64) in any
+    if s >= VM_STREAMS or not vm_streams[s % VM_STREAMS].used then return end
+    vm_ask_end(&vm_stream_at(s).a, code)
+end
+
+-- Closes stream s: its connection is closed and the entry is free again.
+proc vm_stream_close(s: u64) in any
+    if s >= VM_STREAMS or not vm_streams[s % VM_STREAMS].used then return end
+    st = vm_stream_at(s)
+    vm_ask_end(&st.a, VM_ASK_OK)
+    st.used <- false
+    st.owner <- 0
+end
+
+-- Closes every stream of the program with process id pid, so that an ended program leaves none.
+proc vm_stream_close_pid(pid: u64) in any
+    if pid == VM_STREAM_SHELL then return end
+    for s in 0 .. VM_STREAMS do
+        if vm_streams[s].used and vm_streams[s].owner == pid then vm_stream_close(s) end
+    end
+end
+
+-- The process id of the newest live Linux guest started from /vm/<name>/ that the user may reach (its owner or an admin), 0 for none.
+proc vm_guest_find(name: @u8, n: u64, uid: u32, admin: bool) -> u64 in any
+    var best: u64 = 0
+    for k in 0 .. VM_SLOTS do
+        pid = vm_pids[k]
+        g = &vm_guests[k]
+        if vm_guest_alive(k, pid) and (vm_uids[k] == uid or admin) and g.kind == VM_KIND_LINUX and g.name_len == n and n <= 32 and pid > best then
+            var same = true
+            for i in 0 .. n do
+                if g.name[i % 32] != name[i] then same <- false end
+            end
+            if same then best <- pid end
+        end
+    end
+    return best
+end

@@ -10,20 +10,20 @@ builds on.
 
 | File | What |
 | --- | --- |
-| `kernel/guest.tmxl` | the records `VmBoot`, `VmMsrs`, `VmApic`, `VmSerial`, `VmDev` and the new fields of `Guest`, the console ring (`vm_con_put`, `vm_con_at`, `VM_CON_CAP`), the exit reasons `VM_EXIT_*`, `VM_KIND_*`, `VM_MODE_*` |
-| `kernel/vmx.tmxl` | IA32_VMX_MISC bit 5, the MSR bitmap (`vmx_msr_bitmap_*`), the protected-mode guest (`vmx_prot_cr0`, `vmx_prot_cr4`, `vmx_write_guest(g)`), the CR masks, `vmx_sync`, `vmx_guest_load`, `vmx_guest_save`, `vmx_fxsave`, `vmx_fxrstor` |
-| `kernel/vmexit.tmxl` | RDMSR, WRMSR, CR, WBINVD and INVD exits, `vmexit_cr`, the ports through `vmdev.tmxl` |
-| `kernel/vmcpuid.tmxl` | `vmcpuid_answer`: what the guest sees of CPUID |
-| `kernel/vmmsr.tmxl` | `vmmsr_read`, `vmmsr_write`: the emulated MSRs and the x2APIC register file |
-| `kernel/vmdev.tmxl` | `vmdev_in`, `vmdev_out`: the port map, the 8254, the 8259 masks, CMOS |
-| `kernel/vmserial.tmxl` | the 16550A: `vmserial_init`, `vmserial_in`, `vmserial_out`, `vmserial_push` |
-| `kernel/vmboot.tmxl` | the Linux boot protocol: `vmboot_parse`, `vmboot_layout`, `vmboot_zero_page`, `vmboot_e820`, `vmboot_gdt`, `vmboot_mptable`, `vmboot_load`, `vmboot_mp` |
-| `kernel/vm.tmxl` | `vm_start_linux`, `vm_slot_of`, the pids and users of the last guest per slot |
-| `kernel/shellvm.tmxl` | `vm start`, `vm stop`, `vm output`, the kind and the console in the list |
+| `kernel/virt/guest.tmxl` | the records `VmBoot`, `VmMsrs`, `VmApic`, `VmSerial`, `VmDev` and the new fields of `Guest`, the console ring (`vm_con_put`, `vm_con_at`, `VM_CON_CAP`), the exit reasons `VM_EXIT_*`, `VM_KIND_*`, `VM_MODE_*` |
+| `kernel/virt/vmx.tmxl` | IA32_VMX_MISC bit 5, the MSR bitmap (`vmx_msr_bitmap_*`), the protected-mode guest (`vmx_prot_cr0`, `vmx_prot_cr4`, `vmx_write_guest(g)`), the CR masks, `vmx_sync`, `vmx_guest_load`, `vmx_guest_save`, `vmx_fxsave`, `vmx_fxrstor` |
+| `kernel/virt/vmexit.tmxl` | RDMSR, WRMSR, CR, WBINVD and INVD exits, `vmexit_cr`, the ports through `vmdev.tmxl` |
+| `kernel/virt/vmcpuid.tmxl` | `vmcpuid_answer`: what the guest sees of CPUID |
+| `kernel/virt/vmmsr.tmxl` | `vmmsr_read`, `vmmsr_write`: the emulated MSRs and the x2APIC register file |
+| `kernel/virt/vmdev.tmxl` | `vmdev_in`, `vmdev_out`: the port map, the 8254, the 8259 masks, CMOS |
+| `kernel/virt/vmserial.tmxl` | the 16550A: `vmserial_init`, `vmserial_in`, `vmserial_out`, `vmserial_push` |
+| `kernel/virt/vmboot.tmxl` | the Linux boot protocol: `vmboot_parse`, `vmboot_layout`, `vmboot_zero_page`, `vmboot_e820`, `vmboot_gdt`, `vmboot_mptable`, `vmboot_load`, `vmboot_mp` |
+| `kernel/virt/vm.tmxl` | `vm_start_linux`, `vm_slot_of`, the pids and users of the last guest per slot |
+| `kernel/virt/shellvm.tmxl` | `vm start`, `vm stop`, `vm output`, the kind and the console in the list |
 | `kernel/proc.tmxl` | `proc_start_guest` takes the name as bytes |
 | `seed/src/x86/`, `kernel/tamxl/x86.tmxl` | `fxsave [reg]` and `fxrstor [reg]` in both assemblers |
-| `kernel/tests/vmboot_test.tmxl`, `vmcpuid_test.tmxl`, `vmmsr_test.tmxl`, `vmdev_test.tmxl`, `vmserial_test.tmxl` | host tests of the new modules |
-| `kernel/tests/vmx_test.tmxl`, `vmexit_test.tmxl`, `shell_test.tmxl`, `x86_test.tmxl` | the additions to the existing tests |
+| `kernel/virt/tests/vmboot_test.tmxl`, `vmcpuid_test.tmxl`, `vmmsr_test.tmxl`, `vmdev_test.tmxl`, `vmserial_test.tmxl` | host tests of the new modules |
+| `kernel/virt/tests/vmx_test.tmxl`, `vmexit_test.tmxl`, `shell_test.tmxl`, `x86_test.tmxl` | the additions to the existing tests |
 | `docker/guest/` | the helper that makes the guest image |
 | `scripts/vm-linux-test.ps1` | the test on `tamxos-next` |
 
@@ -356,29 +356,29 @@ exists.
 
 ## Tests
 
-- `kernel/tests/vmboot_test.tmxl`: a protocol 2.15 header built by
+- `kernel/virt/tests/vmboot_test.tmxl`: a protocol 2.15 header built by
   hand; the refusals (no signature, no boot flag, an old protocol, a
   short header, nothing after the setup); the kernel at 1 MiB and the
   initrd at the top, capped by the header, fitting exactly or a page
   short; the zero page, the memory map, the GDT, the command line, how
   the guest starts, guest names and paths; the MP table byte for byte
   with both checksums.
-- `kernel/tests/vmcpuid_test.tmxl`: every leaf rule against answers
+- `kernel/virt/tests/vmcpuid_test.tmxl`: every leaf rule against answers
   like the Lenovo's (highest leaf `0x16`) and like `tamxos-next`'s
   (highest leaf `0xD`).
-- `kernel/tests/vmmsr_test.tmxl`: the reset values, EFER with LMA, the
+- `kernel/virt/tests/vmmsr_test.tmxl`: the reset values, EFER with LMA, the
   APIC base, the stored and quiet MSRs, the x2APIC registers, unknown
   MSRs counted and named.
-- `kernel/tests/vmdev_test.tmxl`: the port map with a TSC given by
+- `kernel/virt/tests/vmdev_test.tmxl`: the port map with a TSC given by
   hand, CMOS, both 8259s, the 8254 as Linux's PIT calibrations use it
   (`pit_calibrate_tsc`, `quick_pit_calibrate`), latches, read-back,
   the gate.
-- `kernel/tests/vmserial_test.tmxl`: the 8250 driver's probe, the
+- `kernel/virt/tests/vmserial_test.tmxl`: the 8250 driver's probe, the
   divisor, the console ring, the FIFO, loopback and IIR.
-- `kernel/tests/vmx_test.tmxl`: the protected-mode CR0 and CR4, IA32_VMX_MISC
+- `kernel/virt/tests/vmx_test.tmxl`: the protected-mode CR0 and CR4, IA32_VMX_MISC
   bit 5, the IA-32e control from EFER, the MSR bitmap's bytes and bits
   and the ten MSRs it passes, the fresh `fxsave` image.
-- `kernel/tests/vmexit_test.tmxl`: RDMSR and WRMSR, every CR access,
+- `kernel/virt/tests/vmexit_test.tmxl`: RDMSR and WRMSR, every CR access,
   WBINVD and INVD, the new fault lines, the ports through `vmdev.tmxl`.
 - `kernel/tests/shell_test.tmxl`: `vm start`, `vm stop` and `vm output`
   without VT-x, their sizes and usage.

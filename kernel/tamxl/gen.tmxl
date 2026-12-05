@@ -1,7 +1,8 @@
--- Code generator of TamXL: accumulator-plus-stack lowering to position-independent x86-64 machine code, a port of seed/src/lang/codegen.rs over the checker's tables.
+-- Code generator of TamXL: an accumulator-plus-stack lowering of the checked program onto an emitter per target, and the layout of the image; a port of seed/src/lang/codegen/mod.rs over the checker's tables (ADR 0129, ADR 0130).
 
 use "check.tmxl"
 use "asm.tmxl"
+use "gen_emit.tmxl"
 
 -- Which entry stub to emit: the kernel one or a plain callable for in-process tests.
 const ENTRY_BOOT: u64 = 0
@@ -27,14 +28,6 @@ const GEN_POS_MAX: u64 = 0xFFFFFFF0
 -- An unbound label or a procedure without a handler stub.
 const GEN_NONE: u64 = 0xFFFFFFFF
 
--- Register codes saved by the host entry stub, in push order.
-const GEN_HOST_REGS: str = "\x03\x05\x07\x06\x0C\x0D\x0E\x0F"
--- Register codes saved by a handler stub, in push order.
-const GEN_STUB_REGS: str = "\x00\x01\x02\x03\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F"
--- Vectors for which the CPU pushes an error code.
-const GEN_ERROR_CODE_VECTORS: str = "\x08\x0A\x0B\x0C\x0D\x0E\x11\x15\x1D\x1E"
--- The first bytes of the boot entry stub: mov rbx, rdi; cld; lea rdi, [rip + x].
-const GEN_BOOT_SHAPE: str = "\x48\x89\xFB\xFC\x48\x8D\x3D"
 -- Static indices of the sandbox slots relative to sys_services.
 const GEN_SYS_LOW: u64 = 1
 const GEN_SYS_HIGH: u64 = 2
@@ -56,6 +49,10 @@ end
 
 -- Sandbox mode for run programs: the caller sets it before gen_program, which only reads it; nothing in the generator resets it.
 static gen_sandbox : bool in compile
+-- The machine gen_program emits for, TARGET_X86_64 or TARGET_AARCH64; the caller sets it like gen_sandbox, and an AArch64 image loads at a 4 KiB boundary (ADR 0130).
+static gen_target : u64 in compile
+-- The 12-bit immediate of an AArch64 add that completes an adrp: the low 12 bits of the target's address.
+const FIX_A64_LO12: u64 = 8
 -- Set by the kernel's loader: the text ends on a page, so a window can map it executable and read-only apart from the data (M49); the seed never sets it.
 static gen_page_text : bool in compile
 -- True after a gen_program that ran out of its output buffer, so the loader can map more and generate again.
@@ -64,14 +61,11 @@ static gen_out_full : bool in compile
 static g_out : @u8 in compile
 static g_cap : u64 in compile
 static g_pos : u64 in compile
-static g_at : u64 in compile
 static g_entry : u64 in compile
 static g_cur : ProcIndex in compile
 static g_file : u64 in compile
-static g_ops : [X86Operand; 3] in compile
-static g_enc : X86Encoded in compile
 
-arena g_fix : [GenFixup; 65536] in compile
+arena g_fix : [GenFixup; 131072] in compile
 static g_proc_off : [u64; 8192] in compile
 static g_stub_off : [u64; 8192] in compile
 
@@ -137,94 +131,6 @@ proc gen_patch64(pos: u64, v: u64) in any
     end
 end
 
--- Emission.
-
--- Encodes the instruction in g_ops at the current position; g_at keeps its start and g_enc its layout.
-proc gen_emit(mn: u64, count: u64) -> bool in any
-    g_at <- g_pos
-    if not x86_encode(MODE_64, mn, &g_ops[0], count, &g_out[g_pos], g_cap - g_pos, &g_enc) then
-        return false
-    end
-    g_pos <- g_pos + g_enc.len
-    return true
-end
-
-proc g_reg(i: u64, code: u64, width: u64) in any
-    x86_op_reg(&g_ops[i], code, width)
-end
-
-proc g_mem(i: u64, base: u64, disp: i64, size: u64) in any
-    x86_op_mem(&g_ops[i], base, W64, disp)
-    x86_op_mem_size(&g_ops[i], size)
-end
-
-proc g_imm(i: u64, v: i64) in any
-    x86_op_imm(&g_ops[i], v)
-end
-
-proc gen_op0(mn: u64) -> bool in any
-    return gen_emit(mn, 0)
-end
-
-proc gen_op_r(mn: u64, code: u64, width: u64) -> bool in any
-    g_reg(0, code, width)
-    return gen_emit(mn, 1)
-end
-
-proc gen_op_rr(mn: u64, c1: u64, w1: u64, c2: u64, w2: u64) -> bool in any
-    g_reg(0, c1, w1)
-    g_reg(1, c2, w2)
-    return gen_emit(mn, 2)
-end
-
-proc gen_op_ri(mn: u64, code: u64, width: u64, v: i64) -> bool in any
-    g_reg(0, code, width)
-    g_imm(1, v)
-    return gen_emit(mn, 2)
-end
-
-proc gen_op_i(mn: u64, v: i64) -> bool in any
-    g_imm(0, v)
-    return gen_emit(mn, 1)
-end
-
-proc gen_op_rm(mn: u64, code: u64, width: u64, base: u64, disp: i64, size: u64) -> bool in any
-    g_reg(0, code, width)
-    g_mem(1, base, disp, size)
-    return gen_emit(mn, 2)
-end
-
-proc gen_op_mr(mn: u64, base: u64, disp: i64, size: u64, code: u64, width: u64) -> bool in any
-    g_mem(0, base, disp, size)
-    g_reg(1, code, width)
-    return gen_emit(mn, 2)
-end
-
-proc gen_op_m(mn: u64, base: u64, disp: i64, size: u64) -> bool in any
-    g_mem(0, base, disp, size)
-    return gen_emit(mn, 1)
-end
-
-proc gen_op_mi(mn: u64, base: u64, disp: i64, size: u64, v: i64) -> bool in any
-    g_mem(0, base, disp, size)
-    g_imm(1, v)
-    return gen_emit(mn, 2)
-end
-
--- cmp qword [rax], imm32 with the full-size immediate, as the tag comparisons of match and is use.
-proc gen_cmp_tag(tag: u64) -> bool in any
-    g_mem(0, R_AX, 0, W64)
-    x86_op_imm_full(&g_ops[1], tag as i64)
-    return gen_emit(MN_CMP, 2)
-end
-
--- xchg al, ah swaps the bytes of a 16-bit big-endian value.
-proc gen_xchg_al_ah() -> bool in any
-    g_reg(0, R_AX, W8)
-    x86_op_reg_high(&g_ops[1], R_AH)
-    return gen_emit(MN_XCHG, 2)
-end
-
 proc gen_add_fixup(pos: u64, kind: u64, extent: u64, sym: u64, index: u64, addend: i64) -> bool in compile
     f = arena.new(g_fix)
     if f == 0 then
@@ -237,26 +143,6 @@ proc gen_add_fixup(pos: u64, kind: u64, extent: u64, sym: u64, index: u64, adden
     f.index <- index as u32
     f.addend <- addend
     return true
-end
-
--- Emits lea reg, [rip + x] whose displacement refers to a symbol, the seed's emit_rip.
-proc gen_lea_rip(code: u64, sym: u64, index: u64) -> bool in compile
-    g_reg(0, code, W64)
-    x86_op_rip(&g_ops[1], 0)
-    if not gen_emit(MN_LEA, 2) then return false end
-    if g_enc.disp_size == 0 then
-        return diag_error(0, 0, "internal error: no displacement field")
-    end
-    return gen_add_fixup(g_at + g_enc.disp_pos, FIX_REL, g_at + g_enc.len, sym, index, 0)
-end
-
-proc gen_emit_call(idx: ProcIndex) -> bool in compile
-    x86_op_rel(&g_ops[0], 5)
-    if not gen_emit(MN_CALL, 1) then return false end
-    if g_enc.rel_size == 0 then
-        return diag_error(0, 0, "internal error: no rel field")
-    end
-    return gen_add_fixup(g_at + g_enc.rel_pos, FIX_REL, g_at + g_enc.len, GSYM_PROC, idx as u64, 0)
 end
 
 -- Labels.
@@ -278,46 +164,6 @@ proc gen_bind(label: u64) in any
     end
 end
 
--- Records the rel field of the instruction just emitted as a reference to a label.
-proc gen_label_ref(label: u64) -> bool in any
-    if g_enc.rel_size == 0 then
-        return diag_error(0, 0, "internal error: no rel field")
-    end
-    if g_lref_count >= GEN_LREF_CAP then
-        return diag_error(g_file, 0, "too many jumps in one procedure")
-    end
-    g_lref_pos[g_lref_count] <- (g_at + g_enc.rel_pos) as u32
-    g_lref_end[g_lref_count] <- (g_at + g_enc.len) as u32
-    g_lref_label[g_lref_count] <- label as u32
-    g_lref_count <- g_lref_count + 1
-    return true
-end
-
-proc gen_jmp(label: u64) -> bool in any
-    x86_op_rel(&g_ops[0], 5)
-    if not gen_emit(MN_JMP, 1) then return false end
-    return gen_label_ref(label)
-end
-
-proc gen_jcc(cc: u64, label: u64) -> bool in any
-    x86_op_rel(&g_ops[0], 6)
-    if not gen_emit(MN_JCC_BASE + cc, 1) then return false end
-    return gen_label_ref(label)
-end
-
-proc gen_resolve_labels() -> bool in any
-    for i in 0 .. g_lref_count do
-        label = g_lref_label[i] as u64
-        if label >= g_label_count or g_labels[label] as u64 == GEN_NONE then
-            return diag_error(0, 0, "internal error: unbound label")
-        end
-        gen_patch32(g_lref_pos[i] as u64, g_labels[label] as u64 - g_lref_end[i] as u64)
-    end
-    g_lref_count <- 0
-    g_label_count <- 0
-    return true
-end
-
 -- Sandbox checks.
 
 -- The trap label of the current procedure, created by its first check; GEN_NONE after recording an error.
@@ -328,158 +174,33 @@ proc gen_trap_label() -> u64 in any
     return g_trap
 end
 
--- lea rcx, [rip + sys_low]; cmp rax, [rcx]; jb trap; lea rcx, [rip + sys_high]; mov rcx, [rcx]: the start of both checks.
-proc gen_check_head(trap: u64) -> bool in compile
-    slots = check_sys_services() as u64
-    if not gen_lea_rip(R_CX, GSYM_STATIC, slots + GEN_SYS_LOW) then return false end
-    if not gen_op_rm(MN_CMP, R_AX, W64, R_CX, 0, SIZE_NONE) then return false end
-    if not gen_jcc(CC_B, trap) then return false end
-    if not gen_lea_rip(R_CX, GSYM_STATIC, slots + GEN_SYS_HIGH) then return false end
-    return gen_op_rm(MN_MOV, R_CX, W64, R_CX, 0, SIZE_NONE)
-end
-
--- In sandbox mode, traps unless an access of width bytes at the address in rax lies in [sys_low, sys_high); clobbers rcx.
-proc gen_check(width: u64) -> bool in compile
-    if not gen_sandbox then
-        return true
-    end
-    trap = gen_trap_label()
-    if trap == GEN_NONE then return false end
-    if not gen_check_head(trap) then return false end
-    if not gen_op_ri(MN_SUB, R_CX, W64, width as i64) then return false end
-    if not gen_op_rr(MN_CMP, R_AX, W64, R_CX, W64) then return false end
-    return gen_jcc(CC_A, trap)
-end
-
--- Traps unless the range [rax, rax + rdx) lies in [sys_low, sys_high); clobbers rcx.
-proc gen_check_range(trap: u64) -> bool in compile
-    if not gen_check_head(trap) then return false end
-    if not gen_op_rr(MN_SUB, R_CX, W64, R_DX, W64) then return false end
-    if not gen_jcc(CC_B, trap) then return false end
-    if not gen_op_rr(MN_CMP, R_AX, W64, R_CX, W64) then return false end
-    return gen_jcc(CC_A, trap)
-end
-
--- Index check, with the index in rax: cmp rax, n and jae to a block of its own after the epilogue, or ja when the index may equal the length.
-proc gen_check_index(n: u64, line: u64, blob: u64, end_ok: bool) -> bool in compile
-    if n <= 0x7FFFFFFF then
-        if not gen_op_ri(MN_CMP, R_AX, W64, n as i64) then return false end
-    else
-        g_reg(0, R_CX, W64)
-        x86_op_imm_full(&g_ops[1], n as i64)
-        if not gen_emit(MN_MOV, 2) then return false end
-        if not gen_op_rr(MN_CMP, R_AX, W64, R_CX, W64) then return false end
-    end
+-- Records an index check of the current procedure and returns the label of its block, GEN_NONE after recording an error.
+proc gen_index_site(n: u64, line: u64, blob: u64) -> u64 in compile
     if g_index_n >= GEN_INDEX_CAP then
-        return diag_error(g_file, line, "too many index checks in one procedure")
+        diag_error(g_file, line, "too many index checks in one procedure")
+        return GEN_NONE
     end
     label = gen_new_label()
-    if label == GEN_NONE then return false end
+    if label == GEN_NONE then return GEN_NONE end
     g_index_label[g_index_n] <- label as u32
     g_index_len[g_index_n] <- n
     g_index_line[g_index_n] <- line as u32
     g_index_n <- g_index_n + 1
     g_index_blob <- blob
-    if end_ok then return gen_jcc(CC_A, label) end
-    return gen_jcc(CC_AE, label)
-end
-
--- After the epilogue, one block per index check, mov ecx, line; mov rdx, n; jmp tail, and the tail, which pushes the index, the length, the line and the file's name and calls through sys_index.
-proc gen_index_blocks() -> bool in compile
-    if g_index_n == 0 then
-        return true
-    end
-    tail = gen_new_label()
-    if tail == GEN_NONE then return false end
-    for i in 0 .. g_index_n do
-        gen_bind(g_index_label[i] as u64)
-        if not gen_op_ri(MN_MOV, R_CX, W32, g_index_line[i] as i64) then return false end
-        if not gen_op_ri(MN_MOV, R_DX, W64, g_index_len[i] as i64) then return false end
-        if not gen_jmp(tail) then return false end
-    end
-    g_index_n <- 0
-    gen_bind(tail)
-    if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
-    if not gen_op_r(MN_PUSH, R_DX, W64) then return false end
-    if not gen_op_r(MN_PUSH, R_CX, W64) then return false end
-    if not gen_lea_rip(R_AX, GSYM_BLOB, g_index_blob) then return false end
-    if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
-    if not gen_lea_rip(R_CX, GSYM_STATIC, check_sys_services() as u64 + GEN_SYS_INDEX) then return false end
-    return gen_op_m(MN_CALL, R_CX, 0, SIZE_NONE)
-end
-
--- The trap block after the epilogue, emitted only when the procedure has a check: lea rcx, [rip + sys_trap]; call [rcx].
-proc gen_trap_block() -> bool in compile
-    if g_trap == GEN_NONE then
-        return true
-    end
-    gen_bind(g_trap)
-    if not gen_lea_rip(R_CX, GSYM_STATIC, check_sys_services() as u64 + GEN_SYS_TRAP) then return false end
-    return gen_op_m(MN_CALL, R_CX, 0, SIZE_NONE)
-end
-
-proc gen_mov_imm(v: u64) -> bool in any
-    if v == 0 then
-        return gen_op_rr(MN_XOR, R_AX, W32, R_AX, W32)
-    end
-    return gen_op_ri(MN_MOV, R_AX, W64, v as i64)
-end
-
--- Truncates rax to the width of a narrow integer type and zero- or sign-extends it.
-proc gen_normalize(ty: TypeId) -> bool in compile
-    if ty_kind(ty_plain(ty)) != TY_INT then
-        return true
-    end
-    ik = ty_int_kind(ty)
-    if ik == IK_U8 then return gen_op_rr(MN_MOVZX, R_AX, W32, R_AX, W8) end
-    if ik == IK_U16 then return gen_op_rr(MN_MOVZX, R_AX, W32, R_AX, W16) end
-    if ik == IK_U32 then return gen_op_rr(MN_MOV, R_AX, W32, R_AX, W32) end
-    if ik == IK_I32 then return gen_op_rr(MN_MOVSXD, R_AX, W64, R_AX, W32) end
-    return true
+    return label
 end
 
 -- Entry stubs and procedures.
 
 proc gen_emit_entry() -> bool in compile
+    entry = check_entry()
     if g_entry == ENTRY_BOOT then
-        if not gen_op_rr(MN_MOV, R_BX, W64, R_DI, W64) then return false end
-        if not gen_op0(MN_CLD) then return false end
-        if not gen_lea_rip(R_DI, GSYM_BSS_START, 0) then return false end
-        if not gen_op_ri(MN_MOV, R_CX, W64, 0) then return false end
-        if not gen_op_rr(MN_XOR, R_AX, W32, R_AX, W32) then return false end
-        if not gen_op0(MN_REP_STOSQ) then return false end
-        if not gen_lea_rip(R_SP, GSYM_STACK_TOP, 0) then return false end
-        if not gen_op_r(MN_PUSH, R_BX, W64) then return false end
-        entry = check_entry()
         if entry == 0 then
             return diag_error(0, 0, "the kernel needs a kmain procedure")
         end
-        if not gen_emit_call((entry - 1) as ProcIndex) then return false end
-        halt = gen_new_label()
-        if halt == GEN_NONE then return false end
-        gen_bind(halt)
-        if not gen_op0(MN_HLT) then return false end
-        if not gen_jmp(halt) then return false end
-        return gen_resolve_labels()
+        return ge_entry_boot((entry - 1) as ProcIndex)
     end
-    for i in 0 .. GEN_HOST_REGS.len do
-        if not gen_op_r(MN_PUSH, GEN_HOST_REGS.bytes[i] as u64, W64) then return false end
-    end
-    if not gen_op0(MN_CLD) then return false end
-    entry = check_entry()
-    if entry != 0 then
-        if not gen_op_i(MN_PUSH, 0) then return false end
-        if not gen_emit_call((entry - 1) as ProcIndex) then return false end
-        if not gen_op_ri(MN_ADD, R_SP, W64, 8) then return false end
-    else
-        if not gen_op_rr(MN_XOR, R_AX, W32, R_AX, W32) then return false end
-    end
-    var i = GEN_HOST_REGS.len
-    while i > 0 do
-        i <- i - 1
-        if not gen_op_r(MN_POP, GEN_HOST_REGS.bytes[i] as u64, W64) then return false end
-    end
-    return gen_op0(MN_RET)
+    return ge_entry_host(entry)
 end
 
 -- The fixup target of an asm proc's symbol as GSYM kind << 32 | index, 0 when the name is no proc or static.
@@ -529,48 +250,15 @@ proc gen_proc(idx: ProcIndex) -> bool in compile
     g_file <- proc_file(idx)
     v = proc_vector(idx)
     if v != PROC_NO_VECTOR then
-        if not gen_emit_stub(idx, v) then return false end
+        g_stub_off[idx] <- g_pos
+        if not ge_stub(idx, v) then return false end
     end
     g_proc_off[idx] <- g_pos
     gen_line_note(proc_line(idx), true)
     if proc_is_asm(idx) then
-        return gen_asm_proc(idx)
+        return ge_asm_proc(idx)
     end
     return gen_code_proc(idx)
-end
-
-proc gen_asm_proc(idx: ProcIndex) -> bool in compile
-    body = proc_asm_body(idx)
-    saved = asm_is_extern
-    asm_is_extern <- gen_is_extern
-    ok = asm_assemble(str_ptr(body), str_len(body), g_file, MODE_64, 0, &g_out[g_pos], g_cap - g_pos)
-    asm_is_extern <- saved
-    if not ok then
-        diag_locate(g_file, proc_line(idx) + diag_error_line())
-        return false
-    end
-    base = g_pos
-    g_pos <- g_pos + asm_out_len()
-    for i in 0 .. asm_fixup_count() do
-        name = asm_fixup_symbol(i)
-        target = gen_symbol_by_name(name)
-        if target == 0 then
-            diag_begin(g_file, proc_line(idx))
-            diag_text("unknown symbol '")
-            diag_name(name)
-            diag_text("' in asm proc")
-            return diag_end()
-        end
-        kind = asm_fixup_kind(i)
-        var extent = asm_fixup_size(i)
-        if kind == FIX_REL then
-            extent <- base + asm_fixup_end(i)
-        end
-        if not gen_add_fixup(base + asm_fixup_pos(i), kind, extent, target >> 32, target & 0xFFFFFFFF, asm_fixup_addend(i)) then
-            return false
-        end
-    end
-    return true
 end
 
 proc gen_code_proc(idx: ProcIndex) -> bool in compile
@@ -588,62 +276,16 @@ proc gen_code_proc(idx: ProcIndex) -> bool in compile
         offset <- offset + size
         g_local_off[k] <- 0 - offset as i64
     end
-    frame = gen_align(offset, 16)
-    if not gen_op_r(MN_PUSH, R_BP, W64) then return false end
-    if not gen_op_rr(MN_MOV, R_BP, W64, R_SP, W64) then return false end
-    if frame > 0 then
-        if not gen_op_ri(MN_SUB, R_SP, W64, frame as i64) then return false end
-    end
+    if not ge_prologue(gen_align(offset, 16)) then return false end
     g_epilogue <- gen_new_label()
     if g_epilogue == GEN_NONE then return false end
     g_loop_depth <- 0
     g_trap <- GEN_NONE
     g_index_n <- 0
     if not gen_block(proc_body(idx)) then return false end
-    gen_bind(g_epilogue)
-    if not gen_op_rr(MN_MOV, R_SP, W64, R_BP, W64) then return false end
-    if not gen_op_r(MN_POP, R_BP, W64) then return false end
-    if not gen_op0(MN_RET) then return false end
-    if not gen_trap_block() then return false end
-    if not gen_index_blocks() then return false end
-    return gen_resolve_labels()
-end
-
-proc gen_has_error_code(vector: u64) -> bool in any
-    for i in 0 .. GEN_ERROR_CODE_VECTORS.len do
-        if GEN_ERROR_CODE_VECTORS.bytes[i] as u64 == vector then
-            return true
-        end
-    end
-    return false
-end
-
--- Emits the interrupt entry stub: uniform frame, call of the body, restore, iretq.
-proc gen_emit_stub(idx: ProcIndex, vector: u64) -> bool in compile
-    g_stub_off[idx] <- g_pos
-    if not gen_has_error_code(vector) then
-        if not gen_op_i(MN_PUSH, 0) then return false end
-    end
-    if not gen_op_i(MN_PUSH, vector as i64) then return false end
-    for i in 0 .. GEN_STUB_REGS.len do
-        if not gen_op_r(MN_PUSH, GEN_STUB_REGS.bytes[i] as u64, W64) then return false end
-    end
-    if not gen_op_rr(MN_MOV, R_AX, W64, R_SP, W64) then return false end
-    if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
-    if not gen_op0(MN_CLD) then return false end
-    if not gen_emit_call(idx) then return false end
-    if not gen_op_ri(MN_ADD, R_SP, W64, 8) then return false end
-    var i = GEN_STUB_REGS.len
-    while i > 0 do
-        i <- i - 1
-        if not gen_op_r(MN_POP, GEN_STUB_REGS.bytes[i] as u64, W64) then return false end
-    end
-    if not gen_op_ri(MN_ADD, R_SP, W64, 16) then return false end
-    return gen_op0(MN_IRET)
-end
-
-proc gen_param_disp(i: u64) -> i64 in any
-    return (16 + 8 * (g_param_count - 1 - i)) as i64
+    if not ge_join(g_epilogue) then return false end
+    if not ge_epilogue() then return false end
+    return ge_resolve_labels()
 end
 
 proc gen_local_disp(slot: u64) -> i64 in any
@@ -698,39 +340,38 @@ proc gen_stmt(s: u64) -> bool in compile
         if not gen_addr(target) then return false end
         -- Locals and statics by name are the program's own words and need no check.
         if ast_kind(target) != N_NAME then
-            if not gen_check(ty_width(ty)) then return false end
+            if not ge_check_addr(ty_width(ty)) then return false end
         end
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+        if not ge_push() then return false end
         if not gen_expr(n.b as u64) then return false end
-        if not gen_op_r(MN_POP, R_CX, W64) then return false end
-        return gen_store(space, ty)
+        if not ge_pop_second() then return false end
+        return ge_store(space, ty)
     end
     if k == N_IF then return gen_stmt_if(s) end
     if k == N_WHILE then
         top = gen_new_label()
         end_l = gen_new_label()
         if end_l == GEN_NONE then return false end
-        gen_bind(top)
+        if not ge_join(top) then return false end
         if not gen_expr(n.a as u64) then return false end
-        if not gen_op_rr(MN_TEST, R_AX, W32, R_AX, W32) then return false end
-        if not gen_jcc(CC_E, end_l) then return false end
+        if not ge_branch_zero(end_l) then return false end
         if not gen_push_loop(end_l, top) then return false end
         if not gen_block(n.b as u64) then return false end
         g_loop_depth <- g_loop_depth - 1
-        if not gen_jmp(top) then return false end
-        gen_bind(end_l)
+        if not ge_jump(top) then return false end
+        if not ge_join(end_l) then return false end
         return true
     end
     if k == N_LOOP then
         top = gen_new_label()
         end_l = gen_new_label()
         if end_l == GEN_NONE then return false end
-        gen_bind(top)
+        if not ge_join(top) then return false end
         if not gen_push_loop(end_l, top) then return false end
         if not gen_block(n.a as u64) then return false end
         g_loop_depth <- g_loop_depth - 1
-        if not gen_jmp(top) then return false end
-        gen_bind(end_l)
+        if not ge_jump(top) then return false end
+        if not ge_join(end_l) then return false end
         return true
     end
     if k == N_FOR then return gen_stmt_for(s) end
@@ -739,19 +380,19 @@ proc gen_stmt(s: u64) -> bool in compile
         if g_loop_depth == 0 then
             return diag_error(g_file, line, "internal error: break outside loop")
         end
-        return gen_jmp(g_loop_end[g_loop_depth - 1])
+        return ge_jump(g_loop_end[g_loop_depth - 1])
     end
     if k == N_CONTINUE then
         if g_loop_depth == 0 then
             return diag_error(g_file, line, "internal error: continue outside loop")
         end
-        return gen_jmp(g_loop_next[g_loop_depth - 1])
+        return ge_jump(g_loop_next[g_loop_depth - 1])
     end
     if k == N_RETURN then
         if n.a != 0 then
             if not gen_expr(n.a as u64) then return false end
         end
-        return gen_jmp(g_epilogue)
+        return ge_jump(g_epilogue)
     end
     if k == N_EXPR then
         return gen_expr(n.a as u64)
@@ -771,16 +412,9 @@ proc gen_stmt_bind(s: u64) -> bool in compile
     disp = gen_local_disp(slot)
     if n.b != 0 then
         if not gen_expr(n.b as u64) then return false end
-        return gen_op_mr(MN_MOV, R_BP, disp, SIZE_NONE, R_AX, W64)
+        return ge_store_frame(disp)
     end
-    size = ty_size(lt)
-    if ty_is_value(lt) then
-        return gen_op_mi(MN_MOV, R_BP, disp, W64, 0)
-    end
-    if not gen_op_rm(MN_LEA, R_DI, W64, R_BP, disp, SIZE_NONE) then return false end
-    if not gen_op_ri(MN_MOV, R_CX, W64, size as i64) then return false end
-    if not gen_op_rr(MN_XOR, R_AX, W32, R_AX, W32) then return false end
-    return gen_op0(MN_REP_STOSB)
+    return ge_zero_frame(disp, ty_size(lt), ty_is_value(lt))
 end
 
 proc gen_stmt_if(s: u64) -> bool in compile
@@ -796,18 +430,17 @@ proc gen_stmt_if(s: u64) -> bool in compile
             if not gen_if_binding(cond, next) then return false end
         else
             if not gen_expr(cond) then return false end
-            if not gen_op_rr(MN_TEST, R_AX, W32, R_AX, W32) then return false end
-            if not gen_jcc(CC_E, next) then return false end
+            if not ge_branch_zero(next) then return false end
         end
         if not gen_block(ast_nodes[arm].b as u64) then return false end
-        if not gen_jmp(end_l) then return false end
-        gen_bind(next)
+        if not ge_jump(end_l) then return false end
+        if not ge_join(next) then return false end
         arm <- ast_next(arm)
     end
     if n.flags as u64 & FLAG_HAS_ELSE != 0 then
         if not gen_block(n.b as u64) then return false end
     end
-    gen_bind(end_l)
+    if not ge_join(end_l) then return false end
     return true
 end
 
@@ -816,10 +449,9 @@ proc gen_if_binding(cond: u64, next: u64) -> bool in compile
     n = ast_node(cond)
     u = gen_union_subject(n.a as u64)
     if u == GEN_NONE then return false end
-    if not gen_cmp_tag(gen_case_tag(u, n.val)) then return false end
-    if not gen_jcc(CC_NE, next) then return false end
-    if not gen_op_rm(MN_MOV, R_AX, W64, R_AX, 8, SIZE_NONE) then return false end
-    return gen_op_mr(MN_MOV, R_BP, gen_local_disp(n.ref as u64), SIZE_NONE, R_AX, W64)
+    if not ge_branch_tag(gen_case_tag(u, n.val), false, next) then return false end
+    if not ge_load_payload() then return false end
+    return ge_store_frame(gen_local_disp(n.ref as u64))
 end
 
 proc gen_stmt_for(s: u64) -> bool in compile
@@ -831,28 +463,22 @@ proc gen_stmt_for(s: u64) -> bool in compile
     cdisp = gen_local_disp(counter)
     ldisp = gen_local_disp(limit)
     if not gen_expr(n.a as u64) then return false end
-    if not gen_op_mr(MN_MOV, R_BP, cdisp, SIZE_NONE, R_AX, W64) then return false end
+    if not ge_store_frame(cdisp) then return false end
     if not gen_expr(n.b as u64) then return false end
-    if not gen_op_mr(MN_MOV, R_BP, ldisp, SIZE_NONE, R_AX, W64) then return false end
+    if not ge_store_frame(ldisp) then return false end
     top = gen_new_label()
     next = gen_new_label()
     end_l = gen_new_label()
     if end_l == GEN_NONE then return false end
-    gen_bind(top)
-    if not gen_op_rm(MN_MOV, R_AX, W64, R_BP, cdisp, SIZE_NONE) then return false end
-    if not gen_op_rm(MN_CMP, R_AX, W64, R_BP, ldisp, SIZE_NONE) then return false end
-    var cc = CC_AE
-    if signed then
-        cc <- CC_GE
-    end
-    if not gen_jcc(cc, end_l) then return false end
+    if not ge_join(top) then return false end
+    if not ge_for_test(cdisp, ldisp, signed, end_l) then return false end
     if not gen_push_loop(end_l, next) then return false end
     if not gen_block(n.c as u64) then return false end
     g_loop_depth <- g_loop_depth - 1
-    gen_bind(next)
-    if not gen_op_m(MN_INC, R_BP, cdisp, W64) then return false end
-    if not gen_jmp(top) then return false end
-    gen_bind(end_l)
+    if not ge_join(next) then return false end
+    if not ge_for_step(cdisp) then return false end
+    if not ge_jump(top) then return false end
+    if not ge_join(end_l) then return false end
     return true
 end
 
@@ -877,17 +503,17 @@ proc gen_union_literal(target: u64, value: u64) -> bool in compile
     tag = gen_case_tag(u, ast_nodes[field].val)
     if not gen_addr(target) then return false end
     if ast_kind(target) != N_NAME then
-        if not gen_check(un_size(u)) then return false end
+        if not ge_check_addr(un_size(u)) then return false end
     end
-    if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+    if not ge_push() then return false end
     if payload != 0 then
         if not gen_expr(payload) then return false end
-        if not gen_op_r(MN_POP, R_CX, W64) then return false end
-        if not gen_op_mr(MN_MOV, R_CX, 8, SIZE_NONE, R_AX, W64) then return false end
+        if not ge_pop_second() then return false end
+        if not ge_store_payload() then return false end
     else
-        if not gen_op_r(MN_POP, R_CX, W64) then return false end
+        if not ge_pop_second() then return false end
     end
-    return gen_op_mi(MN_MOV, R_CX, 0, W64, tag as i64)
+    return ge_store_tag(tag)
 end
 
 -- Evaluates the subject of match or is to the union's address in rax, checked in sandbox mode unless it is a name; returns the union index.
@@ -896,12 +522,12 @@ proc gen_union_subject(subject: u64) -> u64 in compile
     if ty_kind(st) == TY_PTR then
         if not gen_expr(subject) then return GEN_NONE end
         u = ty_rec(ty_elem(st))
-        if not gen_check(un_size(u)) then return GEN_NONE end
+        if not ge_check_addr(un_size(u)) then return GEN_NONE end
         return u
     end
     if not gen_addr(subject) then return GEN_NONE end
     if ast_kind(subject) != N_NAME then
-        if not gen_check(un_size(ty_rec(st))) then return GEN_NONE end
+        if not ge_check_addr(un_size(ty_rec(st))) then return GEN_NONE end
     end
     return ty_rec(st)
 end
@@ -911,7 +537,7 @@ proc gen_stmt_match(s: u64) -> bool in compile
     u = gen_union_subject(n.a as u64)
     if u == GEN_NONE then return false end
     sdisp = gen_local_disp(n.ref as u64)
-    if not gen_op_mr(MN_MOV, R_BP, sdisp, SIZE_NONE, R_AX, W64) then return false end
+    if not ge_store_frame(sdisp) then return false end
     end_l = gen_new_label()
     if end_l == GEN_NONE then return false end
     var arm = n.b as u64
@@ -919,38 +545,35 @@ proc gen_stmt_match(s: u64) -> bool in compile
         an = ast_node(arm)
         next = gen_new_label()
         if next == GEN_NONE then return false end
-        if not gen_op_rm(MN_MOV, R_AX, W64, R_BP, sdisp, SIZE_NONE) then return false end
+        if not ge_load_frame(sdisp, TY_ID_U64) then return false end
         if an.a != 0 then
             -- Several cases: je into the body for each listed tag, else on to the next arm.
             body = gen_new_label()
             if body == GEN_NONE then return false end
-            if not gen_cmp_tag(gen_case_tag(u, an.val)) then return false end
-            if not gen_jcc(CC_E, body) then return false end
+            if not ge_branch_tag(gen_case_tag(u, an.val), true, body) then return false end
             var x = an.a as u64
             while x != 0 do
-                if not gen_cmp_tag(gen_case_tag(u, ast_nodes[x].val)) then return false end
-                if not gen_jcc(CC_E, body) then return false end
+                if not ge_branch_tag(gen_case_tag(u, ast_nodes[x].val), true, body) then return false end
                 x <- ast_next(x)
             end
-            if not gen_jmp(next) then return false end
-            gen_bind(body)
+            if not ge_jump(next) then return false end
+            if not ge_join(body) then return false end
         else
-            if not gen_cmp_tag(gen_case_tag(u, an.val)) then return false end
-            if not gen_jcc(CC_NE, next) then return false end
+            if not ge_branch_tag(gen_case_tag(u, an.val), false, next) then return false end
         end
         if an.flags as u64 & FLAG_BINDS != 0 then
-            if not gen_op_rm(MN_MOV, R_AX, W64, R_AX, 8, SIZE_NONE) then return false end
-            if not gen_op_mr(MN_MOV, R_BP, gen_local_disp(an.ref as u64), SIZE_NONE, R_AX, W64) then return false end
+            if not ge_load_payload() then return false end
+            if not ge_store_frame(gen_local_disp(an.ref as u64)) then return false end
         end
         if not gen_block(an.b as u64) then return false end
-        if not gen_jmp(end_l) then return false end
-        gen_bind(next)
+        if not ge_jump(end_l) then return false end
+        if not ge_join(next) then return false end
         arm <- ast_next(arm)
     end
     if n.flags as u64 & FLAG_HAS_ELSE != 0 then
         if not gen_block(n.c as u64) then return false end
     end
-    gen_bind(end_l)
+    if not ge_join(end_l) then return false end
     return true
 end
 
@@ -1041,81 +664,6 @@ proc gen_int_kind(ty: TypeId) -> u64 in compile
     return 0
 end
 
--- Loads the value of type ty from the address (or port) in rax into rax.
-proc gen_load(space: u64, ty: TypeId) -> bool in compile
-    width = ty_width(ty)
-    if space == SP_PORT then
-        if not gen_op_rr(MN_MOV, R_DX, W16, R_AX, W16) then return false end
-        if width == 1 then
-            if not gen_op_rr(MN_IN, R_AX, W8, R_DX, W16) then return false end
-            return gen_op_rr(MN_MOVZX, R_AX, W32, R_AX, W8)
-        end
-        if width == 2 then
-            if not gen_op_rr(MN_IN, R_AX, W16, R_DX, W16) then return false end
-            return gen_op_rr(MN_MOVZX, R_AX, W32, R_AX, W16)
-        end
-        return gen_op_rr(MN_IN, R_AX, W32, R_DX, W16)
-    end
-    return gen_load_mem(R_AX, 0, ty)
-end
-
--- Loads the value of type ty from memory at [base + disp] into rax, extended to 64 bits.
-proc gen_load_mem(base: u64, disp: i64, ty: TypeId) -> bool in compile
-    width = ty_width(ty)
-    ik = gen_int_kind(ty)
-    if width == 1 then
-        return gen_op_rm(MN_MOVZX, R_AX, W32, base, disp, W8)
-    end
-    if width == 2 and ik == IK_U16BE then
-        if not gen_op_rm(MN_MOVZX, R_AX, W32, base, disp, W16) then return false end
-        return gen_xchg_al_ah()
-    end
-    if width == 4 and ik == IK_U32BE then
-        if not gen_op_rm(MN_MOV, R_AX, W32, base, disp, SIZE_NONE) then return false end
-        return gen_op_r(MN_BSWAP, R_AX, W32)
-    end
-    if width == 2 then
-        return gen_op_rm(MN_MOVZX, R_AX, W32, base, disp, W16)
-    end
-    if width == 4 and ik == IK_I32 then
-        return gen_op_rm(MN_MOVSXD, R_AX, W64, base, disp, W32)
-    end
-    if width == 4 then
-        return gen_op_rm(MN_MOV, R_AX, W32, base, disp, SIZE_NONE)
-    end
-    return gen_op_rm(MN_MOV, R_AX, W64, base, disp, SIZE_NONE)
-end
-
--- Stores rax to the address (or port) in rcx.
-proc gen_store(space: u64, ty: TypeId) -> bool in compile
-    width = ty_width(ty)
-    if space == SP_PORT then
-        if not gen_op_rr(MN_MOV, R_DX, W16, R_CX, W16) then return false end
-        var pw = W32
-        if width == 1 then
-            pw <- W8
-        elif width == 2 then
-            pw <- W16
-        end
-        return gen_op_rr(MN_OUT, R_DX, W16, R_AX, pw)
-    end
-    ik = gen_int_kind(ty)
-    if ik == IK_U16BE then
-        if not gen_xchg_al_ah() then return false end
-    elif ik == IK_U32BE then
-        if not gen_op_r(MN_BSWAP, R_AX, W32) then return false end
-    end
-    var w = W64
-    if width == 1 then
-        w <- W8
-    elif width == 2 then
-        w <- W16
-    elif width == 4 then
-        w <- W32
-    end
-    return gen_op_mr(MN_MOV, R_CX, 0, SIZE_NONE, R_AX, w)
-end
-
 proc gen_not_place(e: u64) -> bool in compile
     return diag_error(g_file, ast_nodes[e].line as u64, "internal error: not a place")
 end
@@ -1129,16 +677,16 @@ proc gen_addr(e: u64) -> bool in compile
         rk = ref_kind(r)
         ri = ref_index(r)
         if rk == REF_LOCAL then
-            return gen_op_rm(MN_LEA, R_AX, W64, R_BP, gen_local_disp(ri), SIZE_NONE)
+            return ge_addr_frame(gen_local_disp(ri))
         end
         if rk == REF_PARAM then
-            return gen_op_rm(MN_LEA, R_AX, W64, R_BP, gen_param_disp(ri), SIZE_NONE)
+            return ge_addr_frame(ge_param_disp(ri))
         end
         if rk == REF_STATIC then
-            return gen_lea_rip(R_AX, GSYM_STATIC, ri)
+            return ge_addr_sym(GSYM_STATIC, ri)
         end
         if rk == REF_ARENA then
-            return gen_lea_rip(R_AX, GSYM_STATIC, ar_static(ri) + 1)
+            return ge_addr_sym(GSYM_STATIC, ar_static(ri) + 1)
         end
         return gen_not_place(e)
     end
@@ -1168,7 +716,7 @@ proc gen_addr(e: u64) -> bool in compile
             offset <- fld_offset(f)
         end
         if offset != 0 then
-            return gen_op_ri(MN_ADD, R_AX, W64, offset as i64)
+            return ge_add_imm(offset as i64)
         end
         return true
     end
@@ -1188,23 +736,20 @@ proc gen_addr(e: u64) -> bool in compile
         if ast_nodes[index].flags as u64 & FLAG_CONST != 0 then
             offset = ast_nodes[index].cval * size
             if offset != 0 then
-                return gen_op_ri(MN_ADD, R_AX, W64, offset as i64)
+                return ge_add_imm(offset as i64)
             end
             return true
         end
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+        if not ge_push() then return false end
         if not gen_expr(index) then return false end
         if bk == TY_ARRAY and n.c != 0 then
-            if not gen_check_index(ty_count(bt), ast_nodes[index].line as u64, n.c as u64 - 1, n.d != 0) then return false end
+            if not ge_check_index(ty_count(bt), ast_nodes[index].line as u64, n.c as u64 - 1, n.d != 0) then return false end
         end
         if size != 1 then
-            g_reg(0, R_AX, W64)
-            g_reg(1, R_AX, W64)
-            g_imm(2, size as i64)
-            if not gen_emit(MN_IMUL, 3) then return false end
+            if not ge_scale(size) then return false end
         end
-        if not gen_op_r(MN_POP, R_CX, W64) then return false end
-        return gen_op_rr(MN_ADD, R_AX, W64, R_CX, W64)
+        if not ge_pop_second() then return false end
+        return ge_add_second()
     end
     if k == N_DEREF then
         return gen_expr(n.a as u64)
@@ -1227,41 +772,41 @@ end
 proc gen_expr(e: u64) -> bool in compile
     n = ast_node(e)
     if n.flags as u64 & FLAG_CONST != 0 then
-        return gen_mov_imm(n.cval)
+        return ge_imm(n.cval)
     end
     ty = n.ty as TypeId
     k = n.kind as u64
     line = n.line as u64
     if k == N_INT or k == N_FLOAT or k == N_BOOL or k == N_SIZEOF then
-        return gen_mov_imm(0)
+        return ge_imm(0)
     end
     if k == N_STR or k == N_EMBED then
         b = gen_blob_of(e)
         if b == GEN_NONE then return false end
-        return gen_lea_rip(R_AX, GSYM_BLOB, b)
+        return ge_addr_sym(GSYM_BLOB, b)
     end
     if k == N_NAME then
         r = n.ref as u64
         rk = ref_kind(r)
         ri = ref_index(r)
         if rk == REF_LOCAL then
-            return gen_load_mem(R_BP, gen_local_disp(ri), gen_local_ty(ri))
+            return ge_load_frame(gen_local_disp(ri), gen_local_ty(ri))
         end
         if rk == REF_PARAM then
-            return gen_op_rm(MN_MOV, R_AX, W64, R_BP, gen_param_disp(ri), SIZE_NONE)
+            return ge_load_frame(ge_param_disp(ri), TY_ID_U64)
         end
         if rk == REF_STATIC then
-            if not gen_lea_rip(R_AX, GSYM_STATIC, ri) then return false end
-            return gen_load(SP_MEM, static_ty(ri as StaticIndex))
+            if not ge_addr_sym(GSYM_STATIC, ri) then return false end
+            return ge_load(SP_MEM, static_ty(ri as StaticIndex))
         end
         if rk == REF_PROC then
-            return gen_lea_rip(R_AX, GSYM_PROC, ri)
+            return ge_addr_sym(GSYM_PROC, ri)
         end
         if rk == REF_CONST then
             if n.flags as u64 & FLAG_BLOB != 0 then
-                return gen_lea_rip(R_AX, GSYM_BLOB, n.cval)
+                return ge_addr_sym(GSYM_BLOB, n.cval)
             end
-            return gen_mov_imm(0)
+            return ge_imm(0)
         end
         if rk == REF_ARENA then
             return diag_error(g_file, line, "internal error: an arena used as a value")
@@ -1272,8 +817,8 @@ proc gen_expr(e: u64) -> bool in compile
         space = gen_space_of(e)
         st = gen_storage_type(e)
         if not gen_addr(e) then return false end
-        if not gen_check(ty_width(st)) then return false end
-        return gen_load(space, st)
+        if not ge_check_addr(ty_width(st)) then return false end
+        return ge_load(space, st)
     end
     if k == N_ADDR then
         return gen_addr(n.a as u64)
@@ -1283,16 +828,10 @@ proc gen_expr(e: u64) -> bool in compile
         op = n.b as u64
         fk = ty_float_kind(ty)
         if op == UN_NEG and fk != 0 then
-            return gen_float_neg(fk)
+            return ge_float_neg(fk)
         end
-        if op == UN_NEG then
-            if not gen_op_r(MN_NEG, R_AX, W64) then return false end
-        elif op == UN_BITNOT then
-            if not gen_op_r(MN_NOT, R_AX, W64) then return false end
-        else
-            if not gen_op_ri(MN_XOR, R_AX, W32, 1) then return false end
-        end
-        return gen_normalize(ty)
+        if not ge_unary(op) then return false end
+        return ge_normalize(ty)
     end
     if k == N_BINARY then
         return gen_binary(e)
@@ -1301,13 +840,13 @@ proc gen_expr(e: u64) -> bool in compile
         if not gen_expr(n.a as u64) then return false end
         from = ast_nodes[n.a].ty as TypeId
         if ty_is_float(from) or ty_is_float(ty) then
-            return gen_float_convert(from, ty)
+            return ge_float_convert(from, ty)
         end
-        return gen_normalize(ty)
+        return ge_normalize(ty)
     end
     if k == N_TRUST then
         if not gen_expr(n.b as u64) then return false end
-        return gen_normalize(ty)
+        return ge_normalize(ty)
     end
     if k == N_CALL then
         return gen_call(e)
@@ -1315,9 +854,7 @@ proc gen_expr(e: u64) -> bool in compile
     if k == N_IS then
         u = gen_union_subject(n.a as u64)
         if u == GEN_NONE then return false end
-        if not gen_cmp_tag(gen_case_tag(u, n.val)) then return false end
-        if not gen_op_r(MN_SETCC_BASE + CC_E, R_AX, W8) then return false end
-        return gen_op_rr(MN_MOVZX, R_AX, W32, R_AX, W8)
+        return ge_is_tag(gen_case_tag(u, n.val))
     end
     if k == N_ARRAYLIT then
         return diag_error(g_file, line, "internal error: array literal in expression")
@@ -1335,94 +872,44 @@ proc gen_binary(e: u64) -> bool in compile
         short = gen_new_label()
         end_l = gen_new_label()
         if end_l == GEN_NONE then return false end
-        var cc = CC_NE
         var first: u64 = 0
         var second: u64 = 1
         if is_and then
-            cc <- CC_E
             first <- 1
             second <- 0
         end
         if not gen_expr(l) then return false end
-        if not gen_op_rr(MN_TEST, R_AX, W32, R_AX, W32) then return false end
-        if not gen_jcc(cc, short) then return false end
+        if not gen_short_jump(is_and, short) then return false end
         if not gen_expr(r) then return false end
-        if not gen_op_rr(MN_TEST, R_AX, W32, R_AX, W32) then return false end
-        if not gen_jcc(cc, short) then return false end
-        if not gen_mov_imm(first) then return false end
-        if not gen_jmp(end_l) then return false end
-        gen_bind(short)
-        if not gen_mov_imm(second) then return false end
-        gen_bind(end_l)
+        if not gen_short_jump(is_and, short) then return false end
+        if not ge_imm(first) then return false end
+        if not ge_jump(end_l) then return false end
+        if not ge_join(short) then return false end
+        if not ge_imm(second) then return false end
+        if not ge_join(end_l) then return false end
         return true
     end
     lt = ast_nodes[l].ty as TypeId
     signed = ty_kind(ty_plain(lt)) == TY_INT and ik_signed(ty_int_kind(lt))
     if not gen_expr(l) then return false end
-    if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+    if not ge_push() then return false end
     if not gen_expr(r) then return false end
-    if not gen_op_rr(MN_MOV, R_CX, W64, R_AX, W64) then return false end
-    if not gen_op_r(MN_POP, R_AX, W64) then return false end
+    if not ge_pop_left() then return false end
     lfk = ty_float_kind(lt)
     if lfk != 0 then
-        return gen_float_binary(op, lfk)
+        return ge_float_binary(op, lfk)
     end
-    if op == BIN_ADD then
-        if not gen_op_rr(MN_ADD, R_AX, W64, R_CX, W64) then return false end
-    elif op == BIN_SUB then
-        if not gen_op_rr(MN_SUB, R_AX, W64, R_CX, W64) then return false end
-    elif op == BIN_MUL then
-        if not gen_op_rr(MN_IMUL, R_AX, W64, R_CX, W64) then return false end
-    elif op == BIN_DIV or op == BIN_REM then
-        if signed then
-            if not gen_op0(MN_CQO) then return false end
-            if not gen_op_r(MN_IDIV, R_CX, W64) then return false end
-        else
-            if not gen_op_rr(MN_XOR, R_DX, W32, R_DX, W32) then return false end
-            if not gen_op_r(MN_DIV, R_CX, W64) then return false end
-        end
-        if op == BIN_REM then
-            if not gen_op_rr(MN_MOV, R_AX, W64, R_DX, W64) then return false end
-        end
-    elif op == BIN_SHL then
-        if not gen_op_rr(MN_SHL, R_AX, W64, R_CX, W8) then return false end
-    elif op == BIN_SHR then
-        var mn = MN_SHR
-        if signed then
-            mn <- MN_SAR
-        end
-        if not gen_op_rr(mn, R_AX, W64, R_CX, W8) then return false end
-    elif op == BIN_BITAND then
-        if not gen_op_rr(MN_AND, R_AX, W64, R_CX, W64) then return false end
-    elif op == BIN_BITOR then
-        if not gen_op_rr(MN_OR, R_AX, W64, R_CX, W64) then return false end
-    elif op == BIN_BITXOR then
-        if not gen_op_rr(MN_XOR, R_AX, W64, R_CX, W64) then return false end
-    else
-        if not gen_op_rr(MN_CMP, R_AX, W64, R_CX, W64) then return false end
-        if not gen_op_r(MN_SETCC_BASE + gen_compare_cc(op, signed), R_AX, W8) then return false end
-        return gen_op_rr(MN_MOVZX, R_AX, W32, R_AX, W8)
+    if not ge_binary(op, signed) then return false end
+    if op == BIN_EQ or op == BIN_NE or op == BIN_LT or op == BIN_LE or op == BIN_GT or op == BIN_GE then
+        return true
     end
-    return gen_normalize(n.ty as TypeId)
+    return ge_normalize(n.ty as TypeId)
 end
 
-proc gen_compare_cc(op: u64, signed: bool) -> u64 in any
-    if op == BIN_EQ then return CC_E end
-    if op == BIN_NE then return CC_NE end
-    if op == BIN_LT then
-        if signed then return CC_L end
-        return CC_B
-    end
-    if op == BIN_LE then
-        if signed then return CC_LE end
-        return CC_BE
-    end
-    if op == BIN_GT then
-        if signed then return CC_G end
-        return CC_A
-    end
-    if signed then return CC_GE end
-    return CC_AE
+-- The jump of and (on false) and or (on true) to the short-circuit label.
+proc gen_short_jump(is_and: bool, label: u64) -> bool in compile
+    if is_and then return ge_branch_zero(label) end
+    return ge_branch_nonzero(label)
 end
 
 proc gen_call(e: u64) -> bool in compile
@@ -1435,361 +922,60 @@ proc gen_call(e: u64) -> bool in compile
     var a = n.b as u64
     while a != 0 do
         if not gen_expr(a) then return false end
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+        if not ge_push() then return false end
         count <- count + 1
         a <- ast_next(a)
     end
     callee = n.a as u64
     cr = ast_nodes[callee].ref as u64
     if ast_kind(callee) == N_NAME and ref_kind(cr) == REF_PROC then
-        if not gen_emit_call(ref_index(cr) as ProcIndex) then return false end
+        if not ge_call(ref_index(cr) as ProcIndex) then return false end
     else
         if not gen_expr(callee) then return false end
-        if not gen_op_r(MN_CALL, R_AX, W64) then return false end
+        if not ge_call_value() then return false end
     end
     if count > 0 then
-        return gen_op_ri(MN_ADD, R_SP, W64, (8 * count) as i64)
+        return ge_drop_args(count)
     end
     return true
 end
 
--- With the length in rax and both pointers on the stack, checks [src, src + n) for mem.copy and [dst, dst + n) for both; rax keeps the length.
-proc gen_check_copy_set(copy: bool) -> bool in compile
-    trap = gen_trap_label()
-    if trap == GEN_NONE then return false end
-    if not gen_op_rr(MN_MOV, R_DX, W64, R_AX, W64) then return false end
-    if copy then
-        if not gen_op_rm(MN_MOV, R_AX, W64, R_SP, 0, SIZE_NONE) then return false end
-        if not gen_check_range(trap) then return false end
-    end
-    if not gen_op_rm(MN_MOV, R_AX, W64, R_SP, 8, SIZE_NONE) then return false end
-    if not gen_check_range(trap) then return false end
-    return gen_op_rr(MN_MOV, R_AX, W64, R_DX, W64)
-end
-
--- In sandbox mode, traps unless the word at rax lies in [sys_low, sys_high) and on an 8-byte boundary; clobbers rcx.
-proc gen_check_word() -> bool in compile
-    if not gen_sandbox then return true end
-    if not gen_check(8) then return false end
-    trap = gen_trap_label()
-    if trap == GEN_NONE then return false end
-    if not gen_op_ri(MN_TEST, R_AX, W8, 7) then return false end
-    return gen_jcc(CC_NE, trap)
-end
-
--- The atomic intrinsics (ADR 0066): a load, xchg for store and swap, lock xadd and lock cmpxchg, the pointer in rax and the value in rdx.
+-- The atomic intrinsics (ADR 0066): the pointer, then the operands, then the emitter's operation.
 proc gen_atomic(intr: u64, args: u64) -> bool in compile
     a1 = ast_next(args)
     if not gen_expr(args) then return false end
     if intr == INTR_ATOMIC_LOAD then
-        if not gen_check_word() then return false end
-        return gen_op_rm(MN_MOV, R_AX, W64, R_AX, 0, SIZE_NONE)
+        return ge_atomic_load()
     end
-    if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+    if not ge_push() then return false end
     if intr == INTR_ATOMIC_CAS then
         if not gen_expr(a1) then return false end
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+        if not ge_push() then return false end
         if not gen_expr(ast_next(a1)) then return false end
-        if not gen_op_rr(MN_MOV, R_DX, W64, R_AX, W64) then return false end
-        if not gen_op_rm(MN_MOV, R_AX, W64, R_SP, 8, SIZE_NONE) then return false end
-        if not gen_check_word() then return false end
-        if not gen_op_rr(MN_MOV, R_CX, W64, R_AX, W64) then return false end
-        if not gen_op_r(MN_POP, R_AX, W64) then return false end
-        if not gen_op_ri(MN_ADD, R_SP, W64, 8) then return false end
-        if not gen_op_mr(MN_LOCK_CMPXCHG, R_CX, 0, SIZE_NONE, R_DX, W64) then return false end
-        if not gen_op_r(MN_SETCC_BASE + CC_E, R_AX, W8) then return false end
-        return gen_op_rr(MN_MOVZX, R_AX, W32, R_AX, W8)
+        return ge_atomic_cas()
     end
     if not gen_expr(a1) then return false end
-    if not gen_op_rr(MN_MOV, R_DX, W64, R_AX, W64) then return false end
-    if not gen_op_r(MN_POP, R_AX, W64) then return false end
-    if not gen_check_word() then return false end
-    var mn = MN_XCHG
-    if intr == INTR_ATOMIC_ADD then mn <- MN_LOCK_XADD end
-    if not gen_op_mr(mn, R_AX, 0, SIZE_NONE, R_DX, W64) then return false end
-    if intr == INTR_ATOMIC_STORE then return true end
-    return gen_op_rr(MN_MOV, R_AX, W64, R_DX, W64)
+    return ge_atomic_rmw(intr)
 end
 
--- Moves the value in register code into xmm n: movq for f64, movd for f32.
-proc gen_to_xmm(fk: u64, n: u64, code: u64) -> bool in any
-    x86_op_xmm(&g_ops[0], n)
-    if fk == FK_F64 then
-        g_reg(1, code, W64)
-        return gen_emit(MN_MOVQ, 2)
-    end
-    g_reg(1, code, W32)
-    return gen_emit(MN_MOVD, 2)
-end
-
--- Moves xmm0 back into rax; movd clears the upper half for f32.
-proc gen_from_xmm0(fk: u64) -> bool in any
-    x86_op_xmm(&g_ops[1], 0)
-    if fk == FK_F64 then
-        g_reg(0, R_AX, W64)
-        return gen_emit(MN_MOVQ, 2)
-    end
-    g_reg(0, R_AX, W32)
-    return gen_emit(MN_MOVD, 2)
-end
-
-proc gen_xx(mn: u64, a: u64, b: u64) -> bool in any
-    x86_op_xmm(&g_ops[0], a)
-    x86_op_xmm(&g_ops[1], b)
-    return gen_emit(mn, 2)
-end
-
--- Unary minus of a floating-point value flips its sign bit (ADR 0111).
-proc gen_float_neg(fk: u64) -> bool in any
-    if fk == FK_F64 then
-        if not gen_op_ri(MN_MOV, R_CX, W64, 0x8000000000000000 as i64) then return false end
-        return gen_op_rr(MN_XOR, R_AX, W64, R_CX, W64)
-    end
-    return gen_op_ri(MN_XOR, R_AX, W32, 0x80000000)
-end
-
--- An arithmetic operator or a comparison of floating-point values, the left one in rax and the right one in rcx, as the seed's float_binary.
-proc gen_float_binary(op: u64, fk: u64) -> bool in compile
-    d = fk == FK_F64
-    if not gen_to_xmm(fk, 0, R_AX) then return false end
-    if not gen_to_xmm(fk, 1, R_CX) then return false end
-    var arith: u64 = 0
-    if op == BIN_ADD then
-        arith <- MN_ADDSS
-        if d then arith <- MN_ADDSD end
-    elif op == BIN_SUB then
-        arith <- MN_SUBSS
-        if d then arith <- MN_SUBSD end
-    elif op == BIN_MUL then
-        arith <- MN_MULSS
-        if d then arith <- MN_MULSD end
-    elif op == BIN_DIV then
-        arith <- MN_DIVSS
-        if d then arith <- MN_DIVSD end
-    end
-    if arith != 0 then
-        if not gen_xx(arith, 0, 1) then return false end
-        return gen_from_xmm0(fk)
-    end
-    var ucom = MN_UCOMISS
-    if d then ucom <- MN_UCOMISD end
-    -- A less-than compares the right operand with the left one, so an unordered pair leaves the condition false.
-    var a: u64 = 0
-    var b: u64 = 1
-    var cc = CC_E
-    if op == BIN_LT then
-        a <- 1
-        b <- 0
-        cc <- CC_A
-    elif op == BIN_LE then
-        a <- 1
-        b <- 0
-        cc <- CC_AE
-    elif op == BIN_GT then
-        cc <- CC_A
-    elif op == BIN_GE then
-        cc <- CC_AE
-    end
-    if not gen_xx(ucom, a, b) then return false end
-    if op == BIN_EQ then
-        if not gen_op_r(MN_SETCC_BASE + CC_E, R_AX, W8) then return false end
-        if not gen_op_r(MN_SETCC_BASE + CC_NP, R_CX, W8) then return false end
-        if not gen_op_rr(MN_AND, R_AX, W8, R_CX, W8) then return false end
-    elif op == BIN_NE then
-        if not gen_op_r(MN_SETCC_BASE + CC_NE, R_AX, W8) then return false end
-        if not gen_op_r(MN_SETCC_BASE + CC_P, R_CX, W8) then return false end
-        if not gen_op_rr(MN_OR, R_AX, W8, R_CX, W8) then return false end
-    else
-        if not gen_op_r(MN_SETCC_BASE + cc, R_AX, W8) then return false end
-    end
-    return gen_op_rr(MN_MOVZX, R_AX, W32, R_AX, W8)
-end
-
--- Loads the pattern of an f64 constant into xmm1 through rcx.
-proc gen_xmm1_bits(bits: u64) -> bool in any
-    if not gen_op_ri(MN_MOV, R_CX, W64, bits as i64) then return false end
-    x86_op_xmm(&g_ops[0], 1)
-    g_reg(1, R_CX, W64)
-    return gen_emit(MN_MOVQ, 2)
-end
-
--- as from or to floating point, as the seed's float_convert: integers round to nearest-even, floating point truncates and saturates into integers with NaN as 0.
-proc gen_float_convert(from: TypeId, to: TypeId) -> bool in compile
-    a = ty_float_kind(from)
-    b = ty_float_kind(to)
-    if a != 0 and b != 0 then
-        if a == b then
-            return true
-        end
-        if not gen_to_xmm(a, 0, R_AX) then return false end
-        var cv = MN_CVTSD2SS
-        if a == FK_F32 then cv <- MN_CVTSS2SD end
-        if not gen_xx(cv, 0, 0) then return false end
-        return gen_from_xmm0(b)
-    end
-    if b != 0 then
-        var cvt = MN_CVTSI2SS
-        var add = MN_ADDSS
-        if b == FK_F64 then
-            cvt <- MN_CVTSI2SD
-            add <- MN_ADDSD
-        end
-        if ty_is_int(from) and ty_int_kind(from) == IK_U64 then
-            -- An unsigned value from 2^63 on is halved with its lowest bit kept, converted and doubled, which rounds once.
-            big = gen_new_label()
-            done = gen_new_label()
-            if done == GEN_NONE then return false end
-            if not gen_op_rr(MN_TEST, R_AX, W64, R_AX, W64) then return false end
-            if not gen_jcc(CC_S, big) then return false end
-            if not gen_xr(cvt, 0, R_AX) then return false end
-            if not gen_jmp(done) then return false end
-            gen_bind(big)
-            if not gen_op_rr(MN_MOV, R_CX, W64, R_AX, W64) then return false end
-            if not gen_op_ri(MN_SHR, R_CX, W64, 1) then return false end
-            if not gen_op_ri(MN_AND, R_AX, W32, 1) then return false end
-            if not gen_op_rr(MN_OR, R_CX, W64, R_AX, W64) then return false end
-            if not gen_xr(cvt, 0, R_CX) then return false end
-            if not gen_xx(add, 0, 0) then return false end
-            gen_bind(done)
-        else
-            if not gen_xr(cvt, 0, R_AX) then return false end
-        end
-        return gen_from_xmm0(b)
-    end
-    if a != 0 then
-        var k = IK_U64
-        if ty_is_int(to) then
-            k <- ik_view(ty_int_kind(to))
-        end
-        if not gen_to_xmm(a, 0, R_AX) then return false end
-        if a == FK_F32 then
-            if not gen_xx(MN_CVTSS2SD, 0, 0) then return false end
-        end
-        var lo: u64 = 0
-        var hi: u64 = 0x43F0000000000000
-        var lo_v: u64 = 0
-        var hi_v: u64 = 0xFFFFFFFFFFFFFFFF
-        if k == IK_U8 then
-            hi <- 0x406FE00000000000
-            hi_v <- 255
-        elif k == IK_U16 then
-            hi <- 0x40EFFFE000000000
-            hi_v <- 65535
-        elif k == IK_U32 then
-            hi <- 0x41EFFFFFFFE00000
-            hi_v <- 0xFFFFFFFF
-        elif k == IK_I32 then
-            lo <- 0xC1E0000000000000
-            hi <- 0x41DFFFFFFFC00000
-            lo_v <- 0xFFFFFFFF80000000
-            hi_v <- 0x7FFFFFFF
-        elif k == IK_I64 then
-            lo <- 0xC3E0000000000000
-            hi <- 0x43E0000000000000
-            lo_v <- 0x8000000000000000
-            hi_v <- 0x7FFFFFFFFFFFFFFF
-        end
-        zero = gen_new_label()
-        low = gen_new_label()
-        high = gen_new_label()
-        end_l = gen_new_label()
-        if end_l == GEN_NONE then return false end
-        if not gen_xx(MN_UCOMISD, 0, 0) then return false end
-        if not gen_jcc(CC_P, zero) then return false end
-        if not gen_xmm1_bits(lo) then return false end
-        if not gen_xx(MN_UCOMISD, 0, 1) then return false end
-        if not gen_jcc(CC_BE, low) then return false end
-        if not gen_xmm1_bits(hi) then return false end
-        if not gen_xx(MN_UCOMISD, 0, 1) then return false end
-        if not gen_jcc(CC_AE, high) then return false end
-        if k == IK_U64 then
-            -- From 2^63 on the value is converted less 2^63 and the top bit set again.
-            small = gen_new_label()
-            if small == GEN_NONE then return false end
-            if not gen_xmm1_bits(0x43E0000000000000) then return false end
-            if not gen_xx(MN_UCOMISD, 0, 1) then return false end
-            if not gen_jcc(CC_B, small) then return false end
-            if not gen_xx(MN_SUBSD, 0, 1) then return false end
-            if not gen_rx(MN_CVTTSD2SI, R_AX, 0) then return false end
-            if not gen_op_ri(MN_MOV, R_CX, W64, 0x8000000000000000 as i64) then return false end
-            if not gen_op_rr(MN_XOR, R_AX, W64, R_CX, W64) then return false end
-            if not gen_jmp(end_l) then return false end
-            gen_bind(small)
-        end
-        if not gen_rx(MN_CVTTSD2SI, R_AX, 0) then return false end
-        if not gen_jmp(end_l) then return false end
-        gen_bind(zero)
-        if not gen_mov_imm(0) then return false end
-        if not gen_jmp(end_l) then return false end
-        gen_bind(low)
-        if not gen_mov_imm(lo_v) then return false end
-        if not gen_jmp(end_l) then return false end
-        gen_bind(high)
-        if not gen_mov_imm(hi_v) then return false end
-        gen_bind(end_l)
-        return gen_normalize(to)
-    end
-    return gen_normalize(to)
-end
-
--- cvtsi2sd or cvtsi2ss xmm n from a 64-bit register.
-proc gen_xr(mn: u64, n: u64, code: u64) -> bool in any
-    x86_op_xmm(&g_ops[0], n)
-    g_reg(1, code, W64)
-    return gen_emit(mn, 2)
-end
-
--- cvttsd2si into a 64-bit register from xmm n.
-proc gen_rx(mn: u64, code: u64, n: u64) -> bool in any
-    g_reg(0, code, W64)
-    x86_op_xmm(&g_ops[1], n)
-    return gen_emit(mn, 2)
-end
-
--- The float. intrinsics (ADR 0111); the flags and the rounding mode live in MXCSR, read and written through a stack slot.
+-- The float. intrinsics (ADR 0111).
 proc gen_float(intr: u64, args: u64) -> bool in compile
     if intr == INTR_FSQRT or intr == INTR_FSQRT32 then
         var fk = FK_F64
-        var mn = MN_SQRTSD
         if intr == INTR_FSQRT32 then
             fk <- FK_F32
-            mn <- MN_SQRTSS
         end
         if not gen_expr(args) then return false end
-        if not gen_to_xmm(fk, 0, R_AX) then return false end
-        if not gen_xx(mn, 0, 0) then return false end
-        return gen_from_xmm0(fk)
+        return ge_float_sqrt(fk)
     end
     if intr == INTR_FBITS or intr == INTR_FBITS32 or intr == INTR_FFROM_BITS or intr == INTR_FFROM_BITS32 then
         return gen_expr(args)
     end
-    if intr == INTR_FFLAGS or intr == INTR_FROUNDING then
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
-        if not gen_op_m(MN_STMXCSR, R_SP, 0, SIZE_NONE) then return false end
-        if not gen_op_r(MN_POP, R_AX, W64) then return false end
-        if intr == INTR_FROUNDING then
-            if not gen_op_ri(MN_SHR, R_AX, W32, 13) then return false end
-            return gen_op_ri(MN_AND, R_AX, W32, 3)
-        end
-        return gen_op_ri(MN_AND, R_AX, W32, 0x3F)
-    end
-    if intr == INTR_FCLEAR_FLAGS then
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
-        if not gen_op_m(MN_STMXCSR, R_SP, 0, SIZE_NONE) then return false end
-        if not gen_op_mi(MN_AND, R_SP, 0, W32, 0 - 64) then return false end
-        if not gen_op_m(MN_LDMXCSR, R_SP, 0, SIZE_NONE) then return false end
-        return gen_op_r(MN_POP, R_AX, W64)
+    if intr == INTR_FFLAGS or intr == INTR_FROUNDING or intr == INTR_FCLEAR_FLAGS then
+        return ge_float_env(intr)
     end
     if not gen_expr(args) then return false end
-    if not gen_op_ri(MN_AND, R_AX, W32, 3) then return false end
-    if not gen_op_ri(MN_SHL, R_AX, W32, 13) then return false end
-    if not gen_op_rr(MN_MOV, R_CX, W32, R_AX, W32) then return false end
-    if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
-    if not gen_op_m(MN_STMXCSR, R_SP, 0, SIZE_NONE) then return false end
-    if not gen_op_mi(MN_AND, R_SP, 0, W32, 0 - 24577) then return false end
-    if not gen_op_mr(MN_OR, R_SP, 0, W32, R_CX, W32) then return false end
-    if not gen_op_m(MN_LDMXCSR, R_SP, 0, SIZE_NONE) then return false end
-    return gen_op_r(MN_POP, R_AX, W64)
+    return ge_float_env(intr)
 end
 
 proc gen_intrinsic(intr: u64, args: u64) -> bool in compile
@@ -1797,88 +983,36 @@ proc gen_intrinsic(intr: u64, args: u64) -> bool in compile
         return gen_float(intr, args)
     end
     a1 = ast_next(args)
-    if intr == INTR_HLT then return gen_op0(MN_HLT) end
-    if intr == INTR_CLI then return gen_op0(MN_CLI) end
-    if intr == INTR_STI then return gen_op0(MN_STI) end
-    if intr == INTR_PAUSE then return gen_op0(MN_PAUSE) end
-    if intr == INTR_LGDT or intr == INTR_LIDT or intr == INTR_INVLPG then
+    if intr == INTR_HLT or intr == INTR_CLI or intr == INTR_STI or intr == INTR_PAUSE or intr == INTR_CR3 or intr == INTR_CR2 or intr == INTR_RDTSC then
+        return ge_cpu(intr)
+    end
+    if intr == INTR_LGDT or intr == INTR_LIDT or intr == INTR_INVLPG or intr == INTR_SET_CR3 or intr == INTR_RDMSR then
         if not gen_expr(args) then return false end
-        var mn = MN_INVLPG
-        if intr == INTR_LGDT then
-            mn <- MN_LGDT
-        elif intr == INTR_LIDT then
-            mn <- MN_LIDT
-        end
-        return gen_op_m(mn, R_AX, 0, SIZE_NONE)
-    end
-    if intr == INTR_CR3 or intr == INTR_CR2 then
-        g_reg(0, R_AX, W64)
-        var cr: u64 = 2
-        if intr == INTR_CR3 then
-            cr <- 3
-        end
-        x86_op_cr(&g_ops[1], cr)
-        return gen_emit(MN_MOV, 2)
-    end
-    if intr == INTR_SET_CR3 then
-        if not gen_expr(args) then return false end
-        x86_op_cr(&g_ops[0], 3)
-        g_reg(1, R_AX, W64)
-        return gen_emit(MN_MOV, 2)
-    end
-    if intr == INTR_RDTSC or intr == INTR_RDMSR then
-        if intr == INTR_RDMSR then
-            if not gen_expr(args) then return false end
-            if not gen_op_rr(MN_MOV, R_CX, W32, R_AX, W32) then return false end
-            if not gen_op0(MN_RDMSR) then return false end
-        else
-            if not gen_op0(MN_RDTSC) then return false end
-        end
-        if not gen_op_ri(MN_SHL, R_DX, W64, 32) then return false end
-        if not gen_op_rr(MN_MOV, R_AX, W32, R_AX, W32) then return false end
-        return gen_op_rr(MN_OR, R_AX, W64, R_DX, W64)
+        return ge_cpu(intr)
     end
     if intr == INTR_WRMSR then
         if not gen_expr(a1) then return false end
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+        if not ge_push() then return false end
         if not gen_expr(args) then return false end
-        if not gen_op_rr(MN_MOV, R_CX, W32, R_AX, W32) then return false end
-        if not gen_op_r(MN_POP, R_AX, W64) then return false end
-        if not gen_op_rr(MN_MOV, R_DX, W64, R_AX, W64) then return false end
-        if not gen_op_ri(MN_SHR, R_DX, W64, 32) then return false end
-        return gen_op0(MN_WRMSR)
+        return ge_cpu(intr)
     end
     if intr == INTR_COPY or intr == INTR_SET then
         if not gen_expr(args) then return false end
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+        if not ge_push() then return false end
         if not gen_expr(a1) then return false end
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+        if not ge_push() then return false end
         if not gen_expr(ast_next(a1)) then return false end
-        if gen_sandbox then
-            if not gen_check_copy_set(intr == INTR_COPY) then return false end
-        end
-        if not gen_op_rr(MN_MOV, R_CX, W64, R_AX, W64) then return false end
-        if intr == INTR_COPY then
-            if not gen_op_r(MN_POP, R_SI, W64) then return false end
-            if not gen_op_r(MN_POP, R_DI, W64) then return false end
-            return gen_op0(MN_REP_MOVSB)
-        end
-        if not gen_op_r(MN_POP, R_AX, W64) then return false end
-        if not gen_op_r(MN_POP, R_DI, W64) then return false end
-        return gen_op0(MN_REP_STOSB)
+        return ge_copy_set(intr == INTR_COPY)
     end
     if intr == INTR_CALL then
         -- The four arguments go on the stack as for a call, and the call goes through the slot sys_call.
         var arg = args
         for k in 0 .. 4 do
             if not gen_expr(arg) then return false end
-            if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+            if not ge_push() then return false end
             arg <- ast_next(arg)
         end
-        if not gen_lea_rip(R_AX, GSYM_STATIC, check_sys_services() as u64 + GEN_SYS_CALL) then return false end
-        if not gen_op_rm(MN_MOV, R_AX, W64, R_AX, 0, SIZE_NONE) then return false end
-        if not gen_op_r(MN_CALL, R_AX, W64) then return false end
-        return gen_op_ri(MN_ADD, R_SP, W64, 32)
+        return ge_call_service(check_sys_services() as u64 + GEN_SYS_CALL, 4)
     end
     if intr >= INTR_ATOMIC_LOAD then
         return gen_atomic(intr, args)
@@ -1889,23 +1023,12 @@ proc gen_intrinsic(intr: u64, args: u64) -> bool in compile
     if intr == INTR_WRITE then
         -- The arguments go on the stack as for a call, and the call goes through the slot sys_services.
         if not gen_expr(args) then return false end
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
+        if not ge_push() then return false end
         if not gen_expr(a1) then return false end
-        if not gen_op_r(MN_PUSH, R_AX, W64) then return false end
-        if not gen_lea_rip(R_AX, GSYM_STATIC, check_sys_services() as u64) then return false end
-        if not gen_op_rm(MN_MOV, R_AX, W64, R_AX, 0, SIZE_NONE) then return false end
-        if not gen_op_r(MN_CALL, R_AX, W64) then return false end
-        return gen_op_ri(MN_ADD, R_SP, W64, 16)
+        if not ge_push() then return false end
+        return ge_call_service(check_sys_services() as u64, 2)
     end
     return diag_error(g_file, 0, "internal error: intrinsic not lowered")
-end
-
--- imul dst, src, size with the immediate the encoder picks.
-proc gen_imul3(dst: u64, src: u64, size: u64) -> bool in any
-    g_reg(0, dst, W64)
-    g_reg(1, src, W64)
-    g_imm(2, size as i64)
-    return gen_emit(MN_IMUL, 3)
 end
 
 -- The arena intrinsics: they address the arena statics by name and need no sandbox checks (ADR 0020).
@@ -1916,55 +1039,27 @@ proc gen_arena(intr: u64, args: u64) -> bool in compile
     a = ref_index(ast_nodes[args].ref as u64)
     counter = ar_static(a)
     if intr == INTR_ARENA_USED then
-        if not gen_lea_rip(R_AX, GSYM_STATIC, counter) then return false end
-        return gen_op_rm(MN_MOV, R_AX, W64, R_AX, 0, SIZE_NONE)
+        return ge_arena_used(counter)
     end
     n = ast_next(args)
     if n != 0 then
         if not gen_expr(n) then return false end
-    elif not gen_mov_imm(1) then
+    elif not ge_imm(1) then
         return false
     end
-    full = gen_new_label()
-    done = gen_new_label()
-    if full == GEN_NONE or done == GEN_NONE then return false end
-    size = ty_size(ar_elem(a))
-    if not gen_lea_rip(R_CX, GSYM_STATIC, counter) then return false end
-    if not gen_op_ri(MN_MOV, R_DX, W64, ar_len(a) as i64) then return false end
-    if not gen_op_rm(MN_SUB, R_DX, W64, R_CX, 0, SIZE_NONE) then return false end
-    if not gen_op_rr(MN_CMP, R_AX, W64, R_DX, W64) then return false end
-    if not gen_jcc(CC_A, full) then return false end
-    if not gen_op_rm(MN_MOV, R_DX, W64, R_CX, 0, SIZE_NONE) then return false end
-    if not gen_op_mr(MN_ADD, R_CX, 0, SIZE_NONE, R_AX, W64) then return false end
-    if not gen_imul3(R_CX, R_AX, size) then return false end
-    if not gen_imul3(R_AX, R_DX, size) then return false end
-    if not gen_lea_rip(R_DI, GSYM_STATIC, counter + 1) then return false end
-    if not gen_op_rr(MN_ADD, R_DI, W64, R_AX, W64) then return false end
-    if not gen_op_rr(MN_MOV, R_DX, W64, R_DI, W64) then return false end
-    if not gen_op_rr(MN_XOR, R_AX, W32, R_AX, W32) then return false end
-    if not gen_op0(MN_REP_STOSB) then return false end
-    if not gen_op_rr(MN_MOV, R_AX, W64, R_DX, W64) then return false end
-    if not gen_jmp(done) then return false end
-    gen_bind(full)
-    if not gen_op_rr(MN_XOR, R_AX, W32, R_AX, W32) then return false end
-    gen_bind(done)
-    return true
+    return ge_arena_new(counter, ar_len(a), ty_size(ar_elem(a)))
 end
 
 -- arena.reset(L): zeroes every root of L in static order, then sets the counter of every arena of L to 0 in declaration order.
 proc gen_arena_reset(life: u64) -> bool in compile
     for i in 0 .. static_count() do
         if check_is_root(i as StaticIndex, life) then
-            if not gen_lea_rip(R_DI, GSYM_STATIC, i) then return false end
-            if not gen_op_ri(MN_MOV, R_CX, W64, static_size(i as StaticIndex) as i64) then return false end
-            if not gen_op_rr(MN_XOR, R_AX, W32, R_AX, W32) then return false end
-            if not gen_op0(MN_REP_STOSB) then return false end
+            if not ge_zero_static(i, static_size(i as StaticIndex)) then return false end
         end
     end
     for a in 0 .. ar_count() do
         if ar_life(a) == life then
-            if not gen_lea_rip(R_AX, GSYM_STATIC, ar_static(a)) then return false end
-            if not gen_op_mi(MN_MOV, R_AX, 0, W64, 0) then return false end
+            if not ge_zero_static_word(ar_static(a)) then return false end
         end
     end
     return true
@@ -2123,29 +1218,6 @@ proc gen_sort_symbols() in compile
     end
 end
 
--- The boot stub starts with mov rbx, rdi; cld; lea rdi, [rip + x] followed by mov rcx, imm32 whose immediate is patched here.
-proc gen_patch_entry_bss_count(qwords: u64) -> bool in any
-    var shape = g_pos >= 18
-    if shape then
-        for i in 0 .. GEN_BOOT_SHAPE.len do
-            if g_out[i] != GEN_BOOT_SHAPE.bytes[i] then
-                shape <- false
-            end
-        end
-        if g_out[11] != 0x48 or g_out[12] != 0xC7 or g_out[13] != 0xC1 then
-            shape <- false
-        end
-    end
-    if not shape then
-        return diag_error(0, 0, "internal error: unexpected entry stub shape")
-    end
-    if qwords > 0x7FFFFFFF then
-        return diag_error(0, 0, "bss too large")
-    end
-    gen_patch32(14, qwords)
-    return true
-end
-
 -- Places the statics with initializers after the text and blobs; data fixups follow the code fixups.
 proc gen_layout_data() -> bool in compile
     np = proc_count()
@@ -2190,11 +1262,31 @@ proc gen_apply_fixups(load_address: u64) -> bool in compile
         f = &g_fix[i]
         pos = f.pos as u64
         target = gen_resolve(f.sym as u64, f.index as u64) as i64 + f.addend
-        if f.kind as u64 == FIX_REL then
+        kind = f.kind as u64
+        if kind == FIX_REL then
             if pos + 4 > g_pos then
                 return diag_error(0, 0, "internal error: fixup outside the blob")
             end
             gen_patch32(pos, (target - f.extent as i64) as u64)
+        elif kind > FIX_A64_BASE and kind <= FIX_A64_LO12 then
+            if pos + 4 > g_pos then
+                return diag_error(0, 0, "internal error: fixup outside the blob")
+            end
+            var word: u64 = 0
+            for k in 0 .. 4 do
+                word <- word | (g_out[pos + k] as u64 << (8 * k))
+            end
+            if kind == FIX_A64_LO12 then
+                gen_patch32(pos, word | ((target as u64 & 0xFFF) << 10))
+            else
+                var off = target - pos as i64
+                if kind == FIX_A64_BASE + A64_REL_ADRP then
+                    off <- (target & (0 - 4096)) - (pos as i64 & (0 - 4096))
+                end
+                var patched: u64 = 0
+                if not a64_patch(word, kind - FIX_A64_BASE, off, &patched) then return false end
+                gen_patch32(pos, patched)
+            end
         else
             value = load_address as i64 + target
             if f.extent as u64 == 8 then
@@ -2262,7 +1354,7 @@ proc gen_finish(load_address: u64, stack_size: u64) -> bool in compile
     g_blob_len <- g_pos
     if not gen_apply_fixups(load_address) then return false end
     if g_entry == ENTRY_BOOT then
-        if not gen_patch_entry_bss_count((g_bss_size + 7) / 8) then return false end
+        if not ge_patch_entry(g_bss_size) then return false end
     end
     gen_sort_symbols()
     return true
@@ -2280,7 +1372,6 @@ proc gen_program(load_address: u64, stack_size: u64, entry: u64, out: @u8, cap: 
         g_cap <- GEN_POS_MAX
     end
     g_pos <- 0
-    g_at <- 0
     g_entry <- entry
     g_cur <- 0
     g_file <- 0
@@ -2297,6 +1388,9 @@ proc gen_program(load_address: u64, stack_size: u64, entry: u64, out: @u8, cap: 
     if np > GEN_PROC_CAP or static_count() > GEN_STATIC_CAP or blob_count() > GEN_BLOB_CAP then
         return diag_error(0, 0, "program too large for the code generator")
     end
+    if gen_target == TARGET_AARCH64 and load_address & 0xFFF != 0 then
+        return diag_error(0, 0, "an aarch64 image loads at a 4 KiB boundary")
+    end
     for i in 0 .. np do
         g_proc_off[i] <- 0
         g_stub_off[i] <- GEN_NONE
@@ -2309,6 +1403,19 @@ proc gen_program(load_address: u64, stack_size: u64, entry: u64, out: @u8, cap: 
 end
 
 -- Results of the last successful gen_program.
+
+-- The address tamxlc run --target aarch64 loads a program at, which cross-selfhost-test generates for (ADR 0130).
+const GEN_A64_RUN_BASE: u64 = 0x40200000
+
+-- A hash of the last image: its blob's bytes, then its bss and text sizes, as the seed's image_hash (ADR 0130).
+proc gen_image_hash() -> u64 in compile
+    var h: u64 = 0xCBF29CE484222325
+    for i in 0 .. g_blob_len do
+        h <- (h xor g_out[i] as u64) * 0x100000001B3
+    end
+    h <- (h xor g_bss_size) * 0x100000001B3
+    return (h xor g_text_size) * 0x100000001B3
+end
 
 proc gen_blob_len() -> u64 in any
     return g_blob_len

@@ -6,7 +6,7 @@ decision is ADR 0105; this page is how it is built.
 ## The words
 
 `forward <port>` is a word of `vm start` and of `/vm/<name>/start` like
-`pci` and `shm` (`kernel/vmargs.tmxl`): several of them name several
+`pci` and `shm` (`kernel/virt/vmargs.tmxl`): several of them name several
 ports, at most `VM_FWD_MAX` (4), `forward none` names none and, on the
 command line, takes a file's ports away (`VmStartArgs.fwd_set`, like
 `pci_set`); a port outside 1 to 65535, a missing one or a fifth is
@@ -18,7 +18,7 @@ admin`), since they open a port of TamXOs.
 
 ## The bridge
 
-`kernel/vmfwd.tmxl` has no domain: the first core steps it from the
+`kernel/virt/vmfwd.tmxl` has no domain: the first core steps it from the
 main loop (`vmfwd_poll`, after `screenshare_poll`). `vm_start_linux`
 refuses a start whose port is TamXOs' own (`vmfwd_reserved`: 22, 80,
 443, 5900 and 7, whose services take their connections from the stack
@@ -98,17 +98,17 @@ cause. `vm` adds ` woken <n>` once it happened.
 
 ## Tests
 
-- `kernel/tests/vmfwd_test.tmxl`: fakes of both sides: a port opened
+- `kernel/virt/tests/vmfwd_test.tmxl`: fakes of both sides: a port opened
   and refused while taken, a connection taken into a bridge, the request
   `tcp 11434` framed to the daemon, bytes relayed both ways also in
   pieces, no read from the client while the guest's side takes nothing,
   the end of either side closing the other after its bytes, a guest
   without a free vsock connection or gone, the guest's end closing
   everything, and a second guest's port.
-- `kernel/tests/vmargs_test.tmxl` 8: the forward words, their faults,
+- `kernel/virt/tests/vmargs_test.tmxl` 8: the forward words, their faults,
   the merge and the form written back; `shell_test` 261: `vm default`
   with forward words and the fault text.
-- `kernel/tests/vmx_test.tmxl` 15 (0.68.1): `vmx_stalled` holds only on
+- `kernel/virt/tests/vmx_test.tmxl` 15 (0.68.1): `vmx_stalled` holds only on
   a core, with the exits unchanged, after the limit.
 - `scripts/guest-test.ps1` 5c: the linux set forwards port 6000 to the
   daemon's TCP test mode started in the guest; QEMU maps the

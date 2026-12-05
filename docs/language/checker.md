@@ -105,7 +105,10 @@ This page lists what is checked, what is not, and every error message.
   worked out once every body is checked, by spreading "not core-safe"
   from a procedure to its callers until nothing changes
   ([types.md](types.md#the-context-core)). `core` is called from
-  nowhere else.
+  nowhere else. An `asm proc` is not core-safe when its body names a
+  static or a procedure of the program, found by the word scan of the
+  frozen statics; one that names neither is core-safe, worker-safe and
+  safe in every domain (M89a, ADR 0135).
 - `worker` code (M51) uses only statics declared `shared` or `guarded
   by` a lock and calls only `worker` procedures and worker-safe `any`
   procedures, worked out like core-safety
@@ -532,6 +535,28 @@ the program's control data (the bound slots, return addresses, its
 code), a program written to escape can do so; the mode guards against
 mistakes, not against a hostile author (ADR 0017).
 
+## Targets
+
+A build targets x86-64 unless its manifest names another `[kernel]
+target` or `tamxlc check` gets `--target` (ADR 0119); `aarch64` is the
+second, for the Raspberry Pi 400 of [roadmap 8](../roadmap8.md). The
+checker knows the target (`check_for(prog, dir, require_entry,
+restricted, target)` in the seed, the static `check_target` in the
+compiler in TamXL, set like `check_restricted`) and refuses what only
+x86-64 has: `port@` and `guest@` types, `handler` until the aarch64
+vectors exist, and every `cpu` intrinsic but `cpu.hlt`, `cpu.cli`,
+`cpu.sti` and `cpu.pause`, which every target has. For aarch64 the
+checker assembles every `asm proc` body in the dialect of
+[asm-a64.md](asm-a64.md) right after collecting procedures and statics
+and reports its first error at its line (ADR 0128). A rule of the
+restricted mode reports first. For aarch64 an atomic's `&place` must
+lie on an 8-byte boundary by the record offsets the checker sees,
+since AArch64's exclusive loads fault otherwise (ADR 0130, ADR 0131).
+Both compilers generate AArch64 code: the seed for `tamxlc check` and
+`run` from M87b on, the compiler in TamXL for the shell's `check
+--target aarch64` from M87c on; from M88a on both build the aarch64
+image of a manifest (ADR 0132).
+
 ## What the checker does not check
 
 The checker is deliberately small. It does not detect:
@@ -615,7 +640,7 @@ All messages are prefixed with `file:N: ` unless noted.
 | `vector 3 already has a handler` | two handlers for one vector |
 | `a handler takes exactly one parameter: a pointer to the frame record` | wrong handler parameters |
 | `cannot call 'f' (context irq) from context boot` | context rule, also `cannot call 'push' (context compile) from context any`; for a call through a value: `cannot call this procedure (...)` |
-| `cannot call 'touch' (context any) from context core: it uses the static 'procs'` | a call from `core` to an `any` procedure that is not core-safe; the reason may also be `it calls through a procedure value`, `it uses sys.write`, `it is an asm procedure` or `it calls 'x', which is not core-safe` |
+| `cannot call 'touch' (context any) from context core: it uses the static 'procs'` | a call from `core` to an `any` procedure that is not core-safe; the reason may also be `it calls through a procedure value`, `it uses sys.write`, `it is an asm procedure` (one whose body names a static or a procedure) or `it calls 'x', which is not core-safe` |
 | `static 'procs' is not in core and cannot be used in context core` | a static without `in core` in `core` code |
 | `a call through a procedure value in context core needs a procedure type in core` | a call through a value whose type is not `in core` |
 | `sys.write cannot be used in context core` | a `sys` intrinsic in `core` code |
@@ -775,6 +800,18 @@ Only with the restricted flag ([Restricted mode](#restricted-mode)).
 | `cpu intrinsics are not allowed in a run program` | a `cpu.` call other than `cpu.pause`, also an unknown one (at the call's line) |
 | `the built-in statics are not available in a run program` | a name that resolves to `handler_stubs`, `kernel_end`, `sys_services`, `sys_low`, `sys_high`, `sys_trap`, `sys_call` or `sys_index` (at the name's line) |
 | `integer literals cannot become pointers in a run program` | a non-zero integer literal where a pointer is expected, initializers included (at the literal's line) |
+
+### Targets
+
+Only for a target other than x86-64 ([Targets](#targets)).
+
+| Message | Cause |
+| --- | --- |
+| `port@ is x86-64 only; this build targets aarch64` | a `port@` type (at the line of its use) |
+| `guest@ is x86-64 only; this build targets aarch64` | a `guest@` type (at the line of its use) |
+| `handlers are x86-64 only; this build targets aarch64` | a `handler` (at its line) |
+| `atomic.add needs an 8-byte aligned word on aarch64; this one lies at byte 13 of its record` | an atomic on `&place` off its 8-byte boundary, for aarch64 |
+| `cpu.rdmsr is x86-64 only; this build targets aarch64` | `cpu.lgdt`, `cpu.lidt`, `cpu.invlpg`, `cpu.cr2`, `cpu.cr3`, `cpu.set_cr3`, `cpu.rdtsc`, `cpu.rdmsr` or `cpu.wrmsr`, each with its name (at the call's line) |
 
 See also: [types.md](types.md) · [declarations.md](declarations.md) ·
 [statements.md](statements.md) · [expressions.md](expressions.md)

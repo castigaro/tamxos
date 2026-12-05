@@ -322,7 +322,7 @@ before pmm may reuse the BootInfo's page; `efirt_init` maps those
 ranges, checks the signatures of the system and runtime tables and logs
 `kernel: uefi runtime services at …`. The runtime services' memory
 (types 5 and 6) is reserved as before, and the 4 GiB below are identity
-mapped. `kernel/efirt.tmxl` calls `GetVariable` and `SetVariable` in
+mapped. `kernel/arch/x86/efirt.tmxl` calls `GetVariable` and `SetVariable` in
 physical mode – TamXOs never calls `SetVirtualAddressMap` – through the
 `asm proc` `efirt_call` with the Microsoft x64 convention: interrupts
 off, SSE allowed in CR0 and CR4 for the call and restored afterwards,

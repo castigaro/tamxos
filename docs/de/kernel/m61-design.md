@@ -20,27 +20,27 @@ beantwortet Anfragen; `lib/guest.tmxl` gibt Programmen `guest_ask` und
 | --- | --- |
 | `seed/src/lang/sema.rs`, `ast.rs`, `guest_tests.rs` | der Space `Space::Guest` und seine Prüfungen im Seed, mit angenommenen und abgewiesenen Programmen |
 | `kernel/tamxl/check.tmxl`, `types.tmxl`, `ast.tmxl`, `parser.tmxl`, `tests/check_test.tmxl` | derselbe Space (`SP_GUEST` 6) und dieselben Prüfungen im selbst gehosteten Compiler |
-| `kernel/guest.tmxl` | `VM_PCI_DEVS` 6, die Arten `VM_VIRTIO_VSOCK` 4 und `VM_PCI_SHM` 5, `VM_SHM_BASE`, `VM_SHM_MAX`, die Konstanten `VM_VSOCK_*`, die Records `VmVsockConn`, `VmVsock`, `VmShm` als `Guest.vsock` und `Guest.shm`, `VmPciDev.bar2_written` |
-| `kernel/guestmem.tmxl` | die einzigen Leser und Schreiber des Gastspeichers (`gm_rd8/16/32/64`, `gm_wr8/16/32/64`, `gm_copy_in`, `gm_copy_out`, `gm_host`), der Seitengang darunter (`gm_at`, `gm_in`, `gm_out`, `gm_value_in`, `gm_value_out`) und die Records des Gast-Layouts `VirtqDescG`, `VirtqAvailG`, `VirtqUsedG`, `VirtqUsedElemG`, `VirtioBlkReqG`, `VirtioNetHdrG`, `VsockHdrG` |
-| `kernel/vmvirtq.tmxl` | `vmvq_next`, `vmvq_desc`, `vmvq_push`, `vmvq_no_interrupt` über `guest@`-Pfade; `vmvq_chain`, eine ganze Kette in einem Gang kopiert; die alten `vmvq_rd*`, `vmvq_wr*`, `vmvq_read`, `vmvq_write`, `vmvq_copy_in`, `vmvq_copy_out` und `vmvq_host` entfernt |
-| `kernel/vmblk.tmxl` | ein Gang je Anfrage in `[VmvqDesc; 128]`, die Kopie geprüft (`vmblk_data_ok`), der Header einmal gelesen; `vmblk_read`, `vmblk_write`, `vmblk_data_ok` nehmen die Kopie |
-| `kernel/vmnet.tmxl` | die Empfangskette einmal kopiert für den Platz und das Verteilen (`vmnet_room(chain, n)`, `vmnet_scatter(g, chain, n, buf, len)`); ein `trust guest@u8` je Sendepuffer |
-| `kernel/vmvcon.tmxl`, `kernel/vmboot.tmxl` | Puffer über `gm_copy_in`; das Laden von Kernel und Initrd über einen Seitenpuffer (`vmboot_page`) und `gm_copy_out`, `vmboot_copy(g, gpa, path, len, at, size)` |
-| `kernel/ept.tmxl` | `EPT_SHARED` (Bit 11), `ept_map_bits`, `ept_map_shared`, `ept_unmap`; `ept_free_pt` lässt geteilte Blätter in Ruhe |
-| `kernel/vmvsock.tmxl` | das vsock-Gerät und die Wirtsseite des Protokolls (`vmvsock_config`, `vmvsock_kick`, `vmvsock_poll`, `vmvsock_connect`, `vmvsock_state`, `vmvsock_send`, `vmvsock_recv`, `vmvsock_waiting`, `vmvsock_close`, `vmvsock_open_count`, `vmvsock_dev`, die Sperre) |
-| `kernel/vmshm.tmxl` | `vmshm_make`, `vmshm_free`, `vmshm_id`, `vmshm_release`, `VM_SHM_MIB` 4 |
-| `kernel/vmpci.tmxl` | das vsock- und das shm-Gerät in `vmpci_setup`, BAR2, keine Leitung für das shm-Gerät in `vmpci_intx_sync` |
-| `kernel/vmvirtio.tmxl` | Konfiguration und Benachrichtigung des vsock gehen an `vmvsock_config` und `vmvsock_kick`; `vmvirtio_dev` ist für die shm-Art falsch |
-| `kernel/vmint.tmxl` | `vmint_poll` ruft `vmvsock_poll` gleich nach `vmnet_poll` |
-| `kernel/vm.tmxl` | die CID und der geteilte Bereich in `vm_start_linux`, `vmshm_free` in `vm_end`, `vm_linux_extra`; die Anfrage-Maschine (`VmAsk`, `vm_ask_begin`, `vm_ask_step`, `vm_ask_end`, `vm_ask_frame`, `vm_ask_nudge`, `vm_guest_alive`, `vm_guest_of`, `VM_ASK_*`) |
-| `kernel/proc.tmxl` | die Dienste 52 `PROC_SYS_GUEST_ASK` und 53 `PROC_SYS_GUEST_SHM`, `ProcGuestAskReq`, `proc_sys_guest_ask`, `proc_sys_guest_shm`, `proc_ask_msg`, `PROC_ASK_SPINS` |
-| `kernel/shellvm.tmxl`, `kernel/shell.tmxl`, `kernel/ssh/ssh.tmxl` | `vm ask` als Shell-Job `SHELL_JOB_ASK` (`shell_vm_ask_step`, `shell_vm_ask_abort`), die Teile `vsock` und `shm` der Liste |
+| `kernel/virt/guest.tmxl` | `VM_PCI_DEVS` 6, die Arten `VM_VIRTIO_VSOCK` 4 und `VM_PCI_SHM` 5, `VM_SHM_BASE`, `VM_SHM_MAX`, die Konstanten `VM_VSOCK_*`, die Records `VmVsockConn`, `VmVsock`, `VmShm` als `Guest.vsock` und `Guest.shm`, `VmPciDev.bar2_written` |
+| `kernel/virt/guestmem.tmxl` | die einzigen Leser und Schreiber des Gastspeichers (`gm_rd8/16/32/64`, `gm_wr8/16/32/64`, `gm_copy_in`, `gm_copy_out`, `gm_host`), der Seitengang darunter (`gm_at`, `gm_in`, `gm_out`, `gm_value_in`, `gm_value_out`) und die Records des Gast-Layouts `VirtqDescG`, `VirtqAvailG`, `VirtqUsedG`, `VirtqUsedElemG`, `VirtioBlkReqG`, `VirtioNetHdrG`, `VsockHdrG` |
+| `kernel/virt/vmvirtq.tmxl` | `vmvq_next`, `vmvq_desc`, `vmvq_push`, `vmvq_no_interrupt` über `guest@`-Pfade; `vmvq_chain`, eine ganze Kette in einem Gang kopiert; die alten `vmvq_rd*`, `vmvq_wr*`, `vmvq_read`, `vmvq_write`, `vmvq_copy_in`, `vmvq_copy_out` und `vmvq_host` entfernt |
+| `kernel/virt/vmblk.tmxl` | ein Gang je Anfrage in `[VmvqDesc; 128]`, die Kopie geprüft (`vmblk_data_ok`), der Header einmal gelesen; `vmblk_read`, `vmblk_write`, `vmblk_data_ok` nehmen die Kopie |
+| `kernel/virt/vmnet.tmxl` | die Empfangskette einmal kopiert für den Platz und das Verteilen (`vmnet_room(chain, n)`, `vmnet_scatter(g, chain, n, buf, len)`); ein `trust guest@u8` je Sendepuffer |
+| `kernel/virt/vmvcon.tmxl`, `kernel/virt/vmboot.tmxl` | Puffer über `gm_copy_in`; das Laden von Kernel und Initrd über einen Seitenpuffer (`vmboot_page`) und `gm_copy_out`, `vmboot_copy(g, gpa, path, len, at, size)` |
+| `kernel/virt/ept.tmxl` | `EPT_SHARED` (Bit 11), `ept_map_bits`, `ept_map_shared`, `ept_unmap`; `ept_free_pt` lässt geteilte Blätter in Ruhe |
+| `kernel/virt/vmvsock.tmxl` | das vsock-Gerät und die Wirtsseite des Protokolls (`vmvsock_config`, `vmvsock_kick`, `vmvsock_poll`, `vmvsock_connect`, `vmvsock_state`, `vmvsock_send`, `vmvsock_recv`, `vmvsock_waiting`, `vmvsock_close`, `vmvsock_open_count`, `vmvsock_dev`, die Sperre) |
+| `kernel/virt/vmshm.tmxl` | `vmshm_make`, `vmshm_free`, `vmshm_id`, `vmshm_release`, `VM_SHM_MIB` 4 |
+| `kernel/virt/vmpci.tmxl` | das vsock- und das shm-Gerät in `vmpci_setup`, BAR2, keine Leitung für das shm-Gerät in `vmpci_intx_sync` |
+| `kernel/virt/vmvirtio.tmxl` | Konfiguration und Benachrichtigung des vsock gehen an `vmvsock_config` und `vmvsock_kick`; `vmvirtio_dev` ist für die shm-Art falsch |
+| `kernel/virt/vmint.tmxl` | `vmint_poll` ruft `vmvsock_poll` gleich nach `vmnet_poll` |
+| `kernel/virt/vm.tmxl` | die CID und der geteilte Bereich in `vm_start_linux`, `vmshm_free` in `vm_end`, `vm_linux_extra`; die Anfrage-Maschine (`VmAsk`, `vm_ask_begin`, `vm_ask_step`, `vm_ask_end`, `vm_ask_frame`, `vm_ask_nudge`, `vm_guest_alive`, `vm_guest_of`, `VM_ASK_*`) |
+| `kernel/proc.tmxl` | die Dienste 52 `PROC_SYS_GUEST_ASK` und 53 `PROC_SYS_GUEST_SHM`, `ProcGuestAskReq`, `proc_sys_guest_ask` (seit M85d `virt_sys_guest_ask` in `kernel/virt/vmsys.tmxl`), `proc_sys_guest_shm` (seit M85d `virt_sys_guest_shm`), `proc_ask_msg`, `PROC_ASK_SPINS` |
+| `kernel/virt/shellvm.tmxl`, `kernel/shell.tmxl`, `kernel/ssh/ssh.tmxl` | `vm ask` als Shell-Job `SHELL_JOB_ASK` (`shell_vm_ask_step`, `shell_vm_ask_abort`), die Teile `vsock` und `shm` der Liste |
 | `kernel/main.tmxl` | bettet `lib/guest.tmxl` ein |
 | `lib/sys.tmxl`, `lib/guest.tmxl` | `SYS_GUEST_ASK` 52, `SYS_GUEST_SHM` 53; die Codes, `GuestAskReq`, `guest_ask`, `guest_ask_str`, `guest_shm`, `guest_code_text` |
 | `programs/ask.tmxl` | fragt den Daemon unter Last und prüft den geteilten Bereich |
 | `docker/guest/tamxd.c`, `Dockerfile`, `make-guest.sh` | der Daemon, statisch gebaut; die vsock-Module; `/init` startet den Daemon |
-| `kernel/tests/guestmem_test.tmxl`, `vmvsock_test.tmxl`, `vmshm_test.tmxl` | Host-Tests der neuen Teile |
-| `kernel/tests/ept_test.tmxl`, `vmvirtq_test.tmxl`, `vmpci_test.tmxl`, `vmvirtio_test.tmxl`, `vmint_test.tmxl`, `vmblk_test.tmxl`, `vmnet_test.tmxl`, `vmvcon_test.tmxl`, `vmdev_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl` | die Ergänzungen der bestehenden Tests |
+| `kernel/virt/tests/guestmem_test.tmxl`, `vmvsock_test.tmxl`, `vmshm_test.tmxl` | Host-Tests der neuen Teile |
+| `kernel/virt/tests/ept_test.tmxl`, `vmvirtq_test.tmxl`, `vmpci_test.tmxl`, `vmvirtio_test.tmxl`, `vmint_test.tmxl`, `vmblk_test.tmxl`, `vmnet_test.tmxl`, `vmvcon_test.tmxl`, `vmdev_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl` | die Ergänzungen der bestehenden Tests |
 | `scripts/guest-test.ps1` | der Connector auf `tamxos-next` |
 
 ## Der Space guest@ in den Gerätemodellen
@@ -74,13 +74,13 @@ Die Trust-Zählung des Builds ist das Maß:
 
 | Datei | `trust guest@` | Was jedes ist |
 | --- | --- | --- |
-| `kernel/vmvirtq.tmxl` | 4 | der verfügbare Ring in `vmvq_next`, der Deskriptor in `vmvq_desc`, der benutzte Ring in `vmvq_push`, die Flags des verfügbaren Rings in `vmvq_no_interrupt` |
-| `kernel/vmblk.tmxl` | 5 | der Anfrage-Header, das Statusbyte, die Antwort von get id, die Datenstücke eines Lesens und eines Schreibens |
-| `kernel/vmnet.tmxl` | 2 | ein Sendepuffer beim Sammeln, ein Empfangsdeskriptor beim Verteilen |
-| `kernel/vmvcon.tmxl` | 1 | ein Sendepuffer |
-| `kernel/vmboot.tmxl` | 1 | eine Seite des Kernels oder der Initrd |
-| `kernel/vmvsock.tmxl` | 3 | ein Sende-Header (zehn Felder, jedes einmal gelesen), ein Stück Nutzdaten, ein beschreibbarer Empfangsdeskriptor |
-| `kernel/guestmem.tmxl` | 0 | (11 `trust u64 p`, eins je Leser oder Schreiber, zurück zu einer Adresse für den Gang) |
+| `kernel/virt/vmvirtq.tmxl` | 4 | der verfügbare Ring in `vmvq_next`, der Deskriptor in `vmvq_desc`, der benutzte Ring in `vmvq_push`, die Flags des verfügbaren Rings in `vmvq_no_interrupt` |
+| `kernel/virt/vmblk.tmxl` | 5 | der Anfrage-Header, das Statusbyte, die Antwort von get id, die Datenstücke eines Lesens und eines Schreibens |
+| `kernel/virt/vmnet.tmxl` | 2 | ein Sendepuffer beim Sammeln, ein Empfangsdeskriptor beim Verteilen |
+| `kernel/virt/vmvcon.tmxl` | 1 | ein Sendepuffer |
+| `kernel/virt/vmboot.tmxl` | 1 | eine Seite des Kernels oder der Initrd |
+| `kernel/virt/vmvsock.tmxl` | 3 | ein Sende-Header (zehn Felder, jedes einmal gelesen), ein Stück Nutzdaten, ein beschreibbarer Empfangsdeskriptor |
+| `kernel/virt/guestmem.tmxl` | 0 | (11 `trust u64 p`, eins je Leser oder Schreiber, zurück zu einer Adresse für den Gang) |
 
 `vmblk` zeigt, was die Regeln brachten: Vor M61 ging es eine Kette
 einmal zum Prüfen und noch einmal zum Übertragen, und der Gast konnte
@@ -90,7 +90,7 @@ die Kopie.
 
 ## Die Leser von guestmem
 
-`kernel/guestmem.tmxl` ist der einzige Code, der gastphysischen
+`kernel/virt/guestmem.tmxl` ist der einzige Code, der gastphysischen
 Speicher liest oder schreibt. Jeder Leser und Schreiber ist `in any`
 und wandelt seinen einen Gastzeiger mit `trust u64`; der Seitengang
 geht über `ept_host_frame(g.ept, ...)`, Seite für Seite, und antwortet
@@ -293,7 +293,7 @@ Offsets darin.
 
 ## Die Anfrage-Maschine und die Dienste 52 und 53
 
-`kernel/vm.tmxl` hält eine Anfrage-Maschine, die der Dienst und die
+`kernel/virt/vm.tmxl` hält eine Anfrage-Maschine, die der Dienst und die
 Shell teilen. Ein `VmAsk` hält Platz und Prozess-Id des Gasts, die
 Verbindung, die Phase, die Frist, die Länge der Antwort, die genommenen
 Bytes, die Bytes der Länge bisher, die Obergrenze, ob der letzte
@@ -416,11 +416,11 @@ tx 18 shm 4M id 513 262668K con 21345`.
 
 ## Tests
 
-- `kernel/tests/guestmem_test.tmxl`: jeder Leser und Schreiber auf
+- `kernel/virt/tests/guestmem_test.tmxl`: jeder Leser und Schreiber auf
   einem Gast aus dem Test-pmm, Seitenübergänge, nicht abgebildete
   Seiten abgewiesen, `gm_host`, Records Feld für Feld über Pfade
   gelesen, eine Tabelle mit einem `for`-Zähler gelesen.
-- `kernel/tests/vmvsock_test.tmxl`: ein Connect legt ein REQUEST mit
+- `kernel/virt/tests/vmvsock_test.tmxl`: ein Connect legt ein REQUEST mit
   dem richtigen Header in die Empfangswarteschlange; ein RESPONSE vom
   Gast öffnet es; ein Send wird ein RW mit den Kreditfeldern; ein RW vom
   Gast landet in `in_buf`, `recv` gibt es und erhöht `fwd_cnt`; ein
@@ -429,20 +429,20 @@ tx 18 shm 4M id 513 262668K con 21345`.
   REQUEST vom Gast bekommt ein RST; zwei Verbindungen zugleich; eine zu
   kurze Kette gezählt; die Sperre genommen und gegeben; ein Gast, der
   fort ist; `pmm_free_frames` am Ende wie zuvor.
-- `kernel/tests/vmshm_test.tmxl`: die Absagen, der Bereich bei den
+- `kernel/virt/tests/vmshm_test.tmxl`: die Absagen, der Bereich bei den
   Adressen des BAR über `ept_host_frame` abgebildet, ein mit `gm_wr8`
   geschriebenes Byte im Frame des Bereichs gesehen, der Bereich über
   den Gast hinaus behalten, solange ein Programm ihn abbildet, und mit
   der letzten Referenz freigegeben, `pmm_free_frames` am Ende wie zuvor.
-- `kernel/tests/ept_test.tmxl` (19): `ept_map_shared`, `ept_unmap`,
+- `kernel/virt/tests/ept_test.tmxl` (19): `ept_map_shared`, `ept_unmap`,
   `ept_free`, das die Frames eines Bereichs in Ruhe lässt.
-  `kernel/tests/vmvirtq_test.tmxl` (12): `vmvq_chain`.
-  `kernel/tests/vmpci_test.tmxl` (2, 13a, 13b, 14): die Belegung mit und
+  `kernel/virt/tests/vmvirtq_test.tmxl` (12): `vmvq_chain`.
+  `kernel/virt/tests/vmpci_test.tmxl` (2, 13a, 13b, 14): die Belegung mit und
   ohne Platte, der Header des vsock (BAR0 `0xC100`, BAR1 `0xFEB04000`,
   Leitung 13, drei Warteschlangen), der Header des shm-Geräts und die
-  Größenmaske seines BAR2. `kernel/tests/vmvirtio_test.tmxl` (12): die
+  Größenmaske seines BAR2. `kernel/virt/tests/vmvirtio_test.tmxl` (12): die
   Konfiguration des vsock und eine Sendebenachrichtigung, die
-  `vmvsock_kick` erreicht. `kernel/tests/vmint_test.tmxl` (16): ein dem
+  `vmvsock_kick` erreicht. `kernel/virt/tests/vmint_test.tmxl` (16): ein dem
   Gast geschuldetes REQUEST steht als MSI-X-Vektor der vsock-Warteschlange
   an. `vmblk_test`, `vmnet_test` und `vmvcon_test` gingen auf `gm_*`
   über; `vmdev_test` (22) liest hinter den sechs Plätzen des Busses

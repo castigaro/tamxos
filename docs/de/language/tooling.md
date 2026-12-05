@@ -27,14 +27,25 @@ cargo run -q --release -- run ../kernel/tests/pci_test.tmxl
 | Befehl | Wirkung |
 | --- | --- |
 | `tamxlc build <manifest.toml> [--out <dir>] [--no-kernel]` | assembliert Stage 1 und Stage 2, schreibt die `[generated]`-Dateien, übersetzt den Kernel mit dem Boot-Einstiegs-Stub und schreibt Disk-Image, Map und Listing nach `<dir>` (Standard `build`); mit einem Abschnitt `[efi]` auch den UEFI-Loader |
-| `tamxlc check [--restricted] <file.tmxl>...` | parst, prüft und erzeugt Code mit dem Host-Einstiegs-Stub für die angegebenen Wurzeldateien und alles, was sie benutzen; führt nichts aus; `kmain` ist optional |
-| `tamxlc run [--restricted] <file.tmxl>...` | wie `check`, lädt den Code danach in ausführbaren Speicher des `tamxlc`-Prozesses, füllt die eingebauten Slots, ruft `kmain(0)` auf einem eigenen Stack auf und gibt `result: N` aus |
+| `tamxlc check [--restricted] [--target <name>] <file.tmxl>...` | parst, prüft und erzeugt Code mit dem Host-Einstiegs-Stub für die angegebenen Wurzeldateien und alles, was sie benutzen; führt nichts aus; `kmain` ist optional |
+| `tamxlc run [--restricted] [--target <name>] <file.tmxl>...` | wie `check`, lädt den Code danach in ausführbaren Speicher des `tamxlc`-Prozesses, füllt die eingebauten Slots, ruft `kmain(0)` auf einem eigenen Stack auf und gibt `result: N` aus; für aarch64 lässt es den Code in QEMU laufen |
 
 - `--no-kernel` baut ein Image nur mit dem Boot-Code („note: building
   without a kernel“). Der Docker-Build reicht zusätzliche Flags über das
   Build-Argument `MYC_FLAGS` durch.
 - `check` und `run` akzeptieren `--listing`, das den erzeugten Code auf die
   Standardfehlerausgabe schreibt.
+- `--target x86_64` (der Standard) oder `--target aarch64` nennt die
+  Maschine, für die das Programm geprüft wird
+  ([checker.md](checker.md#ziele), ADR 0119); für aarch64 erzeugt `check`
+  AArch64-Code und gibt `checked for aarch64: …, image H` mit einem Hash
+  des Images aus, wie `check --target aarch64` der Shell auf TamXOs
+  (ADR 0131), und `run` lässt ihn
+  in QEMUs Maschine `virt` laufen (ADR 0130): `TAMXLC_QEMU` nennt
+  `qemu-system-aarch64`, sonst wird der Pfad und unter Windows
+  `C:\Program Files\qemu` durchsucht. Eine gescheiterte Indexprüfung,
+  eine gescheiterte Prüfung der Sandbox, eine Division durch null und
+  jede andere Ausnahme beenden den Lauf mit einer Fehlermeldung.
 - `--restricted` prüft im eingeschränkten Modus, den `run` auf TamXOs
   benutzt: kein `trust`, keine Typen `port@`, `mmio@` oder `phys@`, kein
   `asm proc`, kein `handler`, kein `cpu`-Intrinsic außer `cpu.pause`, keine
@@ -104,7 +115,7 @@ stage2_sectors = 8
 load_address = 0x100000
 entry = "kmain"
 stack_size = 65536
-sources = ["kernel/main.tmxl"]
+sources = ["kernel/arch/x86/root.tmxl"]
 
 [efi]
 out = "tamxos.efi"
@@ -118,6 +129,9 @@ loader = "boot/uefi.asm"
 | `image.stage2_sectors` | Ganzzahl | 8 | für Stage 2 reservierte Sektoren |
 | `kernel.load_address` | Ganzzahl | `0x100000` | Adresse, an der der Kernel läuft; absolute Datenadressen werden daraus berechnet |
 | `kernel.stack_size` | Ganzzahl | 65536 | Größe des Boot-Stacks hinter dem bss |
+| `kernel.target` | Zeichenkette | `"x86_64"` | die Maschine, `x86_64` oder `aarch64` (ADR 0119); ein Build für aarch64 liest `image.out`, `image.loader` und `image.base` statt der Stufen und `[efi]` (ADR 0132) |
+| `image.loader` | Zeichenkette | Pflicht für aarch64 | der aarch64-Lader, assembliert bei `image.base`; sein Label `kernel` muss `kernel.load_address` sein, sein Label `image_size` nimmt die Größe des Image mit bss und Stack des Kernels auf |
+| `image.base` | Ganzzahl | Pflicht für aarch64 | die Adresse, an der das Image läuft, `0x40200000` in der Maschine `virt` von QEMU |
 | `kernel.sources` | Liste von Strings | erforderlich | Wurzeldateien; der Compiler auf TamXOs nimmt genau eine |
 | `kernel.entry` | String | – | wird nicht gelesen; der Einstieg ist immer `kmain` |
 | `[generated]` | `"path" = "VAR"` | – | schreibt vor dem Übersetzen den hexdekodierten Wert von `VAR` nach `path` |
@@ -285,8 +299,8 @@ ausübt und über sein Ergebnis berichtet.
   des Kernels auf mitschneidende Prozeduren (`shell_test.tmxl`).
 
 ```
--- Host test of the PCI configuration address encoding.
-use "../pci.tmxl"
+-- Host test of the address that pcicfg.tmxl writes to port 0xCF8.
+use "../pcicfg.tmxl"
 
 proc kmain(u: u64) -> u64 in boot
     if pci_address(0, 0, 0, 0) != 0x80000000 then return 1 end

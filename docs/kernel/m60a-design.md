@@ -10,21 +10,21 @@ the serial port. M60b adds virtio-net.
 
 | File | What |
 | --- | --- |
-| `kernel/guest.tmxl` | the records `VmVirtq`, `VmPciDev`, `VmPci`, `VmBlk`; `Guest.pci`, `blk`, `uid`, `admin`; the constants `VM_PCI_*`, `VM_VQ_PER_DEV`, `VM_VIRTIO_*` |
-| `kernel/ept.tmxl` | `ept_map`: one page outside the guest's RAM onto a frame, the tables on the way counted |
-| `kernel/vmpci.tmxl` | the bus: the configuration ports (`vmpci_in`, `vmpci_out`), the headers byte by byte (`vmpci_cfg_byte`, `vmpci_cfg_write`), BAR sizing, MSI-X (`vmpci_msix_fire`, `vmpci_msix_poll`), INTx (`vmpci_intx`, `vmpci_intx_sync`), `vmpci_setup` |
-| `kernel/vmvirtq.tmxl` | the legacy split virtqueue in guest memory: the copies by guest physical address (`vmvq_copy_in`, `vmvq_copy_out`, `vmvq_read`, `vmvq_write`, `vmvq_rd16/32/64`, `vmvq_wr16/32`), the layout, `vmvq_next`, `vmvq_desc`, the walk (`VmvqWalk`), `vmvq_push`, `vmvq_no_interrupt` |
-| `kernel/vmvirtio.tmxl` | the legacy register file in BAR0 (`vmvirtio_in`, `vmvirtio_out`), the reset, the notify, `vmvirtio_interrupt` |
-| `kernel/vmblk.tmxl` | virtio-blk: the configuration, the request chain, read, write, flush, get id, the status byte |
-| `kernel/vmvcon.tmxl` | virtio-console: the configuration, the transmit queue into the console ring |
-| `kernel/vmdisk.tmxl` | the image behind the disk: `vmdisk_sectors`, `vmdisk_read`, `vmdisk_write`, `vmdisk_flush` inside `fs` |
-| `kernel/vmdev.tmxl` | the configuration ports `0xCF8`–`0xCFF` and the BAR0 ports `0xC000`–`0xC0FF` before the byte-wide devices |
-| `kernel/vmint.tmxl` | `vmint_poll` also delivers MSI-X entries whose mask cleared and puts every device's INTx level on its line |
-| `kernel/vm.tmxl` | `vm_disk_attach`, `g.uid` and `g.admin`, `vmpci_setup` in `vm_start_linux`, `vm_linux_extra` with the MSI-X pages |
-| `kernel/shellvm.tmxl`, `kernel/shell.tmxl` | `vm disk`, the disk in the listing, the usage and help lines |
+| `kernel/virt/guest.tmxl` | the records `VmVirtq`, `VmPciDev`, `VmPci`, `VmBlk`; `Guest.pci`, `blk`, `uid`, `admin`; the constants `VM_PCI_*`, `VM_VQ_PER_DEV`, `VM_VIRTIO_*` |
+| `kernel/virt/ept.tmxl` | `ept_map`: one page outside the guest's RAM onto a frame, the tables on the way counted |
+| `kernel/virt/vmpci.tmxl` | the bus: the configuration ports (`vmpci_in`, `vmpci_out`), the headers byte by byte (`vmpci_cfg_byte`, `vmpci_cfg_write`), BAR sizing, MSI-X (`vmpci_msix_fire`, `vmpci_msix_poll`), INTx (`vmpci_intx`, `vmpci_intx_sync`), `vmpci_setup` |
+| `kernel/virt/vmvirtq.tmxl` | the legacy split virtqueue in guest memory: the copies by guest physical address (`vmvq_copy_in`, `vmvq_copy_out`, `vmvq_read`, `vmvq_write`, `vmvq_rd16/32/64`, `vmvq_wr16/32`), the layout, `vmvq_next`, `vmvq_desc`, the walk (`VmvqWalk`), `vmvq_push`, `vmvq_no_interrupt` |
+| `kernel/virt/vmvirtio.tmxl` | the legacy register file in BAR0 (`vmvirtio_in`, `vmvirtio_out`), the reset, the notify, `vmvirtio_interrupt` |
+| `kernel/virt/vmblk.tmxl` | virtio-blk: the configuration, the request chain, read, write, flush, get id, the status byte |
+| `kernel/virt/vmvcon.tmxl` | virtio-console: the configuration, the transmit queue into the console ring |
+| `kernel/virt/vmdisk.tmxl` | the image behind the disk: `vmdisk_sectors`, `vmdisk_read`, `vmdisk_write`, `vmdisk_flush` inside `fs` |
+| `kernel/virt/vmdev.tmxl` | the configuration ports `0xCF8`–`0xCFF` and the BAR0 ports `0xC000`–`0xC0FF` before the byte-wide devices |
+| `kernel/virt/vmint.tmxl` | `vmint_poll` also delivers MSI-X entries whose mask cleared and puts every device's INTx level on its line |
+| `kernel/virt/vm.tmxl` | `vm_disk_attach`, `g.uid` and `g.admin`, `vmpci_setup` in `vm_start_linux`, `vm_linux_extra` with the MSI-X pages |
+| `kernel/virt/shellvm.tmxl`, `kernel/shell.tmxl` | `vm disk`, the disk in the listing, the usage and help lines |
 | `docker/guest/make-guest.sh` | the disk's modules in the initramfs, `/init` loads them, more applets |
-| `kernel/tests/vmpci_test.tmxl`, `vmvirtq_test.tmxl`, `vmvirtio_test.tmxl`, `vmblk_test.tmxl`, `vmvcon_test.tmxl`, `vmdisk_test.tmxl` | host tests of the new modules |
-| `kernel/tests/vmdev_test.tmxl`, `vmint_test.tmxl`, `ept_test.tmxl`, `vmexit_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl` | the additions to the existing tests |
+| `kernel/virt/tests/vmpci_test.tmxl`, `vmvirtq_test.tmxl`, `vmvirtio_test.tmxl`, `vmblk_test.tmxl`, `vmvcon_test.tmxl`, `vmdisk_test.tmxl` | host tests of the new modules |
+| `kernel/virt/tests/vmdev_test.tmxl`, `vmint_test.tmxl`, `ept_test.tmxl`, `vmexit_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl` | the additions to the existing tests |
 | `scripts/vm-linux-test.ps1` | the disk round trip on `tamxos-next` |
 
 ## The records
@@ -110,7 +110,7 @@ last wrote, byte by byte; while it holds all ones, BAR0 reads
 `0xFFFFFFC1` (64 ports, I/O) and BAR1 `0xFFFFF000` (one page), and any
 other value reads the fixed base. Nothing moves a BAR. Linux reads the
 interrupt line register for INTx, since the guest has no routing table.
-The places are the constants of `kernel/guest.tmxl`: `VM_PCI_IO_BASE`
+The places are the constants of `kernel/virt/guest.tmxl`: `VM_PCI_IO_BASE`
 `0xC000` and `VM_PCI_IO_STEP` `0x40` for BAR0, `VM_PCI_MEM_BASE`
 `0xFEB00000` for BAR1, `VM_PCI_PBA` `0x800` in that page and
 `VM_PCI_LINE_FIRST` 10 for the first INTx line.
@@ -253,7 +253,7 @@ and every sector inside its image.
 
 ### The image
 
-`kernel/vmdisk.tmxl` is the image behind the disk: `/vm/<name>/disk` on
+`kernel/virt/vmdisk.tmxl` is the image behind the disk: `/vm/<name>/disk` on
 TamFS, sectors of 512 bytes. `vmdisk_read(g, sector, dst, n)` and
 `vmdisk_write(g, sector, src, n)` move n bytes, a multiple of 512, and
 refuse a guest without a disk and anything past the end
@@ -329,7 +329,7 @@ initrd is about 1.75 MB; the command line is unchanged.
 
 ## Tests
 
-- `kernel/tests/vmpci_test.tmxl`: Linux's type-1 check and the sanity
+- `kernel/virt/tests/vmpci_test.tmxl`: Linux's type-1 check and the sanity
   check's host bridge; the disk's and the console's headers read as
   bytes, words and dwords; an empty slot, another function, another
   bus and a clear enable bit; BAR sizing and its restore, BAR2 and the
@@ -338,44 +338,44 @@ initrd is about 1.75 MB; the command line is unchanged.
   entry waiting in the PBA; the function mask; the INTx level; a guest
   without a disk; `ept_free` giving every counted frame back; a setup
   that runs out of frames.
-- `kernel/tests/vmvirtq_test.tmxl`: the layout for 8, 128 and 256
+- `kernel/virt/tests/vmvirtq_test.tmxl`: the layout for 8, 128 and 256
   entries; a value and a 300-byte buffer across a page boundary;
   unmapped memory; chains of one and three descriptors; the used ring;
   indexes wrapping past 65536; a cycle and a descriptor out of range
   stopped.
-- `kernel/tests/vmvirtio_test.tmxl`: Linux's legacy probe (status 0,
+- `kernel/virt/tests/vmvirtio_test.tmxl`: Linux's legacy probe (status 0,
   ACKNOWLEDGE, DRIVER, features, queue select and size, queue address,
   DRIVER_OK); the configuration with and without MSI-X; a vector read
   back as `VM_PCI_NONE`; a notify reaching the console with the MSI-X
   vector `0x51`; INTx on line 11 lowered by reading the ISR status; the
   no-interrupt flag; the reset; a notify on a queue without a ring.
-- `kernel/tests/vmblk_test.tmxl` (with `vmdisk` and no image, so every
+- `kernel/virt/tests/vmblk_test.tmxl` (with `vmdisk` and no image, so every
   transfer fails and no file system is touched): status bytes, used
   lengths and counts; the id, whole and cut short; an unsupported type;
   four kinds of malformed chain, a chain without a status byte, a chain
   of one descriptor; two chains in one notify.
-- `kernel/tests/vmvcon_test.tmxl`: the configuration; chains of one and
+- `kernel/virt/tests/vmvcon_test.tmxl`: the configuration; chains of one and
   three descriptors (one across a page, one device-writable and
   skipped); two chains in one notify; a buffer in unmapped memory
   skipped; receive buffers left waiting.
-- `kernel/tests/vmdisk_test.tmxl` (the RAM file system of
+- `kernel/virt/tests/vmdisk_test.tmxl` (the RAM file system of
   `kernel/tests/fs_outside.tmxl`): a guest without a disk refused; a
   sparse 1 MiB image at `vm/t/disk` reading zeros at its start and end;
   4096 bytes written at sector 8 and read back with the sectors around
   them still zero; a write at the last sector keeping the size; bounds
   refused; a plain user refused on a file with mode 060 that an admin
   may read; a removed image no longer read.
-- `kernel/tests/vmdev_test.tmxl` (21, 22): the PCI ports and the BAR0
-  registers in 1, 2 and 4 bytes. `kernel/tests/vmint_test.tmxl` (11 to
+- `kernel/virt/tests/vmdev_test.tmxl` (21, 22): the PCI ports and the BAR0
+  registers in 1, 2 and 4 bytes. `kernel/virt/tests/vmint_test.tmxl` (11 to
   14): an MSI-X fire reaching the IRR; a masked entry delivered after
   its mask cleared; INTx on line 10 taken as `0x3A` and falling when
   the ISR status is read; the command register's INTx disable.
-  `kernel/tests/ept_test.tmxl` (15 to 18): a device page at
+  `kernel/virt/tests/ept_test.tmxl` (15 to 18): a device page at
   `0xFEB00000` beside a guest of four pages with its two tables; a
   second map refused, as are a RAM page, an unaligned page, a page
   beyond the span, a zero frame and a zero root; a second device page
   in the same table; `ept_free` giving back all 12 frames.
-  `kernel/tests/vmexit_test.tmxl` (19, 20): 4-byte and 2-byte `in` from
+  `kernel/virt/tests/vmexit_test.tmxl` (19, 20): 4-byte and 2-byte `in` from
   a port nothing answers, `0xCFC` without a device, the address
   register through a 4-byte `out` and `in`. `kernel/tests/proc_test.tmxl`
   (451): `vm_disk_attach` without an image, with a 64 KiB image and

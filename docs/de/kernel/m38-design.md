@@ -10,7 +10,7 @@ Version 0.15.0.
 | Datei | Was |
 | --- | --- |
 | `kernel/clock.tmxl` | die Zonentabelle, `clock_dst_at`, `clock_offset_at`, `clock_local_at`, Namen in `/etc/timezone` |
-| `kernel/smp.tmxl` | `smp_restart`, der behaltene Stack, `crash` und `core_fault_now` |
+| `kernel/smp.tmxl` | `smp_restart`, der behaltene Stack, `crash` und `core_fault_now` (seit M85c `arch_fault_now` in `kernel/arch/x86/cores.tmxl`) |
 | `kernel/proc.tmxl` | der Neustart in `proc_cores`, `start -t` in den Run-Puffer (`proc_lent`) |
 | `kernel/tamxl/run.tmxl` | `run_too_large`, `run_lent`, `run_buffer_base` |
 | `kernel/shell.tmxl` | `cores`, `timezone -l` und Zonen, `date` mit dem Kürzel, `top` mit `off` und Neustarts |
@@ -27,7 +27,7 @@ der Index plus eins, 0 für einen festen Versatz in `clock_tz_abs` und
 eine Zone deren Standardversatz halten. `clock_offset_at(t)` liefert den
 Versatz in Minuten zum Zeitpunkt `t`: den festen oder den der Zone mit
 einer Stunde mehr, solange `clock_dst_at` gilt. Die Regeln verwenden die
-Tagesnummern von `rtc_days` und den Wochentag `(d + 4) % 7` (Tag 0, der
+Tagesnummern von `civil_days` und den Wochentag `(d + 4) % 7` (Tag 0, der
 1970-01-01, war ein Donnerstag):
 
 - EU: von `sunday_before(31. März)` bis `sunday_before(31. Oktober)`,

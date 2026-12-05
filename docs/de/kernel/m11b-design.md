@@ -14,7 +14,7 @@ Drei weitere reservierte Namen nach `sys_services`, in dieser Reihenfolge:
 `sys_low : u64`, `sys_high : u64`, `sys_trap : u64` (alle null, bss). Regel 6
 des eingeschränkten Checkers deckt sie wie die anderen eingebauten Statics ab.
 Der Kernel füllt `sys_low` mit `run_base`, `sys_high` mit `run_base +
-run_cap` und `sys_trap` mit der Adresse von `run_trap`; der Host-Harness füllt
+run_cap` und `sys_trap` mit der Adresse von `run_trap` (seit M85c in `kernel/arch/x86/switch.tmxl`, seine Adresse von `arch_gate_run_trap`); der Host-Harness füllt
 `sys_low`/`sys_high` mit Anfang und Ende der Abbildung und `sys_trap` mit einem
 zweiten Thunk, der ... zurückgibt (siehe unten).
 
@@ -99,7 +99,7 @@ geprüft.
   ```
 
   (`run_fault_addr` und `run_outcome` sind die vorhandenen `u64`-Statics;
-  `RUN_BOUNDS` ist 3; `run_program` löscht `run_active`, nachdem `run_call`
+  `RUN_BOUNDS` ist 3; `run_program` löscht `run_active`, nachdem `run_call` (seit M85c `arch_run_call`)
   zurückgekehrt ist, was über `.recover` geschieht.) Die Shell gibt `fault:
   bounds at 0x<addr>` aus.
 - `scripts/run-safety-test.ps1` erhält `oob.tmxl` (schreibt über einen Index weit

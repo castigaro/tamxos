@@ -26,7 +26,7 @@ domain desk after mem, usb, fs      the screen, the windows, the console, the in
 Outside the domain: `kernel/deskcore.tmxl` (the first core's side),
 `kernel/pterm.tmxl` (shell panes of programs, which draw inside `desk`),
 `kernel/net/remote.tmxl` (the viewers), `kernel/unlock.tmxl` (the
-passphrase prompt, which draws inside `desk`), `kernel/ps2.tmxl` (the
+passphrase prompt, which draws inside `desk`), `kernel/arch/x86/ps2.tmxl` (the
 rings, now shared). `kernel/term.tmxl` and `kernel/dialog.tmxl` keep no
 statics: what they draw reaches `desk`, so they are called inside it.
 
@@ -143,8 +143,8 @@ window drag in two of four runs.
   `gen`.
 - Hooks: proc's window hooks point at `desk_prog_*`, `proc_shell_open`
   at `desk_open_shell_at`, whose directory waits in `desk_shell_cwd`
-  for the shell; the PS/2 handlers set `ps2_kick` and call
-  `ps2_irq_wake` (→ `desk_wake_idle`); `desk_core_poll` calls
+  for the shell; the PS/2 handlers set `ps2_kick` (since M85c read through `arch_input_kicked`) and call
+  `ps2_irq_wake` (since M85c set through `arch_input_wake`) (→ `desk_wake_idle`); `desk_core_poll` calls
   `desk_input_poll`.
 - `desktop_pump` asks `sock_ip`, the host name and `clock_local` only
   once a second, since `clock_local` reads the RTC.

@@ -1423,12 +1423,13 @@ The host test:
 ```
 -- Exercise 12.1: a hello command for the kernel shell, tested on a shell instance with a capturing hook (result: 0).
 use "../../../kernel/shell.tmxl"
+use "../../../kernel/arch/x86/kernel.tmxl"
 
 -- Greets the argument, or the world when there is none.
 proc shell_cmd_hello(s: @Shell) in any
     shell_puts(s, "hello, ")
     if s.arg_end > s.arg_start then
-        s.write(&s.line[s.arg_start], s.arg_end - s.arg_start)
+        shell_emit(s, &s.line[s.arg_start], s.arg_end - s.arg_start)
     else
         shell_puts(s, "world")
     end
@@ -1451,7 +1452,9 @@ proc hello_cap_write(p: @u8, n: u64) in any
     end
 end
 
+-- The shell keeps its output until shell_flush, so the comparison writes out what it held first.
 proc hello_cap_is(s: str) -> bool in any
+    shell_flush(&hello_shell)
     if hello_cap_len != s.len then return false end
     for i in 0 .. s.len do
         if hello_cap[i] != s.bytes[i] then return false end
@@ -1489,7 +1492,10 @@ end
 `hello_type` does what the shell does with a finished line: it fills `line`
 and `len` and calls `shell_parse`, which sets `arg_start` and `arg_end`. The
 test names carry the prefix `hello_` because the shell and everything it
-uses share the program's global namespace.
+uses share the program's global namespace. The argument goes to
+`shell_emit`, which takes bytes from an address as `shell_puts` takes a
+`str`; `hello_cap_is` calls `shell_flush` first, because the shell keeps
+what a command prints until then.
 
 Wiring it into the kernel: move `shell_cmd_hello` above
 `proc shell_execute` in `kernel/shell.tmxl` and add
@@ -1513,6 +1519,7 @@ steps 5 to 8.
 ```
 -- Exercise 12.2: a hex command that prints a decimal argument in hexadecimal, tested like 12-exercise-1.tmxl (result: 0).
 use "../../../kernel/shell.tmxl"
+use "../../../kernel/arch/x86/kernel.tmxl"
 
 -- Prints the decimal argument in hexadecimal without leading zeros, such as 0xff for 255.
 proc shell_cmd_hex(s: @Shell) in any
@@ -1550,7 +1557,9 @@ proc hex_cap_write(p: @u8, n: u64) in any
     end
 end
 
+-- The shell keeps its output until shell_flush, so the comparison writes out what it held first.
 proc hex_cap_is(s: str) -> bool in any
+    shell_flush(&hex_shell)
     if hex_cap_len != s.len then return false end
     for i in 0 .. s.len do
         if hex_cap[i] != s.bytes[i] then return false end

@@ -6,7 +6,7 @@ beschreibt, wie es gebaut ist.
 
 ## Die Aufgabe
 
-`kernel/screenshare.tmxl` hat keine Domäne: Der erste Kern treibt es
+`kernel/virt/screenshare.tmxl` hat keine Domäne: Der erste Kern treibt es
 aus der Hauptschleife (`screenshare_poll`), und den Zustand des
 Bildschirms erreicht es über `enter desk`. `vm_pass_give` ruft
 `screenshare_start(k)`, sobald die Anzeige an den Gast in Platz k ging,
@@ -157,7 +157,7 @@ kann.
 
 ## Tests
 
-- `kernel/tests/screenshare_test.tmxl`: Ein freigegebener Bildschirm von
+- `kernel/virt/tests/screenshare_test.tmxl`: Ein freigegebener Bildschirm von
   320x200 veröffentlicht in eine Region aus statischen Seiten: der Kopf,
   zuerst jede Kachel mit dem ganzen Bild als Rechteck und den Zellen,
   wie der Bildschirm sie hält, nichts ohne Änderung, die Kachel eines

@@ -1,0 +1,142 @@
+-- The x86 side of the address translation that portable files reach by arch_* names (ADR 0123, ADR 0124, ADR 0133): loading the tables, the TLB, global pages, 1 GiB pages, NX, CR0.WP and the entry format.
+
+use "../../page_flags.tmxl"
+
+-- Where tamxos.toml loads the kernel; pmm and paging_harden take its image from here to kernel_end (ADR 0133).
+const KERNEL_LOAD: u64 = 0x100000
+
+const IA32_EFER: u32 = 0xC0000080
+const MMU_EFER_NXE: u64 = 0x800
+
+-- Reloads cr3, which drops the TLB's entries for the program windows and keeps the kernel's global pages.
+-- Nothing: x86 keeps instruction fetches coherent with the stores before them.
+proc arch_code_sync(addr: u64, len: u64) in any
+end
+
+-- No flags and nothing to write back: x86's devices snoop the caches (M93).
+proc arch_dma_flags() -> u64 in any
+    return 0
+end
+
+proc arch_dma_clean(addr: u64, len: u64) in any
+end
+
+proc arch_tlb_flush() in any
+    cpu.set_cr3(cpu.cr3())
+end
+
+-- Drops the TLB entry for the page at virt.
+proc arch_tlb_flush_page(virt: u64) in any
+    cpu.invlpg(virt)
+end
+
+-- Drops every TLB entry, the global ones too, by turning CR4.PGE off and on.
+asm proc arch_tlb_flush_global()
+    mov rax, cr4
+    mov rcx, rax
+    and rcx, -129
+    mov cr4, rcx
+    mov cr4, rax
+    ret
+end
+
+-- Loads the tables whose root lies at the physical address root.
+proc arch_mmu_load(root: u64) in any
+    cpu.set_cr3(root)
+end
+
+-- Sets CR4.PGE, so that global pages stay in the TLB across loads of cr3.
+asm proc arch_mmu_global_on()
+    mov rax, cr4
+    or rax, 0x80
+    mov cr4, rax
+    ret
+end
+
+-- EDX of CPUID leaf 0x80000001, 0 when the processor has no such leaf.
+asm proc mmu_ext_features() -> u64
+    push rbx
+    mov eax, 0x80000000
+    cpuid
+    cmp eax, 0x80000001
+    jb .none
+    mov eax, 0x80000001
+    xor ecx, ecx
+    cpuid
+    mov rax, rdx
+    pop rbx
+    ret
+.none:
+    xor eax, eax
+    pop rbx
+    ret
+end
+
+-- True when the processor has 1 GiB pages (bit 26).
+proc arch_mmu_has_giant() -> bool in any
+    return (mmu_ext_features() >> 26) & 1 != 0
+end
+
+-- Sets EFER.NXE, so that pages can be marked not executable; false on a processor without NX (bit 20).
+proc arch_mmu_no_exec() -> bool in boot
+    if (mmu_ext_features() >> 20) & 1 == 0 then return false end
+    cpu.wrmsr(IA32_EFER, cpu.rdmsr(IA32_EFER) | MMU_EFER_NXE)
+    return true
+end
+
+-- Sets CR0.WP, so that a write of the kernel to a read-only page faults too.
+asm proc arch_mmu_write_protect()
+    mov rax, cr0
+    or rax, 0x10000
+    mov cr0, rax
+    ret
+end
+
+-- The entry format (M88b, ADR 0133): x86 keeps page_flags.tmxl's bits unchanged in its entries and marks 2 MiB and 1 GiB pages with bit 7.
+const MMU_PTE_BIG: u64 = 0x80
+const MMU_PTE_ADDR: u64 = 0x000FFFFFFFFFF000
+
+-- An entry that points at the next table at phys, writable, with PAGE_USER in user when programs pass through.
+proc arch_pte_table(phys: u64, user: u64) -> u64 in any
+    return (phys & MMU_PTE_ADDR) | PAGE_PRESENT | PAGE_WRITE | (user & PAGE_USER)
+end
+
+-- The table entry e with PAGE_USER in user let through as well.
+proc arch_pte_open(e: u64, user: u64) -> u64 in any
+    return e | (user & PAGE_USER)
+end
+
+-- A present page at phys with the portable flags, a 2 MiB or 1 GiB one when big.
+proc arch_pte_leaf(phys: u64, flags: u64, big: bool) -> u64 in any
+    var e = (phys & MMU_PTE_ADDR) | (flags & ~MMU_PTE_ADDR & ~MMU_PTE_BIG) | PAGE_PRESENT
+    if big then e <- e | MMU_PTE_BIG end
+    return e
+end
+
+proc arch_pte_present(e: u64) -> bool in any
+    return e & PAGE_PRESENT != 0
+end
+
+-- True for a present 2 MiB or 1 GiB page in a directory.
+proc arch_pte_big(e: u64) -> bool in any
+    return e & PAGE_PRESENT != 0 and e & MMU_PTE_BIG != 0
+end
+
+proc arch_pte_addr(e: u64) -> u64 in any
+    return e & MMU_PTE_ADDR
+end
+
+-- The portable flags of a page's entry.
+proc arch_pte_flags(e: u64) -> u64 in any
+    return e & ~MMU_PTE_ADDR & ~MMU_PTE_BIG
+end
+
+-- The page's entry e with the portable flags set added and clear removed.
+proc arch_pte_change(e: u64, set: u64, clear: u64) -> u64 in any
+    return (e | set) & ~clear
+end
+
+-- False: the MTRRs give the memory types, so the identity map below 4 GiB is one kind.
+proc arch_mmu_device_unless_ram() -> bool in any
+    return false
+end

@@ -20,6 +20,14 @@ static setupblock_hash : [u8; 128] in fs
 static setupblock_hash_len : u64 in fs
 static setupblock_encrypt : bool in fs
 static setupblock_access : u64 in fs
+-- The host key seed a card's block names (M92, ADR 0140), written to /etc/ssh/host_key.
+static setupblock_seed : [u8; 32] in fs
+static setupblock_seed_ok : bool in fs
+-- A card's block, whose system has no guest sets.
+static setupblock_card : bool in fs
+-- The lines of the block's key lines, each an authorized_keys line of the first admin, ended by a newline (M94).
+static setupblock_keys : [u8; 1024] in fs
+static setupblock_keys_len : u64 in fs
 
 -- The block as built for an install, or as read at boot.
 static setupblock_buf : [u8; 4096] in fs
@@ -154,6 +162,9 @@ proc setupblock_parse() -> bool in fs
     var hash_ok = false
     setupblock_encrypt <- false
     setupblock_access <- 0
+    setupblock_seed_ok <- false
+    setupblock_card <- false
+    setupblock_keys_len <- 0
     while at < SETUPBLOCK_BYTES and setupblock_buf[at] != 0 do
         next = setupblock_line(at, &le)
         if setupblock_key(at, le, "user") and le - at - 5 <= 16 then
@@ -164,6 +175,21 @@ proc setupblock_parse() -> bool in fs
             setupblock_hash_len <- le - at - 5
             mem.copy(&setupblock_hash[0], &setupblock_buf[at + 5], setupblock_hash_len)
             hash_ok <- true
+        elif setupblock_key(at, le, "seed") and le - at == 5 + 64 then
+            setupblock_seed_ok <- true
+            for k in 0 .. 32 do
+                hi = setupblock_hex(setupblock_buf[at + 5 + 2 * k])
+                lo = setupblock_hex(setupblock_buf[at + 6 + 2 * k])
+                if hi > 15 or lo > 15 then setupblock_seed_ok <- false end
+                setupblock_seed[k] <- (hi * 16 + lo) as u8
+            end
+        elif setupblock_key(at, le, "card") then
+            setupblock_card <- true
+        elif setupblock_key(at, le, "key") and le > at + 4 and setupblock_keys_len + le - at - 3 <= 1024 then
+            n = le - at - 4
+            mem.copy(&setupblock_keys[setupblock_keys_len], &setupblock_buf[at + 4], n)
+            setupblock_keys[setupblock_keys_len + n] <- 0x0A
+            setupblock_keys_len <- setupblock_keys_len + n + 1
         elif setupblock_key(at, le, "encrypt") then
             setupblock_encrypt <- le - at == 11 and setupblock_buf[at + 8] == 'y'
         elif setupblock_key(at, le, "access") then
@@ -210,11 +236,50 @@ proc setupblock_apply() in fs
             at <- next
         end
     end
-    -- A system installed from a stick shows the icon that takes guest sets over from it (M76b).
-    keys_system_file(SETUPBLOCK_GUESTS_ICON, &"on\n".bytes[0], 3)
+    if setupblock_seed_ok then
+        keys_system_dir("/etc/ssh")
+        keys_system_file(KEYS_HOST_KEY_PATH, &setupblock_seed[0], 32)
+        mem.set(&setupblock_seed[0], 0, 32)
+    end
+    if setupblock_keys_len > 0 then setupblock_put_keys() end
+    -- A system installed from a stick shows the icon that takes guest sets over from it (M76b); a card's has none.
+    if not setupblock_card then keys_system_file(SETUPBLOCK_GUESTS_ICON, &"on\n".bytes[0], 3) end
     users_sys_end()
     mem.set(&setupblock_buf[0], 0, SETUPBLOCK_BYTES)
     mem.set(&setupblock_hash[0], 0, 128)
+end
+
+-- Writes the block's keys as the first admin's <home>/.ssh/authorized_keys, owned by the system, which logins trust (M94).
+proc setupblock_put_keys() in fs
+    uid = users_find(&setupblock_name[0], setupblock_name_len)
+    var info: UserInfo
+    if uid == USERS_NONE or not users_info(uid, &info) then return end
+    var path: [u8; 256]
+    var n = info.home_len
+    if n == 0 or n > 200 then return end
+    mem.copy(&path[0], &info.home[0], n)
+    if path[n - 1] != '/' then
+        path[n] <- '/'
+        n <- n + 1
+    end
+    dir = ".ssh"
+    mem.copy(&path[n], &dir.bytes[0], dir.len)
+    var st: FsStat
+    if not fs_stat(&path[0], n + dir.len, &st) then fs_mkdir(&path[0], n + dir.len) end
+    file = ".ssh/authorized_keys"
+    mem.copy(&path[n], &file.bytes[0], file.len)
+    m = n + file.len
+    if fs_truncate(&path[0], m, 0) and fs_write(&path[0], m, 0, &setupblock_keys[0], setupblock_keys_len) then fs_chown(&path[0], m, FS_UID_SYSTEM) end
+    mem.set(&setupblock_keys[0], 0, 1024)
+    setupblock_keys_len <- 0
+end
+
+-- The value of a hex digit, 16 for any other byte.
+proc setupblock_hex(c: u8) -> u64 in any
+    if c >= '0' and c <= '9' then return (c - '0') as u64 end
+    if c >= 'a' and c <= 'f' then return (c - 'a') as u64 + 10 end
+    if c >= 'A' and c <= 'F' then return (c - 'A') as u64 + 10 end
+    return 16
 end
 
 proc setupblock_same(at: u64, s: str) -> bool in fs

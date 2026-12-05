@@ -14,15 +14,18 @@ can, because it is part of the kernel: every `Shell` record has an output
 hook, `write : proc(@u8, u64)`, and for an SSH session that hook hands the
 bytes to the SSH connection, which encrypts them and sends them to your
 terminal. A shell command is a procedure that reads its argument from the
-shell's line buffer and writes through that hook.
+shell's line buffer and prints into the shell's output buffer `obuf`;
+`shell_flush` hands that buffer to the hook once the command is done.
 
 The parts of `kernel/shell.tmxl` a command needs:
 
 | Name | Purpose |
 | --- | --- |
 | `record Shell` | `line` holds the typed line; `shell_parse` sets `cmd_start`/`cmd_len` to the command word and `arg_start`/`arg_end` to the rest with outer spaces trimmed |
-| `shell_puts(s, text)`, `shell_putc(s, c)` | write a `str` or one byte through `s.write` |
-| `shell_put_dec(s, v)`, `shell_newline(s)` | write a `u64` in decimal, write `\r\n` |
+| `shell_puts(s, text)`, `shell_putc(s, c)` | append a `str` or one byte to `obuf` |
+| `shell_emit(s, p, n)` | append `n` bytes from the address `p` to `obuf` |
+| `shell_put_dec(s, v)`, `shell_newline(s)` | append a `u64` in decimal, append `\r\n` |
+| `shell_flush(s)` | write `obuf` through `s.write` and empty it |
 | `shell_need_name(s, usage)` | prints `usage: ...` and returns `true` when the argument is empty |
 | `shell_execute` | the chain of `elif shell_word_is(s, "...") then` that picks the command |
 | `shell_cmd_help` | one `shell_help_line` per command |
@@ -356,7 +359,7 @@ nowhere else.
 cryptographic code, whose timing must not depend on them; see
 [types.md](../language/types.md#secret-values).
 
-**Reading the kernel.** Good modules to read next: `kernel/serial.tmxl`
+**Reading the kernel.** Good modules to read next: `kernel/arch/x86/uart.tmxl`
 (ports), `kernel/pci.tmxl` (a table with a count), `kernel/net/checksum.tmxl`
 (bytes and big-endian words), and `kernel/shell.tmxl` itself.
 
@@ -366,9 +369,11 @@ cryptographic code, whose timing must not depend on them; see
 `hello, world`, with one it greets the argument (`hello Ada` prints
 `hello, Ada`). Write `shell_cmd_hello(s: @Shell)` first in a host test of
 your own: a file under `docs/course/solutions/` that uses
-`"../../../kernel/shell.tmxl"`, creates a `Shell` with a capturing hook (as
-`shell_test.tmxl` does), puts a line into `line`, calls `shell_parse` and then
-your procedure, and compares the captured bytes. Then move the procedure
+`"../../../kernel/shell.tmxl"` and the x86 provider
+`"../../../kernel/arch/x86/kernel.tmxl"`, creates a `Shell` with a capturing
+hook (as `shell_test.tmxl` does), puts a line into `line`, calls
+`shell_parse`, your procedure and `shell_flush`, and compares the captured
+bytes. Then move the procedure
 into `kernel/shell.tmxl`, wire it up as in step 2 and try it on TamXOs.
 Expected result of the host test: 0.
 

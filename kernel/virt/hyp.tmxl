@@ -1,0 +1,107 @@
+-- The hypervisor's provider on x86 (M85d, ADR 0126): every file of kernel/virt and the names portable files call; kernel/arch/x86/kernel.tmxl uses it, and kernel/virt/none.tmxl gives the same names without a hypervisor.
+
+use "../arch/x86/kernel.tmxl"
+use "../smp.tmxl"
+use "../proc.tmxl"
+use "../shell.tmxl"
+use "virt.tmxl"
+use "iommu.tmxl"
+use "vmfwd.tmxl"
+use "vm.tmxl"
+use "vmint.tmxl"
+use "vmx.tmxl"
+use "vmsys.tmxl"
+use "screenshare.tmxl"
+use "shellvm.tmxl"
+use "shellvirt.tmxl"
+use "shelliommu.tmxl"
+
+-- The machine's virtualization features and the IOMMU, at boot after the PCI scan.
+proc virt_boot() in boot
+    virt_init()
+    iommu_init()
+end
+
+-- The hypervisor's round of the first core's main loop: the desktop through a guest, forwarded ports, watched guests.
+proc virt_poll() in any
+    screenshare_poll()
+    vmfwd_poll()
+    vm_watch_poll()
+end
+
+-- Leaves VMX operation on a core that faulted, since an INIT cannot start it again otherwise (M58).
+proc virt_core_off(c: @Core) in core
+    vmx_core_off(c)
+end
+
+-- Runs the guest of entry i (M58) in slices of vmx_slice, each armed with interrupts off so that its timer cannot fire before the guest is entered, with running clear, since the timer and the wakes end a slice through a VM exit and the handler only acknowledges them; a slice ends no later than the guest's next timer event (M59b); a preempted guest goes back into the core's queue when something else waits, any other way back to the first core, a halted one too.
+proc virt_core_run(c: @Core, i: u64) in core
+    me = c.index + 1
+    p = &sched_procs[i]
+    g = &vm_guests[(p.guest - 1) % VM_SLOTS]
+    c.base <- 0
+    c.cap <- 0
+    c.stop <- 0
+    c.held <- i
+    p.away <- false
+    arch_tlb_flush()
+    var why: u64 = PROC_WHY_KILLED
+    loop
+        if p.kill_pending then
+            why <- PROC_WHY_KILLED
+            break
+        end
+        cpu.cli()
+        g.halted <- false
+        now = arch_cycles()
+        core_arm_steps(c, vmx_slice_steps(vmint_due_tsc(g, now), now, timer_tsc_ms, core_slice_steps(c)))
+        t0 = arch_us()
+        why <- vmx_slice(c, g, p)
+        used = arch_since(t0)
+        arch_core_timer_stop()
+        atomic.add(&c.busy_us, used)
+        sched_charge(i, used)
+        if why != PROC_WHY_PREEMPTED or c.stop != 0 or p.kill_pending then break end
+        core_net_pump(c)
+        core_desk_pump(c)
+        if sched_waiting(me) then
+            c.held <- CORE_NONE
+            sched_push(me, i, SCHED_OWN_QUEUED)
+            return
+        end
+    end
+    if c.stop != 0 then why <- PROC_WHY_KILLED end
+    p.back_why <- why
+    p.back_ret <- 0
+    p.back_trap <- 0
+    c.held <- CORE_NONE
+    sched_push(sched_nq, i, SCHED_OWN_BACK)
+    arch_core_answer()
+end
+
+-- The frames a guest holds, for proc_mem_of.
+proc virt_guest_frames(slot: u64) -> u64 in any
+    return vm_guests[slot % VM_SLOTS].frames
+end
+
+-- Records the process entry i that schedules the guest in slot.
+proc virt_guest_entry(slot: u64, i: u64) in any
+    vm_guests[slot % VM_SLOTS].entry <- i
+end
+
+-- Gives back what the guest in slot holds, when its entry ends.
+proc virt_guest_end(slot: u64) in any
+    vm_end(slot)
+end
+
+-- True when an interrupt waits for the halted guest in slot, after its timers were looked at.
+proc virt_guest_pending(slot: u64) -> bool in any
+    g = &vm_guests[slot % VM_SLOTS]
+    vmint_poll(g, arch_cycles())
+    return vmint_pending(g)
+end
+
+-- Closes the streams a process held, when it ends.
+proc virt_streams_close(pid: u64) in any
+    vm_stream_close_pid(pid)
+end

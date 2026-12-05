@@ -1,40 +1,13 @@
 -- Delayed reboot and power off: a request arms a deadline in timer ticks, and the main loop syncs the file system and resets or powers off the machine once it has passed.
 
-use "pit.tmxl"
 use "fs.tmxl"
 use "serial.tmxl"
-use "acpi.tmxl"
 
-const POWER_RCR_SYSTEM: u8 = 0x02
-const POWER_RCR_RESET: u8 = 0x06
-const POWER_KBC_INPUT_FULL: u8 = 0x02
-const POWER_KBC_PULSE: u8 = 0xFE
--- Writes to the POST port between two reset methods; each takes about a microsecond on real hardware.
-const POWER_WAIT_LOOPS: u64 = 100000
 const POWER_REBOOTING: str = "kernel: rebooting"
 const POWER_SYNC_FAILED: str = "kernel: file system sync failed before the reboot"
 const POWER_POWERING_OFF: str = "kernel: powering off"
 const POWER_SYNC_FAILED_OFF: str = "kernel: file system sync failed before the power off"
-const POWER_SCI_EN: u16 = 0x0001
-const POWER_SLP_TYP_SHIFT: u16 = 10
-const POWER_SLP_TYP_MASK: u16 = 0x1C00
-const POWER_SLP_EN: u16 = 0x2000
-const POWER_POST_PORT: u64 = 0x80
--- Polls of SCI_EN after the ACPI enable command, each followed by a write to the POST port.
-const POWER_SCI_POLLS: u64 = 300000
 
--- Operand of lidt for an interrupt table without entries, so every interrupt ends in a triple fault.
-record PowerIdtr
-    limit : u16
-    base  : u64
-end
-
--- Reset control register of the chipset, status and command port of the 8042, and the unused POST port for delays.
-static power_rcr : port@u8 = 0xCF9
-static power_kbc : port@u8 = 0x64
-static power_post : port@u8 = 0x80
-
-static power_idtr : PowerIdtr
 static power_armed : bool
 static power_due : u64
 -- Set by a power off request; the armed deadline then powers off instead of resetting.
@@ -43,32 +16,13 @@ static power_off_wanted : bool
 -- Line output of the reboot messages; tests capture it instead of the serial console.
 static power_log : proc(@u8, u64) = serial_line_bytes
 -- The reset power_poll calls; tests stub it, since a test also runs inside the live kernel.
-static power_reset_hook : proc() = power_reset
+static power_reset_hook : proc() = arch_reset
 -- The power off power_poll calls; tests stub it like the reset.
-static power_off_hook : proc() = power_off
--- Port accesses of the ACPI paths, through statics so that tests can record them.
-static power_out8 : proc(u64, u8) = power_port_out8
-static power_out16 : proc(u64, u16) = power_port_out16
-static power_in16 : proc(u64) -> u16 = power_port_in16
-
-proc power_port_out8(port: u64, v: u8) in any
-    p = trust port@u8 port
-    p[0] <- v
-end
-
-proc power_port_out16(port: u64, v: u16) in any
-    p = trust port@u16 port
-    p[0] <- v
-end
-
-proc power_port_in16(port: u64) -> u16 in any
-    p = trust port@u16 port
-    return p[0]
-end
+static power_off_hook : proc() = arch_power_off
 
 -- Arms a reboot ticks timer ticks from now; a pending earlier reboot keeps its deadline.
 proc power_request_reboot(ticks: u64) in any
-    due = pit_ticks() + ticks
+    due = arch_ticks() + ticks
     if power_armed and power_due <= due then return end
     power_due <- due
     power_armed <- true
@@ -87,7 +41,7 @@ end
 -- Does nothing until the deadline of an armed request, then writes the file system's caches back, reports and resets or powers off.
 proc power_poll() in thread
     if not power_armed then return end
-    if pit_ticks() < power_due then return end
+    if arch_ticks() < power_due then return end
     power_armed <- false
     off = power_off_wanted
     power_off_wanted <- false
@@ -111,87 +65,5 @@ proc power_poll() in thread
         power_log(&POWER_SYNC_FAILED.bytes[0], POWER_SYNC_FAILED.len)
     end
     power_log(&POWER_REBOOTING.bytes[0], POWER_REBOOTING.len)
-    power_reset_hook()
-end
-
--- Busy-waits with port writes, since interrupts are off and hlt would never return.
-proc power_delay() in any
-    for i in 0 .. POWER_WAIT_LOOPS do
-        power_post[0] <- 0
-    end
-end
-
--- Raises a breakpoint, which the empty interrupt table cannot deliver.
-asm proc power_breakpoint()
-    int3
-    ret
-end
-
--- Writes the FADT's reset value to its reset register when the FADT offers one in I/O or memory space.
-proc power_acpi_reset() in any
-    if acpi_reset_space == ACPI_SPACE_IO then
-        power_out8(acpi_reset_addr, acpi_reset_value)
-    elif acpi_reset_space == ACPI_SPACE_MEMORY and acpi_reset_addr != 0 then
-        r = trust mmio@u8 acpi_reset_addr
-        r[0] <- acpi_reset_value
-    else
-        return
-    end
-    power_delay()
-end
-
--- Resets the machine through the ACPI reset register, the chipset's reset control register, then the 8042's reset line, then a triple fault.
-proc power_reset() in any
-    cpu.cli()
-    power_acpi_reset()
-    power_rcr[0] <- POWER_RCR_SYSTEM
-    power_rcr[0] <- POWER_RCR_RESET
-    power_delay()
-    var tries: u64 = 0
-    while power_kbc[0] & POWER_KBC_INPUT_FULL != 0 and tries < POWER_WAIT_LOOPS do
-        power_post[0] <- 0
-        tries <- tries + 1
-    end
-    power_kbc[0] <- POWER_KBC_PULSE
-    power_delay()
-    power_idtr.limit <- 0
-    power_idtr.base <- 0
-    cpu.lidt(trust u64 &power_idtr)
-    power_breakpoint()
-    loop cpu.hlt() end
-end
-
--- Turns ACPI mode on through SMI_CMD when SCI_EN is clear, and waits a bounded time for SCI_EN.
-proc power_acpi_enable() in any
-    if power_in16(acpi_pm1a_cnt) & POWER_SCI_EN != 0 or acpi_smi_cmd == 0 then return end
-    power_out8(acpi_smi_cmd, acpi_enable_value)
-    for i in 0 .. POWER_SCI_POLLS do
-        if power_in16(acpi_pm1a_cnt) & POWER_SCI_EN != 0 then return end
-        power_out8(POWER_POST_PORT, 0)
-    end
-end
-
--- A PM1 control value with the sleep type typ and SLP_EN clear, keeping the other bits of cur.
-proc power_slp_value(cur: u16, typ: u16) -> u16 in any
-    return (cur & ~(POWER_SLP_TYP_MASK | POWER_SLP_EN)) | ((typ << POWER_SLP_TYP_SHIFT) & POWER_SLP_TYP_MASK)
-end
-
--- Enters S5 through the PM1 control blocks with the DSDT's _S5_ values; without them, or when the machine is still running afterwards, it resets.
-proc power_off() in any
-    if acpi_s5_found and acpi_pm1a_cnt != 0 then
-        power_acpi_enable()
-        a = power_slp_value(power_in16(acpi_pm1a_cnt), acpi_s5_typa)
-        var b: u16 = 0
-        if acpi_pm1b_cnt != 0 then
-            b <- power_slp_value(power_in16(acpi_pm1b_cnt), acpi_s5_typb)
-            power_out16(acpi_pm1b_cnt, b)
-        end
-        power_out16(acpi_pm1a_cnt, a)
-        if acpi_pm1b_cnt != 0 then power_out16(acpi_pm1b_cnt, b | POWER_SLP_EN) end
-        power_out16(acpi_pm1a_cnt, a | POWER_SLP_EN)
-        for i in 0 .. POWER_WAIT_LOOPS do
-            power_out8(POWER_POST_PORT, 0)
-        end
-    end
     power_reset_hook()
 end

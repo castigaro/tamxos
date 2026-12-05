@@ -24,6 +24,8 @@ end
 -- (name, len, data, n): writes a whole file, replacing an existing one.
 static build_write : proc(@u8, u64, @u8, u64) -> bool in compile in compile = build_write_unset
 
+-- The manifest's [kernel] target, TARGET_X86_64 when it names none.
+static build_target : u64 in compile
 static build_out_name : [u8; 256] in compile
 static build_out_name_len : u64 in compile
 static build_stage1_path : [u8; 256] in compile
@@ -44,6 +46,9 @@ static build_efi_entry : i64 in compile
 static build_efi_offset : i64 in compile
 static build_efi_size : i64 in compile
 static build_efi_memory : i64 in compile
+-- An aarch64 image's [image] base, and the loader's bytes before the kernel in it, 0 for x86 (ADR 0132).
+static build_a64_base : u64 in compile
+static build_a64_loader_len : u64 in compile
 
 static build_src : [u8; 131072] in compile
 static build_stage1 : [u8; 4096] in compile
@@ -109,11 +114,38 @@ proc build_read_manifest(manifest: @u8, len: u64) -> bool in compile
         return false
     end
     var r: u64 = 0
+    build_target <- TARGET_X86_64
+    if mf_lookup("kernel", "target") != 0 then
+        if not manifest_string("kernel", "target", &r) then
+            return false
+        end
+        if str_equal(r, "aarch64") then
+            build_target <- TARGET_AARCH64
+        elif not str_equal(r, "x86_64") then
+            diag_begin(0, 0)
+            diag_text("unknown target '")
+            diag_bytes(str_ptr(r), str_len(r))
+            diag_text("'; use x86_64 or aarch64")
+            return diag_end()
+        end
+    end
     if not manifest_string("image", "out", &r) then
         return false
     end
     if not build_copy_path(r, &build_out_name[0], &build_out_name_len) then
         return diag_error(0, 0, "image.out is not a usable file name")
+    end
+    if build_target == TARGET_AARCH64 then
+        if mf_lookup("image", "base") == 0 then
+            return diag_error(0, 0, "image.base is missing")
+        end
+        build_a64_base <- manifest_int_or("image", "base", 0)
+        if not build_manifest_path(manifest, len, "image", "loader", &build_loader_path[0], &build_loader_path_len) then
+            return false
+        end
+        build_load_address <- manifest_int_or("kernel", "load_address", 0x100000)
+        build_stack_size <- manifest_int_or("kernel", "stack_size", 65536)
+        return build_read_kernel(manifest, len)
     end
     build_stage2_sectors <- manifest_int_or("image", "stage2_sectors", 8)
     if not build_manifest_path(manifest, len, "image", "stage1", &build_stage1_path[0], &build_stage1_path_len) then
@@ -136,6 +168,11 @@ proc build_read_manifest(manifest: @u8, len: u64) -> bool in compile
     end
     build_load_address <- manifest_int_or("kernel", "load_address", 0x100000)
     build_stack_size <- manifest_int_or("kernel", "stack_size", 65536)
+    return build_read_kernel(manifest, len)
+end
+
+-- Reads the kernel's one root file from the manifest.
+proc build_read_kernel(manifest: @u8, len: u64) -> bool in compile
     if manifest_list_count("kernel", "sources") != 1 then
         return diag_error(0, 0, "kernel.sources must name exactly one root file")
     end
@@ -202,12 +239,111 @@ proc build_assemble_loader() -> bool in compile
     return build_loader_symbol("kernel_memory", &build_efi_memory)
 end
 
+-- A label of the aarch64 loader just assembled; false with the seed's message when it is missing.
+proc build_a64_label(name: str, value: @u64) -> bool in compile
+    for i in 0 .. asm_symbol_count() do
+        if name_is(asm_symbol_name(i), name) then
+            value^ <- asm_symbol_value(i) as u64
+            return true
+        end
+    end
+    diag_begin(0, 0)
+    diag_bytes(&build_loader_path[0], build_loader_path_len)
+    diag_text(": the loader needs the label ")
+    diag_text(name)
+    return diag_end()
+end
+
+-- An aarch64 image as the seed builds it (ADR 0132): the loader assembled at image.base, the kernel at its label kernel, which is kernel.load_address, and the image's size with the kernel's bss and stack in the loader's image_size.
+proc build_run_a64() -> bool in compile
+    index = src_add(&build_loader_path[0], build_loader_path_len)
+    n = src_read(&build_loader_path[0], build_loader_path_len, &build_src[0], BUILD_SRC_CAP)
+    if n == SRC_NONE or n >= BUILD_SRC_CAP then
+        diag_begin(index, 0)
+        diag_text("cannot read ")
+        diag_bytes(&build_loader_path[0], build_loader_path_len)
+        return diag_end()
+    end
+    asm_is_extern <- build_asm_extern
+    if not asm_assemble_a64(&build_src[0], n, index, build_a64_base as i64, &build_loader[0], BUILD_LOADER_CAP) then
+        return false
+    end
+    if asm_fixup_count() != 0 then
+        return diag_error(index, 0, "boot code cannot reference external symbols")
+    end
+    build_loader_len <- asm_out_len()
+    var kernel_at: u64 = 0
+    var size_at: u64 = 0
+    if not build_a64_label("kernel", &kernel_at) or not build_a64_label("image_size", &size_at) then
+        return false
+    end
+    if kernel_at != build_load_address then
+        diag_begin(0, 0)
+        diag_bytes(&build_loader_path[0], build_loader_path_len)
+        diag_text(": the label kernel lies at ")
+        diag_hex(kernel_at)
+        diag_text(", the kernel loads at ")
+        diag_hex(build_load_address)
+        return diag_end()
+    end
+    loader_len = kernel_at - build_a64_base
+    if build_loader_len > loader_len then
+        diag_begin(0, 0)
+        diag_bytes(&build_loader_path[0], build_loader_path_len)
+        diag_text(": the loader runs past its label kernel")
+        return diag_end()
+    end
+    size_off = size_at - build_a64_base
+    if not drv_load(&build_root[0], build_root_len) then
+        return false
+    end
+    check_no_float <- true
+    check_target <- TARGET_AARCH64
+    ok = check_program(true)
+    check_target <- TARGET_X86_64
+    check_no_float <- false
+    if not ok then
+        return false
+    end
+    gen_target <- TARGET_AARCH64
+    generated = gen_program(build_load_address, build_stack_size, ENTRY_BOOT, &build_kernel[0], BUILD_KERNEL_CAP)
+    gen_target <- TARGET_X86_64
+    if not generated then
+        return false
+    end
+    blob = gen_blob_len()
+    total = loader_len + blob
+    if total > BUILD_IMAGE_CAP then
+        return diag_error(0, 0, "the image does not fit the build buffer")
+    end
+    mem.copy(&build_image[0], &build_loader[0], build_loader_len)
+    mem.set(&build_image[build_loader_len], 0, loader_len - build_loader_len)
+    mem.copy(&build_image[loader_len], &build_kernel[0], blob)
+    size = total + gen_bss_size()
+    for i in 0 .. 8 do
+        build_image[size_off + i] <- ((size >> (8 * i)) & 0xFF) as u8
+    end
+    build_a64_loader_len <- loader_len
+    build_image_len_ <- total
+    if not build_write(&build_out_name[0], build_out_name_len, &build_image[0], total) then
+        diag_begin(0, 0)
+        diag_text("cannot write ")
+        diag_bytes(&build_out_name[0], build_out_name_len)
+        return diag_end()
+    end
+    return true
+end
+
 -- Runs the whole build; the caller runs compile_begin and sets src_read, embed_read and build_write first.
 proc build_run(manifest: @u8, len: u64) -> bool in compile
     build_image_len_ <- 0
     build_efi_len_ <- 0
+    build_a64_loader_len <- 0
     if not build_read_manifest(manifest, len) then
         return false
+    end
+    if build_target == TARGET_AARCH64 then
+        return build_run_a64()
     end
     if not build_assemble(&build_stage1_path[0], build_stage1_path_len, MODE_16, 0x7C00, &build_stage1[0], BUILD_STAGE1_CAP, &build_stage1_len) then
         return false
@@ -270,6 +406,10 @@ end
 
 proc build_image_len() -> u64 in any
     return build_image_len_
+end
+
+proc build_loader_room() -> u64 in any
+    return build_a64_loader_len
 end
 
 proc build_kernel_sectors() -> u64 in any

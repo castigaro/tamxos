@@ -1434,12 +1434,13 @@ Der Host-Test:
 ```
 -- Exercise 12.1: a hello command for the kernel shell, tested on a shell instance with a capturing hook (result: 0).
 use "../../../kernel/shell.tmxl"
+use "../../../kernel/arch/x86/kernel.tmxl"
 
 -- Greets the argument, or the world when there is none.
 proc shell_cmd_hello(s: @Shell) in any
     shell_puts(s, "hello, ")
     if s.arg_end > s.arg_start then
-        s.write(&s.line[s.arg_start], s.arg_end - s.arg_start)
+        shell_emit(s, &s.line[s.arg_start], s.arg_end - s.arg_start)
     else
         shell_puts(s, "world")
     end
@@ -1462,7 +1463,9 @@ proc hello_cap_write(p: @u8, n: u64) in any
     end
 end
 
+-- The shell keeps its output until shell_flush, so the comparison writes out what it held first.
 proc hello_cap_is(s: str) -> bool in any
+    shell_flush(&hello_shell)
     if hello_cap_len != s.len then return false end
     for i in 0 .. s.len do
         if hello_cap[i] != s.bytes[i] then return false end
@@ -1500,7 +1503,10 @@ end
 `hello_type` tut, was die Shell mit einer fertigen Zeile tut: Es füllt `line`
 und `len` und ruft `shell_parse` auf, das `arg_start` und `arg_end` setzt. Die
 Namen im Test tragen das Präfix `hello_`, weil die Shell und alles, was sie
-verwendet, den globalen Namensraum des Programms teilen.
+verwendet, den globalen Namensraum des Programms teilen. Das Argument geht an
+`shell_emit`, das Bytes ab einer Adresse nimmt wie `shell_puts` einen `str`;
+`hello_cap_is` ruft zuerst `shell_flush` auf, weil die Shell bis dahin
+behält, was ein Befehl ausgibt.
 
 Einbau in den Kernel: Verschieben Sie `shell_cmd_hello` oberhalb von
 `proc shell_execute` in `kernel/shell.tmxl` und fügen Sie
@@ -1523,6 +1529,7 @@ prüfen. Laden Sie dann hoch, `build tamxos.toml`, `install tamxos.img` und
 ```
 -- Exercise 12.2: a hex command that prints a decimal argument in hexadecimal, tested like 12-exercise-1.tmxl (result: 0).
 use "../../../kernel/shell.tmxl"
+use "../../../kernel/arch/x86/kernel.tmxl"
 
 -- Prints the decimal argument in hexadecimal without leading zeros, such as 0xff for 255.
 proc shell_cmd_hex(s: @Shell) in any
@@ -1560,7 +1567,9 @@ proc hex_cap_write(p: @u8, n: u64) in any
     end
 end
 
+-- The shell keeps its output until shell_flush, so the comparison writes out what it held first.
 proc hex_cap_is(s: str) -> bool in any
+    shell_flush(&hex_shell)
     if hex_cap_len != s.len then return false end
     for i in 0 .. s.len do
         if hex_cap[i] != s.bytes[i] then return false end

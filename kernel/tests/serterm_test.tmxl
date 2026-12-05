@@ -1,0 +1,117 @@
+-- Host test of serterm.tmxl: nothing happens before the serial port becomes the console, then received bytes reach a Shell as tam, its answers go back out, exit opens a fresh session, and while tam has a password a session opens only after a login.
+
+use "../serterm.tmxl"
+use "../arch/test/arch.tmxl"
+use "../virt/none.tmxl"
+
+const CAP_MAX: u64 = 8192
+-- PBKDF2 of "secret-pw" with the salt 00..0f and 2 iterations, as users_test has it.
+const HASH_A: str = "pbkdf2-sha256$2$000102030405060708090a0b0c0d0e0f$6cfb1e940bf787f0e9405b89c4d19925432e465ddf82e2f28211550e302c8d5a"
+
+static cap_buf : [u8; 8192]
+static cap_len : u64
+static in_buf : [u8; 256]
+static in_len : u64
+static in_pos : u64
+
+proc t_send(c: u8) in any
+    if cap_len < CAP_MAX then
+        cap_buf[cap_len] <- c
+        cap_len <- cap_len + 1
+    end
+end
+
+proc t_read(out: @u8) -> bool in any
+    if in_pos >= in_len then return false end
+    out^ <- in_buf[in_pos]
+    in_pos <- in_pos + 1
+    return true
+end
+
+-- Queues the bytes of s as received and empties the capture.
+proc t_type(s: str) in any
+    mem.copy(&in_buf[0], &s.bytes[0], s.len)
+    in_len <- s.len
+    in_pos <- 0
+    cap_len <- 0
+end
+
+proc cap_is(s: str) -> bool in any
+    if cap_len != s.len then return false end
+    for i in 0 .. s.len do
+        if cap_buf[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc cap_has(s: str) -> bool in any
+    if s.len > cap_len then return false end
+    for i in 0 .. cap_len - s.len + 1 do
+        var same = true
+        for k in 0 .. s.len do
+            if cap_buf[i + k] != s.bytes[k] then
+                same <- false
+                break
+            end
+        end
+        if same then return true end
+    end
+    return false
+end
+
+proc kmain(u: u64) -> u64 in boot
+    serterm_send <- t_send
+    -- 1: before the boot makes the serial port the console, a poll reads nothing and writes nothing.
+    t_type("echo no\r")
+    serterm_poll()
+    if serterm_on() or cap_len != 0 or in_pos != 0 then return 1 end
+
+    -- 2-3: the first poll opens a session as tam with the banner and the prompt, and nothing waits after it.
+    serterm_listen(t_read)
+    if not serterm_on() then return 2 end
+    t_type("")
+    serterm_poll()
+    if not cap_has("TamXOs shell. Type help.\r\n") or not cap_has("tamxos:/# ") then return 2 end
+    if serterm_state != SERTERM_OPEN or serterm_shell.uid != USERS_TAM then return 3 end
+
+    -- 4-5: a line comes back as its echo, the answer and the next prompt; CR LF runs it once.
+    t_type("echo hello there\r")
+    serterm_poll()
+    if not cap_is("echo hello there\r\nhello there\r\ntamxos:/# ") then return 4 end
+    t_type("echo once\r\n")
+    serterm_poll()
+    if not cap_is("echo once\r\nonce\r\ntamxos:/# ") then return 5 end
+
+    -- 6: exit opens a fresh session at once.
+    t_type("exit\r")
+    serterm_poll()
+    if not cap_has("exit\r\n") or not cap_has("TamXOs shell. Type help.\r\n") or serterm_state != SERTERM_OPEN then return 6 end
+    t_type("echo again\r")
+    serterm_poll()
+    if not cap_is("echo again\r\nagain\r\ntamxos:/# ") then return 6 end
+
+    -- 7-10: while tam has a password, exit leads to the login: the name echoes, the password does not, a wrong one is refused, the right one opens tam's session (M89b).
+    enter fs do
+        users_set_env_hash(&HASH_A.bytes[0], HASH_A.len)
+    end
+    t_type("exit\r")
+    serterm_poll()
+    if serterm_state != SERTERM_NAME or not cap_has("exit\r\n") or not cap_has("login: ") then return 7 end
+    t_type("tam\rsecret-pX\r")
+    serterm_poll()
+    if not cap_is("tam\r\npassword: \r\nlogin incorrect\r\nlogin: ") or serterm_state != SERTERM_NAME then return 8 end
+    t_type("tax\x7fm\r\nsecret-pw\r")
+    serterm_poll()
+    if not cap_has("tax\x08 \x08m\r\npassword: \r\nTamXOs shell. Type help.\r\n") or serterm_state != SERTERM_OPEN or serterm_shell.uid != USERS_TAM then return 9 end
+    if cap_has("secret") or serterm_password_len != 0 or serterm_password[0] != 0 then return 9 end
+    -- An unknown name gets the same refusal, and Ctrl+C starts the login over.
+    t_type("exit\r")
+    serterm_poll()
+    t_type("bob\rsecret-pw\r")
+    serterm_poll()
+    if not cap_is("bob\r\npassword: \r\nlogin incorrect\r\nlogin: ") then return 10 end
+    t_type("ta\x03")
+    serterm_poll()
+    if not cap_is("ta^C\r\nlogin: ") or serterm_name_len != 0 then return 10 end
+    return 0
+end

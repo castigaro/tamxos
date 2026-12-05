@@ -48,7 +48,7 @@ erreichen den Echo-Server mit `scripts/echo-test.ps1`.
   - `ip.tmxl` übergibt TCP-Segmente an `static ip_tcp_input: proc(u32, u32, @u8,
     u64)` (Quell-IP, Ziel-IP, Segment, Länge), initialisiert mit einem lokalen
     Dummy; `net_init` setzt es auf `tcp_input`.
-- Die Zeit wird hereingereicht: `tcp_tick(now: u64)` erhält `pit_ticks()`
+- Die Zeit wird hereingereicht: `tcp_tick(now: u64)` erhält `arch_ticks()`
   (100 Hz) vom `net_tick` des lead; die Module rufen `pit_*` nie selbst auf.
 - Jedes Modul führt Zähler (`*_rx_count`, `*_tx_count`, `*_dropped`) mit
   Abfrageprozeduren, damit `net_selftest` und `net_print` des lead berichten
@@ -150,7 +150,7 @@ erreichen den Echo-Server mit `scripts/echo-test.ps1`.
   `virtio_recv(buf: @u8, max: u64) -> u64`, der IRQ-Handler bei Vektor 43.
 - `net_init() in boot` verbindet die Hooks und den Treiber, `net_poll() in
   any` leert empfangene Frames in `eth_input` und führt `tcp_echo_poll` aus,
-  `net_tick() in any` führt `tcp_tick(pit_ticks())` aus, `net_selftest()` und
+  `net_tick() in any` führt `tcp_tick(arch_ticks())` aus, `net_selftest()` und
   `net_print()`.
 
 ## Host-Tests

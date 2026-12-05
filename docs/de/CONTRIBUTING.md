@@ -26,16 +26,28 @@ sie mit ihren Dateien und Tests.
   (UEFI-Firmware für QEMU, ADR 0022), der Browser (als Laufzeit des
   Desktop-Clients) und Gastsysteme, die der Hypervisor ausführt (ein Linux
   mit Treiber und Firmware eines Herstellers, ADR 0081), außerhalb des
-  Repositorys gebaut; fremde Treiber laufen nur in solchen Gästen.
+  Repositorys gebaut, und Boot-Firmware und Bootloader des Raspberry Pi
+  in fester Version, geholt von `scripts/pi-firmware.ps1` und
+  `scripts/pi-eeprom.ps1` und nie im Repository (ADR 0139, ADR 0141);
+  fremde Treiber laufen nur in solchen Gästen.
+  Undokumentierte Hardware eines Herstellers darf aus den Quellen von
+  Linux verstanden, nie kopiert werden, und die Designseite nennt sie
+  (ADR 0119).
 - **Neues gehört in den Typprüfer**, nie in den Codegenerator. Ein
   Merkmal kommt erst in den Seed, wenn drei Aufrufstellen es brauchen,
   und es kommt mit einem Test (M80 wich auf Entscheidung des Nutzers von
   der Regel der drei Aufrufstellen ab, ADR 0111).
 - **Keine versteckte Speicheranforderung.** Die Sprache fordert nie
   selbst Speicher an. Erzeugter Code nutzt SSE nur für `f64` und `f32`,
-  nur `xmm0` und `xmm1` und nur innerhalb einer Operation; ein Build aus
-  einem Manifest lehnt Gleitkomma ab, sodass Kernel und Interrupt-Stubs
-  SSE nie berühren (ADR 0111).
+  nur `xmm0` und `xmm1` und nur innerhalb einer Operation, auf AArch64
+  nur d0, d1, s0 und s1, ein `f64` auch zwischen Operationen
+  geradlinigen Codes, aber nie über eine Marke, einen Sprung oder einen
+  Aufruf hinweg (ADR 0145); ein Build aus einem Manifest lehnt
+  Gleitkomma ab, sodass Kernel und Interrupt-Stubs SSE nie berühren (ADR
+  0111).
+- **Dateinamen:** Keiner ist ein Gerätename von Windows (`con`, `prn`,
+  `aux`, `nul`, `com1` bis `com9`, `lpt1` bis `lpt9`), mit oder ohne
+  Endung; Windows verweigert das Kopieren einer solchen Datei.
 - **Zeilenenden:** LF; `*.ps1` und `*.cmd` CRLF mit UTF-8-BOM
   (`.gitattributes` setzt das durch).
 - **Git:** Arbeit auf Branches, PR nach `main`, Merge-Commits (kein
@@ -79,16 +91,50 @@ sie mit ihren Dateien und Tests.
 
 ## Aufbau
 
-- `seed/` – der Seed-Compiler `tamxlc` in Rust: x86-Encoder, Assembler,
-  TamXL-Frontend, Codegenerator, Image-Schreiber. `cargo test` führt
-  alles ohne QEMU aus.
+- `seed/` – der Seed-Compiler `tamxlc` in Rust: x86-Encoder,
+  AArch64-Encoder (`seed/src/a64/`, M86), Assembler für beide,
+  TamXL-Frontend, Codegenerator (eine Absenkung und ein Emitter je Ziel
+  in `seed/src/lang/codegen/`, ADR 0129), Image-Schreiber, die
+  Schreiber des Sticks und der SD-Karte des Pi (`seed/src/stick.rs`,
+  `seed/src/sdcard.rs`) und der QEMU-Rahmen von `tamxlc run --target aarch64` (`seed/src/qemu.rs`).
+  `cargo test` führt alles ohne QEMU aus.
 - `boot/` – Stufe 1 (MBR), Stufe 2 und der UEFI-Lader `uefi.asm` im
-  eigenen Assembler-Dialekt des Projekts.
+  eigenen Assembler-Dialekt des Projekts und der aarch64-Lader `a64.asm`
+  in dessen AArch64-Dialekt (M88a).
 - `kernel/` – das Betriebssystem in TamXL; `kernel/tamxl/` ist der in
   TamXL geschriebene Compiler (M6b), eine Portierung des Seeds auf
   statischen Arenen; `kernel/tests/` und die `tests/`-Ordner neben den
   Teilsystemen enthalten die Host-Tests, `kernel/tests/data/` deren
-  Testdaten.
+  Testdaten; `kernel/arch/x86/` enthält die x86-Schicht (Deskriptortabellen,
+  Interrupts und APICs, Timer, PS/2, CMOS, ACPI, die Ports von PCI, den
+  Reset, die EFI-Laufzeit, fw_cfg, die gesicherten Register und den
+  Interrupt-Frame, die Steuerung der MMU, Port-I/O) mit ihrem Lieferanten
+  `arch.tmxl`, den Wechsel zu Prozessen, die Gates und die Aufrufe in den
+  Run-Bereich in `switch.tmxl`, den Start der Kerne in `cores.tmxl`, den
+  Lieferanten `kernel.tmxl`, der beide hinzunimmt, die x86-Schritte des
+  Starts in `boot.tmxl`, die Wurzel des Kernels `root.tmxl` und ihre
+  Host-Tests in `tests/`; `kernel/arch/test/arch.tmxl` enthält die
+  Attrappen für Host-Tests und `kernel/arch/test/boot.tmxl` die der
+  Schritte des Starts (M85, ADR 0120, ADR 0122 bis ADR 0124, ADR 0126);
+  `kernel/arch/a64/` enthält die aarch64-Schicht (den PL011, das
+  Kernwort, die MMU und das Eintragsformat in `pte.tmxl`, die Vektoren,
+  den GIC, den Generic Timer, PSCI, die Kontexte, den PL031, das
+  I/O-Fenster der PCIe-Host-Bridge in `pio.tmxl`, fw_cfg, die Mailbox
+  des Pi in `mbox.tmxl` und was aarch64 fehlt), den Wechsel und die Kerne
+  mit dem Lieferanten `kernel.tmxl`, die aarch64-Schritte des Starts in
+  `boot.tmxl` mit der Host-Bridge, der PCIe-Brücke des Pi aus
+  `pcie.tmxl` und den Bildschirmen von ramfb und der Firmware des Pi, die Wurzel `root.tmxl` des ARM-Kernels für QEMUs
+  `virt`, die `tamxos-arm.toml` nennt, und `root_pi.tmxl` für den
+  Raspberry Pi 400, die `tamxos-pi.toml` nennt, jede mit dem
+  `KERNEL_LOAD` ihres Boards (`load_virt.tmxl`, `load_pi.tmxl`) (M88a,
+  M89a, M90a, M91a, ADR 0132, ADR 0135, ADR 0138, ADR 0139);
+  `kernel/virt/` enthält den Hypervisor (VMX, EPT, die Exits, die Geräte
+  und den Speicher der Gäste, die Dienste der Gäste in `vmsys.tmxl`, den
+  Desktop über einen Gast, die IOMMU, die Virtualisierungsfähigkeiten der
+  Maschine, die Records von `guest.tmxl`) mit seinen Shell-Befehlen `vm`,
+  `virt` und `iommu`, seinem Lieferanten `hyp.tmxl`, `none.tmxl` für
+  keinen Hypervisor und seinen Host-Tests in `tests/` (M85d, ADR 0125,
+  ADR 0126).
 - `lib/` – die Programmbibliothek, die der Kernel einbettet und an
   `use "/lib/..."` ausliefert, wenn die Platte keine Kopie hat:
   `sys.tmxl` (die Dienste hinter `sys.call`, M34), `ui/` (das Toolkit:
@@ -118,7 +164,7 @@ sie mit ihren Dateien und Tests.
   (`docs/decisions/`) und die Roadmaps (`docs/roadmap.md` bis M30,
   `roadmap2.md` M31 bis M37, `roadmap3.md` M38 bis M46, `roadmap4.md` M47
   bis M56, `roadmap5.md` M57 bis M66, `roadmap6.md` M67 bis M75,
-  `roadmap7.md` ab M76).
+  `roadmap7.md` M76 bis M83, `roadmap8.md` ab M84).
 - `docker/` – der Container, der TamXOs ausführt (`Dockerfile`,
   `compose.yml`, `run-qemu.sh`), `guest/` (der kleine Linux-Gast `linux`
   und sein Daemon `tamxd`) und `dualboot/` (der Helfer, der Debian-ähnliche
@@ -141,7 +187,8 @@ sie mit ihren Dateien und Tests.
 
 - `cd seed && cargo test` – Tests für Encoder, Assembler, Parser, Prüfer,
   Codegenerator und Ausführung auf dem Host (Windows und Linux, ohne
-  QEMU).
+  QEMU) und `split_tests.rs`, der die Aufteilung des Kernels hält (ADR
+  0124).
 - `cd seed && cargo build --release`, dann im Wurzelordner des
   Repositorys `seed/target/release/tamxlc build tamxos.toml` – schreibt
   `build/tamxos.img`, `build/tamxos.efi` (den UEFI-Lader, aus dem
@@ -153,11 +200,35 @@ sie mit ihren Dateien und Tests.
   `kernel/` und `lib/`) endet mit `result: 0`, und
   `docs/course/examples/10-buggy_test.tmxl` des Kurses scheitert mit
   Absicht.
+- `tamxlc check --target aarch64 <datei.tmxl>` prüft eine Datei für den
+  ARM des Raspberry Pi 400 und erzeugt ihren AArch64-Code (ADR 0119, ADR
+  0130); `tamxlc run --target aarch64` lässt ihn auf dem Entwicklungsrechner
+  in QEMUs Maschine `virt` laufen (QEMU für Windows aus seinem
+  Installer oder `TAMXLC_QEMU`). `tamxlc build tamxos-arm.toml` schreibt
+  das aarch64-Image `build/tamxos-arm.img`, den Lader `boot/a64.asm` und
+  den ARM-Kernel, den QEMU mit `-M virt -kernel` startet (ADR 0132). Eine
+  portable Kernel-Datei prüft sich mit einem Lieferanten der
+  `arch_*`-Namen als zweiter Wurzel: `tamxlc check --target aarch64
+  kernel/fs.tmxl kernel/arch/test/arch.tmxl`. `kernel/main.tmxl` prüft
+  sich mit der Wurzel `kernel/arch/x86/root.tmxl`, die `tamxos.toml`
+  nennt.
 - `tamxlc stick tamxos.toml [--size <MiB>] [--active] [--persistent]`
   schreibt das Image des Live-Sticks `build/tamxos-stick.img`;
   `scripts/write-stick.ps1` schreibt es aus einer PowerShell mit
   Administratorrechten auf einen USB-Datenträger, nachdem dessen Nummer
   zweimal eingegeben wurde.
+- `scripts/pi-firmware.ps1` holt die Firmware des Raspberry Pi nach
+  `build/pi-firmware`; `tamxlc sdcard tamxos-pi.toml [--firmware <dir>]
+  [--size <MiB>] [--keys <.env>]` schreibt die SD-Karte des Pi
+  `build/tamxos-sd.img`, mit `--keys` einen Setup-Block mit tams
+  Passwort und dem Host-Schlüssel (ADR 0140),
+  die `scripts/write-stick.ps1 -Image build\tamxos-sd.img` auf eine
+  SD-Karte schreibt, ihre TamFS-Partition bis zum Ende der Karte
+  vergrößert (ADR 0139, `docs/guide/pi.md`). `tamxlc netboot
+  tamxos-pi.toml` schreibt dieselben Dateien nach `build/pi-boot`, die
+  `scripts/pi-tftp.ps1` dem Start des Pi über das Netz liefert;
+  `scripts/pi-eeprom.ps1` schreibt dafür die Konfiguration des
+  Bootloaders (ADR 0141).
 - `scripts/bootstrap.ps1` – der Seed baut Bootstrap-Image und Lader nach
   `build/bootstrap/`; `-Publish` veröffentlicht beide auf GitHub als
   `bootstrap-…`.
@@ -181,13 +252,24 @@ sie mit ihren Dateien und Tests.
   `docker/instance-next.env`: 3 GiB, 4 Kerne, UEFI, die Testplatten).
   Jedes Skript zielt auf `tamxos-next`, solange es nicht `-Instance ""`
   bekommt.
+- Eine dritte, `tamxos-arm` (2224, 8082, 8446, 5902, 7009;
+  `docker/instance-arm.env`: `TAMXOS_ARCH=aarch64`, 2 GiB, 2 emulierte
+  Kerne, kein Neustart), führt den ARM-Kernel des Seeds in
+  `qemu-system-aarch64` mit eigener Platte nur aus, während Tests laufen:
+  `deploy.ps1 -Instance arm` baut `tamxos-arm.img` mit dem Seed und
+  startet sie, `deploy.ps1 -Instance arm -Down` hält sie an, ihre Platte
+  bleibt. `smoke`, `ssh-test`, `sftp-test`, `dev-test` (die portablen
+  Host-Tests), `selfhost-test` und `cross-selfhost-test` nehmen
+  `-Instance arm` (M96c).
 - Der Container führt QEMUs q35-Maschine aus (`TAMXOS_MACHINE`, `pc` für
   i440fx) mit `TAMXOS_MEM`, `TAMXOS_SMP`, `TAMXOS_FIRMWARE` (`bios` oder
   `uefi`), `TAMXOS_NIC`, `TAMXOS_USB`, `TAMXOS_STICK`, `TAMXOS_SCREEN` und
   `TAMXOS_TEST_DISKS`. Dateien in seinem Volume ändern einen Start:
   `/data/machine` (Speicher, Kerne, CPU-Flag), `/data/firmware`,
   `/data/nic`, `/data/usb`, `/data/stick`, `/data/screen`, `/data/iommu`,
-  `/data/passnic`, `/data/hda` und `/data/boot-from`.
+  `/data/passnic`, `/data/hda` und `/data/boot-from`. Das Image trägt
+  außerdem `qemu-system-aarch64`, dessen Decoder `a64-decode-test`
+  benutzt (M86).
 - QEMUs Bildschirm liegt auf VNC-Display `:10` an der Loopback-Adresse
   des Hosts (Port 5910, 5911 für `tamxos-next`), QMP auf
   `127.0.0.1:4444` im Container, das die Konsolentests über
@@ -231,8 +313,8 @@ Stufen:
 
 1. **Immer:** `cargo test` in `seed/`, jeder `*_test.tmxl` über
    `tamxlc run` lokal, dann auf `tamxos-next` `smoke`, `dev-test` (jeder
-   Host-Test auf TamXOs selbst) und `selfhost-test` (das auf TamXOs
-   gebaute Image, Byte für Byte das des Seeds).
+   Host-Test auf TamXOs selbst) und `selfhost-test` (das Image und das
+   aarch64-Image, auf TamXOs gebaut, Byte für Byte die des Seeds).
 2. **Nach Bereich**, die Skripte dessen, was sich geändert hat:
    - Compiler-Frontend oder Prüfer (`seed/src/lang`, `kernel/tamxl`
      außerhalb des Codegenerators): `run-safety-test`, `proc-test`;
@@ -245,14 +327,19 @@ Stufen:
      `files-test`, `edit-test`, `apps-test`, `native-test`, `usb-test`,
      `desk-load-test`, `pass-test` für die Freigabe des Bildschirms und
      `guest-test` für die Programme, die einen Gast fragen;
-   - USB: `usb-test`, `stick-test`;
+   - USB: `usb-test`, `stick-test`; die PCIe-Brücke des Pi und DMA ohne
+     Kohärenz (`kernel/arch/a64/pcie.tmxl`, `pci_dma_*`): `pi-boot-test`
+     und ein Start des echten Pi über das Netz;
    - der Live-Stick, der Setup-Block, Installationen vom Stick, Nutzer:
      `stick-test`, `dualboot-test`, `disk-test`, `install-test`,
      `users-test`, `console-test` und `installer-test` für den Installer;
    - Netzwerkstapel und Kartentreiber: `echo-test`, `ssh-test`,
      `sftp-test`, `net-load-test`, `tls-test`, `nic-test`, `native-test`,
      `desktop-test`, `net-cores-test` und `vm-linux-test` für
-     `nic_promisc` und `vmtap`;
+     `nic_promisc` und `vmtap`; GENET des Pi und die Zeit über das Netz
+     (`kernel/net/genet.tmxl`, `kernel/net/sntp.tmxl`): `pi-net-test`
+     gegen den echten Pi (`TAMXOS_PI_HOST`) und der Selbstbau auf dem Pi
+     mit `selfhost-test -ServerHost <pi> -Port 22 -Instance ""`;
    - SSH, Nutzer, Schlüssel, Anmeldungen: `ssh-test`, `sftp-test`,
      `auth-test`, `users-test`, `unlock-test`;
    - TLS und der Web-Desktop: `tls-test`, `desktop-test`;
@@ -261,7 +348,8 @@ Stufen:
      `diskshare-test`, `tamfs-test`;
    - Plattentreiber, `blkdev`, Installation, GPT, ESP: `disk-test`,
      `storage-test`, `uefi-test`, `stick-test`, `install-test`,
-     `reboot-test`, `pass-test`;
+     `reboot-test`, `pass-test` und `pi-boot-test` für `sdhci.tmxl` und
+     die Karte;
    - Partitionen, ext4, Mounts, NTFS, exFAT, Verkleinern: `mount-test`,
      `ntfs-test`, `ntfsw-test`, `ntfs-shrink-test`, `exfat-test`,
      `dualboot-test`, je nachdem, was die Änderung erreicht;
@@ -276,26 +364,52 @@ Stufen:
    - Speicher, Maschinengrößen, Programmfenster, die Speicherdienste,
      Seiten auf Anforderung, `winmap`, Swap, die Caches: `memory-test`,
      `windows-test`, `reserve-test`, `pages-test`, `swap-test`,
-     `cache-test`;
+     `cache-test`, und `arm-boot-test` für `paging.tmxl`, `winmap.tmxl`
+     und das Eintragsformat;
    - Kerne, APICs, die MADT von ACPI: `cores-test`, `smp-test`;
    - der Scheduler, `sched.tmxl`, der Timer, Netzwerkringe: `sched-test`,
      `smp-test`, `threads-test`, `proc-test`;
    - Domänen, `kernel/compiler.tmxl`, Kernel-Jobs auf Kernen:
      `selfhost-test`, `build-load-test`, `fs-threads-test`,
      `run-safety-test`, `proc-test`, `smp-test`, `threads-test`;
-   - Ton: `snd-test`;
+   - Ton und USB-Soundkarten (`kernel/snd/`, `kernel/usb/uac.tmxl`, der
+     isochrone Teil von `kernel/usb/xhci.tmxl`): `snd-test`, `usb-test`;
+   - der AArch64-Encoder und -Assembler (`seed/src/a64`, `seed/src/asm`,
+     `kernel/tamxl/a64.tmxl`, `kernel/tamxl/asm.tmxl`): `a64-decode-test`;
+   - der Codegenerator (`seed/src/lang/codegen`, `kernel/tamxl/gen*.tmxl`):
+     `arm-host-test` auf dem Entwicklungsrechner, der dort QEMU braucht,
+     `cross-selfhost-test`;
+   - der Start auf ARM (`boot/a64.asm`, `kernel/arch/a64/`,
+     `kernel/fdt.tmxl`, `kernel/serterm.tmxl`, `tamxos-arm.toml`, das
+     aarch64-Image in einem der Compiler, `tamxos-pi.toml`,
+     `seed/src/sdcard.rs`): `arm-boot-test` und `pi-boot-test` auf dem
+     Entwicklungsrechner, `arm-host-test` und `pi-loop-test` für `tamxlc
+     netboot`, `pi-tftp.ps1` und `pi-eeprom.ps1`;
+   - PCI und fw_cfg (`kernel/pci.tmxl`, `kernel/fwcfg.tmxl`, die
+     `fwcfg.tmxl` beider Architekturen): `nic-test`, `disk-test`,
+     `usb-test`, `pass-test`, `ssh-test`, `auth-test`, `arm-boot-test`;
+   - die Instanz `tamxos-arm` (der aarch64-Zweig von
+     `docker/run-qemu.sh`, `docker/instance-arm.env`, `deploy.ps1
+     -Instance arm`): `smoke`, `ssh-test`, `sftp-test`, `dev-test`,
+     `selfhost-test` und `cross-selfhost-test` mit `-Instance arm`,
+     danach `deploy.ps1 -Instance arm -Down`;
    - nur Doku: Stufe 1 genügt.
 3. **Die ganze Suite** (die Skripte der Stufen 1 und 2, die auf
    `tamxos-next` ohne einen Menschen laufen, mit `memory-test`,
-   `cores-test` und `windows-test`), wenn eine Runde berührt, worauf jeder
-   Test steht: `boot/`, den Startablauf in `kernel/main.tmxl`, Paging,
-   `pmm`, `memory`, Interrupts und Timer (`idt`, `intr`, `lapic`,
-   `ioapic`, `pit`, `hpet`), `smp`, den Scheduler und die Gates in
-   `proc.tmxl`, den Codegenerator oder den Assembler eines der beiden
-   Compiler, `tamxos.toml` oder `docker/`. Eine Änderung am Paging oder
-   am frühen Start läuft einmal auch über SeaBIOS (`/data/firmware` mit
-   `bios`): Unter UEFI ist der Bereich des Kernels reserviert, unter dem
-   BIOS ist er nutzbarer Speicher.
+   `cores-test` und `windows-test`) einmal je Meilenstein, auf seinem
+   letzten Schritt vor dessen Merge, und vor jedem öffentlichen Release,
+   mit einem Start über SeaBIOS (`/data/firmware` mit `bios`): Unter UEFI
+   ist der Bereich des Kernels reserviert, unter dem BIOS ist er nutzbarer
+   Speicher. Ein Schritt innerhalb eines Meilensteins, der berührt,
+   worauf jeder Test steht – `boot/`, den Startablauf in
+   `kernel/main.tmxl` und `kernel/arch/x86/boot.tmxl`, Paging, `pmm`,
+   `memory`, Interrupts und Timer (`idt`, `intr`, `lapic`, `ioapic`,
+   `pit`, `hpet`), `smp` und `kernel/arch/x86/cores.tmxl`, den Scheduler
+   in `proc.tmxl` und die Gates in `kernel/arch/x86/switch.tmxl`, den
+   Codegenerator oder den Assembler eines der beiden Compiler,
+   `tamxos.toml` oder `docker/` –, führt die Stufen 1 und 2 und den
+   Kernsatz `memory-test`, `cores-test`, `smp-test`, `sched-test` und
+   `reboot-test` aus.
 
 Bedingungen der Skripte:
 
@@ -327,9 +441,27 @@ Regeln, die eine Änderung an einer Stelle anderswo brechen kann:
   des Seeds für jedes Schnipsel des Codegenerators (auch jede
   Gleitkommaform), daher erzeugt eine Änderung an der Codeerzeugung sie
   mit einem Hilfswerkzeug über die Seed-Bibliothek neu.
+  `kernel/tamxl/tests/a64_test.tmxl` enthält jeden Vektor aus
+  `seed/src/a64/tests.rs`, daher ändert eine Änderung am
+  AArch64-Encoder beide, neu erzeugt von einem Hilfswerkzeug, und
+  lässt `a64-decode-test` laufen.
+  `kernel/tamxl/tests/gen_a64_test.tmxl` enthält die AArch64-Bytes des
+  Seeds für die Schnipsel in `gen_snippets.tmxl`, geschrieben vom
+  ignorierten Seed-Test `dump_gen_snippets` über einen Hilfsgenerator,
+  und `cross-selfhost-test` vergleicht das AArch64-Image jedes
+  portablen Host-Tests auf TamXOs mit dem des Seeds (ADR 0131).
+- **Wörter für Atomics liegen auf 8-Byte-Grenzen.** Die exklusiven
+  Ladebefehle von AArch64 lösen bei einem Wort neben seiner Grenze einen
+  Fehler aus, und Records haben keine Polsterung; daher behält ein
+  Record, dessen Wörter Atomics erreichen, seine Felder vom Typ `bool`
+  und andere schmale Felder hinter den Wörtern (`Process`, `Core`); eine
+  Prüfung für aarch64 weist ein Atomic auf ein Feld neben seiner Grenze
+  ab (ADR 0130). Ein solcher Record ist ein Vielfaches von 8 Bytes lang,
+  an seinem Ende aufgefüllt, denn Tabellen halten einen Eintrag nach dem
+  anderen; `align_test` prüft es (ADR 0136).
 - **Feste Tabellen des selbst gehosteten Compilers**
-  (`kernel/tamxl/strings.tmxl` 32768 Namen, `gen.tmxl` 16384 Symbole und
-  8192 Prozeduren, `check.tmxl` 8192 Prozeduren und 131072 Aufrufe,
+  (`kernel/tamxl/strings.tmxl` 32768 Namen, `gen.tmxl` 16384 Symbole,
+  8192 Prozeduren und 131072 Fixups, `check.tmxl` 8192 Prozeduren und 131072 Aufrufe,
   `ast.tmxl` 524288 Knoten, `asm.tmxl` 32769 Namensplätze): Antwortet ein Deploy mit `too many …`, werden sie
   vergrößert und mit `-Bootstrap` aus `scripts/bootstrap.ps1`
   ausgerollt, denn der laufende Kernel baut mit seinen alten Grenzen.
@@ -369,16 +501,56 @@ Regeln, die eine Änderung an einer Stelle anderswo brechen kann:
   Freigabe des Bildschirms an einen Gast, die Kopie im RAM, der
   Telefonmodus und der lokale Anmeldebildschirm verlassen sich darauf;
   `fb_row` schreibt einen Lauf genau so, wie es ebenso viele Aufrufe von
-  `fb_pixel` täten (M82).
+  `fb_pixel` täten (M82). Beide schreiben über `fb_mem()`, einen
+  einfachen Zeiger, denn ein `mmio@`-Schreiben trägt auf aarch64 eine
+  Barriere (M93b).
 - **Satzlayouts, die Assembler nutzt:** Die Reihenfolge der ersten Felder
-  von `Core`, von `ProcCtx` und des Blocks `SmpBoot` bei `0x8F00` nutzen
-  `asm`-Prozeduren und das Trampolin; Felder geteilter Sätze wie `Guest`,
+  von `Core`, von `ProcCtx` (`kernel/arch/x86/ctx.tmxl`), von `RunContext`
+  und `IndexFault` (`kernel/tamxl/run.tmxl`) und des Blocks `SmpBoot` bei
+  `0x8F00` nutzen die `asm`-Prozeduren von
+  `kernel/arch/x86/switch.tmxl` und `cores.tmxl` und das Trampolin, die
+  Reihenfolge aller Felder des aarch64-`IrqFrame` die Vektoren von
+  `kernel/arch/a64/vectors.tmxl`, und die Reihenfolge des aarch64-`ProcCtx`,
+  der Felder von `Core` bis `index`, von `RunContext` und von
+  `A64CoreBoot` nutzen `kernel/arch/a64/switch.tmxl` und `cores.tmxl`
+  (ADR 0136, ADR 0137); Felder geteilter Sätze wie `Guest`,
   `VmNet`, `VmTap`, `RemoteViewer`, `Window` und `FbInfo` werden nur
   angehängt.
-- **Host-Code macht nie Port-I/O:** Host-Tests stürzen bei `serial_*`,
-  CMOS-Lesezugriffen und `users_init` ab; die testbaren Teile liegen
-  hinter Hooks (`clock_source`, `ex_clock`, `hostname_read` und
-  Ähnliches).
+- **Host-Code macht nie Port-I/O:** Host-Tests stürzen bei
+  CMOS-Lesezugriffen, `users_init` und mit dem x86-Lieferanten bei
+  `serial_*` ab; die testbaren Teile liegen hinter Hooks (`clock_source`,
+  `ex_clock`, `hostname_read` und Ähnliches).
+- **Ein Lieferant der `arch_*`-Namen je Programm:** Portable Dateien
+  rufen `arch_*`-Prozeduren und die Namen des Hypervisors beim Namen und
+  binden nie eine Datei unter `kernel/arch/` oder `kernel/virt/` per
+  `use` ein; jeder Host-Test bindet einen Lieferanten ein: die Attrappen
+  `kernel/arch/test/arch.tmxl`, die x86-Schicht
+  `kernel/arch/x86/arch.tmxl` oder, wenn er `proc.tmxl`, `smp.tmxl` oder
+  `tamxl/run.tmxl` erreicht, `kernel/arch/x86/kernel.tmxl`, der den
+  Wechsel, die Kerne und den Hypervisor (`kernel/virt/hyp.tmxl`)
+  hinzunimmt. `kernel/virt/none.tmxl` gibt die Namen des Hypervisors
+  ohne einen. Die Wurzel des Kernels
+  `kernel/arch/x86/root.tmxl` bindet `main.tmxl`, `kernel.tmxl` und
+  `boot.tmxl` ein, ebenso die Wurzel des ARM-Kernels
+  `kernel/arch/a64/root.tmxl` mit dem `kernel.tmxl` für aarch64, das den
+  Wechsel, die Kerne und `kernel/virt/none.tmxl` hinzufügt (M89a). Außer
+  den Lieferanten binden nur die Wurzeln, die Dateien unter
+  `kernel/arch/x86/` und `kernel/arch/a64/` und ihre Tests eine Datei
+  dort per `use` ein; ein Host-Test portablen Codes nimmt die Attrappen, wo seine
+  `use`-Zeilen es erlauben, und erreicht dann nie eine x86-Datei, die
+  einen `arch_*`-Namen definiert, ein Test von x86-Code liegt in
+  `kernel/arch/x86/tests/`. `arch.tmxl` bleibt über einem kleinen Teil
+  des Kernels geschlossen: x86-Code, der die Prozesstabelle, die Kerne
+  oder den Run-Bereich liest, kommt nach `switch.tmxl` oder `cores.tmxl`
+  hinter `kernel.tmxl`, was den ganzen Kernel erreicht, wie die Schritte
+  des Starts, nach `boot.tmxl`. Portabler Code liest die gesicherten
+  Register und den Interrupt-Frame nur über `arch_ctx_*` und
+  `arch_frame_*`. `seed/src/split_tests.rs` schlägt fehl, wenn eine
+  portable Datei eine Datei unter `kernel/arch/` oder `kernel/virt/` per
+  `use` einbindet oder sich nicht zusammen mit
+  `kernel/arch/test/arch.tmxl`, `kernel/arch/test/boot.tmxl` und
+  `kernel/virt/none.tmxl` für aarch64 prüfen lässt (ADR 0120, ADR 0122
+  bis ADR 0124, ADR 0126).
 - **Das Host-Werkzeug folgt dem Plattenformat:** `tools/tamfs` liest
   TamFS und das verschlüsselte Volume (sein `crypto.rs` übernimmt
   SHA-256, HMAC und PBKDF2 aus `clients/native` und ergänzt
@@ -387,7 +559,8 @@ Regeln, die eine Änderung an einer Stelle anderswo brechen kann:
   ihren Schlüsseln nur in den Temp-Ordner und löscht sie danach.
 - **Der Kernel nutzt nie Gleitkomma;** jeder Eintritt in ein Programm
   liegt in einem Paar aus Laden und Sichern der FPU
-  (`fpu_load`/`fpu_save`, `core_fpu_load`/`core_fpu_save`).
+  (`arch_fpu_load`/`arch_fpu_save`,
+  `arch_core_fpu_load`/`arch_core_fpu_save`).
 - **Skripte erkennen die Eingabeaufforderung** an `^tamxos:\S*[$#] ` und
   brauchen den voreingestellten Rechnernamen.
 
@@ -413,7 +586,9 @@ Jede Regel erklärt die Designseite ihres Teilsystems.
 - **Speicher:** Jede Anforderung bei `pmm` nennt einen Besitzer, und ihre
   Freigabe nennt denselben; die Speicherkarte wird nur über
   `boot_map_count` und `boot_map_at` gelesen; nur `pmm_alloc_promised_as`
-  nimmt versprochene Frames. Wer Seitentabellen durchläuft, rechnet mit
+  nimmt versprochene Frames. Einträge der Seitentabellen werden nur über
+  die Prozeduren `arch_pte_*` mit den Flags aus `kernel/page_flags.tmxl`
+  gelesen und geschrieben (ADR 0133). Wer Seitentabellen durchläuft, rechnet mit
   einem großen PDPT-Eintrag (`paging_split_giant`), und jede Änderung
   unterhalb der Programmfenster läuft über die Domain `win`
   (`kernel/winmap.tmxl`); deren Einträge mit `WIN_SHARED` gibt nur
@@ -434,9 +609,9 @@ Jede Regel erklärt die Designseite ihres Teilsystems.
   String-Bytes; die Seiten unterhalb des ersten Strings sind unter
   `CR0.WP` schreibgeschützt (`kernel/paging.tmxl`).
 - **Der Hypervisor:** Der erste Kern führt nie einen VMX-Befehl aus, und
-  jede Zeitscheibe eines Gasts endet mit `vmclear` (`kernel/vmx.tmxl`).
-  Nur `kernel/vmint.tmxl` entscheidet über die Interrupts eines Gasts,
-  und nur `kernel/guestmem.tmxl` liest und schreibt Gastspeicher: ein
+  jede Zeitscheibe eines Gasts endet mit `vmclear` (`kernel/virt/vmx.tmxl`).
+  Nur `kernel/virt/vmint.tmxl` entscheidet über die Interrupts eines Gasts,
+  und nur `kernel/virt/guestmem.tmxl` liest und schreibt Gastspeicher: ein
   `trust guest@` je Gastobjekt und Bearbeitung, nie zweimal für eine
   Adresse, eine Kette einmal mit `vmvq_chain` kopiert und als Ganzes
   geprüft. Unterhalb von 4 GiB verschiebt sich die Karte des Gasts nie
@@ -449,17 +624,20 @@ Jede Regel erklärt die Designseite ihres Teilsystems.
 - **Geräte:** Jeder Treiber ruft `pci_claim` dort auf, wo er sein Gerät
   übernimmt; ein Gerät, das der PCI-Scan nicht gefunden hat, kann kein
   DMA mehr, sobald seine IOMMU-Einheit übersetzt; jeder Schreibzugriff
-  auf `GCMD` ist `(GSTS & 0x96FFFFFF) | bit` (`kernel/iommu.tmxl`).
+  auf `GCMD` ist `(GSTS & 0x96FFFFFF) | bit` (`kernel/virt/iommu.tmxl`). Ein
+  Treiber deklariert keinen `handler`: Er meldet seinen Interrupt beim
+  Start mit `arch_irq_attach` an, bevor er ihn einschaltet, und der
+  Arch-Teil schickt das EOI (`kernel/arch/x86/irqs.tmxl`, ADR 0121).
 - **Taps:** Die Netzpumpe ist der einzige Erzeuger eines Tap-Rings und
   `vmtap_recv` sein einziger Verbraucher; `net_poll` ruft `vmtap_input`
   vor `net_rx_hook` auf; jeder Kartentreiber bringt eine Operation
   `promisc` mit (`kernel/net/vmtap.tmxl`, `kernel/net/nic.tmxl`).
 - **vsock:** Ein Datenpaket wird auf den Platz der Empfangskette des
   Gasts zugeschnitten (`vmvsock_room`, `vmvsock_pick`), denn Linux bietet
-  Puffer unter 4 KiB an (`kernel/vmvsock.tmxl`).
+  Puffer unter 4 KiB an (`kernel/virt/vmvsock.tmxl`).
 - **Weitergeleitete Ports:** Die eigenen Ports von TamXOs (22, 80, 443,
   5900, 7) werden nie in einen Gast weitergeleitet (`vmfwd_reserved` in
-  `kernel/vmfwd.tmxl`).
+  `kernel/virt/vmfwd.tmxl`).
 - **Tasten:** Die Tastenkombinationen des Kernels (F12,
   Strg+Alt+Entf, Alt+Tab, Alt+F4, Strg+Alt+F9) werden vor
   `desktop_key_raw` genommen, und ein Fenster mit Rohtasten bekommt keine
@@ -468,6 +646,12 @@ Jede Regel erklärt die Designseite ihres Teilsystems.
   Antworten von `machine`, `disks`, `parts`, `pci`, `install-disk`,
   `install-part`, dem Dialog von `install-user` oder `ntfs info`/`ext4
   info` ändert auch `programs/install/probe.tmxl` und `apps_test` 15.
+- **DMA ohne Kohärenz (der Pi):** Speicher, den ein Gerät liest oder
+  schreibt, während die CPU läuft, wird mit `pci_dma_prepare`
+  vorbereitet oder ist ein Puffer aus ganzen 64-Byte-Zeilen, die er mit
+  nichts teilt, abgeglichen mit `pci_dma_sync`; auch der Mailbox-Puffer
+  der Firmware belegt ganze Zeilen (`kernel/pci.tmxl`,
+  `kernel/arch/a64/mbox.tmxl`).
 - **Boot-Tags:** `screen_apply` und `bootmenu` suchen `TXSM` und `TXBM`
   nur in den ersten 42 Sektoren und den ersten 64 KiB des Laders, denn
   auch der Kernel trägt die Tags (`kernel/install.tmxl`).

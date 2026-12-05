@@ -497,3 +497,13 @@ Lädt `tamxos.toml`, `boot/*.asm` und den `.tmxl`-Baum mit `scp -O -r` hoch,
 führt `build tamxos.toml` auf TamXOs aus, lädt `tamxos.img` herunter und
 vergleicht es Byte für Byte mit `build/tamxos.img` aus dem lokalen Seed-Build
 desselben Baums mit derselben `.env`.
+
+## Hinweise aus späteren Runden
+
+- M87a (1.8.0, ADR 0129): Der Codegenerator ist eine Absenkung in
+  `kernel/tamxl/gen.tmxl` und ein x86-Emitter in
+  `kernel/tamxl/gen_x86.tmxl`, wie der des Seeds in
+  `seed/src/lang/codegen/` ([m87-design.md](m87-design.md)).
+- M87c (1.8.2, ADR 0131): `gen_emit.tmxl` wählt nach `gen_target`
+  zwischen dem x86-Emitter (`gx_`, `gen_x86.tmxl`) und dem
+  AArch64-Emitter (`ga_`, `gen_a64.tmxl`).

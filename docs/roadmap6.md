@@ -138,7 +138,7 @@ desktop on the monitor, moves a window and types into it; on
 `pass-test`.
 
 Reached on 2026-11-10 (ADR 0103, `docs/kernel/m69-design.md`): when
-the display goes to a guest, `kernel/screenshare.tmxl` asks the
+the display goes to a guest, `kernel/virt/screenshare.tmxl` asks the
 guest's daemon for a region of the shared memory with a `desktop`
 request, copies the tiles of the released screen that changed into it
 and counts a generation up, and the daemon's viewer puts the changed
@@ -321,7 +321,7 @@ daemon's TCP test mode in the guest and asks it from inside the
 container through a mapping QEMU gets over QMP for the test.
 
 Reached on 2026-11-11 (ADR 0105, `docs/kernel/m74-design.md`):
-`kernel/vmfwd.tmxl` bridges every connection accepted on a forwarded
+`kernel/virt/vmfwd.tmxl` bridges every connection accepted on a forwarded
 port to a vsock connection with the daemon's `tcp <port>` relay, reads
 from the client only while the guest keeps up and closes each side
 after the other's last bytes; `guest-test` 5c asks the daemon's TCP

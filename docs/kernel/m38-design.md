@@ -7,7 +7,7 @@ ADR 0053 decides the shape; this page holds the details. Version 0.15.0.
 | File | What |
 | --- | --- |
 | `kernel/clock.tmxl` | the zone table, `clock_dst_at`, `clock_offset_at`, `clock_local_at`, names in `/etc/timezone` |
-| `kernel/smp.tmxl` | `smp_restart`, the kept stack, `crash` and `core_fault_now` |
+| `kernel/smp.tmxl` | `smp_restart`, the kept stack, `crash` and `core_fault_now` (since M85c `arch_fault_now` in `kernel/arch/x86/cores.tmxl`) |
 | `kernel/proc.tmxl` | the restart in `proc_cores`, `start -t` into the run buffer (`proc_lent`) |
 | `kernel/tamxl/run.tmxl` | `run_too_large`, `run_lent`, `run_buffer_base` |
 | `kernel/shell.tmxl` | `cores`, `timezone -l` and zones, `date` with the abbreviation, `top` with `off` and restarts |
@@ -24,7 +24,7 @@ the index plus one, 0 for a fixed offset in `clock_tz_abs` and
 standard offset of a zone. `clock_offset_at(t)` gives the offset in
 minutes at the instant `t`: the fixed one, or the zone's with an hour
 more while `clock_dst_at` holds. The rules use the day numbers of
-`rtc_days` and the weekday `(d + 4) % 7` (day 0, 1970-01-01, was a
+`civil_days` and the weekday `(d + 4) % 7` (day 0, 1970-01-01, was a
 Thursday):
 
 - EU: from `sunday_before(March 31)` to `sunday_before(October 31)`,

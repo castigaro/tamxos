@@ -266,7 +266,7 @@ Offset ihres ersten Bytes als vier Hex-Ziffern und einem Doppelpunkt, dann jedes
 Byte als Leerzeichen und zwei Hex-Ziffern. Geben Sie `"hello from TamXOs\n"` aus
 und liefern Sie die Anzahl der ausgegebenen Bytes zurück. Erwartetes Ergebnis: 66.
 
-**15.2** Dieses Programm gibt wie `serial.tmxl` über COM1 aus:
+**15.2** Dieses Programm gibt wie `kernel/arch/x86/uart.tmxl` über COM1 aus:
 
 ```
 -- Exercise 15.2: prints a line through COM1 as the kernel does and sums its bytes; run rejects it.

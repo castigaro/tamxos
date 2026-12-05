@@ -1,0 +1,139 @@
+-- The x86 steps of the boot sequence that kmain calls by name, and the x86 selftests; only the x86 root uses this file, since its steps reach the whole kernel.
+
+use "kernel.tmxl"
+use "../../boot_info.tmxl"
+use "../../serial.tmxl"
+use "../../selftest.tmxl"
+use "../../pmm.tmxl"
+use "../../paging.tmxl"
+use "../../pci.tmxl"
+use "../../smp.tmxl"
+use "../../proc.tmxl"
+use "../../tamxl/run.tmxl"
+
+-- Before the serial port: the first core's GS base, which the domains read; stage 2 and the UEFI loader hand over a BootInfo, which kmain takes as it is.
+proc arch_boot_start(handed: @BootInfo) -> @BootInfo in boot
+    gsbase_boot()
+    return handed
+end
+
+-- The firmware's system table, the descriptor tables, the interrupt table and whether the trampoline's page is free, while the BootInfo's page is intact.
+proc arch_boot_tables(info: @BootInfo) in boot
+    efirt_set(info)
+    smp_note_page(info)
+    gdt_init()
+    serial_line("kernel: gdt loaded")
+    idt_init()
+    serial_puts("kernel: idt loaded with ")
+    serial_put_dec(idt_count())
+    serial_line(" handlers")
+end
+
+-- ACPI reads the EBDA pointer in page 0, so it runs before that page is unmapped; a MADT with many processors takes frames for their ids.
+proc arch_boot_firmware(info: @BootInfo) in boot
+    acpi_rsdp_hint <- info.rsdp
+    acpi_ids_alloc <- smp_room
+    acpi_init()
+end
+
+-- The UEFI runtime services, after the kernel's pages were hardened.
+proc arch_boot_runtime(info: @BootInfo) in boot
+    if info.firmware != BOOT_FIRMWARE_UEFI then return end
+    if efirt_init() then
+        serial_puts("kernel: uefi runtime services at ")
+        serial_put_hex(efirt_runtime_at())
+        serial_line("")
+    else
+        serial_line("kernel: no uefi runtime services")
+    end
+end
+
+-- The APICs or the PIC and the timer, then interrupts on; the APICs, the HPET and ECAM are mapped through the kernel tables, so this comes after paging.
+proc arch_boot_interrupts() in boot
+    acpi_print()
+    intr_init()
+    intr_print()
+    timer_init(100)
+    timer_print()
+    cpu.sti()
+    serial_line("kernel: interrupts enabled")
+end
+
+-- Hands faults in programs and the timer's watchdog to the process table once it exists.
+proc arch_boot_procs() in boot
+    exception_recover <- proc_recover
+    pit_watchdog <- proc_watchdog
+end
+
+-- The ECAM window of ACPI's MCFG, before the PCI scan.
+proc arch_boot_pci() in boot
+    pci_use_ecam(acpi_mcfg_base, acpi_mcfg_bus_start, acpi_mcfg_bus_end)
+end
+
+-- The interrupt stacks of every core, SSE for programs, then the other cores, which take CR0 and CR4 over from the first core.
+proc arch_boot_cores() in boot
+    var cpus = acpi_cpu_ids_count
+    if cpus == 0 then cpus <- 1 end
+    if tss_init(cpus) then
+        serial_puts("kernel: interrupt stacks for page and double faults on ")
+        serial_put_dec(cpus)
+        serial_line(" cpus")
+    end
+    fpu_enable()
+    fpu_init()
+    run_fpu_reset <- arch_fpu_reset
+    smp_init()
+end
+
+-- Enables interrupts and halts in one step, since an interrupt is only taken after the instruction that follows sti.
+asm proc arch_sleep()
+    sti
+    hlt
+    ret
+end
+
+-- Calls the code at addr.
+asm proc nx_call(addr: u64)
+    mov rax, [rsp + 8]
+    call rax
+    ret
+end
+
+-- The address of its own code.
+asm proc nx_here() -> u64
+    call .next
+.next:
+    pop rax
+    ret
+end
+
+static nx_data : u64
+
+-- A ret in a fresh frame must fault as data, the kernel's code must be executable and read-only, its data writable and not executable.
+proc nx_selftest() -> bool in boot
+    frame = pmm_alloc()
+    if frame == 0 then return false end
+    p = trust @u8 frame
+    p[0] <- 0xC3
+    exception_probe_hit <- false
+    exception_probe_at <- frame
+    nx_call(frame)
+    exception_probe_at <- 0
+    pmm_free(frame)
+    code = paging_flags_of(nx_here())
+    data = paging_flags_of(trust u64 &nx_data)
+    return exception_probe_hit and code & PAGE_NO_EXEC == 0 and code & PAGE_WRITE == 0 and data & PAGE_NO_EXEC != 0 and data & PAGE_WRITE != 0
+end
+
+-- The interrupt table, ACPI, a breakpoint, the PIC, the local APIC, the HPET, the timer and, with NX, the protection of code and data.
+proc arch_selftest() in boot
+    selftest_check("idt", idt_count() >= 32)
+    selftest_check("acpi", acpi_selftest())
+    trigger_breakpoint()
+    selftest_check("breakpoint", breakpoint_count == 1)
+    selftest_check("pic", pic_selftest())
+    selftest_check("apic", lapic_selftest())
+    selftest_check("hpet", hpet_selftest())
+    selftest_check("pit", pit_selftest())
+    if paging_nx_on then selftest_check("nx", nx_selftest()) end
+end

@@ -1,5 +1,6 @@
--- Host test of xhci.tmxl against a model of the controller in memory: BIOS handoff, halt and reset with its timeout, rings and the command ring's Link TRB, slots, control transfers with a stall, interrupt transfers, bulk transfers chained at 64 KiB boundaries with short packets, stalls and timeouts, root ports per speed and their change bits, port power control and the settle wait after start.
+-- Host test of xhci.tmxl against a model of the controller in memory: BIOS handoff, halt and reset with its timeout, rings and the command ring's Link TRB, slots, control transfers with a stall, interrupt transfers, bulk transfers chained at 64 KiB boundaries with short packets, stalls and timeouts, the isochronous ring of 256 TRBs, root ports per speed and their change bits, port power control and the settle wait after start.
 use "../usb/xhci.tmxl"
+use "../arch/test/arch.tmxl"
 
 const BASE: u64 = 0xFE000000
 const CAPLEN: u64 = 0x40
@@ -877,7 +878,7 @@ proc t_part6() -> u64 in usb
     if m_resets != 1 or m_usbcmd & 0xD != 0xD or m_usbsts & 1 != 0 then return 14 end
     if m_config != 16 then return 15 end
     if m_dcbaap == 0 or m_dcbaap & 63 != 0 or m_crcr & 0x3F != 1 or m_erstba & 63 != 0 then return 16 end
-    if m_erstsz != 1 or m_ev_size != 64 or m_ev_seg & 63 != 0 or m_erdp != m_ev_seg then return 17 end
+    if m_erstsz != 1 or m_ev_size != 256 or m_ev_seg & 63 != 0 or m_erdp != m_ev_seg then return 17 end
     if m_iman & 2 == 0 or m_imod != 4000 then return 18 end
     if sp_pages != 3 or get64(m_dcbaap) != sp_base then return 19 end
     if get64(sp_base) != sp_base + 4096 or get64(sp_base + 8) != sp_base + 8192 then return 20 end
@@ -1119,6 +1120,46 @@ proc t_part8() -> u64 in usb
     if xhci_control(0, s2, 0x80, 6, 0x0100, 0, &buf[0], 18) != 18 then return 113 end
     if xhci_open_interrupt(0, s2, 0x81, 8, 8, 3) != 3 or (m_ep_dw0[ep(1, 3)] >> 16) & 0xFF != 7 then return 114 end
     if m_bad != 0 then return 115 end
+
+    -- An isochronous OUT endpoint takes the controller's ring of 256 TRBs with its Link TRB at the end, interrupts on every 8th TD, counts the TDs an event covers, empties on a ring underrun, holds at most 248 TDs, and keeps a second slot out until its slot goes.
+    s3 = xhci_slot_enable(0)
+    if s3 != 2 or not xhci_address(0, s3, 1, 0, 4, 0, 0) then return 180 end
+    iso = xhci_open_isoch(0, s2, 0x01, 192, 1, 3)
+    ring = m_ring[ep(s2, 2)]
+    if iso != 2 or (m_ep_dw1[ep(s2, 2)] >> 3) & 7 != 1 or (m_ep_dw0[ep(s2, 2)] >> 16) & 0xFF != 0 or ring == 0 then return 181 end
+    if xhci_open_isoch(0, s3, 0x02, 192, 1, 1) != 0 then return 182 end
+    for k in 0 .. 20 do
+        if not xhci_iso_put(0, s2, iso, 0x1000, 192) then return 183 end
+    end
+    if get32(ring + 7 * 16 + 12) & 0x20 == 0 or get32(ring + 15 * 16 + 12) & 0x20 == 0 or get32(ring + 6 * 16 + 12) & 0x20 != 0 or get32(ring + 16 * 16 + 12) & 0x20 != 0 then return 190 end
+    post_event(ring + 15 * 16, 1 << 24, 32 << 10 | 2 << 16 | (s2 as u32) << 24)
+    xhci_poll()
+    if xhci_iso_queued(0, s2, iso) != 4 then return 191 end
+    post_event(ring + 17 * 16, 23 << 24, 32 << 10 | 2 << 16 | (s2 as u32) << 24)
+    xhci_poll()
+    if xhci_iso_queued(0, s2, iso) != 2 or xhci_iso_misses(0) != 1 then return 192 end
+    post_event(0, 14 << 24, 32 << 10 | 2 << 16 | (s2 as u32) << 24)
+    xhci_poll()
+    if xhci_iso_queued(0, s2, iso) != 0 or xhci_iso_misses(0) != 1 then return 193 end
+    var put: u64 = 20
+    while put < 300 do
+        if not xhci_iso_put(0, s2, iso, 0x1000, 192) then return 184 end
+        put <- put + 1
+        if xhci_iso_queued(0, s2, iso) == 32 then
+            post_event(0, 14 << 24, 32 << 10 | 2 << 16 | (s2 as u32) << 24)
+            xhci_poll()
+            if xhci_iso_queued(0, s2, iso) != 0 then return 194 end
+        end
+    end
+    link = get32(ring + 255 * 16 + 12)
+    if (link >> 10) & 0x3F != 6 or link & 2 == 0 or get64(ring + 255 * 16) != ring then return 185 end
+    first = get32(ring + 12)
+    if (first >> 10) & 0x3F != 5 or first & 0x80000000 == 0 or first & 1 != 0 or get32(ring + 100 * 16 + 12) & 1 != 1 then return 186 end
+    while xhci_iso_put(0, s2, iso, 0x1000, 192) do put <- put + 1 end
+    if xhci_iso_queued(0, s2, iso) != 248 then return 187 end
+    xhci_slot_disable(0, s2)
+    if xhci_open_isoch(0, s3, 0x02, 192, 1, 1) != 4 or m_ring[ep(s3, 4)] != ring or (m_ep_dw0[ep(s3, 4)] >> 16) & 0xFF != 3 then return 188 end
+    if m_bad != 0 then return 189 end
 
     -- Port power control: every port starts unpowered, a high-speed device connects 150 ms and a USB 3 device 200 ms after power-on.
     reset_model(true, true)

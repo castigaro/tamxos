@@ -131,7 +131,7 @@ tamxos:/# help
   df                      free and used blocks
   /boot                   the EFI system partition for ls, cat, hexdump, write, mkdir, rmdir, rm; changes: admins
   parse <file>            parse a program from the disk with the TamXL front end
-  check <file>            parse and type-check a program from the disk
+  check [--target aarch64] <file> parse and type-check a program from the disk; for aarch64 also generate its code
   build <manifest>        build a disk image from the sources on the disk
   install <image>         copy an image into the boot area for the next boot; admins
   run <file>              run a program from the disk: restricted, faults caught, 10 s limit
@@ -478,7 +478,14 @@ Ton eines Programms nicht nachkam, die gesendeten Bytes, die warten,
 und die Starts (die Probe des Players auf die Lautsprecher zählt als
 einer). `snd: none` ohne Controller, `snd: hd audio released to a
 guest`, während ein Gast ihn hat, `snd: hd audio failed, see the
-boot log`, wenn er nicht hochkam.
+boot log`, wenn er nicht hochkam. Eine USB-Soundkarte der Audio-Klasse
+(M95, ADR 0143) steht vorn, mit ihren Kennungen, den gespielten Bytes,
+den verpassten isochronen Übertragungen, wie oft ihre Schlange leer lief
+und der längsten Wartezeit zwischen zwei Nachfüllungen, während Ton
+floss: `snd: usb audio 1532:050f 48000 Hz stereo, played 1545600 bytes,
+missed 3, ran dry 0, longest wait 30 ms`. Die Lautsprecher sind
+die des HD-Audio-Controllers oder der USB-Karte; mit beiden geht der Ton
+an beide.
 
 ```
 tamxos:/# snd
@@ -615,7 +622,8 @@ gestartet ist, seine Kerne und sein Speicher, ob VT-x für Gäste bereit
 ist, in der Firmware ausgeschaltet (ihr Setup kann es einschalten) oder
 fehlt, und wie viele IOMMU-Einheiten Geräte an Gäste weitergeben
 können. Der Installer des Sticks zeigt sie auf seiner Seite über den
-PC.
+PC. Die Zeile der Firmware ist `uefi`, `bios` oder auf ARM `device tree`
+(M89a).
 
 ```
 tamxos:/# machine
@@ -624,6 +632,26 @@ cores: 4
 memory: 3072 MiB
 vmx: ready
 iommu: none
+```
+
+### firmware
+
+Die Sicht der Firmware des Boards auf die Maschine (1.18.0), auf dem
+Raspberry Pi über ihre Mailbox: der ARM-Takt gemessen und eingestellt
+von seinem Höchstwert, die Temperatur und die Drosselflags jetzt und
+seit dem Start – Unterspannung, Takt gedeckelt, gedrosselt, weiche
+Temperaturgrenze. Mit 600 statt 1800 MHz tut ein Pi alles dreimal
+langsamer; seit 1.18.1 verlangt der Kernel beim Start das Maximum, ein
+niedrigerer Takt heißt also, dass die Firmware ihn gedeckelt hat. Auf einem PC und
+in QEMU sagt er `firmware: no status from this machine's firmware`.
+Jeder Nutzer darf ihn aufrufen.
+
+```
+tamxos:/# firmware
+arm: 599 MHz measured, 600 of 1800 MHz set
+temperature: 61.2 C
+throttled now: under-voltage, throttled
+since the start: under-voltage, throttled
 ```
 
 ### iommu [on | off]
@@ -1220,7 +1248,8 @@ xhci0 port 7 hub 0409:55aa full ports 8
 xhci0 port 7.1 mouse 0627:0001 full
 ```
 
-- Die Arten sind `keyboard`, `mouse`, `tablet`, `hub` und `device`;
+- Die Arten sind `keyboard`, `mouse`, `tablet`, `hub`, `audio` (eine
+  Soundkarte, über die die Lautsprecher spielen, M95) und `device`;
   ein `device` (etwa ein USB-Stick) wird mit seiner Klasse gelistet,
   aber nicht benutzt.
 - Die Geschwindigkeiten sind `low`, `full`, `high`, `super` und
@@ -1451,6 +1480,22 @@ wrote 5 bytes to note.txt
 
 Fehler: `write: <name>: permission denied`, `write: <name>: is a
 directory`, `write: <name>: no space left`.
+
+### append \<name\> \<text\>
+
+Hängt den Rest der Zeile und ein Zeilenende an eine Datei an (M89b).
+Eine fehlende Datei wird angelegt, samt fehlender Verzeichnisse auf
+ihrem Pfad. Doppelte Anführungszeichen bleiben wie getippt, führende
+Leerzeichen fallen weg, also lässt sich ein Programm ohne Editor Zeile
+für Zeile über ein Terminal schreiben, wie an der seriellen Konsole von
+ARM.
+
+```
+tamxos:/# append hello.tmxl sys_print("hello\n")
+appended 21 bytes to hello.tmxl
+```
+
+Fehler: die von `write`.
 
 ### hexdump \<name\>
 
@@ -2496,13 +2541,19 @@ tamxos:/# parse course/01-first-program.tmxl
 parsed 1 files: N tokens, N nodes, 0 records, 0 consts, 0 statics, 1 procs
 ```
 
-### check \<file\>
+### check [--target aarch64] \<file\>
 
-Parst ein Programm und prüft seine Typen; es braucht ein `kmain`.
+Parst ein Programm und prüft seine Typen; es braucht ein `kmain`. Mit
+`--target aarch64` prüft es das Programm für aarch64, erzeugt seinen
+AArch64-Code wie `tamxlc check --target aarch64` und gibt die Größe des
+Codes und einen Hash des Images aus, den `scripts/cross-selfhost-test.ps1`
+mit dem des Seeds vergleicht.
 
 ```
 tamxos:/# check course/01-first-program.tmxl
 checked: 1 procedures, 6 statics, 0 trust casts
+tamxos:/# check --target aarch64 course/01-first-program.tmxl
+checked for aarch64: 1 procedures, 6 statics, text N bytes, 0 trust casts, image N
 ```
 
 ### build \<manifest\>
@@ -2520,6 +2571,25 @@ wrote tamxos.img (686592 bytes: stage1 512, stage2 8 sectors, kernel 1299 sector
 ```
 
 Ein Nutzer ohne Schreibrecht auf `/` bekommt `cannot write tamxos.img`.
+
+Ein Manifest mit `[kernel] target = "aarch64"` wie `tamxos-arm.toml`
+baut das Image für ARM: den Lader und den Kernel, den die Maschine
+`virt` von QEMU mit `-kernel` startet (M88a). Seine Zeile lautet
+`wrote tamxos-arm.img (N bytes: loader 12288 bytes, kernel N bytes)`;
+`install` lehnt ein solches Image ab, weil ihm die Boot-Signatur
+fehlt. In QEMU startet der ARM-Kernel bis zu dieser Shell auf der
+seriellen Schnittstelle (M89a): Ohne Platte gehen die Dateien auf eine
+RAM-Platte, die Sitzung öffnet sich als tam ohne Passwort oder mit einer
+Anmeldung, solange tam eines hat, und `machine` antwortet `firmware:
+device tree`. Programme, mit `append` geschrieben, starten und laufen
+wie auf x86 (M89b), auf jedem Kern, den PSCI startet (M89c). Die
+PCIe-Geräte von QEMU arbeiten wie auf x86 (M90a): eine virtio-Platte,
+die TamXOs formatiert, wenn sie leer ist, virtio-net oder e1000 mit SSH
+und den Schlüsseln aus fw_cfg, der Desktop auf `-device ramfb` und eine
+USB-Tastatur und ein Tablet an `-device qemu-xhci`. `tamxos-pi.toml`
+baut denselben Kernel für den Raspberry Pi 400, der von der SD-Karte von
+`tamxlc sdcard` startet und seine Dateien dort behält ([pi.md](pi.md),
+M91a, M92).
 
 Seit M53 läuft ein Build auf einem eigenen Kern, wenn die Maschine einen
 frei hat (`cores` zeigt ihn als `job`), sodass Netz, Desktop und die anderen

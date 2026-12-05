@@ -261,3 +261,6 @@ As in roadmap 6: one milestone is one round and one pull request, with
 the ADR and the design page first, the host tests and the scripts on
 `tamxos-next`, the tests of the round's tier, the docs in both
 languages, then the merge and the Lenovo. The order is the user's.
+
+[roadmap8.md](roadmap8.md) goes on from M84: TamXOs on the Raspberry
+Pi 400.

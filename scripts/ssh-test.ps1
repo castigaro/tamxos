@@ -17,8 +17,11 @@ $kernelVersion = ([regex]::Match((Get-Content -Raw (Join-Path $PSScriptRoot "..\
 if ($Instance -eq "next") {
     if (-not $PSBoundParameters.ContainsKey("Port")) { $Port = 2223 }
     if (-not $PSBoundParameters.ContainsKey("WebPort")) { $WebPort = 8081 }
+} elseif ($Instance -eq "arm") {
+    if (-not $PSBoundParameters.ContainsKey("Port")) { $Port = 2224 }
+    if (-not $PSBoundParameters.ContainsKey("WebPort")) { $WebPort = 8082 }
 } elseif ($Instance -ne "") {
-    throw "unknown instance $Instance; use next or leave it out"
+    throw "unknown instance $Instance; use next, arm or leave it out"
 }
 if ($ServerHost -eq "") { $ServerHost = Get-SiteHost }
 

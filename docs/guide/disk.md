@@ -404,8 +404,11 @@ hint, the first disk in the order of the table above that holds TamXOs
 is taken, and when none does, `vd0`. The boot log says `kernel: root
 disk sd0 (ahci, 524288 sectors, boot disk)` (without `, boot disk` when
 the choice came from the table order), or `kernel: no root disk`, and
-then TamXOs runs without a file system. Since no password could be
-kept then, the console opens the session without one (since 0.33.1),
+then TamXOs keeps its files on a RAM disk of an eighth of the memory, at
+most 256 MiB, until it powers off (`kernel: files on a RAM disk of N
+MiB, gone at power off`, since M89b; before, it ran without a file
+system). Since no password could be kept, the console opens the session
+without one (since 0.33.1),
 and every shell starts with `No disk was found, so nothing is kept:
 disks, usb, pci and bootlog show why.` A hint that names no TamXOs disk
 adds `kernel: the boot disk is not among the TamXOs disks`. `disk` names

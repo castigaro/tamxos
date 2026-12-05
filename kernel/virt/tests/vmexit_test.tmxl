@@ -1,0 +1,289 @@
+-- Host test of vmexit.tmxl: a hand-filled guest for every exit reason, checking the action, the registers, rip and the bytes in out, and the first guest's code; since M59a also MSR, control register and cache exits and the ports through vmdev.tmxl, since M59b the interrupt window.
+
+use "../vmexit.tmxl"
+use "../../arch/x86/kernel.tmxl"
+
+static g : Guest
+
+-- A guest at rip 0x1234 whose last exit has the given reason and an instruction 2 bytes long.
+proc fresh(reason: u64) in any
+    mem.set(trust @u8 &g, 0, sizeof(Guest))
+    g.exit.reason <- reason
+    g.exit.len <- 2
+    g.rip <- 0x1234
+end
+
+-- True when out holds exactly s.
+proc out_is(s: str) -> bool in any
+    if g.out_n != s.len then return false end
+    for i in 0 .. s.len do
+        if g.out[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- True when the bytes at p hold s at offset at.
+proc text_at(p: @u8, at: u64, s: str) -> bool in any
+    for i in 0 .. s.len do
+        if p[at + i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+-- The first offset below 256 where s occurs in the bytes at p, or 256.
+proc find_text(p: @u8, s: str) -> u64 in any
+    for at in 0 .. 256 - s.len do
+        if text_at(p, at, s) then return at end
+    end
+    return 256
+end
+
+proc kmain(info: u64) -> u64 in boot
+    -- 1: OUT of a byte to the serial port goes to out and rip advances; OUT to another port and OUT of a word are ignored.
+    fresh(VM_EXIT_IO)
+    g.exit.qual <- VM_PORT_SERIAL << 16
+    g.regs.rax <- 0x1122334455667741
+    if vmexit_handle(&g) != VM_ACT_RUN or not out_is("A") or g.rip != 0x1236 or g.regs.rax != 0x1122334455667741 then return 1 end
+    fresh(VM_EXIT_IO)
+    g.exit.qual <- 0x80 << 16
+    g.regs.rax <- 0x41
+    if vmexit_handle(&g) != VM_ACT_RUN or g.out_n != 0 or g.rip != 0x1236 then return 1 end
+    fresh(VM_EXIT_IO)
+    g.exit.qual <- (VM_PORT_SERIAL << 16) | 1
+    g.regs.rax <- 0x4142
+    if vmexit_handle(&g) != VM_ACT_RUN or g.out_n != 0 or g.rip != 0x1236 then return 1 end
+    -- 2: IN of the line status answers 0x60 in the low byte and leaves the rest of rax.
+    fresh(VM_EXIT_IO)
+    g.exit.qual <- ((VM_PORT_SERIAL + 5) << 16) | 8
+    g.regs.rax <- 0xFFFFFFFFFFFFFF00
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0xFFFFFFFFFFFFFF60 or g.rip != 0x1236 or g.out_n != 0 then return 2 end
+    -- 3: IN from a strange port answers all ones in the size asked: the low byte, the low word, or eax with the upper half cleared.
+    fresh(VM_EXIT_IO)
+    g.exit.qual <- (0x60 << 16) | 8
+    g.regs.rax <- 0x1122334455667700
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0x11223344556677FF then return 3 end
+    fresh(VM_EXIT_IO)
+    g.exit.qual <- (0x60 << 16) | 8 | 1
+    g.regs.rax <- 0x1122334455660000
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0x112233445566FFFF then return 3 end
+    fresh(VM_EXIT_IO)
+    g.exit.qual <- (0x60 << 16) | 8 | 3
+    g.regs.rax <- 0x1122334400000000
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0xFFFFFFFF or g.rip != 0x1236 or g.out_n != 0 then return 3 end
+    -- 4: a string instruction ends the guest with its line and leaves rip where it was.
+    fresh(VM_EXIT_IO)
+    g.exit.qual <- (VM_PORT_SERIAL << 16) | 0x30
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: string i/o at 0x1234\n") or g.rip != 0x1234 then return 4 end
+    -- 5: CPUID leaf 1 hides VMX and what vmcpuid.tmxl hides and shows a hypervisor and one logical processor, every answer zero-extended; leaf 0 tells 0x16 as the highest leaf and passes the vendor through.
+    fresh(VM_EXIT_CPUID)
+    g.regs.rax <- 0xDEADBEEF00000001
+    g.regs.rcx <- 0xFFFFFFFF00000000
+    g.exit.raw[0] <- 0xAAAAAAAA000306C3
+    g.exit.raw[1] <- 0x02100800
+    g.exit.raw[2] <- 0x7FFAFBFF
+    g.exit.raw[3] <- 0xBFEBFBFF
+    if vmexit_handle(&g) != VM_ACT_RUN or g.rip != 0x1236 or g.out_n != 0 then return 5 end
+    if g.regs.rax != 0x306C3 or g.regs.rbx != 0x10800 or g.regs.rcx != 0xC3F82A17 or g.regs.rdx != 0x0F8BAB7F then return 5 end
+    fresh(VM_EXIT_CPUID)
+    g.exit.raw[0] <- 0xD
+    g.exit.raw[1] <- 0x756E6547
+    g.exit.raw[2] <- 0x6C65746E
+    g.exit.raw[3] <- 0x49656E69
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0x16 or g.regs.rbx != 0x756E6547 or g.regs.rcx != 0x6C65746E or g.regs.rdx != 0x49656E69 then return 5 end
+    -- 6: CPUID leaf 0x40000000 answers the leaf and the signature "TamXOs      " in ebx, ecx, edx.
+    fresh(VM_EXIT_CPUID)
+    g.regs.rax <- 0x40000000
+    g.exit.raw[1] <- 0x12345678
+    g.exit.raw[2] <- 0x12345678
+    g.exit.raw[3] <- 0x12345678
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0x40000000 or g.regs.rbx != 0x586D6154 or g.regs.rcx != 0x2020734F or g.regs.rdx != 0x20202020 then return 6 end
+    -- 7: HLT ends the guest without a word; an external interrupt ends the slice.
+    fresh(VM_EXIT_HLT)
+    if vmexit_handle(&g) != VM_ACT_HALT or g.out_n != 0 or g.rip != 0x1234 then return 7 end
+    fresh(VM_EXIT_INTERRUPT)
+    g.exit.intr <- 0x80000020
+    if vmexit_handle(&g) != VM_ACT_SLICE or g.out_n != 0 or g.rip != 0x1234 then return 7 end
+    -- 8: an NMI ends the slice, a #GP ends the guest with its vector.
+    fresh(VM_EXIT_EXCEPTION)
+    g.exit.intr <- 0x80000202
+    if vmexit_handle(&g) != VM_ACT_SLICE or g.out_n != 0 then return 8 end
+    fresh(VM_EXIT_EXCEPTION)
+    g.exit.intr <- 0x80000B0D
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: exception 13 at 0x1234\n") then return 8 end
+    -- 9: a triple fault.
+    fresh(VM_EXIT_TRIPLE)
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: triple fault at 0x1234\n") then return 9 end
+    -- 10: an EPT violation names the address and the access, a misconfiguration the address.
+    fresh(VM_EXIT_EPT_VIOLATION)
+    g.exit.gpa <- 0x10000
+    g.exit.qual <- 0x182
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: ept violation at 0x10000 (write) rip 0x1234\n") then return 10 end
+    fresh(VM_EXIT_EPT_VIOLATION)
+    g.exit.gpa <- 0x123
+    g.exit.qual <- 0x4
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: ept violation at 0x123 (fetch) rip 0x1234\n") then return 10 end
+    fresh(VM_EXIT_EPT_VIOLATION)
+    g.exit.gpa <- 0xFEE00000
+    g.exit.qual <- 0x81
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: ept violation at 0xfee00000 (read) rip 0x1234\n") then return 10 end
+    fresh(VM_EXIT_EPT_MISCONFIG)
+    g.exit.gpa <- 0x2000
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: ept misconfiguration at 0x2000 rip 0x1234\n") then return 10 end
+    -- 11: a failed entry names the basic reason and the qualification.
+    fresh(VM_EXIT_FAILED | VM_EXIT_ENTRY_STATE)
+    g.exit.qual <- 7
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: entry failed, reason 33, qualification 0x7\n") or g.rip != 0x1234 then return 11 end
+    -- 12: vmcall and an access of another control register name themselves, an unknown reason its number.
+    fresh(VM_EXIT_VMCALL)
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: vmcall at 0x1234\n") then return 12 end
+    fresh(VM_EXIT_CR)
+    g.exit.qual <- 2
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: cr access at 0x1234\n") then return 12 end
+    fresh(37)
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: exit 37 at 0x1234\n") or g.rip != 0x1234 then return 12 end
+    -- 13: the first guest: its first instructions, the serial port, the text and hlt within 256 bytes, cpuid right before hlt, and the text's address in the mov.
+    if VM_HELLO_SIZE != 256 then return 13 end
+    p = trust @u8 vm_hello_code()
+    if p[0] != 0x31 or p[1] != 0xC0 or p[2] != 0x8E or p[3] != 0xD8 or p[4] != 0xBE then return 13 end
+    if p[7] != 0xBA or p[8] != 0xF8 or p[9] != 0x03 or p[10] != 0xAC then return 13 end
+    msg = find_text(p, "hello from the guest")
+    if msg >= 256 or p[msg + 20] != 10 or p[msg + 21] != 0 then return 13 end
+    if (p[5] as u64) | (p[6] as u64) << 8 != VM_HELLO_LOAD + msg then return 13 end
+    var halt: u64 = 256
+    for i in 0 .. msg do
+        if p[i] == 0xF4 then halt <- i end
+    end
+    if halt >= msg or p[halt - 2] != 0x0F or p[halt - 1] != 0xA2 then return 13 end
+    -- 14: RDMSR puts the value into edx:eax with both upper halves cleared, WRMSR takes edx:eax, both go on after the instruction.
+    fresh(VM_EXIT_RDMSR)
+    g.regs.rcx <- 0xFFFFFFFF00000277
+    g.regs.rax <- 0xFFFFFFFFFFFFFFFF
+    g.regs.rdx <- 0xFFFFFFFFFFFFFFFF
+    if vmexit_handle(&g) != VM_ACT_RUN or g.rip != 0x1236 or g.regs.rax != 0x00070406 or g.regs.rdx != 0x00070406 or g.out_n != 0 then return 14 end
+    fresh(VM_EXIT_WRMSR)
+    g.regs.rcx <- 0x6E0
+    g.regs.rdx <- 0xFFFFFFFF12345678
+    g.regs.rax <- 0xFFFFFFFF9ABCDEF0
+    if vmexit_handle(&g) != VM_ACT_RUN or g.rip != 0x1236 or g.msrs.tsc_deadline != 0x123456789ABCDEF0 then return 14 end
+    g.exit.reason <- VM_EXIT_RDMSR
+    g.regs.rax <- 0
+    g.regs.rdx <- 0
+    if vmexit_handle(&g) != VM_ACT_RUN or g.rip != 0x1238 or g.regs.rax != 0x9ABCDEF0 or g.regs.rdx != 0x12345678 then return 14 end
+    fresh(VM_EXIT_RDMSR)
+    g.regs.rcx <- 0xC0000080
+    g.efer <- 0xD01
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0xD01 or g.regs.rdx != 0 then return 14 end
+    -- 15: control registers: mov to CR0 with the fixed bits but PE and PG, LMA following PG while LME is set; mov to and from CR4; CLTS; LMSW keeping PE; CR3 and CR8 end the guest.
+    vmx_setup.cr0_fixed0 <- 0x80000021
+    vmx_setup.cr0_fixed1 <- 0xFFFFFFFF
+    vmx_setup.cr4_fixed0 <- 0x2000
+    vmx_setup.cr4_fixed1 <- 0x3727FF
+    fresh(VM_EXIT_CR)
+    g.exit.qual <- 3 << 8
+    g.regs.rbx <- 0x80000011
+    g.efer <- 0x100
+    if vmexit_handle(&g) != VM_ACT_RUN or g.rip != 0x1236 or g.cr0_shadow != 0x80000011 or g.cr0 != 0x80000031 or not g.cr_dirty then return 15 end
+    if g.efer != 0x500 or not g.efer_dirty or g.out_n != 0 then return 15 end
+    fresh(VM_EXIT_CR)
+    g.exit.qual <- 9 << 8
+    g.regs.r9 <- 0x11
+    g.efer <- 0x500
+    if vmexit_handle(&g) != VM_ACT_RUN or g.cr0_shadow != 0x11 or g.cr0 != 0x31 or g.efer != 0x100 or not g.efer_dirty then return 15 end
+    fresh(VM_EXIT_CR)
+    g.exit.qual <- 3 << 8
+    g.regs.rbx <- 0x80000011
+    if vmexit_handle(&g) != VM_ACT_RUN or g.cr0 != 0x80000031 or g.efer != 0 or g.efer_dirty then return 15 end
+    fresh(VM_EXIT_CR)
+    g.exit.qual <- 4 | (4 << 8)
+    g.rsp <- 0x20
+    if vmexit_handle(&g) != VM_ACT_RUN or g.cr4_shadow != 0x20 or g.cr4 != 0x2020 or not g.cr_dirty or g.rsp != 0x20 then return 15 end
+    g.exit.qual <- 4 | (1 << 4) | (12 << 8)
+    g.regs.r12 <- 0xFFFFFFFFFFFFFFFF
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.r12 != 0x20 or g.rip != 0x1238 then return 15 end
+    g.exit.qual <- (1 << 4) | (15 << 8)
+    g.cr0_shadow <- 0x80000033
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.r15 != 0x80000033 then return 15 end
+    fresh(VM_EXIT_CR)
+    g.exit.qual <- 2 << 4
+    g.cr0 <- 0x8000003B
+    g.cr0_shadow <- 0x8000001B
+    if vmexit_handle(&g) != VM_ACT_RUN or g.cr0 != 0x80000033 or g.cr0_shadow != 0x80000013 or not g.cr_dirty then return 15 end
+    fresh(VM_EXIT_CR)
+    g.exit.qual <- (3 << 4) | (0xE << 16)
+    g.cr0 <- 0x21
+    g.cr0_shadow <- 0x1
+    if vmexit_handle(&g) != VM_ACT_RUN or g.cr0 != 0x2F or g.cr0_shadow != 0xF then return 15 end
+    g.exit.qual <- 3 << 4
+    if vmexit_handle(&g) != VM_ACT_RUN or g.cr0 != 0x21 or g.cr0_shadow != 0x1 then return 15 end
+    fresh(VM_EXIT_CR)
+    g.exit.qual <- 3
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: cr3 access at 0x1234\n") or g.rip != 0x1234 then return 15 end
+    fresh(VM_EXIT_CR)
+    g.exit.qual <- 8 | (1 << 4)
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: cr8 access at 0x1234\n") then return 15 end
+    -- 16: WBINVD and INVD go on; XSETBV, RDPMC, a task switch, INVLPG and a debug register access end the guest with their names.
+    fresh(VM_EXIT_WBINVD)
+    if vmexit_handle(&g) != VM_ACT_RUN or g.rip != 0x1236 or g.out_n != 0 then return 16 end
+    fresh(VM_EXIT_INVD)
+    if vmexit_handle(&g) != VM_ACT_RUN or g.rip != 0x1236 then return 16 end
+    fresh(VM_EXIT_XSETBV)
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: xsetbv at 0x1234\n") then return 16 end
+    fresh(VM_EXIT_RDPMC)
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: rdpmc at 0x1234\n") then return 16 end
+    fresh(VM_EXIT_TASK_SWITCH)
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: task switch at 0x1234\n") then return 16 end
+    fresh(VM_EXIT_INVLPG)
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: invlpg at 0x1234\n") then return 16 end
+    fresh(VM_EXIT_DR)
+    if vmexit_handle(&g) != VM_ACT_FAULT or not out_is("fault: dr access at 0x1234\n") then return 16 end
+    -- 17: ports through vmdev.tmxl: a Linux guest's serial byte lands in the console ring only, a PIC mask written reads back, A20 reads on.
+    fresh(VM_EXIT_IO)
+    g.kind <- VM_KIND_LINUX
+    g.exit.qual <- VM_PORT_SERIAL << 16
+    g.regs.rax <- 0x4C
+    if vmexit_handle(&g) != VM_ACT_RUN or g.out_n != 0 or vm_con_len(&g) != 1 or vm_con_at(&g, 0) != 0x4C then return 17 end
+    fresh(VM_EXIT_IO)
+    g.exit.qual <- 0x21 << 16
+    g.regs.rax <- 0xFB
+    if vmexit_handle(&g) != VM_ACT_RUN then return 17 end
+    g.exit.qual <- (0x21 << 16) | 8
+    g.regs.rax <- 0xFFFFFFFFFFFFFF00
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0xFFFFFFFFFFFFFFFB then return 17 end
+    g.exit.qual <- (0x92 << 16) | 8
+    g.regs.rax <- 0
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0x02 or g.rip != 0x123A then return 17 end
+    -- 18: an interrupt-window exit (M59b) goes on with rip and the registers unchanged, so the next entry injects; a hlt still answers halt with rip on the hlt, which vmx_slice advances.
+    fresh(VM_EXIT_INTR_WINDOW)
+    g.rflags <- 0x202
+    g.regs.rax <- 7
+    if vmexit_handle(&g) != VM_ACT_RUN or g.rip != 0x1234 or g.out_n != 0 or g.regs.rax != 7 or g.rflags != 0x202 then return 18 end
+    fresh(VM_EXIT_HLT)
+    g.kind <- VM_KIND_LINUX
+    g.rflags <- 0x202
+    g.exit.len <- 1
+    if vmexit_handle(&g) != VM_ACT_HALT or g.rip != 0x1234 or g.out_n != 0 then return 18 end
+    -- 19: wide ports (M60a): a 4-byte in from a port nothing answers gives eax all ones with the upper half cleared, a 2-byte one keeps the rest of rax, an out takes nothing, and the PCI data port without a device reads all ones.
+    fresh(VM_EXIT_IO)
+    g.kind <- VM_KIND_LINUX
+    g.exit.qual <- (0x510 << 16) | 8 | 3
+    g.regs.rax <- 0x123456789ABCDEF0
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0xFFFFFFFF or g.rip != 0x1236 then return 19 end
+    g.exit.qual <- (0x510 << 16) | 8 | 1
+    g.regs.rax <- 0x123456789ABCDEF0
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0x123456789ABCFFFF then return 19 end
+    g.exit.qual <- (0x510 << 16) | 3
+    g.regs.rax <- 0x5555AAAA
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0x5555AAAA or g.out_n != 0 or vm_con_len(&g) != 0 then return 19 end
+    g.exit.qual <- (0xCFC << 16) | 8 | 3
+    g.regs.rax <- 0
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0xFFFFFFFF or g.rip != 0x123C then return 19 end
+    -- 20: the PCI address register (M60a) on a bus with its host bridge: a 4-byte out to 0xCF8 stores it and a 4-byte in reads it back with the upper half of rax cleared.
+    g.pci.devs[0].present <- true
+    g.exit.qual <- (0xCF8 << 16) | 3
+    g.regs.rax <- 0x80000000
+    if vmexit_handle(&g) != VM_ACT_RUN then return 20 end
+    g.exit.qual <- (0xCF8 << 16) | 8 | 3
+    g.regs.rax <- 0xFFFFFFFF00000000
+    if vmexit_handle(&g) != VM_ACT_RUN or g.regs.rax != 0x80000000 then return 20 end
+    return 0
+end

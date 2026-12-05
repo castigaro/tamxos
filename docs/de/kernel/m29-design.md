@@ -10,7 +10,7 @@ Korrekturen, die sie ergab, und Fuzz-Tests im Host-Harness.
 läuft in `kmain` direkt nachdem Seite 0 ausgeblendet ist:
 
 1. Es braucht NX (Bit 20 von EDX bei CPUID `0x80000001`, gelesen von
-   der `asm proc` `paging_cpu_has_nx`) und setzt `EFER.NXE` (MSR
+   der `asm proc` `paging_cpu_has_nx` (seit M85c in `arch_mmu_no_exec` von `kernel/arch/x86/mmu.tmxl`)) und setzt `EFER.NXE` (MSR
    `0xC0000080`, Bit 11). Ohne NX ändert es nichts, und der Start sagt
    `kernel: no NX on this cpu`.
 2. `paging_flags` setzt `PAGE_NO_EXEC` auf jede Seite des nutzbaren RAM
@@ -20,7 +20,7 @@ läuft in `kmain` direkt nachdem Seite 0 ausgeblendet ist:
    andere werden in 4-KiB-Seiten geteilt.
 3. Es löscht `PAGE_NO_EXEC` von `KERNEL_LOAD` bis zur Seite nach
    `code_end` und `PAGE_WRITE` auf den Seiten, die ganz darunter liegen.
-4. Es setzt `CR0.WP` (`paging_set_wp`) und lädt `cr3` neu.
+4. Es setzt `CR0.WP` (`paging_set_wp` (seit M85c `arch_mmu_write_protect`)) und lädt `cr3` neu.
 
 `code_end` ist die Adresse einer Zeichenkette in `kmain`: Der Seed und
 der Compiler in TamXL schreiben den Code, dann jede Zeichenkette und

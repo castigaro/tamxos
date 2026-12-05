@@ -8,18 +8,18 @@ einem Kern von `tamxos-next`, wo VT-x in KVM verschachtelt ist.
 
 | Datei | Was |
 | --- | --- |
-| `kernel/guest.tmxl` | die Records `VmRegs`, `VmExit` und `Guest`, die Tabelle `vm_guests` (4 Plätze, `in core`), die Konstanten `VM_*` und die Ausgabehelfer `vm_out_*` |
-| `kernel/vmx.tmxl` | VMX auf einem Kern: `vmx_ready`, `vmx_prepare`, `vmx_core_on`, `vmx_core_off`, die VMCS (`vmx_write_controls`, `vmx_write_guest`, `vmx_write_host`), `vmx_slice`, `vmx_enter` und jeder VMX-Befehl als `asm proc … in core` |
-| `kernel/ept.tmxl` | der Speicher des Gasts: `ept_build`, `ept_free`, `ept_host_frame`, `ept_pointer` |
-| `kernel/vmexit.tmxl` | was ein Austritt bedeutet: `vmexit_handle`; der erste Gast `vm_hello_code` |
-| `kernel/vm.tmxl` | das Leben eines Gasts: `vm_start_hello`, `vm_end` |
-| `kernel/shellvm.tmxl` | der Shell-Befehl `vm` |
+| `kernel/virt/guest.tmxl` | die Records `VmRegs`, `VmExit` und `Guest`, die Tabelle `vm_guests` (4 Plätze, `in core`), die Konstanten `VM_*` und die Ausgabehelfer `vm_out_*` |
+| `kernel/virt/vmx.tmxl` | VMX auf einem Kern: `vmx_ready`, `vmx_prepare`, `vmx_core_on`, `vmx_core_off` (seit M85d gerufen über `virt_core_off`), die VMCS (`vmx_write_controls`, `vmx_write_guest`, `vmx_write_host`), `vmx_slice`, `vmx_enter` und jeder VMX-Befehl als `asm proc … in core` |
+| `kernel/virt/ept.tmxl` | der Speicher des Gasts: `ept_build`, `ept_free`, `ept_host_frame`, `ept_pointer` |
+| `kernel/virt/vmexit.tmxl` | was ein Austritt bedeutet: `vmexit_handle`; der erste Gast `vm_hello_code` |
+| `kernel/virt/vm.tmxl` | das Leben eines Gasts: `vm_start_hello`, `vm_end` |
+| `kernel/virt/shellvm.tmxl` | der Shell-Befehl `vm` |
 | `kernel/proc.tmxl` | `Process.guest`, `proc_start_guest`, `proc_mem_of`, `proc_core_may`, `proc_place`, `proc_place_guest`, `proc_after`, `proc_end` |
 | `kernel/sched.tmxl` | `sched_pop` überlässt Gäste den Kernen |
-| `kernel/smp.tmxl` | `core_run_guest`; `vmx_core_off` in `core_trap` |
+| `kernel/smp.tmxl` | `core_run_guest` (seit M85d `virt_core_run` in `kernel/virt/hyp.tmxl`); `vmx_core_off` in `core_trap` |
 | `kernel/pmm.tmxl` | der Besitzer `PMM_OWN_GUEST` |
 | `kernel/shell.tmxl` | die Hilfezeile, die Verteilung, `guests:` in `mem` |
-| `kernel/tests/ept_test.tmxl`, `vmexit_test.tmxl`, `vmx_test.tmxl` | Host-Tests der Tabellen, der Austritte und der Arithmetik |
+| `kernel/virt/tests/ept_test.tmxl`, `vmexit_test.tmxl`, `vmx_test.tmxl` | Host-Tests der Tabellen, der Austritte und der Arithmetik |
 | `kernel/tests/proc_test.tmxl` (`test_guests`), `shell_test.tmxl` | der Eintrag im Scheduler; der Befehl ohne VT-x |
 | `scripts/vm-test.ps1` | der Test auf `tamxos-next` |
 
@@ -68,7 +68,7 @@ markiert, das Protokoll des Prozesses erhält `vm: vmxon failed on
 cpuN`, und die Zeitscheibe endet mit `PROC_WHY_FAULT`.
 
 `vmx_core_off(c)` führt `vmxoff` auf einem Kern aus, der nach einem
-Fehler im eigenen Code anhält (`core_trap`, vor `core_halt`), da ein
+Fehler im eigenen Code anhält (`core_trap`, vor `core_halt` (seit M85c `arch_core_halt`)), da ein
 INIT einen Kern im VMX-Betrieb nicht neu starten kann und `smp_restart`
 und `cores fault <n>` das brauchen.
 
@@ -284,7 +284,7 @@ antwortet `usage: vm [hello]`. `ps` zeigt den Eintrag als `vm hello` mit
 seinen Frames als Speicher und dem Kern, auf dem er lief, `log <pid>`,
 was er geschrieben hat, und seine Fehlerzeile, `kill <pid>` beendet ihn;
 `mem` fügt `guests: N MiB` hinzu, solange Frames von Gästen gehalten
-werden. Die Formate stehen in `kernel/shellvm.tmxl`, die Beispiele im
+werden. Die Formate stehen in `kernel/virt/shellvm.tmxl`, die Beispiele im
 Handbuch (`docs/de/guide/shell.md`).
 
 ## Der erste Gast
@@ -318,7 +318,7 @@ Gasts unterhalb von 4 GiB, der vsock und der geteilte Speicher. Eine
 
 ## Tests
 
-- `kernel/tests/ept_test.tmxl`: ein pmm über einer statischen Arena; ein
+- `kernel/virt/tests/ept_test.tmxl`: ein pmm über einer statischen Arena; ein
   MiB nimmt 260 Frames des Besitzers `guest` und keinen des Kernels; die
   Bits der Einträge auf jeder Stufe; jede Tabelle und Seite ein einmal
   angetroffener Frame; der Wirt-Frame der ersten, der letzten und nicht
@@ -327,7 +327,7 @@ Gasts unterhalb von 4 GiB, der vsock und der geteilte Speicher. Eine
   in eine zweite Seitentabelle (518 Frames); keine Größe, eine krumme
   Größe und mehr als ein GiB abgewiesen; genau genug Frames, einer zu
   wenig, 8, 2, 1 und keiner, jeweils ohne etwas genommen zu lassen.
-- `kernel/tests/vmexit_test.tmxl`: ein von Hand gefüllter `Guest` für
+- `kernel/virt/tests/vmexit_test.tmxl`: ein von Hand gefüllter `Guest` für
   jeden Grund der Tabelle: OUT und IN in jeder Größe, String-Zugriffe,
   CPUID-Blatt 1 und `0x40000000`, HLT, ein externer Interrupt, ein NMI
   und ein #GP, ein dreifacher Fehler, EPT-Verletzungen für Lesen,
@@ -336,7 +336,7 @@ Gasts unterhalb von 4 GiB, der vsock und der geteilte Speicher. Eine
   unbekannter Grund, mit Aktion, Registern, `rip` und den Bytes in
   `out`; die Opcodes des ersten Gasts, der Port, der Text, `cpuid`
   direkt vor `hlt` und die Adresse des Texts in seinem `mov`.
-- `kernel/tests/vmx_test.tmxl`: `vmx_adjust` mit der gewünschten
+- `kernel/virt/tests/vmx_test.tmxl`: `vmx_adjust` mit der gewünschten
   Steuerung durch typische MSRs, `vmx_fixed`, CR0 und CR4 des Wirts und
   des Gasts; die einzigen Teile von `vmx.tmxl`, die ohne VMX-Befehl
   laufen.

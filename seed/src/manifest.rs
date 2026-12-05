@@ -64,6 +64,14 @@ impl Manifest {
         }
     }
 
+    pub fn string_or(&self, section: &str, key: &str, default: &str) -> Result<String, String> {
+        match self.sections.get(section).and_then(|s| s.get(key)) {
+            None => Ok(default.to_string()),
+            Some(Value::Str(s)) => Ok(s.clone()),
+            Some(_) => Err(format!("[{}] {} must be a string", section, key)),
+        }
+    }
+
     pub fn int(&self, section: &str, key: &str) -> Result<i64, String> {
         match self.get(section, key)? {
             Value::Int(v) => Ok(*v),

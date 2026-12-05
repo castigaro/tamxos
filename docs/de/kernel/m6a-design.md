@@ -41,7 +41,7 @@ static blk_sectors : u64
 Dateisystem ruft `blk_read_sectors` und `blk_write_sectors` auf (Wrapper mit
 Grenzprüfung und Zählern), nie die Hooks direkt. `fs.tmxl` bezieht seine Uhr über
 `static fs_clock : proc() -> u64 = fs_clock_zero`, sodass es keine
-Hardware-Abhängigkeit hat; `main.tmxl` richtet sie auf `pit_ticks`.
+Hardware-Abhängigkeit hat; `main.tmxl` richtet sie auf `arch_ticks`.
 
 ## Dateisystem TamFS (`kernel/fs.tmxl`, agent A)
 

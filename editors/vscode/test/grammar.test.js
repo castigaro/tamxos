@@ -108,10 +108,10 @@ test('asm proc bodies: mnemonics, registers, labels, and TamXL again after end',
   lacks(src, 'end', 'meta.embedded.block.asm.tamxl', 0);
   has(src, 'proc kmain', 'storage.type.function.tamxl');
   lacks(src, 'proc kmain', 'meta.asm-proc.tamxl');
-  const run = read('kernel/tamxl/run.tmxl');
-  has(run, '.recover:', 'entity.name.label.tamxl');
-  has(run, 'qword [rcx]', 'storage.type.size.asm.tamxl');
-  has(run, 'run_unwind', 'entity.name.function.tamxl');
+  const sw = read('kernel/arch/x86/switch.tmxl');
+  has(sw, '.recover:', 'entity.name.label.tamxl');
+  has(sw, 'qword [rcx]', 'storage.type.size.asm.tamxl');
+  has(sw, 'arch_gate_run_trap', 'entity.name.function.tamxl');
 });
 
 test('literals, comments and escapes', () => {

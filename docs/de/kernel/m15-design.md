@@ -8,7 +8,7 @@ Bootstrap-Image und lässt TamXOs den Kernel bauen, den es selbst ausführt
 
 ## Schlüssel zur Laufzeit (Agent E, Kernel)
 
-- `kernel/fwcfg.tmxl`: die Firmware-Konfiguration von QEMU über den
+- `kernel/arch/x86/fwcfg.tmxl`: die Firmware-Konfiguration von QEMU über den
   Selektor-Port 0x510 (16-Bit-Schreiben) und den Daten-Port 0x511 (8-Bit-Lesen,
   das fortschaltet). `fwcfg_present()` prüft die Signatur `QEMU` bei
   Selektor 0; `fwcfg_find(name, size)` durchläuft das Dateiverzeichnis bei

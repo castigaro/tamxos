@@ -28,6 +28,7 @@ right.
 | [codegen.md](codegen.md) | calling convention, stack frames, loads and stores per space, union layout, `match`, `is` and the is-binding, arenas, the `sys.write` call, the sandbox checks of run programs, entry stubs, image layout, known issues |
 | [intrinsics.md](intrinsics.md) | the `cpu.*`, `mem.*`, `sys.*`, `atomic.*` and `arena.*` built-ins with signatures and expansions |
 | [asm.md](asm.md) | the assembler dialect of the boot code and `asm proc` bodies |
+| [asm-a64.md](asm-a64.md) | the AArch64 dialect of the same assembler, for `asm proc` bodies on aarch64 |
 | [tooling.md](tooling.md) | `tamxlc build/check/run` and `--restricted`, `tamxos.toml`, the shell commands `parse`, `check`, `build`, `install`, `run`, `test`, faults and the time limit of `run`, host tests |
 | [style.md](style.md) | the project's conventions: names, comments, static buffers, hooks, `_print` and `_selftest`, tests |
 

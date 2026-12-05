@@ -5,6 +5,10 @@ use std::path::Path;
 
 use super::ast::*;
 use super::types::*;
+use crate::target::Target;
+
+/// The cpu intrinsics that exist only on x86-64; hlt, cli, sti and pause have a counterpart on every target (ADR 0119).
+const X86_ONLY_CPU: [&str; 9] = ["lgdt", "lidt", "invlpg", "set_cr3", "cr3", "cr2", "rdtsc", "rdmsr", "wrmsr"];
 
 type R<T> = Result<T, String>;
 
@@ -273,6 +277,8 @@ struct Checker {
     restricted: bool,
     /// A kernel build from a manifest, which refuses floating point so the kernel never touches SSE (ADR 0111).
     no_float: bool,
+    /// The machine the program is built for; x86-64 only features are refused for another (ADR 0119).
+    target: Target,
     /// The procedure being checked.
     cur: usize,
     /// Statics declared `in core`.
@@ -331,15 +337,41 @@ pub fn check(prog: &Program, embed_dir: &Path) -> R<Checked> {
 
 /// Checks the kernel of a manifest build: like `check`, and floating point is an error (ADR 0111).
 pub fn check_kernel(prog: &Program, embed_dir: &Path) -> R<Checked> {
-    check_all(prog, embed_dir, true, false, true)
+    check_all(prog, embed_dir, true, false, true, Target::X86_64)
+}
+
+/// Checks the kernel of a manifest build for `target`.
+pub fn check_kernel_for(prog: &Program, embed_dir: &Path, target: Target) -> R<Checked> {
+    check_all(prog, embed_dir, true, false, true, target)
+}
+
+/// Like `check_with`, for `target`.
+/// Assembles every `asm proc` body for AArch64, since no code generator does yet (ADR 0128); errors carry the body's line like the x86 ones.
+/// True when an asm body names a static or a procedure of the program; a body that names neither reaches no state of the program, so like an intrinsic it is core-safe, worker-safe and callable from every domain (ADR 0135).
+fn asm_names_program(text: &str, names: &HashSet<String>) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| names.contains(w))
+}
+
+fn assemble_a64_bodies(prog: &Program) -> R<()> {
+    let names: HashSet<&str> = prog.procs.iter().map(|p| p.name.as_str()).chain(prog.statics.iter().map(|s| s.name.as_str())).collect();
+    for p in &prog.procs {
+        if let ProcBody::Asm(body) = &p.body {
+            crate::asm::assemble_a64(body, &format!("{}:{} (asm proc {})", p.file, p.line, p.name), 0, &|s| names.contains(s))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn check_for(prog: &Program, embed_dir: &Path, require_entry: bool, restricted: bool, target: Target) -> R<Checked> {
+    check_all(prog, embed_dir, require_entry, restricted, false, target)
 }
 
 /// With `restricted`, `trust`, the hardware spaces, `asm proc`, `handler`, every `cpu` intrinsic but `pause`, the six built-in statics and non-zero literal pointers are errors.
 pub fn check_with(prog: &Program, embed_dir: &Path, require_entry: bool, restricted: bool) -> R<Checked> {
-    check_all(prog, embed_dir, require_entry, restricted, false)
+    check_all(prog, embed_dir, require_entry, restricted, false, Target::X86_64)
 }
 
-fn check_all(prog: &Program, _embed_dir: &Path, require_entry: bool, restricted: bool, no_float: bool) -> R<Checked> {
+fn check_all(prog: &Program, _embed_dir: &Path, require_entry: bool, restricted: bool, no_float: bool, target: Target) -> R<Checked> {
     let mut c = Checker {
         out: Checked::default(),
         named_index: HashMap::new(),
@@ -370,6 +402,7 @@ fn check_all(prog: &Program, _embed_dir: &Path, require_entry: bool, restricted:
         in_proc: false,
         restricted,
         no_float,
+        target,
         cur: 0,
         core_statics: HashSet::new(),
         shared_statics: HashSet::new(),
@@ -407,6 +440,11 @@ fn err<T>(file: &str, line: u32, msg: impl Into<String>) -> R<T> {
 }
 
 impl Checker {
+    /// The message for a feature that only x86-64 has, `what` naming it with its verb.
+    fn x86_only(&self, what: &str) -> String {
+        format!("{} x86-64 only; this build targets {}", what, self.target.name())
+    }
+
     fn fail<T>(&self, line: u32, msg: impl Into<String>) -> R<T> {
         err(&self.file, line, msg)
     }
@@ -427,6 +465,9 @@ impl Checker {
         self.check_type_lifetimes()?;
         self.collect_procs(prog)?;
         self.collect_statics(prog)?;
+        if self.target == Target::Aarch64 {
+            assemble_a64_bodies(prog)?;
+        }
         self.collect_frozen(prog);
         self.core_reason = vec![None; prog.procs.len()];
         self.worker_reason = vec![None; prog.procs.len()];
@@ -434,15 +475,17 @@ impl Checker {
         self.reach = vec![0; prog.procs.len()];
         self.enters = vec![0; prog.procs.len()];
         self.dom_calls = vec![Vec::new(); prog.procs.len()];
+        let names: HashSet<String> = prog.procs.iter().map(|p| p.name.clone()).chain(self.static_index.keys().cloned()).collect();
         for (i, p) in prog.procs.iter().enumerate() {
-            if matches!(p.body, ProcBody::Asm(_)) && self.out.procs[i].sig.ctx != Ctx::Core {
+            let named = matches!(&p.body, ProcBody::Asm(text) if asm_names_program(text, &names));
+            if named && self.out.procs[i].sig.ctx != Ctx::Core {
                 self.core_reason[i] = Some("it is an asm procedure".to_string());
             }
-            if matches!(p.body, ProcBody::Asm(_)) && self.out.procs[i].sig.ctx == Ctx::Any {
+            if named && self.out.procs[i].sig.ctx == Ctx::Any {
                 self.reach[i] = 1 << REACH_FIRST;
                 self.reach_why.insert((i, REACH_FIRST), "it is an asm procedure".to_string());
             }
-            if matches!(p.body, ProcBody::Asm(_)) {
+            if named {
                 self.worker_reason[i] = Some("it is an asm procedure".to_string());
             }
             self.check_proc(i, p)?;
@@ -1000,6 +1043,12 @@ impl Checker {
                 if self.restricted && *space == Space::Guest {
                     return self.fail(line, "guest@ is not allowed in a run program");
                 }
+                if self.target != Target::X86_64 && *space == Space::Port {
+                    return self.fail(line, self.x86_only("port@ is"));
+                }
+                if self.target != Target::X86_64 && *space == Space::Guest {
+                    return self.fail(line, self.x86_only("guest@ is"));
+                }
                 let target = self.resolve_type(inner, line)?;
                 if is_guest(&target) {
                     return self.fail(line, GUEST_ONLY_LOCAL);
@@ -1300,6 +1349,9 @@ impl Checker {
             }
             if self.restricted && p.vector.is_some() {
                 return self.fail(p.line, "handlers are not allowed in a run program");
+            }
+            if self.target != Target::X86_64 && p.vector.is_some() {
+                return self.fail(p.line, self.x86_only("handlers are"));
             }
             let mut params = Vec::new();
             let mut names = Vec::new();
@@ -2073,6 +2125,40 @@ impl Checker {
         }
     }
 
+    /// The byte offset of a place from the 8-byte boundary that statics, locals and pointer targets start on; `None` when an index decides it.
+    fn word_offset(&mut self, e: &Expr) -> Option<u64> {
+        match &e.kind {
+            ExprKind::Name(_) | ExprKind::Deref(_) => Some(0),
+            ExprKind::Field(base, field) => {
+                let (rec, start) = match self.out.types.get(&base.id)? {
+                    Type::Record(i) => (*i, self.word_offset(base)?),
+                    Type::Ptr(_, inner) => match inner.as_ref() {
+                        Type::Record(i) => (*i, 0),
+                        _ => return None,
+                    },
+                    Type::Str => (STR_RECORD, 0),
+                    _ => return None,
+                };
+                let layout = self.layouts.get(rec)?.as_ref()?;
+                layout.fields.iter().find(|f| f.name == *field).map(|f| start + f.offset)
+            }
+            ExprKind::Index(base, index) => {
+                let (elem, start) = match self.out.types.get(&base.id)? {
+                    Type::Ptr(_, inner) => ((**inner).clone(), 0),
+                    Type::Array(inner, _) => ((**inner).clone(), self.word_offset(base)?),
+                    _ => return None,
+                };
+                let size = self.size_of(&elem, e.line).ok()?;
+                match self.out.consts.get(&index.id) {
+                    Some(i) => Some(start + i.wrapping_mul(size)),
+                    None if size % 8 == 0 => Some(start),
+                    None => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The declared type behind a place, which keeps big-endian storage types.
     fn storage_type(&self, e: &Expr) -> Option<Type> {
         match &e.kind {
@@ -2744,6 +2830,9 @@ impl Checker {
                         Some(i) => i,
                         None => return self.fail(e.line, format!("unknown intrinsic {}.{}", ns, name)),
                     };
+                    if self.target != Target::X86_64 && ns == "cpu" && X86_ONLY_CPU.contains(&name.as_str()) {
+                        return self.fail(e.line, self.x86_only(&format!("cpu.{} is", name)));
+                    }
                     if ns == "sys" {
                         if self.ctx == Ctx::Core {
                             return self.fail(e.line, format!("sys.{} cannot be used in context core", name));
@@ -2895,6 +2984,14 @@ impl Checker {
             Type::Ptr(Space::Mem | Space::Frame, t) if !t.is_secret() && t.int_kind().is_some_and(|k| k.bytes() == 8 && !k.is_big_endian()) => (**t).clone(),
             other => return self.fail(e.line, format!("atomic.{} needs a pointer to a 64-bit integer, found {}", name, self.show(other))),
         };
+        // AArch64's exclusive and ordered loads fault on a word off its 8-byte boundary; records have no padding (ADR 0130).
+        if self.target == Target::Aarch64
+            && let ExprKind::AddrOf(place) = &args[0].kind
+            && let Some(off) = self.word_offset(place)
+            && off % 8 != 0
+        {
+            return self.fail(e.line, format!("atomic.{} needs an 8-byte aligned word on aarch64; this one lies at byte {} of its record", name, off));
+        }
         for a in &args[1..] {
             let at = self.check_value(a, Some(&elem))?;
             self.require_compatible(&elem, &at, a.line)?;

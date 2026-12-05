@@ -44,5 +44,6 @@ function Get-SiteKey {
 
 function Get-SiteTree([string]$Instance = "next") {
     if ($Instance -eq "next") { return Get-SiteValue "TAMXOS_TREE_NEXT" }
+    if ($Instance -eq "arm") { return Get-SiteValue "TAMXOS_TREE_ARM" }
     return Get-SiteValue "TAMXOS_TREE"
 }

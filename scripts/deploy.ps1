@@ -1,4 +1,4 @@
-﻿# Copies the tree and a bootstrap image to the home server, starts the container and lets TamXOs build and install the kernel it runs.
+﻿# Copies the tree and a bootstrap image to the home server, starts the container and lets TamXOs build and install the kernel it runs; -Instance arm starts tamxos-arm with the seed's ARM kernel for tests, and -Down stops it again.
 param(
     [string]$RemoteAlias = "",
     [string]$RemoteDir = "",
@@ -13,6 +13,7 @@ param(
     [switch]$NoStart,
     [switch]$NoSelfBuild,
     [switch]$Reinstall,
+    [switch]$Down,
     [string]$Instance = "next"
 )
 
@@ -26,10 +27,23 @@ if ($Instance -eq "next") {
     if (-not $PSBoundParameters.ContainsKey("Container")) { $Container = "tamxos-next" }
     if (-not $PSBoundParameters.ContainsKey("Port")) { $Port = 2223 }
     $composeArgs = "-p tamxos-next --env-file docker/instance-next.env -f docker/compose.yml"
+} elseif ($Instance -eq "arm") {
+    # The third instance tamxos-arm runs the ARM kernel under emulation only while tests run (M96c).
+    if (-not $PSBoundParameters.ContainsKey("Container")) { $Container = "tamxos-arm" }
+    if (-not $PSBoundParameters.ContainsKey("Port")) { $Port = 2224 }
+    if (-not $PSBoundParameters.ContainsKey("BootSeconds")) { $BootSeconds = 300 }
+    $composeArgs = "-p tamxos-arm --env-file docker/instance-arm.env -f docker/compose.yml"
 } elseif ($Instance -ne "") {
-    throw "unknown instance $Instance; use next or leave it out"
+    throw "unknown instance $Instance; use next, arm or leave it out"
 }
 if ($RemoteDir -eq "") { $RemoteDir = Get-SiteTree $Instance }
+if ($Down) {
+    if ($Instance -ne "arm") { throw "-Down stops only the instance arm" }
+    ssh $RemoteAlias "cd '$RemoteDir' && docker compose $composeArgs down"
+    if ($LASTEXITCODE -ne 0) { throw "docker compose down failed" }
+    Write-Output "Stopped $Container; its disk stays in the volume"
+    return
+}
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $tmpDir = [System.IO.Path]::GetTempPath()
 $archive = Join-Path $tmpDir "tamxos-deploy.tar.gz"
@@ -57,7 +71,23 @@ function Get-Bootstrap {
     return (Join-Path $dir "tamxos.img")
 }
 
-$bootstrapImage = Get-Bootstrap
+# The ARM instance boots the seed's image of tamxos-arm.toml, built here.
+function Get-ArmImage {
+    $seed = Join-Path $root "seed\target\release\tamxlc.exe"
+    if (-not (Test-Path $seed)) { throw "no seed at $seed; run cargo build --release in seed" }
+    $out = Join-Path $tmpDir "tamxos-arm-deploy"
+    if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+    New-Item -ItemType Directory -Path $out | Out-Null
+    Push-Location $root
+    $build = & $seed build tamxos-arm.toml --out $out 2>&1 | Out-String
+    Pop-Location
+    $image = Join-Path $out "tamxos-arm.img"
+    if (-not (Test-Path $image)) { throw "the seed did not build tamxos-arm.img: $build" }
+    Write-Host "ARM kernel: the seed's tamxos-arm.img"
+    return $image
+}
+
+$bootstrapImage = if ($Instance -eq "arm") { Get-ArmImage } else { Get-Bootstrap }
 
 Push-Location $root
 try {
@@ -77,11 +107,18 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "scp failed" }
     ssh $RemoteAlias "tar -xzf /tmp/tamxos-deploy.tar.gz -C '$RemoteDir' && rm -f /tmp/tamxos-deploy.tar.gz"
     if ($LASTEXITCODE -ne 0) { throw "remote extract failed" }
-    scp $bootstrapImage "${RemoteAlias}:$RemoteDir/bootstrap/tamxos.img"
-    if ($LASTEXITCODE -ne 0) { throw "scp of the bootstrap image failed" }
+    if ($Instance -eq "arm") {
+        scp $bootstrapImage "${RemoteAlias}:$RemoteDir/bootstrap/tamxos-arm.img"
+        if ($LASTEXITCODE -ne 0) { throw "scp of the ARM kernel failed" }
+    } else {
+        scp $bootstrapImage "${RemoteAlias}:$RemoteDir/bootstrap/tamxos.img"
+        if ($LASTEXITCODE -ne 0) { throw "scp of the bootstrap image failed" }
+    }
     # The UEFI loader lies next to the image; an empty file stands in when there is none, and run-qemu.sh then cannot boot through UEFI.
     $bootstrapEfi = [System.IO.Path]::ChangeExtension($bootstrapImage, ".efi")
-    if (Test-Path $bootstrapEfi) {
+    if ($Instance -eq "arm") {
+        Write-Host "Bootstrap loader: none on aarch64"
+    } elseif (Test-Path $bootstrapEfi) {
         Write-Host "Bootstrap loader: $bootstrapEfi"
         scp $bootstrapEfi "${RemoteAlias}:$RemoteDir/bootstrap/tamxos.efi"
         if ($LASTEXITCODE -ne 0) { throw "scp of the bootstrap loader failed" }
@@ -145,6 +182,10 @@ function Wait-Shell {
 }
 
 Wait-Shell
+if ($Instance -eq "arm") {
+    Write-Output "Deployed to ${RemoteAlias}:${RemoteDir}; tamxos-arm runs the seed's ARM kernel until deploy.ps1 -Instance arm -Down"
+    return
+}
 $stageRoot = Join-Path $tmpDir "tamxos-deploy-upload"
 if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
 New-Item -ItemType Directory -Path (Join-Path $stageRoot "boot") -Force | Out-Null

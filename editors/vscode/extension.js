@@ -93,6 +93,8 @@ class Checker {
     const args = [command];
     if (this.config(uri).get('checkRestricted', false)) args.push('--restricted');
     args.push(uri.fsPath);
+    const prov = this.index.provider(uri.fsPath);
+    if (prov) args.push(prov);
     return args;
   }
 

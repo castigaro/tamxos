@@ -61,7 +61,7 @@ end
 Der Compiler erzeugt den Einstiegs-Stub (Push aller allgemeinen Register,
 einheitlicher Frame, Aufruf, Pops, `iretq`) und füllt das Static
 `handler_stubs: [u64; 256]` mit den Stub-Adressen; `idt.tmxl` installiert sie.
-Der Rumpf läuft `in irq` und sieht den gesicherten Zustand über `f`:
+Der Rumpf läuft `in irq` und sieht den gesicherten Zustand über `f` (der Record liegt seit M85c in `kernel/arch/x86/ctx.tmxl`):
 
 ```
 record IrqFrame
@@ -105,7 +105,7 @@ ausgeben und anhalten.
   Sekunde und aktiviert IRQ 0.
 - `handler pit_tick at 32 (f: @IrqFrame)` – erhöht den Tick-Zähler und sendet
   das EOI.
-- `proc pit_ticks() -> u64 in any`
+- `proc arch_ticks() -> u64 in any`
 - `proc pit_sleep(ticks: u64) in any` – wartet aktiv, mit `cpu.hlt()` in der
   Schleife.
 - `proc pit_selftest() -> bool in any` – die Ticks schreiten während einer
@@ -165,7 +165,7 @@ ausgeben und anhalten.
   2-MiB-Seite.
 - `proc unmap_page(virt: u64) in any`
 - `proc virt_to_phys(virt: u64) -> u64 in any` – 0, wenn nicht abgebildet.
-- `static paging_dry_run: bool` – wenn wahr, werden `set_cr3` und `invlpg`
+- `static paging_dry_run: bool` – wenn wahr, werden `set_cr3` und `invlpg` (seit M85c `arch_mmu_load` und `arch_tlb_flush_page`)
   übersprungen, damit die Logik auf dem Host läuft.
 - `proc paging_selftest() -> bool in any`
 

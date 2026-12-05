@@ -14,24 +14,24 @@ zu TamXOs zurück. Das Gerät sitzt auf dem PCI-Bus des Gasts aus M60a
 
 | Datei | Was |
 | --- | --- |
-| `kernel/iommu.tmxl` | der Treiber für das DMA-Remapping von VT-d im Legacy-Modus: die Root- und Kontexttabellen, die Registerfolgen und Invalidierungen, die Kopie der EPT eines Gasts je Gerät (`iommu_copies`), die Fehlereinträge; `iommu_init`, `iommu_ready`, `iommu_unit_for`, `iommu_enable`, `iommu_disable`, `iommu_on`, `iommu_give`, `iommu_take`, `iommu_faults`, `iommu_fault_count`, `iommu_unit_ready`, `iommu_unit_on`, `iommu_unit_enable`, `iommu_domain_of`, `iommu_copy_ept`, `iommu_sl_free`, `iommu_table`; die Hooks `iommu_reg_read`, `iommu_reg_write`, `iommu_frame`, `iommu_frame_free`, `iommu_cache_flush`, `iommu_log` |
+| `kernel/virt/iommu.tmxl` | der Treiber für das DMA-Remapping von VT-d im Legacy-Modus: die Root- und Kontexttabellen, die Registerfolgen und Invalidierungen, die Kopie der EPT eines Gasts je Gerät (`iommu_copies`), die Fehlereinträge; `iommu_init`, `iommu_ready`, `iommu_unit_for`, `iommu_enable`, `iommu_disable`, `iommu_on`, `iommu_give`, `iommu_take`, `iommu_faults`, `iommu_fault_count`, `iommu_unit_ready`, `iommu_unit_on`, `iommu_unit_enable`, `iommu_domain_of`, `iommu_copy_ept`, `iommu_sl_free`, `iommu_table`; die Hooks `iommu_reg_read`, `iommu_reg_write`, `iommu_frame`, `iommu_frame_free`, `iommu_cache_flush`, `iommu_log` |
 | `kernel/pci.tmxl` | `PciDevice.owner`, `PCI_OWNER_FREE`, `PCI_OWNER_TAMXOS`, `PCI_OWNER_GUEST`, `pci_claim`, `pci_set_owner`, `pci_claim_class`, `pci_owner_name`, `pci_find_bdf`, `pci_parse_bdf`, `pci_hex_digit`; der Besitzer in `pci_print` |
 | `kernel/virtio_blk.tmxl`, `kernel/net/virtio_net.tmxl`, `kernel/net/e1000.tmxl`, `kernel/net/igb.tmxl`, `kernel/net/rtl8169.tmxl`, `kernel/ahci.tmxl`, `kernel/nvme.tmxl`, `kernel/usb/xhci.tmxl` | ein `pci_claim` dort, wo jeder Treiber sein Gerät nimmt |
 | `kernel/main.tmxl` | `pci_claim_class(3)` nach `pci_print`, `iommu_init()` nach `virt_init()` |
-| `kernel/shelliommu.tmxl` | der Shell-Befehl `iommu [on|off]` |
-| `kernel/guest.tmxl` | `VM_PCI_PASS` 6, `VM_PCI_DEVS` 8, `VM_PASS_MAX` 2, `VM_PASS_MMIO_BASE`, `VM_PASS_IO_BASE`, `VM_PASS_IO_STEP`, `VM_PASS_VECTOR_FIRST`; die Felder `pass_*` von `VmPciDev` und `Guest` |
-| `kernel/vmpass.tmxl` | das Gerätemodell eines übergebenen Geräts: `vmpass_attach`, `vmpass_detach`, `vmpass_cfg_byte`, `vmpass_cfg_write`, `vmpass_io_in`, `vmpass_io_out`, `vmpass_irq` mit den Handlern `vmpass_irq0` bis `vmpass_irq3` auf 53 bis 56, `vmpass_poll`, `vmpass_free_slot`, `vmpass_count`, `vmpass_io_dev`, `vmpass_why` |
-| `kernel/vmpci.tmxl` | `vmpci_add_pass`; die Konfigurationsbytes eines Platzes `VM_PCI_PASS` gehen an vmpass |
-| `kernel/vmdev.tmxl` | die Ports `0xC200` bis `0xC3FF` gehen an `vmpass_io_in`/`vmpass_io_out`; die virtio-Ports eines Platzes mit einem übergebenen Gerät lesen lauter Einsen |
-| `kernel/vmint.tmxl` | `vmint_poll` ruft zuerst `vmpass_poll` |
+| `kernel/virt/shelliommu.tmxl` | der Shell-Befehl `iommu [on|off]` |
+| `kernel/virt/guest.tmxl` | `VM_PCI_PASS` 6, `VM_PCI_DEVS` 8, `VM_PASS_MAX` 2, `VM_PASS_MMIO_BASE`, `VM_PASS_IO_BASE`, `VM_PASS_IO_STEP`, `VM_PASS_VECTOR_FIRST`; die Felder `pass_*` von `VmPciDev` und `Guest` |
+| `kernel/virt/vmpass.tmxl` | das Gerätemodell eines übergebenen Geräts: `vmpass_attach`, `vmpass_detach`, `vmpass_cfg_byte`, `vmpass_cfg_write`, `vmpass_io_in`, `vmpass_io_out`, `vmpass_irq` mit den Handlern `vmpass_irq0` bis `vmpass_irq3` auf 53 bis 56, `vmpass_poll`, `vmpass_free_slot`, `vmpass_count`, `vmpass_io_dev`, `vmpass_why` |
+| `kernel/virt/vmpci.tmxl` | `vmpci_add_pass`; die Konfigurationsbytes eines Platzes `VM_PCI_PASS` gehen an vmpass |
+| `kernel/virt/vmdev.tmxl` | die Ports `0xC200` bis `0xC3FF` gehen an `vmpass_io_in`/`vmpass_io_out`; die virtio-Ports eines Platzes mit einem übergebenen Gerät lesen lauter Einsen |
+| `kernel/virt/vmint.tmxl` | `vmint_poll` ruft zuerst `vmpass_poll` |
 | `kernel/nvme.tmxl` | `NvmeCtrl.released`, `nvme_ctrl_of`, `nvme_release`, `nvme_reclaim`, `nvme_ctrl_busy`, `nvme_disk_slot` |
 | `kernel/blkdev.tmxl` | `blkdev_refresh`, `blkdev_away`, `blkdev_driver_index`; `blkdev_find` überspringt eine abwesende Platte |
-| `kernel/vm.tmxl` | `VmStartDevs`, die Startcodes 10 bis 15, `vm_pci_index`, `vm_pass_give`, `vm_pass_back`; `vm_start_linux` nimmt die Geräte, `vm_end` gibt sie zurück |
-| `kernel/shellvm.tmxl`, `kernel/shell.tmxl` | `vm start … pci <bdf>`, `shell_vm_start_devs`, `shell_vm_device_fail`, der Teil `pci` der Liste, die Zeilen für Gebrauch und Hilfe, der Besitzer auf jeder Zeile von `pci`, der Anschluss von `iommu`, `disks` ohne abwesende Platte |
-| `kernel/ept.tmxl` | `EPT_SHARED` von Bit 11 auf Bit 52 verschoben |
+| `kernel/virt/vm.tmxl` | `VmStartDevs`, die Startcodes 10 bis 15, `vm_pci_index`, `vm_pass_give`, `vm_pass_back`; `vm_start_linux` nimmt die Geräte, `vm_end` gibt sie zurück |
+| `kernel/virt/shellvm.tmxl`, `kernel/shell.tmxl` | `vm start … pci <bdf>`, `shell_vm_start_devs`, `shell_vm_device_fail`, der Teil `pci` der Liste, die Zeilen für Gebrauch und Hilfe, der Besitzer auf jeder Zeile von `pci`, der Anschluss von `iommu`, `disks` ohne abwesende Platte |
+| `kernel/virt/ept.tmxl` | `EPT_SHARED` von Bit 11 auf Bit 52 verschoben |
 | `docker/run-qemu.sh` | die einmalige Datei `/data/passnic` |
 | `docker/guest/make-guest.sh` | die Module `e1000e`, `nvme_core`, `nvme` und die HD-Audio-Gruppe, aufgelöst aus `modules.dep` |
-| `kernel/tests/iommu_test.tmxl`, `vmpass_test.tmxl` | Host-Tests der neuen Teile |
+| `kernel/virt/tests/iommu_test.tmxl`, `vmpass_test.tmxl` | Host-Tests der neuen Teile |
 | `kernel/tests/nvme_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl`, `vmdev_test.tmxl`, `ept_test.tmxl` | die Ergänzungen der bestehenden Tests |
 | `scripts/pass-test.ps1` | die Übergabe auf `tamxos-next` |
 
@@ -39,7 +39,7 @@ zu TamXOs zurück. Das Gerät sitzt auf dem PCI-Bus des Gasts aus M60a
 
 ### Die Tabellen
 
-`kernel/iommu.tmxl` steuert das DMA-Remapping von VT-d im Legacy-Modus
+`kernel/virt/iommu.tmxl` steuert das DMA-Remapping von VT-d im Legacy-Modus
 auf den Einheiten von `virt_units` (M57). Sein Zustand sind einfache
 Statics des ersten Kerns; jede öffentliche Prozedur ist `in any` und
 läuft auf dem ersten Kern (`kmain`, `vm_start_linux`, `vm_end`, die
@@ -272,7 +272,7 @@ ließ.
 Der Interrupt des echten Geräts wird einmal beim Anhängen eingerichtet,
 nicht wenn der Gast seine MSI schreibt: Exits des Gasts laufen auf
 einem Kern, wo die Hooks `pci_cfg_*`, `pci_ecam_base` und
-`intr_msi_address()` Statics des ersten Kerns sind, und die Adresse
+`intr_msi_address()` (seit M85c `arch_msi_address()`) Statics des ersten Kerns sind, und die Adresse
 würde den APIC des Kerns nennen. Ein Gerät mit MSI bekommt die
 Nachricht des Wirts `intr_msi_address()` und
 `intr_msi_data(VM_PASS_VECTOR_FIRST + k)` für den Gast auf Platz `k`;
@@ -288,7 +288,7 @@ bis 56 (49 ist das Netz, 50 xHCI, 51 und 52 die IPIs). Jeder ruft
 Store gesetzt, `smp_wake(c)` (IPI 52) an jeden Kern, dessen
 `core_slots[c].held` der Eintrag des Gasts ist, sodass ein laufender
 Gast seine Scheibe mit einem externen Interrupt verlässt und
-`core_run_guest` über `vmx_inject`, `vmint_poll` und `vmpass_poll`
+`core_run_guest` (seit M85d `virt_core_run`) über `vmx_inject`, `vmint_poll` und `vmpass_poll`
 wieder eintritt; `irq_wake()` für einen haltenden Gast, den der erste
 Kern über `proc_halt_wakes` abfragt; dann `intr_eoi_vector()`.
 `vmpass_poll(g)`, das Erste in `vmint_poll`, nimmt die Marke mit
@@ -425,7 +425,7 @@ Namespace, der vor der Freigabe da war, an seine alte Stelle
 - Die Liste von `vm` hängt ` pci <bdf>[,<bdf>]` hinter `shm` an.
 - `pci` nennt den Besitzer am Ende jeder Zeile: `00:05.0 8086:10d3
   class 02/00 guest 0`.
-- `iommu` (jeder Benutzer, `kernel/shelliommu.tmxl`) gibt eine Zeile je
+- `iommu` (jeder Benutzer, `kernel/virt/shelliommu.tmxl`) gibt eine Zeile je
   Einheit aus, `unit K at 0x… translation on|off, caching mode
   yes|no, domains: host pass-through N devices[, guest S bb:dd.f]`,
   dann `faults: none` oder die Fehlerzeilen; `iommu: none` ohne
@@ -469,7 +469,7 @@ Soundkarte. `/init` lädt sie nach den bisherigen.
 
 ## Tests
 
-- `kernel/tests/iommu_test.tmxl` (1 bis 24): ein Registermodell mit
+- `kernel/virt/tests/iommu_test.tmxl` (1 bis 24): ein Registermodell mit
   `CAP` und `ECAP` wie bei QEMU, eine DMAR-Tabelle mit einer Einheit
   für alle Geräte und einer ohne Pass-Through; die gebauten Tabellen
   (jede gelistete Funktion in Pass-Through, die nicht gelisteten ohne
@@ -484,7 +484,7 @@ Soundkarte. `/init` lädt sie nach den bisherigen.
   nicht abgebildete Adressen bleiben ohne Eintrag, eine zweite Übergabe
   gibt die erste Kopie frei, und nach dem Zurücknehmen ist
   `pmm_free_frames` wieder da und die EPT unberührt.
-- `kernel/tests/vmpass_test.tmxl`: drei Modellgeräte hinter den Hooks
+- `kernel/virt/tests/vmpass_test.tmxl`: drei Modellgeräte hinter den Hooks
   `pci_cfg_*`; die BARs gemessen und wiederhergestellt, angeordnet und
   ausgerichtet, die EPT-Blätter an den Adressen des Gasts ohne
   Speichertyp-Bits, die MSI-X-Seiten nicht abgebildet, das echte
@@ -506,8 +506,8 @@ Soundkarte. `/init` lädt sie nach den bisherigen.
   `vm_end`, das ein Gerät zurückgibt. `kernel/tests/shell_test.tmxl`:
   die Zeilen für Gebrauch und Hilfe (83 Hilfezeilen), das Lesen von
   `pci`, `vm: no such device`, der Besitzer in der Liste von `pci`.
-  `kernel/tests/vmdev_test.tmxl`: Der Port hinter dem Bus ist `0xC400`.
-  `kernel/tests/ept_test.tmxl`: `EPT_SHARED` auf Bit 52.
+  `kernel/virt/tests/vmdev_test.tmxl`: Der Port hinter dem Bus ist `0xC400`.
+  `kernel/virt/tests/ept_test.tmxl`: `EPT_SHARED` auf Bit 52.
 - `scripts/pass-test.ps1` (nur `tamxos-next`) prüft es auf der
   Maschine:
   1. die Dateien des Gasts aus dem Helfer, dessen Modulliste `e1000e`,

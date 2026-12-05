@@ -122,8 +122,10 @@ threads.
   has a name of its own (`10-bits.tmxl`) and no expected result; check it
   with `tamxlc check`.
 - The lesson 12 solutions use the real kernel shell
-  (`use "../../../kernel/shell.tmxl"`) and therefore compile the whole shell
-  with the compiler and the network stack behind it.
+  (`use "../../../kernel/shell.tmxl"`) with the x86 procedures behind its
+  `arch_*` names, with the switch and the cores that the shell reaches
+  (`use "../../../kernel/arch/x86/kernel.tmxl"`), and therefore
+  compile the whole shell with the compiler and the network stack behind it.
 
 Try an exercise before you look; a wrong result or an error message is part
 of the exercise.

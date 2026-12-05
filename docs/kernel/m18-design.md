@@ -13,10 +13,10 @@ these are missing. Whatever a table does not offer falls back to
 today's path (ADR 0028).
 
 Four agents work in parallel:
-- A: ACPI and power, in `kernel/acpi.tmxl`, `kernel/power.tmxl` and the
+- A: ACPI and power, in `kernel/arch/x86/acpi.tmxl`, `kernel/power.tmxl` (reset and power off since M85c in `kernel/arch/x86/reset.tmxl`) and the
   `poweroff` command;
-- B: interrupts and the timer, in `kernel/lapic.tmxl`,
-  `kernel/ioapic.tmxl`, `kernel/hpet.tmxl` and `kernel/intr.tmxl`;
+- B: interrupts and the timer, in `kernel/arch/x86/lapic.tmxl`,
+  `kernel/arch/x86/ioapic.tmxl`, `kernel/arch/x86/hpet.tmxl` and `kernel/arch/x86/intr.tmxl`;
 - C: PCIe and MSI-X, in `kernel/pci.tmxl` and
   `kernel/net/virtio_net.tmxl`;
 - D: memory above 4 GiB and the container, in `kernel/pmm.tmxl`,
@@ -66,7 +66,7 @@ Common rules:
   - no `_S5_` package, or the machine still runs after the sleep
     command: `power_off` resets instead.
 
-## ACPI and power (agent A: `kernel/acpi.tmxl`, `kernel/power.tmxl`, `kernel/shell.tmxl`, tests)
+## ACPI and power (agent A: `kernel/arch/x86/acpi.tmxl`, `kernel/power.tmxl`, `kernel/shell.tmxl`, tests)
 
 - **Discovery.** `acpi_init() -> bool in boot` finds the RSDP:
   - search the first KiB of the EBDA (segment at physical 0x40E) and
@@ -127,10 +127,10 @@ Common rules:
 - **Power.**
   - Port accesses go through the procedure statics `power_out8`,
     `power_out16` and `power_in16`, so tests record them.
-  - `power_reset()` writes the ACPI reset register first (I/O space 1,
+  - `power_reset()` (since M85c `arch_reset()`) writes the ACPI reset register first (I/O space 1,
     or memory space 0 through MMIO) when it is valid, waits, then goes
     on with today's chain.
-  - New `power_off()`: sync is the caller's job (as with reboot), and it
+  - New `power_off()` (since M85c `arch_power_off()`): sync is the caller's job (as with reboot), and it
     does not disable interrupts.
     - It enables ACPI when `SCI_EN` (bit 0 of PM1a_CNT) is clear and
       `acpi_smi_cmd` is not 0, by writing `acpi_enable_value` to SMI_CMD
@@ -157,7 +157,7 @@ Common rules:
     (`docs/course/12-capstone-shell-command.md` and the German one): the
     help count `cap_count("\r\n")` is now 48, and the lesson's `calc`
     step is 117, after the test's last step 116.
-- **Tests** (`kernel/tests/acpi_test.tmxl`, `power_test.tmxl`):
+- **Tests** (`kernel/arch/x86/tests/acpi_test.tmxl`, `power_test.tmxl`):
   - an RSDP with a bad checksum is refused, a good one of revision 0
     and of revision 2 is accepted;
   - an XSDT and an RSDT with three tables are walked through a fake
@@ -171,7 +171,7 @@ Common rules:
     and one without the name;
   - `power_off` with stubbed port writes writes the right PM1a value.
 
-## Interrupts and the timer (agent B: `kernel/lapic.tmxl`, `kernel/ioapic.tmxl`, `kernel/hpet.tmxl`, `kernel/intr.tmxl`, `kernel/pit.tmxl`, the drivers' EOIs, tests)
+## Interrupts and the timer (agent B: `kernel/arch/x86/lapic.tmxl`, `kernel/arch/x86/ioapic.tmxl`, `kernel/arch/x86/hpet.tmxl`, `kernel/arch/x86/intr.tmxl`, `kernel/arch/x86/pit.tmxl`, the drivers' EOIs, tests)
 
 - **Local APIC** (`lapic.tmxl`), MMIO at `acpi_lapic_base` (default
   0xFEE00000, also from the APIC base MSR 0x1B):
@@ -209,8 +209,8 @@ Common rules:
   - `intr_eoi(irq: u8)`: `lapic_eoi()` in APIC mode, else
     `pic_eoi(irq)`; `intr_eoi_vector()` for MSI vectors (local APIC
     only);
-  - `intr_msi_address() -> u64` (0xFEE00000 | `lapic_id()` << 12) and
-    `intr_msi_data(vector: u8) -> u32` (edge, fixed delivery);
+  - `intr_msi_address() -> u64` (since M85c `arch_msi_address`) (0xFEE00000 | `lapic_id()` << 12) and
+    `intr_msi_data(vector: u8) -> u32` (since M85c `arch_msi_data`) (edge, fixed delivery);
   - `intr_print()` logs `intr: apic mode, lapic id 0, 1 ioapics with 24
     pins` or `intr: pic mode`.
   - Every handler that called `pic_eoi` calls `intr_eoi` instead
@@ -228,14 +228,14 @@ Common rules:
     and routes IRQ 0 through `intr_enable_isa`, which in APIC mode
     means the I/O APIC (GSI 2 on QEMU). In PIC mode it is today's PIT.
   - The tick handler at vector 32 stays the same handler; the names
-    `pit_ticks()`, `pit_sleep()` and `pit_watchdog` stay, so their
+    `pit_ticks()` (since M85a `arch_ticks()`), `pit_sleep()` and `pit_watchdog` stay, so their
     callers do not change. ADR 0028 says that they count timer ticks
     whatever the source.
   - `timer_source() -> u64` (0 PIT, 1 APIC with HPET, 2 APIC with PIT
     calibration) and `timer_print()`: `timer: apic timer at 100 Hz,
     calibrated with hpet, 62500 counts per tick`, `… calibrated with
     pit, …`, or `timer: pit at 100 Hz`.
-- **Tests** (`kernel/tests/intr_test.tmxl`, `hpet_test.tmxl`):
+- **Tests** (`kernel/arch/x86/tests/intr_test.tmxl`, `hpet_test.tmxl`):
   - the I/O APIC redirection entries computed from the flags, through
     an in-memory register array behind a stubbed IOREGSEL/IOWIN pair;
   - the routing of ISA IRQ 0 to GSI 2 and the default identity;
@@ -298,6 +298,9 @@ Common rules:
     `virtio_cfg_offset`, keeps the offset.
   - `handler virtio_msix at 48` counts in `virtio_irq_count` and calls
     `intr_eoi_vector()`. The INTx handler at 43 stays for PIC mode.
+    Since M85b both are procedures attached to their vectors,
+    `virtio_irq_msix` and `virtio_irq_intx`, and the x86 part sends the
+    EOI (ADR 0121).
   - In APIC mode INTx is not enabled when MSI-X fails: on q35 the PCI
     INTx lines go level-triggered to GSI 16–23, and which one is known
     only from AML. The card is then served on every timer tick.

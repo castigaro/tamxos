@@ -12,7 +12,7 @@ system, the network and the desktop follow as M53b, M53c and M53d.
 | `seed/src/lang/ast.rs`, `parser.rs` | `DomainDecl`, `StaticDecl.domain`, `Ctx::Domain`; `domain d after a, b`, `static x : T in d`, `enter d do ... end` as a `Locked` with `domain` set |
 | `seed/src/lang/sema.rs` | `collect_domains`, `dom_of`, `callable`, `note_reach`, `check_enter`, `check_domain_calls`, `reach_reason`; `trust` of procedure values |
 | `kernel/tamxl/parser.tmxl`, `ast.tmxl`, `check.tmxl` | the same over the node arena: `N_DOMAIN`, `FLAG_DOMAIN`, `ck_collect_domains`, `ck_stmt_enter`, `ck_domain_check` |
-| `kernel/domain.tmxl` | `domain_enter`, `domain_leave`, `domain_try`, `domain_owner`, `domain_free_owner`, `domain_boot` |
+| `kernel/domain.tmxl` | `domain_enter`, `domain_leave`, `domain_try`, `domain_owner`, `domain_free_owner` |
 | `kernel/tamxl/strings.tmxl` | `domain compile`; every static of `kernel/tamxl` outside `run.tmxl` is `in compile` |
 | `kernel/compiler.tmxl` | `CompileStats`, `compile_last`, `compile_note`, `compile_open`, `compile_parse`, `compile_check`, `compile_build`; the build away: `BuildJob`, `FirstCall`, `compile_build_away`, `compile_build_job`, `compile_far_*`, `compile_away_poll`, `compile_busy` |
 | `kernel/smp.tmxl` | `CoreJob`, `core_job`, `smp_job_start`; `Core.job`, `jobbing`, `job_at` |
@@ -90,9 +90,9 @@ end
 
 `domain_enter` spins with `pause` until `atomic.cas(d, 0, owner)`
 succeeds; the owner is the core's GS base, its mailbox, or 1 on the
-first core, whose GS base `domain_boot` clears. Every word entered is
+first core, whose GS base `gsbase_boot` clears. Every word entered is
 kept once in `domain_known`, so `domain_free_owner` frees what a stopped
-core held. On the host `domain_msr` stays 0 and the owner is 1.
+core held. On the host `gsbase_ready` stays 0 and the owner is 1.
 
 ## The compiler as the domain compile
 

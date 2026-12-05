@@ -17,7 +17,7 @@ journal (ADR 0038). User view: `mount` and `cp` in
 - `kernel/vfs.tmxl` – changes under an ext mount go to the writer.
 - `kernel/mounts.tmxl` – the replay and the check whether a mount is
   written happen at `mount`; the table keeps the reason as `ro_code`.
-- `kernel/rtc.tmxl` – the CMOS clock as seconds since 1970, read as UTC.
+- `kernel/arch/x86/rtc.tmxl` – the CMOS clock as seconds since 1970, read as UTC.
 
 ## A change
 

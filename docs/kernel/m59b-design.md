@@ -10,22 +10,22 @@ host types into its serial port.
 
 | File | What |
 | --- | --- |
-| `kernel/guest.tmxl` | the record `VmPic` as `Guest.pic`; `VmApic.isr`, `irr`, `deadline`, `period`, `timer_start`; `VmSerial.rx_tail`, `thr_pending`; `VmDev.pit_seen`; `Guest.halted`, `intr_window`, `injected`, `rtc_unix`, `rtc_tsc`; the console ring by position (`vm_con_put`, `vm_con_at`, `vm_con_len`, `vm_con_first`) |
-| `kernel/vmint.tmxl` | the interrupt model: `vmint_poll`, `vmint_pending`, `vmint_take`, `vmint_due_tsc`, `VMINT_NONE` |
-| `kernel/vmpic.tmxl` | the 8259 pair: `vmpic_reset`, `vmpic_out`, `vmpic_in`, `vmpic_set_line`, `vmpic_pending`, `vmpic_ack` |
-| `kernel/vmapic.tmxl` | the local APIC: `vmapic_read`, `vmapic_write` (and `_at` with the TSC given), `vmapic_deadline_write`, `vmapic_fire`, `vmapic_pending_vector`, `vmapic_take` |
-| `kernel/vmserial.tmxl` | the 16550's interrupts: `vmserial_iir`, `vmserial_irq`, the FIFO as two counters, `vmserial_push` from any core, `vmserial_rx_len` |
-| `kernel/vmdev.tmxl` | the 8259 ports through vmpic, IRQ 4 after every serial access, the 8254's edges (`vmdev_pit_edges`, `vmdev_pit_next_edge`, `vmdev_pit_tsc`), the CMOS clock (`vmdev_cmos_clock`) |
-| `kernel/vmmsr.tmxl` | the x2APIC registers and the TSC-deadline MSR through vmapic |
-| `kernel/vmx.tmxl` | `vmx_inject`, `vmx_unblock`, `vmx_slice_shorten`, the halt in `vmx_slice`, `VmxSetup.window`; the pure `vmx_can_inject`, `vmx_entry_intr`, `vmx_slice_steps` |
-| `kernel/vmexit.tmxl` | the interrupt-window exit as `VM_ACT_RUN` |
-| `kernel/smp.tmxl` | `core_slice_steps`, `core_arm_steps`; `core_run_guest` arms a guest's slice by its next timer event |
+| `kernel/virt/guest.tmxl` | the record `VmPic` as `Guest.pic`; `VmApic.isr`, `irr`, `deadline`, `period`, `timer_start`; `VmSerial.rx_tail`, `thr_pending`; `VmDev.pit_seen`; `Guest.halted`, `intr_window`, `injected`, `rtc_unix`, `rtc_tsc`; the console ring by position (`vm_con_put`, `vm_con_at`, `vm_con_len`, `vm_con_first`) |
+| `kernel/virt/vmint.tmxl` | the interrupt model: `vmint_poll`, `vmint_pending`, `vmint_take`, `vmint_due_tsc`, `VMINT_NONE` |
+| `kernel/virt/vmpic.tmxl` | the 8259 pair: `vmpic_reset`, `vmpic_out`, `vmpic_in`, `vmpic_set_line`, `vmpic_pending`, `vmpic_ack` |
+| `kernel/virt/vmapic.tmxl` | the local APIC: `vmapic_read`, `vmapic_write` (and `_at` with the TSC given), `vmapic_deadline_write`, `vmapic_fire`, `vmapic_pending_vector`, `vmapic_take` |
+| `kernel/virt/vmserial.tmxl` | the 16550's interrupts: `vmserial_iir`, `vmserial_irq`, the FIFO as two counters, `vmserial_push` from any core, `vmserial_rx_len` |
+| `kernel/virt/vmdev.tmxl` | the 8259 ports through vmpic, IRQ 4 after every serial access, the 8254's edges (`vmdev_pit_edges`, `vmdev_pit_next_edge`, `vmdev_pit_tsc`), the CMOS clock (`vmdev_cmos_clock`) |
+| `kernel/virt/vmmsr.tmxl` | the x2APIC registers and the TSC-deadline MSR through vmapic |
+| `kernel/virt/vmx.tmxl` | `vmx_inject`, `vmx_unblock`, `vmx_slice_shorten`, the halt in `vmx_slice`, `VmxSetup.window`; the pure `vmx_can_inject`, `vmx_entry_intr`, `vmx_slice_steps` |
+| `kernel/virt/vmexit.tmxl` | the interrupt-window exit as `VM_ACT_RUN` |
+| `kernel/smp.tmxl` | `core_slice_steps`, `core_arm_steps`; `core_run_guest` (since M85d `virt_core_run`) arms a guest's slice by its next timer event |
 | `kernel/proc.tmxl` | `PROC_HALT` (8), `proc_halt_wakes`, the halt in `proc_after`, `proc_ready` and `proc_poll` |
-| `kernel/vm.tmxl` | `vmpic_reset` and the wall clock at every start |
-| `kernel/shellvm.tmxl`, `kernel/shell.tmxl` | `vm send`, `vm console` (`SHELL_INPUT_VM`), `irq` in `vm`, `halt` in `ps` |
+| `kernel/virt/vm.tmxl` | `vmpic_reset` and the wall clock at every start |
+| `kernel/virt/shellvm.tmxl`, `kernel/shell.tmxl` | `vm send`, `vm console` (`SHELL_INPUT_VM`), `irq` in `vm`, `halt` in `ps` |
 | `kernel/deskcore.tmxl`, `kernel/ssh/ssh.tmxl` | the console mode pumped in the desktop's shells; a one-shot SSH session stays open while it shows |
-| `kernel/tests/vmint_test.tmxl`, `vmpic_test.tmxl`, `vmapic_test.tmxl` | host tests of the new modules |
-| `kernel/tests/vmserial_test.tmxl`, `vmdev_test.tmxl`, `vmmsr_test.tmxl`, `vmx_test.tmxl`, `vmexit_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl`, `deskcore_test.tmxl` | the additions to the existing tests |
+| `kernel/virt/tests/vmint_test.tmxl`, `vmpic_test.tmxl`, `vmapic_test.tmxl` | host tests of the new modules |
+| `kernel/virt/tests/vmserial_test.tmxl`, `vmdev_test.tmxl`, `vmmsr_test.tmxl`, `vmx_test.tmxl`, `vmexit_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl`, `deskcore_test.tmxl` | the additions to the existing tests |
 | `scripts/vm-linux-test.ps1` | the test on `tamxos-next` |
 
 ## The records
@@ -288,32 +288,32 @@ input meanwhile, so a script can pipe keys and then `0x1D`.
 
 ## Tests
 
-- `kernel/tests/vmpic_test.tmxl`: the reset state; Linux's
+- `kernel/virt/tests/vmpic_test.tmxl`: the reset state; Linux's
   `init_8259A` sequence with the bases `0x30` and `0x38`; edges on
   masked and unmasked lines; a level that stays high; fixed priority
   and nesting; non-specific and specific EOI; OCW3's reads; the slave
   behind line 2 with Linux's EOI pair; ICW1 clearing; auto EOI; a
   single chip; EOI with nothing in service, rotations.
-- `kernel/tests/vmapic_test.tmxl`: the divider; a software-disabled
+- `kernel/virt/tests/vmapic_test.tmxl`: the divider; a software-disabled
   APIC; PPR and EOI; priority against the TPR, vectors below 16; the
   ICR's destinations; one-shot, periodic with a missed period, and
   TSC-deadline timers with the current count; a masked LVT; a deadline
   outside its mode; the read-only registers.
-- `kernel/tests/vmint_test.tmxl`: nothing armed; the TSC-deadline timer
+- `kernel/virt/tests/vmint_test.tmxl`: nothing armed; the TSC-deadline timer
   taken as vector `0xEC`; the periodic timer twice; a pushed byte taken
   as `0x34` with IRQ 4 in service and a specific EOI; a second byte that
   raises nothing new while the line stays high; the transmitter's empty
   interrupt as `serial8250_start_tx` drives it; the 8254 in mode 2 as
   `0x30` with its next due instant; missed periods; LINT0 masked; the
   APIC before the 8259s.
-- `kernel/tests/vmserial_test.tmxl`, `vmdev_test.tmxl`,
+- `kernel/virt/tests/vmserial_test.tmxl`, `vmdev_test.tmxl`,
   `vmmsr_test.tmxl`: the THRE sequence, received bytes with the line
   high until read empty, 1000 bytes through the 256-byte FIFO; the 8259
   ports, the 8254's edges across polls and its next edge, the CMOS
   clock at 2026-10-29 20:00:00 UTC; the APIC registers and the deadline
   MSR through vmapic.
-- `kernel/tests/vmx_test.tmxl`: `vmx_can_inject`, `vmx_entry_intr`,
-  `vmx_slice_steps`. `kernel/tests/vmexit_test.tmxl`: the window exit
+- `kernel/virt/tests/vmx_test.tmxl`: `vmx_can_inject`, `vmx_entry_intr`,
+  `vmx_slice_steps`. `kernel/virt/tests/vmexit_test.tmxl`: the window exit
   keeps rip and the registers, the halt still answers `VM_ACT_HALT`.
 - `kernel/tests/proc_test.tmxl` (`test_guests`): a guest back with
   `PROC_WHY_BLOCKED` is `PROC_HALT` and stays so with nothing pending;

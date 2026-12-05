@@ -9,7 +9,7 @@ ADR 0067 decides the shape; this page holds the details. Version 0.28.0.
 | `kernel/sched.tmxl` | `RunQueue`, `sched_setup`, `sched_lock`, `sched_push`, `sched_pop`, `sched_pop_first`, `sched_remove`, `sched_take`, `sched_waiting`, `sched_charge`, `sched_floor`; the statics `sched_q`, `sched_nq`, `sched_procs`, `sched_first_runs` and `sched_vmin` are `in core` |
 | `kernel/proc.tmxl` | `Process.own`, `rq`, `run_us`, `window_us`, `vtime`, `weight`, `back_why`, `back_ret`, `back_trap`; `proc_place`, `proc_queue`, `proc_back`, `proc_roll_window`, `proc_note_latency`, `proc_sched_cores`; `proc_poll`, `proc_kill_index` and `proc_watchdog` reworked |
 | `kernel/smp.tmxl` | `core_loop`, `core_run`, `core_arm`, `core_probe`, `core_trap`; `Core.busy_us`, `probe`; the mailbox's `go`, `done`, `slice`, `ticks` and `busy` are gone |
-| `kernel/pit.tmxl` | `TIMER_STEPS`, `timer_tsc_ms`, `timer_us`, `timer_since` (0 when the counter went back, as it may between virtual processors, at most a second), `timer_tsc_pit` |
+| `kernel/arch/x86/pit.tmxl` | `TIMER_STEPS`, `timer_tsc_ms` (since M85d read through `arch_cycles_per_ms`), `timer_us` (since M85d `arch_us`), `timer_since` (since M85d `arch_since`) (0 when the counter went back, as it may between virtual processors, at most a second), `timer_tsc_pit` |
 | `kernel/irq.tmxl` | `irq_wake`, `irq_wake_key`, `irq_take_wait`, `irq_take_key` |
 | `kernel/net/*.tmxl` | receive rings of 256 |
 | `programs/par.tmxl` | `spin [threads]` |
@@ -113,7 +113,7 @@ so their numbers show that the scheduler works there, not how fast.
   only there to charge the time, or `ps` undercounts a thread that
   never leaves its core. The focus weight 2048 comes with
   `PROC_EV_FOCUS`.
-- The timer fires every 1 ms (`TIMER_STEPS` 10); `pit_ticks` still
+- The timer fires every 1 ms (`TIMER_STEPS` 10); `arch_ticks` still
   counts 10 ms. From eight cores on `sched_first_runs` is false.
 - `cores` shows the queue lengths, `latency` and `keys` (reset on
   reading).

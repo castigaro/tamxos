@@ -11,7 +11,7 @@ ADR 0057 decides the shape; this page holds the details. Version 0.19.0.
 | `seed/src/host.rs` | the stack thunk keeps the host's registers and stack in memory; `INDEX_THUNK` copies the fault and comes back through it; `run` returns `fault: index …` as its error |
 | `kernel/tamxl/check.tmxl` | `ck_index_proven`, `ck_file_blob_of`, `ck_bound_*`; a checked `N_INDEX` holds its file blob plus one in `c` and the end flag in `d` |
 | `kernel/tamxl/gen.tmxl` | `gen_check_index`, `gen_index_blocks`, `GEN_SYS_INDEX` |
-| `kernel/tamxl/run.tmxl` | `IndexFault`, `run_index_trap`, `run_index_info`, `RUN_INDEX`; `run_load_into` takes the target for `sys_index` |
+| `kernel/tamxl/run.tmxl` | `IndexFault`, `run_index_trap` (since M85c in `kernel/arch/x86/switch.tmxl`), `run_index_info`, `RUN_INDEX`; `run_load_into` takes the target for `sys_index` |
 | `kernel/proc.tmxl` | `proc_index_trap`, `proc_index_gate`, `PROC_WHY_INDEX` (9), `PROC_END_INDEX` |
 | `kernel/main.tmxl` | `kernel_index_fault`, set as `sys_index` first in `kmain` |
 | `kernel/shell.tmxl` | `run`'s and `test`'s line for `RUN_INDEX`, `index` in `ps` |

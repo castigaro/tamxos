@@ -58,7 +58,7 @@ proc <p>_model(i: u64, out: @u8, cap: u64) -> u64 in any   -- model text, trimme
 ```
 
 - **Polling.** Jeder Aufruf wartet durch Polling auf den Abschluss, mit
-  einem Zeitlimit von 5 s, gemessen mit `pit_ticks()`, und dreht dabei
+  einem Zeitlimit von 5 s, gemessen mit `arch_ticks()`, und dreht dabei
   mit `cpu.pause()`. Ein Warten endet auch nach 200 Millionen Pausen
   ohne Tick, sodass ein stehender Timer es nicht aufhängt. Eine
   Zeitüberschreitung gibt false zurück und wird einmal gemeldet. In

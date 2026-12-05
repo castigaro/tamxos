@@ -13,8 +13,8 @@ Neustart wieder.
 
 | Datei | Was |
 | --- | --- |
-| `kernel/guest.tmxl` | der Record `VmNet` (`mac`, `tap`, `rx_frames`, `tx_frames`, `rx_dropped`, `tx_dropped`) als `Guest.net` |
-| `kernel/vmnet.tmxl` | virtio-net: die Features und die Konfiguration (`vmnet_config`), der Sendeweg (`vmnet_kick`, `vmnet_send`, `vmnet_gather`), der Empfangsweg (`vmnet_poll`, `vmnet_room`, `vmnet_scatter`), `vmnet_dev` |
+| `kernel/virt/guest.tmxl` | der Record `VmNet` (`mac`, `tap`, `rx_frames`, `tx_frames`, `rx_dropped`, `tx_dropped`) als `Guest.net` |
+| `kernel/virt/vmnet.tmxl` | virtio-net: die Features und die Konfiguration (`vmnet_config`), der Sendeweg (`vmnet_kick`, `vmnet_send`, `vmnet_gather`), der Empfangsweg (`vmnet_poll`, `vmnet_room`, `vmnet_scatter`), `vmnet_dev` |
 | `kernel/net/vmtap.tmxl` | die Taps: die geteilten Ringe (`VmTap`, `vmtap_slots`), `vmtap_open`, `vmtap_close`, `vmtap_input`, `vmtap_recv`, `vmtap_pending`, `vmtap_send`, `vmtap_stats`, `vmtap_open_count`, `vmtap_is_open`, `vmtap_test_push` |
 | `kernel/net/nic.tmxl` | die neunte Operation von `nic_use`, `promisc: proc(bool) in net`; `nic_promisc`, `nic_promisc_state` |
 | `kernel/net/virtio_net.tmxl` | die Steuerwarteschlange (`virtio_net_ctrl_setup`, `virtio_net_ctrl`), `virtio_net_promisc`; jeder Portzugriff über die Hooks `virtio_io_read`, `virtio_io_write`, das Log über `virtio_log` |
@@ -22,14 +22,14 @@ Neustart wieder.
 | `kernel/net/rtl8169.tmxl` | `rtl_promisc`, `rtl_rx_accept`: AcceptAllPhys in RxConfig, über die zweite Einrichtung erhalten |
 | `kernel/net/net.tmxl` | `vmtap_input` vor `net_rx_hook` in `net_poll`; die Zeile `taps N promisc on\|off` in `net_status_text` |
 | `kernel/net/config.tmxl` | `net_mac_copy`: die MAC von TamXOs für Code außerhalb von `net` |
-| `kernel/vmpci.tmxl` | das Netzgerät nach der Konsole in `vmpci_setup`; `vmpci_features` |
-| `kernel/vmvirtio.tmxl` | Konfiguration und Benachrichtigung der Netzart gehen an `vmnet_config` und `vmnet_kick` |
-| `kernel/vmint.tmxl` | `vmint_poll` ruft zuerst `vmnet_poll` |
-| `kernel/vm.tmxl` | `vm_net_mac`, der Tap, in `vm_start_linux` geöffnet und in `vm_end` geschlossen, `VM_START_NO_TAP` |
-| `kernel/shellvm.tmxl` | `net <MAC> rx N tx N` in der Liste, `shell_vm_put_mac`, `vm: no free tap` |
+| `kernel/virt/vmpci.tmxl` | das Netzgerät nach der Konsole in `vmpci_setup`; `vmpci_features` |
+| `kernel/virt/vmvirtio.tmxl` | Konfiguration und Benachrichtigung der Netzart gehen an `vmnet_config` und `vmnet_kick` |
+| `kernel/virt/vmint.tmxl` | `vmint_poll` ruft zuerst `vmnet_poll` |
+| `kernel/virt/vm.tmxl` | `vm_net_mac`, der Tap, in `vm_start_linux` geöffnet und in `vm_end` geschlossen, `VM_START_NO_TAP` |
+| `kernel/virt/shellvm.tmxl` | `net <MAC> rx N tx N` in der Liste, `shell_vm_put_mac`, `vm: no free tap` |
 | `docker/guest/make-guest.sh` | die Module der Karte, die Netz-Applets, das udhcpc-Skript, Debians Lader und C-Bibliothek |
-| `kernel/tests/vmnet_test.tmxl`, `kernel/net/tests/vmtap_test.tmxl`, `kernel/tests/virtio_net_test.tmxl` | Host-Tests der neuen Teile |
-| `kernel/tests/vmpci_test.tmxl`, `vmvirtio_test.tmxl`, `vmint_test.tmxl`, `e1000_test.tmxl`, `igb_test.tmxl`, `rtl_test.tmxl`, `shell_test.tmxl` | die Ergänzungen der bestehenden Tests |
+| `kernel/virt/tests/vmnet_test.tmxl`, `kernel/net/tests/vmtap_test.tmxl`, `kernel/tests/virtio_net_test.tmxl` | Host-Tests der neuen Teile |
+| `kernel/virt/tests/vmpci_test.tmxl`, `vmvirtio_test.tmxl`, `vmint_test.tmxl`, `e1000_test.tmxl`, `igb_test.tmxl`, `rtl_test.tmxl`, `shell_test.tmxl` | die Ergänzungen der bestehenden Tests |
 | `scripts/vm-linux-test.ps1` | der Netzabschnitt auf `tamxos-next` |
 
 ## Das Gerät
@@ -282,7 +282,7 @@ unverändert.
 
 ## Tests
 
-- `kernel/tests/vmnet_test.tmxl`: die Konfiguration und die Features;
+- `kernel/virt/tests/vmnet_test.tmxl`: die Konfiguration und die Features;
   Senden mit dem Header in einem eigenen Deskriptor und mit Header und
   Frame in einem, die gesammelten Bytes verglichen; verworfen ohne Tap,
   mit Länge 0 benutzt, INTx ausgelöst; ein zu langer Frame verworfen;
@@ -322,14 +322,14 @@ unverändert.
   `0x04008012` auf `0x0400801A` und zurück. `kernel/tests/rtl_test.tmxl`:
   RxConfig von `0xCF0E` auf `0xCF0F` und zurück, und eine ganze
   Einrichtung im Promiscuous-Modus behält `0xCF0F`.
-- `kernel/tests/vmpci_test.tmxl`: der Header des dritten Geräts (Ids,
+- `kernel/virt/tests/vmpci_test.tmxl`: der Header des dritten Geräts (Ids,
   Klasse `0x020000`, Subsystem 1, BARs `0xC0C1` und `0xFEB03000`,
   Leitung 12), seine Warteschlangen, Features und Zähler, und die
   Anordnung ohne Platte (Konsole auf 1, Netz auf 2).
-  `kernel/tests/vmvirtio_test.tmxl` (11): die Features des Netzgeräts
+  `kernel/virt/tests/vmvirtio_test.tmxl` (11): die Features des Netzgeräts
   und die Feature-Maske des Gasts, MAC und Status in der Konfiguration
   bei `0x14`, eine Sendebenachrichtigung, die `vmnet_kick` erreicht.
-  `kernel/tests/vmint_test.tmxl` (15): ein Gast mit MSI-X auf der Karte;
+  `kernel/virt/tests/vmint_test.tmxl` (15): ein Gast mit MSI-X auf der Karte;
   ein über `vmtap_test_push` geschobener Frame macht `vmint_pending`
   wahr und wird als Vektor `0x47` der Warteschlange genommen.
   `kernel/tests/shell_test.tmxl` (16, 243, 244): `taps 0 promisc off`

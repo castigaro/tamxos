@@ -33,7 +33,7 @@ Anfrage wie zuvor (`VM_ASK_NO_DAEMON`, `VM_ASK_TIMEOUT`).
 
 | Wo | Vorher | Jetzt |
 | --- | --- | --- |
-| `VM_ASK_MAX` (`kernel/vm.tmxl`) | 4092 | 65532 |
+| `VM_ASK_MAX` (`kernel/virt/vm.tmxl`) | 4092 | 65532 |
 | `VmStream.msg` | 4096 | 65536 |
 | `proc_ask_msg` (`kernel/proc.tmxl`, die gerahmte Anfrage des Dienstes `guest_ask`) | 4096 | 65536 |
 | `TAMXD_REQ_MAX` (`docker/guest/tamxd.c`) | 4092 | 65532 |
@@ -55,7 +55,7 @@ Chat als Antwort zeigt.
 
 Beim Bau der Stücke kam ein älterer Fehler zutage: Eine Anfrage über
 etwa 3700 Bytes erreichte den Gast nie, während jeder Host-Test
-bestand. `vm vsock <id>` (neu, `shell_vm_vsock` in `kernel/shellvm.tmxl`: je Verbindung
+bestand. `vm vsock <id>` (neu, `shell_vm_vsock` in `kernel/virt/shellvm.tmxl`: je Verbindung
 der Zustand, die Ports, die Bytes, die auf den Weg hinaus warten, die
 geschuldeten Pakete, die gesendeten und bestätigten Bytes, der Puffer
 des Gasts und sein Zähler, die Bytes, die auf das Lesen warten, dann
@@ -78,7 +78,7 @@ leerer Poll weiter keinen nimmt. Die längsten Rümpfe des Chats, nahe
 
 ## Tests
 
-- `kernel/tests/vmvsock_test.tmxl` 16: 3913 Bytes in vier
+- `kernel/virt/tests/vmvsock_test.tmxl` 16: 3913 Bytes in vier
   Empfangspuffer über Seitengrenzen und in einen Puffer von 2000 Bytes,
   der 1956 nimmt und 1957 für den nächsten lässt.
 

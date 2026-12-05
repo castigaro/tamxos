@@ -6,7 +6,7 @@ from a bootstrap image, and lets TamXOs build the kernel it runs
 
 ## Keys at run time (agent E, kernel)
 
-- `kernel/fwcfg.tmxl`: QEMU's firmware configuration through the selector
+- `kernel/arch/x86/fwcfg.tmxl`: QEMU's firmware configuration through the selector
   port 0x510 (16-bit write) and the data port 0x511 (8-bit reads that
   advance). `fwcfg_present()` checks the signature `QEMU` at selector 0;
   `fwcfg_find(name, size)` walks the file directory at selector 0x19

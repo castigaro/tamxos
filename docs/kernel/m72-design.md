@@ -32,7 +32,7 @@ ends the request as before (`VM_ASK_NO_DAEMON`, `VM_ASK_TIMEOUT`).
 
 | Where | Before | Now |
 | --- | --- | --- |
-| `VM_ASK_MAX` (`kernel/vm.tmxl`) | 4092 | 65532 |
+| `VM_ASK_MAX` (`kernel/virt/vm.tmxl`) | 4092 | 65532 |
 | `VmStream.msg` | 4096 | 65536 |
 | `proc_ask_msg` (`kernel/proc.tmxl`, the framed request of the service `guest_ask`) | 4096 | 65536 |
 | `TAMXD_REQ_MAX` (`docker/guest/tamxd.c`) | 4092 | 65532 |
@@ -53,7 +53,7 @@ with `error: request too big`, which the chat shows as the answer.
 
 Building the pieces found an older fault: a request of more than about
 3700 bytes never reached the guest, while every host test passed. `vm
-vsock <id>` (new, `shell_vm_vsock` in `kernel/shellvm.tmxl`: per connection the state, the
+vsock <id>` (new, `shell_vm_vsock` in `kernel/virt/shellvm.tmxl`: per connection the state, the
 ports, the bytes waiting to go out, the packets owed, the bytes sent
 and acknowledged, the guest's buffer and its count, the bytes waiting
 to be read, then the packets both ways and the ones dropped) showed
@@ -74,7 +74,7 @@ never worked live before this.
 
 ## Tests
 
-- `kernel/tests/vmvsock_test.tmxl` 16: 3913 bytes into four
+- `kernel/virt/tests/vmvsock_test.tmxl` 16: 3913 bytes into four
   page-crossing receive buffers, and into a buffer of 2000 bytes, which
   takes 1956 and leaves 1957 for the next.
 

@@ -1,6 +1,8 @@
 //! The TamXL front end and code generator.
 
 #[cfg(test)]
+mod a64_tests;
+#[cfg(test)]
 mod arena_tests;
 pub mod ast;
 #[cfg(test)]

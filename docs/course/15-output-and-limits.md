@@ -259,7 +259,7 @@ offset of its first byte as four hex digits and a colon, then every byte
 as a space and two hex digits. Dump `"hello from TamXOs\n"` and return the
 number of bytes printed. Expected result: 66.
 
-**15.2** This program prints through COM1 as `serial.tmxl` does:
+**15.2** This program prints through COM1 as `kernel/arch/x86/uart.tmxl` does:
 
 ```
 -- Exercise 15.2: prints a line through COM1 as the kernel does and sums its bytes; run rejects it.

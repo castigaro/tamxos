@@ -363,8 +363,10 @@ end
 ```
 
 Ein `asm proc` hat den Kopf einer `proc` (Parameter, Ergebnis, Kontext) und
-einen Rumpf im Assembler-Dialekt des Projekts ([asm.md](asm.md)). Es folgt
-derselben Aufrufkonvention wie eine kompilierte Prozedur:
+einen Rumpf im Assembler-Dialekt des Projekts ([asm.md](asm.md); für
+aarch64 [asm-a64.md](asm-a64.md), dessen Aufrufkonvention in
+[codegen.md](codegen.md#aarch64) steht). Auf x86-64 folgt es derselben
+Aufrufkonvention wie eine kompilierte Prozedur:
 
 - beim Eintritt enthält `[rsp]` die Rücksprungadresse, das letzte Argument
   liegt bei `[rsp + 8]` und das erste von `n` Argumenten bei `[rsp + 8 * n]`;
@@ -401,7 +403,7 @@ Ein Handler ist ein Interrupt- oder Exception-Einstieg für einen Vektor:
 - Der Handler nimmt genau einen Parameter, einen Zeiger auf einen Record
   („a handler takes exactly one parameter: a pointer to the frame record“).
   Der Record muss zu dem Frame passen, den der Einstiegs-Stub aufbaut; der
-  Kernel deklariert ihn als `IrqFrame` in `irq.tmxl`:
+  Kernel deklariert ihn als `IrqFrame` in `kernel/arch/x86/ctx.tmxl`:
 
 ```
 record IrqFrame

@@ -348,8 +348,10 @@ end
 ```
 
 An `asm proc` has the header of a `proc` (parameters, result, context) and a
-body in the project's assembler dialect ([asm.md](asm.md)). It follows the
-same calling convention as a compiled procedure:
+body in the project's assembler dialect ([asm.md](asm.md); for aarch64
+[asm-a64.md](asm-a64.md), whose calling convention is in
+[codegen.md](codegen.md#aarch64)). On x86-64 it follows the same calling
+convention as a compiled procedure:
 
 - on entry `[rsp]` holds the return address, the last argument is at
   `[rsp + 8]` and the first of `n` arguments at `[rsp + 8 * n]`;
@@ -386,7 +388,7 @@ A handler is an interrupt or exception entry for one vector:
 - The handler takes exactly one parameter, a pointer to a record ("a
   handler takes exactly one parameter: a pointer to the frame record"). The
   record must match the frame the entry stub builds; the kernel declares it
-  as `IrqFrame` in `irq.tmxl`:
+  as `IrqFrame` in `kernel/arch/x86/ctx.tmxl`:
 
 ```
 record IrqFrame

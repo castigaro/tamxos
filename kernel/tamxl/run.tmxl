@@ -4,7 +4,6 @@ use "driver.tmxl"
 use "check.tmxl"
 use "gen.tmxl"
 use "../irq.tmxl"
-use "../pit.tmxl"
 
 -- 224 MiB of physical memory reserved at boot for the programs run on TamXOs.
 const RUN_GUARD: u64 = 4096
@@ -17,8 +16,6 @@ const RUN_TEST_MIN: u64 = 67108864
 -- 1000 ticks of the 100 Hz timer are 10 s.
 const RUN_TIME_LIMIT: u64 = 1000
 const RUN_WRITE_MAX: u64 = 65536
-const RUN_PAGE_FAULT: u64 = 14
-const RUN_RFLAGS_IF: u64 = 0x200
 const RUN_SERVICES: str = "sys_services"
 const RUN_LOW: str = "sys_low"
 const RUN_HIGH: str = "sys_high"
@@ -41,7 +38,7 @@ record IndexFault
     index  : u64
 end
 
--- The kernel stack run_call left, the address it resumes at after a fault or timeout, and the top of the program's stack.
+-- The kernel stack arch_run_call left, the address it resumes at after a fault or timeout, and the top of the program's stack; the asm of the switch uses the field offsets.
 record RunContext
     kernel_rsp  : u64
     recover_rip : u64
@@ -62,6 +59,8 @@ static run_deadline : u64
 -- Set while a process lives in the run buffer, which run and test then leave alone.
 -- Set when the last load failed only because the program did not fit.
 static run_too_large : bool in compile
+-- The target that run, test and start check and generate programs for: the kernel's own, which the boot of aarch64 sets (M89b, ADR 0136).
+static run_target : u64 in compile
 static run_outcome_ : u64
 static run_fault_vector_ : u64
 static run_fault_error_ : u64
@@ -84,12 +83,8 @@ end
 -- Receives sys.call(n, p, b, c) through the slot sys_call; the process layer points it at its service dispatcher.
 static run_service_call : proc(u64, @u8, u64, u64) -> u64 = run_call_unset
 
--- Holds run_trap as a procedure value, whose word is the absolute address the program's sys_trap slot receives.
-static run_trap_entry : proc() = run_trap
-
--- The last failed index check of a run program, and run_index_trap as a procedure value for the program's sys_index slot.
+-- The last failed index check of a run program, which the switch's run_index_trap fills.
 static run_index_fault : IndexFault
-static run_index_entry : proc() = run_index_trap
 
 -- Makes out[0 .. want) writable memory and returns how many bytes from out are, at least want when it worked; the kernel maps a window's frames (M49), a plain buffer is all there already.
 static run_ensure : proc(@u8, u64) -> u64 in compile in compile = run_ensure_plain
@@ -104,7 +99,7 @@ static run_mapped : proc(u64, u64) -> bool = run_mapped_plain
 -- True when the last load failed for want of memory rather than in the compiler.
 static run_no_memory : bool in compile
 -- Unrestricted tests run in frames in a row on the identity map, since kernel tests take their statics for physical memory and run code they generate there; 0 when there are none.
--- Loads a fresh floating-point state before a run or test program (ADR 0111); the kernel points it at fpu_reset.
+-- Loads a fresh floating-point state before a run or test program (ADR 0111); the kernel points it at arch_fpu_reset.
 static run_fpu_reset : proc() = run_fpu_reset_none
 static run_test_take : proc(u64) -> u64 = run_test_take_none
 static run_test_give : proc(u64, u64) = run_test_give_none
@@ -184,69 +179,6 @@ proc run_write(p: @u8, n: u64) -> u64 in any
     return count
 end
 
--- Saves the callee-saved registers and the kernel stack, switches to the program's stack and calls entry; a fault or timeout resumes at .recover.
-asm proc run_call(entry: u64) -> u64
-    push rbx
-    push rbp
-    push r12
-    push r13
-    push r14
-    push r15
-    lea rcx, [rip + run_ctx]
-    mov [rcx], rsp
-    lea rax, [rip + .recover]
-    mov [rcx + 8], rax
-    mov rax, [rsp + 56]
-    mov rsp, [rcx + 16]
-    call rax
-    lea rcx, [rip + run_ctx]
-    mov rsp, [rcx]
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbp
-    pop rbx
-    ret
-.recover:
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbp
-    pop rbx
-    ret
-end
-
--- Target of sys_trap, called by a failed range check with the address in rax: records it with outcome 3 (RUN_BOUNDS) and resumes at run_call's recovery path.
-asm proc run_trap()
-    lea rcx, [rip + run_fault_addr_]
-    mov [rcx], rax
-    lea rcx, [rip + run_outcome_]
-    mov qword [rcx], 3
-    lea rcx, [rip + run_ctx]
-    mov rsp, [rcx]
-    jmp [rcx + 8]
-end
-
--- Target of sys_index: keeps what the failed check pushed, records outcome 4 (RUN_INDEX) and resumes at run_call's recovery path.
-asm proc run_index_trap()
-    lea rcx, [rip + run_index_fault]
-    mov rax, [rsp + 8]
-    mov [rcx], rax
-    mov rax, [rsp + 16]
-    mov [rcx + 8], rax
-    mov rax, [rsp + 24]
-    mov [rcx + 16], rax
-    mov rax, [rsp + 32]
-    mov [rcx + 24], rax
-    lea rcx, [rip + run_outcome_]
-    mov qword [rcx], 4
-    lea rcx, [rip + run_ctx]
-    mov rsp, [rcx]
-    jmp [rcx + 8]
-end
-
 -- The last failed index check of a run program.
 proc run_index_info() -> @IndexFault in any
     return &run_index_fault
@@ -271,26 +203,21 @@ proc run_index_name_len() -> u64 in any
     return run_index_name_n
 end
 
--- Points the interrupted frame at the recovery path of run_call, back on the kernel stack with interrupts enabled.
+-- Points the interrupted frame at the recovery path of arch_run_call, back on the kernel stack with interrupts enabled.
 proc run_unwind(f: @IrqFrame) in irq
     run_active <- false
-    f.rip <- run_ctx.recover_rip
-    f.rsp <- run_ctx.kernel_rsp
-    f.rflags <- f.rflags | RUN_RFLAGS_IF
+    arch_frame_resume(f, run_ctx.kernel_rsp, run_ctx.recover_rip)
 end
 
 -- Exception hook: a fault at an address in the run buffer ends the program instead of the kernel.
 proc run_recover(f: @IrqFrame) -> bool in irq
-    if not run_active or not run_in_buffer(f.rip) then
+    if not run_active or not run_in_buffer(arch_frame_pc(f)) then
         return false
     end
-    run_fault_vector_ <- f.vector
-    run_fault_error_ <- f.error
-    run_fault_rip_ <- f.rip
-    run_fault_addr_ <- 0
-    if f.vector == RUN_PAGE_FAULT then
-        run_fault_addr_ <- cpu.cr2()
-    end
+    run_fault_vector_ <- arch_frame_vector(f)
+    run_fault_error_ <- arch_frame_error(f)
+    run_fault_rip_ <- arch_frame_pc(f)
+    run_fault_addr_ <- arch_frame_fault_addr(f)
     run_outcome_ <- RUN_FAULT
     run_unwind(f)
     return true
@@ -298,7 +225,7 @@ end
 
 -- Timer hook: once the time limit has passed, the next tick that finds the program in its own code ends it.
 proc run_watchdog(f: @IrqFrame) in irq
-    if run_active and pit_ticks() >= run_deadline and run_in_buffer(f.rip) then
+    if run_active and arch_ticks() >= run_deadline and run_in_buffer(arch_frame_pc(f)) then
         run_outcome_ <- RUN_TIMEOUT
         run_unwind(f)
     end
@@ -316,13 +243,16 @@ proc run_load_into(root: @u8, len: u64, restricted: bool, out: @u8, cap: u64, st
         return false
     end
     check_restricted <- restricted
+    check_target <- run_target
     accepted = check_program(false)
+    check_target <- TARGET_X86_64
     check_restricted <- false
     if not accepted then
         return false
     end
     gen_sandbox <- restricted
     gen_page_text <- run_page_text
+    gen_target <- run_target
     -- The generator writes into what is mapped; when it runs out, twice as much is mapped and the program generated again.
     var out_cap = RUN_OUT_FIRST
     if out_cap > cap then out_cap <- cap end
@@ -340,6 +270,7 @@ proc run_load_into(root: @u8, len: u64, restricted: bool, out: @u8, cap: u64, st
     end
     gen_sandbox <- false
     gen_page_text <- false
+    gen_target <- TARGET_X86_64
     if not generated then
         return false
     end
@@ -394,6 +325,8 @@ proc run_load_into(root: @u8, len: u64, restricted: bool, out: @u8, cap: u64, st
     end
     run_blob_len_ <- blob
     run_bss_len_ <- bss
+    -- The code just written runs from these addresses, which aarch64's instruction fetches see only after the caches are made coherent.
+    arch_code_sync(base, blob)
     if not run_after_load(out, cap, blob + bss + RUN_GUARD, stack, gen_text_size()) then
         run_no_memory <- true
         diag_begin(0, 0)
@@ -412,8 +345,8 @@ proc run_load(root: @u8, len: u64, restricted: bool) -> bool in thread
     run_outcome_ <- RUN_OK
     service = trust @u64 &run_service_write
     call = trust @u64 &run_service_call
-    trap = trust @u64 &run_trap_entry
-    index = trust @u64 &run_index_entry
+    trap = arch_gate_run_trap()
+    index = arch_gate_run_index()
     var loaded = false
     var tried = false
     var size = RUN_TEST_MAX
@@ -430,7 +363,7 @@ proc run_load(root: @u8, len: u64, restricted: bool) -> bool in thread
             b = run_base
             c = run_cap
             enter compile do
-                loaded <- run_load_into(root, len, false, b, c, RUN_STACK_SIZE, service^, call^, trap^, index^)
+                loaded <- run_load_into(root, len, false, b, c, RUN_STACK_SIZE, service^, call^, trap, index)
             end
             if not loaded then
                 run_test_end()
@@ -445,7 +378,7 @@ proc run_load(root: @u8, len: u64, restricted: bool) -> bool in thread
         c = run_cap
         enter compile do
             run_page_text <- true
-            loaded <- run_load_into(root, len, restricted, b, c, RUN_STACK_SIZE, service^, call^, trap^, index^)
+            loaded <- run_load_into(root, len, restricted, b, c, RUN_STACK_SIZE, service^, call^, trap, index)
             run_page_text <- false
         end
         if not loaded then
@@ -469,10 +402,10 @@ proc run_start() in any
     run_ready <- false
     run_result_ <- 0
     run_outcome_ <- RUN_OK
-    run_deadline <- pit_ticks() + RUN_TIME_LIMIT
+    run_deadline <- arch_ticks() + RUN_TIME_LIMIT
     run_active <- true
     run_fpu_reset()
-    result = run_call(run_entry)
+    result = arch_run_call(run_entry)
     run_active <- false
     if run_outcome_ == RUN_OK then
         run_result_ <- result

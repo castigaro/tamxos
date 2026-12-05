@@ -1,0 +1,134 @@
+-- Resetting and powering off a PC: the FADT's reset register, the chipset, the 8042 and a triple fault, and ACPI's S5 through the PM1 control blocks.
+
+use "acpi.tmxl"
+
+const RESET_RCR_SYSTEM: u8 = 0x02
+const RESET_RCR_RESET: u8 = 0x06
+const RESET_KBC_INPUT_FULL: u8 = 0x02
+const RESET_KBC_PULSE: u8 = 0xFE
+-- Writes to the POST port between two reset methods; each takes about a microsecond on real hardware.
+const RESET_WAIT_LOOPS: u64 = 100000
+const RESET_SCI_EN: u16 = 0x0001
+const RESET_SLP_TYP_SHIFT: u16 = 10
+const RESET_SLP_TYP_MASK: u16 = 0x1C00
+const RESET_SLP_EN: u16 = 0x2000
+const RESET_POST_PORT: u64 = 0x80
+-- Polls of SCI_EN after the ACPI enable command, each followed by a write to the POST port.
+const RESET_SCI_POLLS: u64 = 300000
+
+-- Operand of lidt for an interrupt table without entries, so every interrupt ends in a triple fault.
+record ResetIdtr
+    limit : u16
+    base  : u64
+end
+
+-- Reset control register of the chipset, status and command port of the 8042, and the unused POST port for delays.
+static reset_rcr : port@u8 = 0xCF9
+static reset_kbc : port@u8 = 0x64
+static reset_post : port@u8 = 0x80
+
+static reset_idtr : ResetIdtr
+
+-- The reset arch_power_off falls back to; tests stub it.
+static reset_fallback : proc() = arch_reset
+-- Port accesses of the ACPI paths, through statics so that tests can record them.
+static reset_out8 : proc(u64, u8) = reset_port_out8
+static reset_out16 : proc(u64, u16) = reset_port_out16
+static reset_in16 : proc(u64) -> u16 = reset_port_in16
+
+proc reset_port_out8(port: u64, v: u8) in any
+    p = trust port@u8 port
+    p[0] <- v
+end
+
+proc reset_port_out16(port: u64, v: u16) in any
+    p = trust port@u16 port
+    p[0] <- v
+end
+
+proc reset_port_in16(port: u64) -> u16 in any
+    p = trust port@u16 port
+    return p[0]
+end
+
+-- Busy-waits with port writes, since interrupts are off and hlt would never return.
+proc reset_delay() in any
+    for i in 0 .. RESET_WAIT_LOOPS do
+        reset_post[0] <- 0
+    end
+end
+
+-- Raises a breakpoint, which the empty interrupt table cannot deliver.
+asm proc reset_breakpoint()
+    int3
+    ret
+end
+
+-- Writes the FADT's reset value to its reset register when the FADT offers one in I/O or memory space.
+proc reset_acpi() in any
+    if acpi_reset_space == ACPI_SPACE_IO then
+        reset_out8(acpi_reset_addr, acpi_reset_value)
+    elif acpi_reset_space == ACPI_SPACE_MEMORY and acpi_reset_addr != 0 then
+        r = trust mmio@u8 acpi_reset_addr
+        r[0] <- acpi_reset_value
+    else
+        return
+    end
+    reset_delay()
+end
+
+-- Resets the machine through the ACPI reset register, the chipset's reset control register, then the 8042's reset line, then a triple fault.
+proc arch_reset() in any
+    cpu.cli()
+    reset_acpi()
+    reset_rcr[0] <- RESET_RCR_SYSTEM
+    reset_rcr[0] <- RESET_RCR_RESET
+    reset_delay()
+    var tries: u64 = 0
+    while reset_kbc[0] & RESET_KBC_INPUT_FULL != 0 and tries < RESET_WAIT_LOOPS do
+        reset_post[0] <- 0
+        tries <- tries + 1
+    end
+    reset_kbc[0] <- RESET_KBC_PULSE
+    reset_delay()
+    reset_idtr.limit <- 0
+    reset_idtr.base <- 0
+    cpu.lidt(trust u64 &reset_idtr)
+    reset_breakpoint()
+    loop cpu.hlt() end
+end
+
+-- Turns ACPI mode on through SMI_CMD when SCI_EN is clear, and waits a bounded time for SCI_EN.
+proc reset_acpi_enable() in any
+    if reset_in16(acpi_pm1a_cnt) & RESET_SCI_EN != 0 or acpi_smi_cmd == 0 then return end
+    reset_out8(acpi_smi_cmd, acpi_enable_value)
+    for i in 0 .. RESET_SCI_POLLS do
+        if reset_in16(acpi_pm1a_cnt) & RESET_SCI_EN != 0 then return end
+        reset_out8(RESET_POST_PORT, 0)
+    end
+end
+
+-- A PM1 control value with the sleep type typ and SLP_EN clear, keeping the other bits of cur.
+proc reset_slp_value(cur: u16, typ: u16) -> u16 in any
+    return (cur & ~(RESET_SLP_TYP_MASK | RESET_SLP_EN)) | ((typ << RESET_SLP_TYP_SHIFT) & RESET_SLP_TYP_MASK)
+end
+
+-- Enters S5 through the PM1 control blocks with the DSDT's _S5_ values; without them, or when the machine is still running afterwards, it resets.
+proc arch_power_off() in any
+    if acpi_s5_found and acpi_pm1a_cnt != 0 then
+        reset_acpi_enable()
+        a = reset_slp_value(reset_in16(acpi_pm1a_cnt), acpi_s5_typa)
+        var b: u16 = 0
+        if acpi_pm1b_cnt != 0 then
+            b <- reset_slp_value(reset_in16(acpi_pm1b_cnt), acpi_s5_typb)
+            reset_out16(acpi_pm1b_cnt, b)
+        end
+        reset_out16(acpi_pm1a_cnt, a)
+        if acpi_pm1b_cnt != 0 then reset_out16(acpi_pm1b_cnt, b | RESET_SLP_EN) end
+        reset_out16(acpi_pm1a_cnt, a | RESET_SLP_EN)
+        for i in 0 .. RESET_WAIT_LOOPS do
+            reset_out8(RESET_POST_PORT, 0)
+        end
+    end
+    reset_fallback()
+end

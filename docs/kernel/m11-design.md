@@ -59,12 +59,12 @@ module, two hooks and the shell.
 
 ### Hooks
 
-- `kernel/exceptions.tmxl`: `static exception_recover : proc(@IrqFrame) ->
+- `kernel/arch/x86/exceptions.tmxl`: `static exception_recover : proc(@IrqFrame) ->
   bool in irq = exception_recover_unset`; `exception_report` calls it
   first and returns when it answers true (the handler then returns and
   the stub's `iretq` continues at the patched frame). Everything else
   stays.
-- `kernel/pit.tmxl`: `static pit_watchdog : proc(@IrqFrame) in irq =
+- `kernel/arch/x86/pit.tmxl`: `static pit_watchdog : proc(@IrqFrame) in irq =
   pit_watchdog_unset`, called by the tick handler after counting and
   before the EOI.
 
@@ -118,8 +118,8 @@ module, two hooks and the shell.
   `run_ctx.stack_top` to the 16-byte-aligned top of the buffer, fills
   `sys_services` (found through `gen_symbol_name`/`gen_symbol_value`:
   the slot holds the address of `run_write`), sets `run_active <- true`,
-  `run_deadline <- pit_ticks() + RUN_TIME_LIMIT` (1000 ticks = 10 s),
-  calls `run_call(base)`, clears `run_active`, and reports: result,
+  `run_deadline <- arch_ticks() + RUN_TIME_LIMIT` (1000 ticks = 10 s),
+  calls `run_call(base)` (since M85c `arch_run_call` in `kernel/arch/x86/switch.tmxl`), clears `run_active`, and reports: result,
   fault (`run_fault_vector`, `run_fault_error`, `run_fault_rip`,
   `run_fault_addr` for page faults) or timeout (`run_outcome`:
   `RUN_OK`, `RUN_FAULT`, `RUN_TIMEOUT`).
@@ -130,7 +130,7 @@ module, two hooks and the shell.
   <- run_ctx.kernel_rsp`, `f.rflags <- f.rflags | 0x200`) and return
   true; otherwise false. The callee-saved registers come back through the
   pops at `.recover`, so the frame's register fields need no change.
-- `run_watchdog(f)`: when `run_active`, `pit_ticks() >= run_deadline` and
+- `run_watchdog(f)`: when `run_active`, `arch_ticks() >= run_deadline` and
   `f.rip` lies in the run buffer: `run_outcome <- RUN_TIMEOUT`, clear
   `run_active`, patch the frame the same way. A program caught inside a
   kernel service call is aborted at the next tick that finds it in its

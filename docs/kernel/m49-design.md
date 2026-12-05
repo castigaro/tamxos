@@ -9,9 +9,9 @@ ADR 0064 decides the shape; this page holds the details. Version 0.25.0.
 | `kernel/proc.tmxl` | `procs` (`@Process`), `proc_slots`, `WinUse`, `proc_wins`, `proc_window_of`, `proc_window_at`, `proc_map_fresh`, `proc_unmap`, `proc_win_ensure`, `proc_win_ready`, `proc_win_free`, `proc_reap`, `proc_run_release`, `proc_run_mapped`, `Process.low` and `high`, `PROC_START_MEM` |
 | `kernel/tamxl/run.tmxl` | the hooks `run_ensure`, `run_after_load`, `run_release`, `run_mapped`; `run_page_text`, `run_no_memory`; the doubling loop of `run_load_into` |
 | `kernel/tamxl/gen.tmxl` | `gen_page_text`, `gen_out_full` |
-| `kernel/tss.tmxl` | `Tss`, `tss_init`, `tss_unbusy`, `tss_load` |
-| `kernel/smp.tmxl` | `core_tss`, `core_ltr`, `core_flush`, IST entries in the cores' IDT |
-| `kernel/paging.tmxl` | `PAGE_GLOBAL`, `paging_set_pge`, `paging_flush_global` |
+| `kernel/arch/x86/tss.tmxl` | `Tss`, `tss_init`, `tss_unbusy`, `tss_load` |
+| `kernel/smp.tmxl` | `core_tss`, `core_ltr`, `core_flush` (since M85c `arch_tlb_flush` in `kernel/arch/x86/mmu.tmxl`), IST entries in the cores' IDT |
+| `kernel/paging.tmxl` | `PAGE_GLOBAL`, `paging_set_pge` (since M85c `arch_mmu_global_on` in `kernel/arch/x86/mmu.tmxl`), `paging_flush_global` (since M85c `arch_tlb_flush_global`) |
 | `kernel/main.tmxl` | the slots and the window size, `tss_init` before `smp_init` |
 | `kernel/shell.tmxl` | `ps` shows mapped memory, in MiB beyond 999999 KiB |
 

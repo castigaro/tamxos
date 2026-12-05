@@ -1,0 +1,119 @@
+-- USB Audio Class 1 for a sound card's output (M95, ADR 0143): the configuration's audio interfaces read into a choice of 48 kHz stereo 16-bit PCM on an isochronous OUT endpoint, with the card's sampling-frequency control and feature unit.
+
+const UAC_CLASS: u64 = 1
+const UAC_SUB_CONTROL: u8 = 1
+const UAC_SUB_STREAMING: u8 = 2
+-- Class-specific descriptor types and the subtypes read: the control header and feature unit, the stream's format and the endpoint's controls.
+const UAC_CS_INTERFACE: u8 = 0x24
+const UAC_CS_ENDPOINT: u8 = 0x25
+const UAC_AC_HEADER: u8 = 1
+const UAC_AC_FEATURE: u8 = 6
+const UAC_AS_FORMAT: u8 = 2
+const UAC_FORMAT_PCM: u8 = 1
+const UAC_RATE: u64 = 48000
+const UAC_CHANNELS: u64 = 2
+const UAC_BYTES: u64 = 2
+
+-- What a card's descriptors offer for the output: the control interface and its version (0x100 for UAC1, 0x200 for UAC2), the feature unit, the streaming interface and its alternate setting, the endpoint with its packet size and interval, and whether the endpoint takes the sampling frequency.
+record UacChoice
+    found      : bool
+    ac_iface   : u64
+    version    : u64
+    feature    : u64
+    as_iface   : u64
+    alt        : u64
+    ep_addr    : u64
+    mps        : u64
+    interval   : u64
+    rate_ctrl  : bool
+end
+
+-- Whether a format descriptor of n bytes at f offers PCM with the channels and sample bytes wanted at UAC_RATE: in its discrete list or within its continuous range.
+proc uac_format_ok(f: @u8, n: u64) -> bool in any
+    if n < 8 or f[3] != UAC_FORMAT_PCM or f[4] as u64 != UAC_CHANNELS or f[5] as u64 != UAC_BYTES or f[6] as u64 != 16 then return false end
+    kinds = f[7] as u64
+    if kinds == 0 then
+        if n < 14 then return false end
+        low = uac_rate_at(f, 8)
+        high = uac_rate_at(f, 11)
+        return low <= UAC_RATE and UAC_RATE <= high
+    end
+    for k in 0 .. kinds do
+        if 8 + 3 * k + 3 <= n and uac_rate_at(f, 8 + 3 * k) == UAC_RATE then return true end
+    end
+    return false
+end
+
+-- The three-byte little-endian rate at offset at.
+proc uac_rate_at(f: @u8, at: u64) -> u64 in any
+    return f[at] as u64 | (f[at + 1] as u64) << 8 | (f[at + 2] as u64) << 16
+end
+
+-- Walks total bytes of a configuration descriptor and fills c with the first streaming alternate setting that offers the format on an isochronous OUT endpoint; c.found stays false without one.
+proc uac_parse(b: @u8, total: u64, c: @UacChoice) in any
+    c.found <- false
+    c.rate_ctrl <- false
+    c.ac_iface <- 0
+    c.version <- 0
+    c.feature <- 0
+    var iface: u64 = 0
+    var alt: u64 = 0
+    var cls: u64 = 0
+    var sub: u8 = 0
+    var format_ok = false
+    var ep: u64 = 0
+    var mps: u64 = 0
+    var interval: u64 = 0
+    var p: u64 = 0
+    while p + 2 <= total do
+        dl = b[p] as u64
+        dt = b[p + 1]
+        if dl < 2 or p + dl > total then return end
+        if dt == 4 and dl >= 9 then
+            if not c.found and format_ok and ep != 0 then
+                uac_take(c, iface, alt, ep, mps, interval)
+            end
+            iface <- b[p + 2] as u64
+            alt <- b[p + 3] as u64
+            cls <- b[p + 5] as u64
+            sub <- b[p + 6]
+            format_ok <- false
+            ep <- 0
+            if cls == UAC_CLASS and sub == UAC_SUB_CONTROL and c.version == 0 then c.ac_iface <- iface end
+        elif dt == UAC_CS_INTERFACE and dl >= 3 and cls == UAC_CLASS then
+            st = b[p + 2]
+            if sub == UAC_SUB_CONTROL and st == UAC_AC_HEADER and dl >= 5 and iface == c.ac_iface then
+                c.version <- b[p + 3] as u64 | (b[p + 4] as u64) << 8
+            elif sub == UAC_SUB_CONTROL and st == UAC_AC_FEATURE and dl >= 4 and c.feature == 0 then
+                c.feature <- b[p + 3] as u64
+            elif sub == UAC_SUB_STREAMING and st == UAC_AS_FORMAT and alt != 0 then
+                format_ok <- uac_format_ok(&b[p], dl)
+            end
+        elif dt == 5 and dl >= 7 and cls == UAC_CLASS and sub == UAC_SUB_STREAMING and alt != 0 then
+            addr = b[p + 2] as u64
+            if b[p + 3] & 3 == 1 and addr & 0x80 == 0 and ep == 0 then
+                ep <- addr
+                mps <- (b[p + 4] as u64 | (b[p + 5] as u64) << 8) & 0x7FF
+                interval <- b[p + 6] as u64
+            end
+        elif dt == UAC_CS_ENDPOINT and dl >= 3 and ep != 0 and not c.found and format_ok then
+            c.rate_ctrl <- b[p + 3] & 1 != 0
+        end
+        p <- p + dl
+    end
+    if not c.found and format_ok and ep != 0 then uac_take(c, iface, alt, ep, mps, interval) end
+end
+
+proc uac_take(c: @UacChoice, iface: u64, alt: u64, ep: u64, mps: u64, interval: u64) in any
+    c.found <- true
+    c.as_iface <- iface
+    c.alt <- alt
+    c.ep_addr <- ep
+    c.mps <- mps
+    c.interval <- interval
+end
+
+-- The bytes of one millisecond of the stream at UAC_RATE: 192 for stereo 16-bit.
+proc uac_frame_bytes() -> u64 in any
+    return UAC_RATE / 1000 * UAC_CHANNELS * UAC_BYTES
+end

@@ -1,6 +1,7 @@
 //! Line parser for the assembler dialect: labels, directives, instructions, expressions.
 
 use super::lexer::{Tok, Token};
+use crate::a64;
 use crate::x86::{Reg, SReg, Width};
 
 #[derive(Clone, Debug)]
@@ -23,6 +24,12 @@ pub enum OperandAst {
     Mem { size: Option<Width>, base: Option<Reg>, index: Option<(Reg, u8)>, rip: bool, disp: Option<Expr> },
     Imm(Expr),
     Far { seg: Expr, off: Expr, wide: bool },
+    /// AArch64 operands: registers, `#expr`, a shift or extend name with an optional `#amount`, and memory.
+    A64Reg(a64::Reg),
+    A64FReg(a64::FReg),
+    Hash(Expr),
+    Mod(String, Option<Expr>),
+    A64Mem { base: a64::Reg, off: Option<Expr>, index: Option<(a64::Reg, Option<(String, Option<Expr>)>)>, pre: bool, post: Option<Expr> },
 }
 
 #[derive(Clone, Debug)]
@@ -49,8 +56,9 @@ pub struct Line {
     pub items: Vec<Item>,
 }
 
-pub fn parse(tokens: &[Token]) -> Result<Vec<Line>, String> {
-    let mut p = P { toks: tokens, pos: 0 };
+/// Parses the tokens of a source; `a64` selects the AArch64 operands instead of the x86 ones.
+pub fn parse(tokens: &[Token], a64: bool) -> Result<Vec<Line>, String> {
+    let mut p = P { toks: tokens, pos: 0, a64 };
     let mut lines = Vec::new();
     while p.peek() != &Tok::Eof {
         let line = p.parse_line().map_err(|e| format!("line {}: {}", p.line(), e))?;
@@ -64,6 +72,7 @@ pub fn parse(tokens: &[Token]) -> Result<Vec<Line>, String> {
 struct P<'a> {
     toks: &'a [Token],
     pos: usize,
+    a64: bool,
 }
 
 type R<T> = Result<T, String>;
@@ -173,7 +182,7 @@ impl<'a> P<'a> {
                 let item = self.parse_item()?;
                 Ok(Item::Times { count, item: Box::new(item) })
             }
-            "rep" | "lock" => {
+            "rep" | "lock" if !self.a64 => {
                 let second = self.ident()?;
                 let ops = self.parse_operands()?;
                 Ok(Item::Instr { name: format!("{} {}", name, second), ops })
@@ -195,7 +204,7 @@ impl<'a> P<'a> {
             return Ok(ops);
         }
         loop {
-            ops.push(self.parse_operand()?);
+            ops.push(if self.a64 { self.parse_operand_a64()? } else { self.parse_operand()? });
             if !self.eat(",") {
                 break;
             }
@@ -335,6 +344,86 @@ impl<'a> P<'a> {
         Ok(OperandAst::Mem { size, base, index, rip, disp })
     }
 
+    fn parse_operand_a64(&mut self) -> R<OperandAst> {
+        if self.peek() == &Tok::Punct("[") {
+            return self.parse_mem_a64();
+        }
+        if self.eat("#") {
+            return Ok(OperandAst::Hash(self.parse_hash()?));
+        }
+        if let Tok::Ident(s) = self.peek() {
+            let s = s.clone();
+            if let Some(r) = a64::Reg::from_name(&s) {
+                self.next();
+                return Ok(OperandAst::A64Reg(r));
+            }
+            if let Some(f) = a64::FReg::from_name(&s) {
+                self.next();
+                return Ok(OperandAst::A64FReg(f));
+            }
+            if is_modifier(&s) {
+                self.next();
+                let amount = if self.eat("#") { Some(self.parse_expr()?) } else { None };
+                return Ok(OperandAst::Mod(s, amount));
+            }
+        }
+        Ok(OperandAst::Imm(self.parse_expr()?))
+    }
+
+    /// The expression after `#`; `#0.0` of fcmp is 0, since the lexer reads it as 0 and the name `.0`.
+    fn parse_hash(&mut self) -> R<Expr> {
+        let e = self.parse_expr()?;
+        if matches!(e, Expr::Num(0)) && matches!(self.peek(), Tok::Ident(s) if s == ".0") {
+            self.next();
+        }
+        Ok(e)
+    }
+
+    fn a64_reg_here(&self) -> Option<a64::Reg> {
+        match self.peek() {
+            Tok::Ident(s) => a64::Reg::from_name(s),
+            _ => None,
+        }
+    }
+
+    fn parse_mem_a64(&mut self) -> R<OperandAst> {
+        self.expect("[")?;
+        let base = self.a64_reg_here().ok_or_else(|| format!("expected a base register, found {}", describe(self.peek())))?;
+        self.next();
+        let mut off = None;
+        let mut index = None;
+        if self.eat(",") {
+            if self.eat("#") {
+                off = Some(self.parse_expr()?);
+            } else {
+                let r = self.a64_reg_here().ok_or_else(|| format!("expected '#' or an index register, found {}", describe(self.peek())))?;
+                self.next();
+                let mut ext = None;
+                if self.eat(",") {
+                    let name = self.ident()?;
+                    if !is_modifier(&name) {
+                        return Err(format!("expected an extend, found '{}'", name));
+                    }
+                    let amount = if self.eat("#") { Some(self.parse_expr()?) } else { None };
+                    ext = Some((name, amount));
+                }
+                index = Some((r, ext));
+            }
+        }
+        self.expect("]")?;
+        let pre = self.eat("!");
+        if pre && off.is_none() {
+            return Err("writeback needs an offset".to_string());
+        }
+        let mut post = None;
+        if !pre && off.is_none() && index.is_none() && self.peek() == &Tok::Punct(",") && self.peek_at(1) == &Tok::Punct("#") {
+            self.next();
+            self.next();
+            post = Some(self.parse_expr()?);
+        }
+        Ok(OperandAst::A64Mem { base, off, index, pre, post })
+    }
+
     pub fn parse_expr(&mut self) -> R<Expr> {
         self.parse_or()
     }
@@ -461,8 +550,15 @@ fn punct_static(p: &str) -> &'static str {
         "]" => "]",
         "," => ",",
         ":" => ":",
+        "#" => "#",
+        "!" => "!",
         _ => "?",
     }
+}
+
+/// The shift and extend names, which the AArch64 dialect reserves.
+fn is_modifier(s: &str) -> bool {
+    matches!(s, "lsl" | "lsr" | "asr" | "ror" | "uxtb" | "uxth" | "uxtw" | "uxtx" | "sxtb" | "sxth" | "sxtw" | "sxtx")
 }
 
 fn describe(t: &Tok) -> String {

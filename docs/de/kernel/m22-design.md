@@ -229,7 +229,7 @@ proc hid_pointer_report(layout: @HidLayout, report: @u8, len: u64, out: @HidPoin
   auf den Bildschirm skaliert.
 - `console.tmxl` läuft, wenn ein PS/2-Controller oder eine USB-Tastatur da
   ist; die Entsperrabfrage nimmt auch USB-Tastaturen und pollt USB, während
-  sie wartet. `main.tmxl` führt `usb_init` nach `ps2_init` und vor der
+  sie wartet. `main.tmxl` führt `usb_init` nach `ps2_init` (seit M85c `arch_input_init`) und vor der
   Platte aus.
 - Der Shell-Befehl `usb` (jeder Benutzer) listet die Controller und Geräte.
 - Container: `TAMXOS_USB=1` fügt `qemu-xhci` mit `usb-kbd`, `usb-tablet`
@@ -280,7 +280,12 @@ proc hid_pointer_report(layout: @HidLayout, report: @u8, len: u64, out: @HidPoin
 - Kein Warm-Reset eines USB-3-Ports, der nicht aktiviert hochkommt.
 - Max Burst und Multiplier von SuperSpeed-Interrupt-Endpoints bleiben 0.
 - Ein Event-Ring-Segment mit 64 TRBs; ein längerer Schwall nicht
-  abgeholter Ereignisse würde es überlaufen lassen.
+  abgeholter Ereignisse würde es überlaufen lassen. Das geschah mit
+  1.17.2 auf dem Pi, wo die 1000 Events je Sekunde einer Soundkarte auf
+  eine Hauptschleife trafen, die 170 ms wartete, und die Abschlüsse von
+  Tastatur und Maus verloren gingen; seit 1.17.3 hat das Segment 256 TRBs
+  in einer eigenen Seite, und eine Soundkarte meldet sich bei jedem
+  achten TD ([m95-design.md](m95-design.md)).
 - Nur 4-KiB-Controllerseiten; keine Rückgabe an das BIOS.
 - Ein Kind eines USB-3-Hubs gilt als Super Speed, Super+ hinter einem Hub
   wird nicht erkannt, Hub-Ports über 15 werden ignoriert.

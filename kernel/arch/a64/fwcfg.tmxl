@@ -1,0 +1,87 @@
+-- QEMU's fw_cfg on the virt machine (M90a, ADR 0138): the registers the device tree names, a data register read byte by byte at 0, a big-endian selector at 8 and the DMA address at 16, behind the portable directory of fwcfg.tmxl.
+
+use "../../fwcfg.tmxl"
+
+const A64_FWCFG_SELECTOR: u64 = 8
+-- The DMA address register as u32 indices, its high half first; writing the low half starts the transfer.
+const A64_FWCFG_DMA_HIGH: u64 = 4
+const A64_FWCFG_DMA_LOW: u64 = 5
+-- The ID item's DMA bit and the control bits of a transfer: an error, a selection and a write.
+const A64_FWCFG_SEL_ID: u16 = 0x0001
+const A64_FWCFG_ID_DMA: u32 = 0x2
+const A64_FWCFG_DMA_ERROR: u32 = 0x1
+const A64_FWCFG_DMA_SELECT: u32 = 0x8
+const A64_FWCFG_DMA_WRITE: u32 = 0x10
+const A64_FWCFG_DMA_SPINS: u64 = 10000000
+
+-- One transfer as the device reads it, every field big-endian: control, length and the address of the data.
+record A64FwcfgDma
+    control : u32
+    length  : u32
+    address : u64
+end
+
+static a64_fwcfg_base : u64
+static a64_fwcfg_dma : A64FwcfgDma
+
+-- Takes fw_cfg's registers at base, 0 for none.
+proc a64_fwcfg_set(base: u64) in boot
+    a64_fwcfg_base <- base
+    if base != 0 then fwcfg_use(a64_fwcfg_select, a64_fwcfg_byte) end
+end
+
+proc a64_fwcfg_select(selector: u16) in any
+    p = trust mmio@u16 (a64_fwcfg_base + A64_FWCFG_SELECTOR)
+    p[0] <- (selector >> 8) | ((selector & 0xFF) << 8)
+end
+
+proc a64_fwcfg_byte() -> u8 in any
+    p = trust mmio@u8 a64_fwcfg_base
+    return p[0]
+end
+
+proc a64_be32(v: u32) -> u32 in any
+    return (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24)
+end
+
+proc a64_be64(v: u64) -> u64 in any
+    return (a64_be32(v as u32) as u64) << 32 | a64_be32((v >> 32) as u32) as u64
+end
+
+-- Writes len bytes from data to the file name by DMA, which a file the guest may write needs; false without DMA, without the file or on the device's error.
+proc a64_fwcfg_write(name: str, data: @u8, len: u64) -> bool in boot
+    if a64_fwcfg_base == 0 or not fwcfg_present() then return false end
+    var id: [u8; 4]
+    fwcfg_read(A64_FWCFG_SEL_ID, &id[0], 4)
+    if (id[0] as u32 | id[1] as u32 << 8 | id[2] as u32 << 16 | id[3] as u32 << 24) & A64_FWCFG_ID_DMA == 0 then return false end
+    var size: u64 = 0
+    selector = fwcfg_find(name, &size)
+    if selector == 0 or size != len then return false end
+    d = &a64_fwcfg_dma
+    d.control <- a64_be32((selector as u32) << 16 | A64_FWCFG_DMA_SELECT | A64_FWCFG_DMA_WRITE)
+    d.length <- a64_be32(len as u32)
+    d.address <- a64_be64(trust u64 data)
+    at = trust u64 d
+    regs = trust mmio@u32 a64_fwcfg_base
+    regs[A64_FWCFG_DMA_HIGH] <- a64_be32((at >> 32) as u32)
+    regs[A64_FWCFG_DMA_LOW] <- a64_be32(at as u32)
+    -- The device clears control when done, so it is read as memory that can change under the reads.
+    control = trust mmio@u32 (trust u64 &d.control)
+    for i in 0 .. A64_FWCFG_DMA_SPINS do
+        c = control[0]
+        if c & ~a64_be32(A64_FWCFG_DMA_ERROR) == 0 then return c == 0 end
+    end
+    return false
+end
+
+-- Whether the host hands the machine files.
+proc arch_host_files() -> bool in any
+    return a64_fwcfg_base != 0 and fwcfg_present()
+end
+
+-- Reads the host's file name into buf, at most cap bytes, and stores its whole size; false when the host has no such file.
+proc arch_host_file(name: str, buf: @u8, cap: u64, size: @u64) -> bool in any
+    size^ <- 0
+    if a64_fwcfg_base == 0 then return false end
+    return fwcfg_file(name, buf, cap, size)
+end

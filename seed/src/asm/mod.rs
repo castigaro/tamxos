@@ -1,13 +1,16 @@
-//! The project's own assembler for boot code and `asm proc` bodies: two passes, fixed-size branches.
+//! The project's own assembler for boot code and `asm proc` bodies, for x86 and AArch64: two passes, fixed-size branches.
 
 pub mod lexer;
 mod parser;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_a64;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use crate::a64;
 use crate::x86::{Base, Mem, Mn, Mode, Operand, encode};
 use parser::{DataItem, Expr, Item, Line, OperandAst};
 
@@ -17,6 +20,8 @@ pub enum FixupKind {
     Rel { end: usize },
     /// Absolute: value = symbol + addend.
     Abs,
+    /// AArch64: the PC-relative field of the word at pos takes symbol + addend - (blob base + pos), between pages for adrp.
+    A64(a64::RelKind),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,12 +84,22 @@ struct Asm<'a> {
     listing: String,
     last_global: String,
     forward_refs: RefCell<HashSet<String>>,
+    a64: bool,
 }
 
-/// Assembles `src`; `is_extern` names symbols the caller resolves later through fixups.
+/// Assembles x86 `src`; `is_extern` names symbols the caller resolves later through fixups.
 pub fn assemble(src: &str, file: &str, mode: Mode, org: i64, is_extern: &dyn Fn(&str) -> bool) -> R<Assembled> {
+    assemble_arch(src, file, mode, false, org, is_extern)
+}
+
+/// Assembles AArch64 `src` in the dialect of docs/language/asm-a64.md.
+pub fn assemble_a64(src: &str, file: &str, org: i64, is_extern: &dyn Fn(&str) -> bool) -> R<Assembled> {
+    assemble_arch(src, file, Mode::Long64, true, org, is_extern)
+}
+
+fn assemble_arch(src: &str, file: &str, mode: Mode, a64: bool, org: i64, is_extern: &dyn Fn(&str) -> bool) -> R<Assembled> {
     let toks = lexer::lex(src).map_err(|e| format!("{}: {}", file, e))?;
-    let lines = parser::parse(&toks).map_err(|e| format!("{}: {}", file, e))?;
+    let lines = parser::parse(&toks, a64).map_err(|e| format!("{}: {}", file, e))?;
     let mut a = Asm {
         src_lines: src.lines().collect(),
         is_extern,
@@ -98,6 +113,7 @@ pub fn assemble(src: &str, file: &str, mode: Mode, org: i64, is_extern: &dyn Fn(
         listing: String::new(),
         last_global: String::new(),
         forward_refs: RefCell::new(HashSet::new()),
+        a64,
     };
     let mut pass1_len = 0usize;
     for pass in 1..=2 {
@@ -187,6 +203,9 @@ impl<'a> Asm<'a> {
                 Ok(())
             }
             Item::Bits(e) => {
+                if self.a64 {
+                    return Err("bits is an x86 directive".to_string());
+                }
                 let bits = self.known(e)?;
                 self.mode = Mode::from_bits(bits as u32).ok_or_else(|| "bits must be 16, 32 or 64".to_string())?;
                 Ok(())
@@ -241,6 +260,7 @@ impl<'a> Asm<'a> {
                 }
                 Ok(())
             }
+            Item::Instr { name, ops } if self.a64 => self.do_instr_a64(name, ops),
             Item::Instr { name, ops } => self.do_instr(name, ops),
         }
     }
@@ -356,7 +376,148 @@ impl<'a> Asm<'a> {
                     }
                     out.push(Operand::Far { seg: s as u16, off: o.value, wide: *wide });
                 }
+                _ => return Err("not an x86 operand".to_string()),
             }
+        }
+        Ok((out, pending))
+    }
+
+    /// Pass 1 checks the name and the operands' symbols and counts four bytes; pass 2 encodes.
+    fn do_instr_a64(&mut self, name: &str, ops: &[OperandAst]) -> R<()> {
+        let mn = a64::Mn::from_name(name).ok_or_else(|| format!("unknown instruction '{}'", name))?;
+        let pc = self.org + self.offset as i64;
+        let (ops1, pending) = self.convert_a64(mn, ops, pc)?;
+        if self.pass == 1 {
+            self.offset += 4;
+            return Ok(());
+        }
+        let mut tmp = Vec::new();
+        let enc = a64::encode(mn, &ops1, &mut tmp)?;
+        if let Some((symbol, addend)) = pending {
+            let kind = enc.rel.ok_or_else(|| "internal error: fixup field missing".to_string())?;
+            self.fixups.push(Fixup { pos: self.offset, size: 4, kind: FixupKind::A64(kind), symbol, addend });
+        }
+        self.emit(&tmp);
+        Ok(())
+    }
+
+    /// A number for an AArch64 operand; unknown in pass 1 counts as 0.
+    fn num(&self, e: &Expr) -> R<i64> {
+        let v = self.eval(e)?;
+        if v.sym.is_some() {
+            return Err("external symbols are only allowed as targets and in data".to_string());
+        }
+        Ok(v.value)
+    }
+
+    fn amount(&self, e: &Option<Expr>) -> R<Option<u8>> {
+        match e {
+            None => Ok(None),
+            Some(e) => {
+                let v = self.num(e)?;
+                if !(0..=255).contains(&v) {
+                    return Err("shift amount out of range".to_string());
+                }
+                Ok(Some(v as u8))
+            }
+        }
+    }
+
+    /// Turns AArch64 operands into encoder operands; names take their meaning from the mnemonic and the position.
+    fn convert_a64(&self, mn: a64::Mn, ops: &[OperandAst], pc: i64) -> R<(Vec<a64::Operand>, Option<(String, i64)>)> {
+        use a64::Mn as M;
+        use a64::Operand as O;
+        let target_at = match mn {
+            M::B | M::Bl | M::Bcond(_) => Some(0),
+            M::Cbz | M::Cbnz | M::Adr | M::Adrp | M::Ldr | M::Ldrsw => Some(1),
+            M::Tbz | M::Tbnz => Some(2),
+            _ => None,
+        };
+        let cond_at = match mn {
+            M::Csel | M::Csinc | M::Csinv | M::Csneg => Some(3),
+            M::Cset | M::Csetm => Some(1),
+            M::Cinc | M::Cneg => Some(2),
+            _ => None,
+        };
+        let sysreg_at = match mn {
+            M::Mrs => Some(1),
+            M::Msr => Some(0),
+            _ => None,
+        };
+        let barrier = matches!(mn, M::Dsb | M::Dmb | M::Isb);
+        let sysop = matches!(mn, M::Tlbi | M::Dc | M::Ic | M::At);
+        let mut out = Vec::new();
+        let mut pending = None;
+        for (i, op) in ops.iter().enumerate() {
+            let o = match op {
+                OperandAst::A64Reg(r) => O::Reg(*r),
+                OperandAst::A64FReg(f) => O::FReg(*f),
+                OperandAst::Hash(e) | OperandAst::Imm(e) if target_at == Some(i) => {
+                    let v = self.eval(e)?;
+                    if let Some(sym) = v.sym {
+                        pending = Some((sym, v.value));
+                        O::Rel(0)
+                    } else if v.unknown {
+                        O::Rel(0)
+                    } else if mn == M::Adrp {
+                        O::Rel((v.value & !0xFFF) - (pc & !0xFFF))
+                    } else {
+                        O::Rel(v.value - pc)
+                    }
+                }
+                OperandAst::Hash(e) if barrier && i == 0 => {
+                    let v = self.num(e)?;
+                    if !(0..16).contains(&v) {
+                        return Err("barrier option out of range".to_string());
+                    }
+                    O::Barrier(v as u8)
+                }
+                OperandAst::Hash(e) => O::Imm(self.num(e)?),
+                OperandAst::Imm(Expr::Sym(name)) if cond_at == Some(i) => {
+                    O::Cond(a64::Cond::from_name(name).ok_or_else(|| format!("unknown condition '{}'", name))?)
+                }
+                OperandAst::Imm(Expr::Sym(name)) if sysreg_at == Some(i) => match a64::PState::from_name(name) {
+                    Some(p) if mn == M::Msr => O::PState(p),
+                    _ => O::SysReg(a64::sysreg_parse(name).ok_or_else(|| format!("unknown system register '{}'", name))?),
+                },
+                OperandAst::Imm(Expr::Sym(name)) if barrier && i == 0 => {
+                    O::Barrier(a64::barrier_lookup(name).ok_or_else(|| format!("unknown barrier option '{}'", name))?)
+                }
+                OperandAst::Imm(Expr::Sym(name)) if sysop && i == 0 => {
+                    O::SysOp(a64::sysop_lookup(mn, name).ok_or_else(|| format!("unknown operation '{}'", name))?)
+                }
+                OperandAst::Imm(Expr::Sym(name)) => return Err(format!("unknown operand '{}'", name)),
+                OperandAst::Imm(_) => return Err("immediates are written with '#'".to_string()),
+                OperandAst::Mod(name, amount) => {
+                    let a = self.amount(amount)?;
+                    match a64::ShiftKind::from_name(name) {
+                        Some(k) => O::Shift(k, a.ok_or_else(|| format!("{} needs an amount", name))?),
+                        None => O::Extend(a64::ExtendKind::from_name(name).unwrap_or(a64::ExtendKind::Uxtx), a),
+                    }
+                }
+                OperandAst::A64Mem { base, off, index, pre, post } => {
+                    let idx = if let Some(e) = post {
+                        a64::Index::Post(self.num(e)?)
+                    } else if let Some((r, ext)) = index {
+                        let (k, a) = match ext {
+                            None => (a64::ExtendKind::Uxtx, None),
+                            Some((name, a)) if name == "lsl" => (a64::ExtendKind::Uxtx, self.amount(a)?),
+                            Some((name, a)) => {
+                                (a64::ExtendKind::from_name(name).ok_or_else(|| format!("expected an extend, found '{}'", name))?, self.amount(a)?)
+                            }
+                        };
+                        a64::Index::Reg(*r, k, a)
+                    } else if let Some(e) = off {
+                        let v = self.num(e)?;
+                        if *pre { a64::Index::Pre(v) } else { a64::Index::Off(v) }
+                    } else {
+                        a64::Index::Off(0)
+                    };
+                    O::Mem(a64::Mem { base: *base, index: idx })
+                }
+                _ => return Err("not an AArch64 operand".to_string()),
+            };
+            out.push(o);
         }
         Ok((out, pending))
     }

@@ -31,6 +31,7 @@ recht.
 | [codegen.md](codegen.md) | Aufrufkonvention, Stack-Frames, Loads und Stores je Space, Union-Layout, `match`, `is` und die is-Bindung, Arenen, der Aufruf `sys.write`, die Sandbox-Prüfungen von Run-Programmen, Einstiegs-Stubs, Image-Layout, bekannte Probleme |
 | [intrinsics.md](intrinsics.md) | die Built-ins `cpu.*`, `mem.*`, `sys.*`, `atomic.*` und `arena.*` mit Signaturen und Expansionen |
 | [asm.md](asm.md) | der Assembler-Dialekt des Boot-Codes und der `asm proc`-Rümpfe |
+| [asm-a64.md](asm-a64.md) | der AArch64-Dialekt desselben Assemblers, für `asm proc`-Rümpfe auf aarch64 |
 | [tooling.md](tooling.md) | `tamxlc build/check/run` und `--restricted`, `tamxos.toml`, die Shell-Befehle `parse`, `check`, `build`, `install`, `run`, `test`, Faults und das Zeitlimit von `run`, Host-Tests |
 | [style.md](style.md) | die Konventionen des Projekts: Namen, Kommentare, statische Puffer, Hooks, `_print` und `_selftest`, Tests |
 

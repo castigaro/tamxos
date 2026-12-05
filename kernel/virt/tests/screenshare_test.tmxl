@@ -1,0 +1,213 @@
+-- Host test of screenshare.tmxl (M69): a released screen of 320x200 publishes into a region of static pages: the header, every tile at first with the whole picture as the rectangle, then only the tiles drawn into with their rectangle, nothing when nothing changed, two far tiles spanning both; the region word of the viewer's first frame; the request text; the device's login screen while a viewer has the desktop and the size the region should have (0.67.0).
+
+use "../screenshare.tmxl"
+use "../../arch/x86/kernel.tmxl"
+
+const W: u32 = 320
+const H: u32 = 200
+const T_FRAMES: u64 = 80
+const T_ARENA_SIZE: u64 = 331776
+const T_TABLE_SIZE: u64 = 8192
+-- The region: a header page and 320 x 200 pixels of 4 bytes, 64 pages.
+const T_PAGES: u64 = 64
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+static pixels : [u32; 64000] in desk
+static shadow : [u32; 64000] in desk
+static t_region : [u8; 266240]
+static t_base : u64
+static lent : [u32; 64000] in desk
+
+proc t_setup(start: u64, frames: u64) -> bool in boot
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- frames * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    return pmm_init(&t_info, KERNEL_LOAD) and pmm_free_frames() == frames
+end
+
+-- The screen on the device with a picture, a lent copy, released.
+proc t_screen() -> bool in desk
+    for i in 0 .. 64000 do pixels[i] <- (i * 7) as u32 end
+    fb_init_raw(trust mmio@u32 &pixels[0], W * 4, W, H)
+    if not fb_shadow_lend(&shadow[0], 64000) then return false end
+    for i in 0 .. 64000 do shadow[i] <- pixels[i] end
+    return fb_release()
+end
+
+proc t_draw(x: u32, y: u32, rgb: u32) in desk
+    fb_pixel(x, y, rgb)
+end
+
+-- The 32-bit word at off of the region.
+proc t_rd32(off: u64) -> u32 in any
+    p = trust @u32 (t_base + off)
+    return p[0]
+end
+
+proc t_rd64(off: u64) -> u64 in any
+    return t_rd32(off) as u64 | (t_rd32(off + 4) as u64) << 32
+end
+
+-- The pixel at x, y of the region's picture.
+proc t_px(x: u64, y: u64) -> u32 in any
+    return t_rd32(SS_PIXELS_AT + y * 1280 + x * 4)
+end
+
+-- The device given to the login screen with a lent RAM picture for the desktop, and a pixel drawn on the device; or the device back.
+proc t_local(on: bool) -> bool in desk
+    if on then
+        fb_phone_lend(&lent[0], 64000)
+        if not fb_local_on() then return false end
+        fb_dev_begin()
+        fb_pixel(3, 4, 0x777777)
+        fb_dev_end()
+        return true
+    end
+    fb_local_off()
+    fb_phone_lend(0, 0)
+    return true
+end
+
+-- A pixel on the desktop in RAM and two on the device.
+proc t_draw_both() in desk
+    fb_pixel(100, 100, 0x111111)
+    fb_dev_begin()
+    fb_pixel(200, 150, 0x222222)
+    fb_pixel(201, 151, 0x333333)
+    fb_dev_end()
+end
+
+proc t_phone(on: bool) -> bool in desk
+    if on then
+        fb_phone_lend(&lent[0], 64000)
+        return fb_phone_on(200, 240)
+    end
+    fb_phone_off()
+    fb_phone_lend(0, 0)
+    return true
+end
+
+proc kmain(u: u64) -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    if not t_setup(start, T_FRAMES) then return 100 end
+    var ok = false
+    enter desk do
+        ok <- t_screen()
+    end
+    if not ok then return 101 end
+    -- The region's pages are the static's from its first page boundary, in order.
+    t_base <- ((trust u64 &t_region[0]) + 4095) & SS_PAGE_MASK
+    for p in 0 .. T_PAGES do ss_pages[p] <- t_base + p * 4096 end
+    ss_region_off <- 0
+    ss_region_size <- T_PAGES * 4096
+    -- 1: the header for the released screen, generation 0, nothing seen, showing.
+    ss_header_write(320, 200, 1280)
+    if t_rd32(0) != SS_MAGIC or t_rd32(SS_H_VERSION) != 1 or t_rd32(SS_H_WIDTH) != 320 or t_rd32(SS_H_HEIGHT) != 200 or t_rd32(SS_H_STRIDE) != 1280 or t_rd32(SS_H_FORMAT) != 1 then return 1 end
+    if t_rd64(SS_H_PIXELS) != 4096 or t_rd64(SS_H_GEN) != 0 or t_rd64(SS_H_SEEN) != 0 or t_rd32(SS_H_STATE) != 1 then return 1 end
+    -- 2: the first publish takes every tile: generation 1, the whole picture as the rectangle, the pixels as the screen holds them.
+    if not ss_publish() or ss_gen != 1 or ss_frames != 1 or t_rd64(SS_H_GEN) != 1 then return 2 end
+    if t_rd32(SS_H_RECT) != 0 or t_rd32(SS_H_RECT + 4) != 0 or t_rd32(SS_H_RECT + 8) != 320 or t_rd32(SS_H_RECT + 12) != 200 then return 2 end
+    if t_px(0, 0) != 0 or t_px(10, 20) != ((20 * 320 + 10) * 7) as u32 or t_px(319, 199) != ((199 * 320 + 319) * 7) as u32 then return 2 end
+    -- 3: nothing changed, nothing published.
+    if ss_publish() or ss_gen != 1 then return 3 end
+    -- 4: one pixel drawn: its tile alone, 32 x 32 at 32, 64, with the new pixel in the region and an old one untouched.
+    enter desk do
+        t_draw(40, 70, 0x123456)
+    end
+    if not ss_publish() or ss_gen != 2 or t_rd64(SS_H_GEN) != 2 then return 4 end
+    if t_rd32(SS_H_RECT) != 32 or t_rd32(SS_H_RECT + 4) != 64 or t_rd32(SS_H_RECT + 8) != 32 or t_rd32(SS_H_RECT + 12) != 32 then return 4 end
+    if t_px(40, 70) != 0x123456 or t_px(10, 20) != ((20 * 320 + 10) * 7) as u32 then return 4 end
+    -- 5: two tiles far apart span one rectangle, clipped to the picture at its right and bottom edge.
+    enter desk do
+        t_draw(1, 1, 0xAAAAAA)
+        t_draw(319, 199, 0xBBBBBB)
+    end
+    if not ss_publish() or ss_gen != 3 then return 5 end
+    if t_rd32(SS_H_RECT) != 0 or t_rd32(SS_H_RECT + 4) != 0 or t_rd32(SS_H_RECT + 8) != 320 or t_rd32(SS_H_RECT + 12) != 200 then return 5 end
+    if t_px(1, 1) != 0xAAAAAA or t_px(319, 199) != 0xBBBBBB then return 5 end
+    -- 6: the viewer's first frame names the region; a frame without it, or with one number, does not.
+    var off: u64 = 0
+    var size: u64 = 0
+    t6 = "desktop 1024x768 fb 1024x768 32 scale 1 region 2097152 3149824"
+    if not ss_text_region(&t6.bytes[0], t6.len, &off, &size) or off != 2097152 or size != 3149824 then return 6 end
+    if ss_text_region(&"desktop 1024x768 fb 1024x768 32".bytes[0], 31, &off, &size) or ss_text_region(&"region 5".bytes[0], 8, &off, &size) then return 6 end
+    -- 7: the request text for the released screen: its physical size and a region of the header and the rows.
+    var n = ss_put_str(0, "desktop ")
+    n <- ss_put_dec(n, 320)
+    n <- ss_put_str(n, " ")
+    n <- ss_put_dec(n, 200)
+    n <- ss_put_str(n, " region ")
+    n <- ss_put_dec(n, (SS_PIXELS_AT + 1280 * 200 + 4095) & SS_PAGE_MASK)
+    t7 = "desktop 320 200 region 262144"
+    if n != t7.len then return 7 end
+    for i in 0 .. n do
+        if ss_req[i % SS_REQ_CAP] != t7.bytes[i] then return 7 end
+    end
+    -- 9: while a viewer has the desktop (0.67.0) the region shows the device surface: all of it at first, then only the rectangle drawn onto it, nothing when nothing was; after the device went back to the desktop every tile goes out again.
+    var l9 = false
+    enter desk do
+        l9 <- t_local(true)
+    end
+    if not l9 or not ss_publish() or ss_gen != 4 or not ss_from_dev or t_rd64(SS_H_GEN) != 4 then return 9 end
+    if t_rd32(SS_H_RECT) != 0 or t_rd32(SS_H_RECT + 4) != 0 or t_rd32(SS_H_RECT + 8) != 320 or t_rd32(SS_H_RECT + 12) != 200 then return 9 end
+    if t_px(3, 4) != 0x777777 or t_px(40, 70) != 0x123456 or t_px(10, 20) != ((20 * 320 + 10) * 7) as u32 then return 9 end
+    if ss_publish() or ss_gen != 4 then return 9 end
+    enter desk do
+        t_draw_both()
+    end
+    if not ss_publish() or ss_gen != 5 then return 9 end
+    if t_rd32(SS_H_RECT) != 200 or t_rd32(SS_H_RECT + 4) != 150 or t_rd32(SS_H_RECT + 8) != 2 or t_rd32(SS_H_RECT + 12) != 2 then return 9 end
+    if t_px(200, 150) != 0x222222 or t_px(201, 151) != 0x333333 or t_px(100, 100) == 0x111111 then return 9 end
+    enter desk do
+        l9 <- t_local(false)
+    end
+    if not ss_publish() or ss_gen != 6 or ss_from_dev then return 9 end
+    if t_rd32(SS_H_RECT + 8) != 320 or t_rd32(SS_H_RECT + 12) != 200 or t_px(1, 1) != 0xAAAAAA or t_px(319, 199) != 0xBBBBBB then return 9 end
+    -- 10: the size the region should have: the drawn picture's, and the device's logical size while the device shows the login screen, also when the desktop is a phone's in memory.
+    var fbi10: FbInfo
+    fb_info(&fbi10)
+    var w10: u64 = 0
+    var h10: u64 = 0
+    ss_wanted(&fbi10, &w10, &h10)
+    if w10 != 320 or h10 != 200 or fbi10.dev_width != 320 or fbi10.dev_height != 200 then return 10 end
+    var p10 = false
+    enter desk do
+        p10 <- t_phone(true)
+    end
+    if not p10 then return 10 end
+    fb_info(&fbi10)
+    ss_wanted(&fbi10, &w10, &h10)
+    if w10 != 200 or h10 != 240 or not fbi10.phone or fbi10.dev_width != 320 or fbi10.dev_height != 200 then return 10 end
+    fbi10.local <- true
+    ss_wanted(&fbi10, &w10, &h10)
+    if w10 != 320 or h10 != 200 then return 10 end
+    enter desk do
+        p10 <- t_phone(false)
+    end
+    fb_info(&fbi10)
+    if fbi10.phone or fbi10.width != 320 or fbi10.height != 200 then return 10 end
+
+    -- 8: the job's state words: off until a start, wanting afterwards, off again when the guest ends.
+    if screenshare_state() != SS_OFF then return 8 end
+    screenshare_start(2)
+    if screenshare_state() != SS_WANT or screenshare_pid() != 0 then return 8 end
+    screenshare_stop(1)
+    if screenshare_state() != SS_WANT then return 8 end
+    screenshare_stop(2)
+    if screenshare_state() != SS_OFF then return 8 end
+    return 0
+end

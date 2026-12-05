@@ -122,7 +122,7 @@ tamxos:/# help
   df                      free and used blocks
   /boot                   the EFI system partition for ls, cat, hexdump, write, mkdir, rmdir, rm; changes: admins
   parse <file>            parse a program from the disk with the TamXL front end
-  check <file>            parse and type-check a program from the disk
+  check [--target aarch64] <file> parse and type-check a program from the disk; for aarch64 also generate its code
   build <manifest>        build a disk image from the sources on the disk
   install <image>         copy an image into the boot area for the next boot; admins
   run <file>              run a program from the disk: restricted, faults caught, 10 s limit
@@ -456,6 +456,13 @@ bytes of silence filled while a program's sound did not keep up, the
 bytes a program sent that wait, and the starts (the player's probe of
 the speakers counts as one). `snd: none` without a controller, `snd: hd audio released to a guest` while a guest has it,
 `snd: hd audio failed, see the boot log` when it did not come up.
+A USB sound card of the audio class (M95, ADR 0143) comes first, with
+its ids, the bytes it played, the isochronous transfers it missed, how
+often its queue ran dry and the longest wait between two refills while
+sound flowed: `snd: usb audio 1532:050f 48000 Hz stereo, played 1545600
+bytes, missed 3, ran dry 0, longest wait 30 ms`.
+The speakers are the HD Audio controller's or the USB card's; with both
+the sound goes to both.
 
 ```
 tamxos:/# snd
@@ -587,7 +594,8 @@ The facts an installer needs, one per line (M76): how the PC started,
 its cores and memory, whether VT-x is ready for guests, switched off in
 the firmware (its setup can switch it on) or missing, and how many
 IOMMU units can hand devices to guests. The stick's installer shows
-them on its page about the PC.
+them on its page about the PC. The firmware line is `uefi`, `bios`, or
+on ARM `device tree` (M89a).
 
 ```
 tamxos:/# machine
@@ -596,6 +604,25 @@ cores: 4
 memory: 3072 MiB
 vmx: ready
 iommu: none
+```
+
+### firmware
+
+The board firmware's view of the machine (1.18.0), on the Raspberry Pi
+through its mailbox: the ARM clock as measured and as set of its most,
+the temperature, and the throttle flags now and since the start –
+under-voltage, the clock capped, throttled, the soft temperature limit.
+At 600 MHz instead of 1800 a Pi does everything three times slower;
+since 1.18.1 the kernel asks for the most at boot, so a lower clock
+means the firmware capped it. On a PC and in QEMU it says
+`firmware: no status from this machine's firmware`. Any user may run it.
+
+```
+tamxos:/# firmware
+arm: 599 MHz measured, 600 of 1800 MHz set
+temperature: 61.2 C
+throttled now: under-voltage, throttled
+since the start: under-voltage, throttled
 ```
 
 ### iommu [on | off]
@@ -1160,7 +1187,8 @@ xhci0 port 7 hub 0409:55aa full ports 8
 xhci0 port 7.1 mouse 0627:0001 full
 ```
 
-- The kinds are `keyboard`, `mouse`, `tablet`, `hub` and `device`;
+- The kinds are `keyboard`, `mouse`, `tablet`, `hub`, `audio` (a sound
+  card the speakers play through, M95) and `device`;
   a `device` (a USB stick, for example) is listed with its class but
   not used.
 - The speeds are `low`, `full`, `high`, `super` and `super+`.
@@ -1383,6 +1411,21 @@ wrote 5 bytes to note.txt
 
 Errors: `write: <name>: permission denied`, `write: <name>: is a
 directory`, `write: <name>: no space left`.
+
+### append \<name\> \<text\>
+
+Adds the rest of the line and a line end to a file (M89b). A missing
+file is created, together with missing directories on its path. Double
+quotes stay as typed and leading spaces fall away, so a program can be
+written line by line over a terminal without an editor, as on the
+serial console of ARM.
+
+```
+tamxos:/# append hello.tmxl sys_print("hello\n")
+appended 21 bytes to hello.tmxl
+```
+
+Errors: those of `write`.
 
 ### hexdump \<name\>
 
@@ -2384,13 +2427,19 @@ tamxos:/# parse course/01-first-program.tmxl
 parsed 1 files: N tokens, N nodes, 0 records, 0 consts, 0 statics, 1 procs
 ```
 
-### check \<file\>
+### check [--target aarch64] \<file\>
 
-Parses and type-checks a program; it needs a `kmain`.
+Parses and type-checks a program; it needs a `kmain`. With `--target
+aarch64` it checks the program for aarch64, generates its AArch64 code
+as `tamxlc check --target aarch64` does and prints the code's size and a
+hash of the image, which `scripts/cross-selfhost-test.ps1` compares with
+the seed's.
 
 ```
 tamxos:/# check course/01-first-program.tmxl
 checked: 1 procedures, 6 statics, 0 trust casts
+tamxos:/# check --target aarch64 course/01-first-program.tmxl
+checked for aarch64: 1 procedures, 6 statics, text N bytes, 0 trust casts, image N
 ```
 
 ### build \<manifest\>
@@ -2408,6 +2457,23 @@ wrote tamxos.img (686592 bytes: stage1 512, stage2 8 sectors, kernel 1299 sector
 ```
 
 A user without write permission on `/` gets `cannot write tamxos.img`.
+
+A manifest with `[kernel] target = "aarch64"`, such as
+`tamxos-arm.toml`, builds the image for ARM: the loader and the kernel,
+which QEMU's `virt` machine starts with `-kernel` (M88a). Its line
+reads `wrote tamxos-arm.img (N bytes: loader 12288 bytes, kernel N
+bytes)`; `install` refuses such an image, since it has no boot
+signature. In QEMU the ARM kernel boots to this shell on the serial
+port (M89a): without a disk the files go to a RAM disk, the session
+opens as tam without a password, or with a login while tam has one, and
+`machine` answers `firmware: device tree`. Programs written with
+`append` start and run as on x86 (M89b), on every core PSCI starts
+(M89c). QEMU's PCIe devices work as on x86 (M90a): a virtio disk, which
+TamXOs formats when it is blank, virtio-net or e1000 with SSH and the
+keys of fw_cfg, the desktop on `-device ramfb` and a USB keyboard and
+tablet on `-device qemu-xhci`. `tamxos-pi.toml` builds the same kernel
+for the Raspberry Pi 400, which starts from the SD card of `tamxlc
+sdcard` and keeps its files there ([pi.md](pi.md), M91a, M92).
 
 Since M53 a build runs on a core of its own when the machine has one
 free (`cores` shows it as `job`), so the network, the desktop and the

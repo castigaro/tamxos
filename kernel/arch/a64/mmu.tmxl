@@ -1,0 +1,160 @@
+-- The aarch64 side of the address translation (M88b, ADR 0133): TTBR0 with the loader's MAIR and TCR, and the TLB; the entry format lies in pte.tmxl.
+
+use "pte.tmxl"
+
+-- Loads the tables at root into TTBR0 and TTBR1 after the stores to them, then drops the TLB; both halves walk the same tables, whose upper half holds the program windows as on x86.
+asm proc a64_mmu_load(root: u64)
+    ldr x0, [sp]
+    dsb ishst
+    msr ttbr0_el1, x0
+    msr ttbr1_el1, x0
+    isb
+    tlbi vmalle1is
+    dsb ish
+    isb
+    ret
+end
+
+-- Drops every TLB entry of EL1 on every core after the stores to the tables.
+asm proc a64_tlb_all()
+    dsb ishst
+    tlbi vmalle1is
+    dsb ish
+    isb
+    ret
+end
+
+-- Drops the TLB entries for the page at virt, of every ASID, on every core.
+asm proc a64_tlb_page(virt: u64)
+    ldr x0, [sp]
+    lsr x0, x0, #12
+    dsb ishst
+    tlbi vaae1is, x0
+    dsb ish
+    isb
+    ret
+end
+
+-- Makes the instructions that stores just wrote to [addr, addr + len) visible to every core's fetches: cleans the data cache to the point of unification and drops the instruction cache, line by line, at the line sizes CTR_EL0 gives.
+asm proc a64_code_sync(addr: u64, len: u64)
+    ldr x0, [sp, #16]
+    ldr x1, [sp]
+    add x1, x0, x1
+    mrs x2, ctr_el0
+    mov x5, #4
+    ubfx x3, x2, #16, #4
+    lsl x3, x5, x3
+    and x4, x2, #15
+    lsl x4, x5, x4
+    sub x6, x3, #1
+    bic x6, x0, x6
+.clean:
+    cmp x6, x1
+    b.hs .cleaned
+    dc cvau, x6
+    add x6, x6, x3
+    b .clean
+.cleaned:
+    dsb ish
+    sub x6, x4, #1
+    bic x6, x0, x6
+.drop:
+    cmp x6, x1
+    b.hs .dropped
+    ic ivau, x6
+    add x6, x6, x4
+    b .drop
+.dropped:
+    dsb ish
+    isb
+    ret
+end
+
+-- RAM for a device whose DMA misses the caches, as behind the Pi's PCIe bridge, is normal non-cacheable memory, AttrIndx 2 of the loader's MAIR (M93, ADR 0142).
+proc arch_dma_flags() -> u64 in any
+    return PAGE_WRITE_THROUGH
+end
+
+-- Writes back and drops the lines of [addr, addr + len), after the pages became non-cacheable, so no dirty line overwrites what the device writes.
+proc arch_dma_clean(addr: u64, len: u64) in any
+    a64_clean_poc(addr, len)
+end
+
+proc arch_code_sync(addr: u64, len: u64) in any
+    if len != 0 then a64_code_sync(addr, len) end
+end
+
+-- Turns on the walks of TTBR1 for the upper half, from the tables of TTBR0 and with TTBR0's size, caching and 4 KiB granule, since the loader translates the lower half only (M89b, ADR 0136).
+asm proc a64_upper_half()
+    mrs x0, ttbr0_el1
+    msr ttbr1_el1, x0
+    mrs x1, tcr_el1
+    and x2, x1, #0x3f
+    ubfx x3, x1, #8, #6
+    and x1, x1, #0xffffffff0000ffff
+    orr x1, x1, x2, lsl #16
+    orr x1, x1, x3, lsl #24
+    orr x1, x1, #0x80000000
+    msr tcr_el1, x1
+    isb
+    tlbi vmalle1
+    dsb ish
+    isb
+    ret
+end
+
+-- Cleans and drops [addr, addr + len) at the point of coherency, for a core that reads it with its MMU off or the Pi's firmware that reads and writes it in RAM.
+asm proc a64_clean_poc(addr: u64, len: u64)
+    ldr x0, [sp, #16]
+    ldr x1, [sp]
+    add x1, x0, x1
+    mrs x2, ctr_el0
+    mov x5, #4
+    ubfx x3, x2, #16, #4
+    lsl x3, x5, x3
+    sub x6, x3, #1
+    bic x6, x0, x6
+.clean:
+    cmp x6, x1
+    b.hs .done
+    dc civac, x6
+    add x6, x6, x3
+    b .clean
+.done:
+    dsb sy
+    ret
+end
+
+proc arch_mmu_load(root: u64) in any
+    a64_mmu_load(root)
+end
+
+proc arch_tlb_flush() in any
+    a64_tlb_all()
+end
+
+proc arch_tlb_flush_page(virt: u64) in any
+    a64_tlb_page(virt)
+end
+
+proc arch_tlb_flush_global()
+    a64_tlb_all()
+end
+
+-- Nothing to turn on: an entry without nG stays in the TLB across ASIDs.
+proc arch_mmu_global_on()
+end
+
+-- True: 4 KiB pages have 1 GiB blocks at level 1.
+proc arch_mmu_has_giant() -> bool in any
+    return true
+end
+
+-- True: PXN and UXN need no switch.
+proc arch_mmu_no_exec() -> bool in boot
+    return true
+end
+
+-- Nothing to turn on: EL1 always honours AP[2].
+proc arch_mmu_write_protect()
+end

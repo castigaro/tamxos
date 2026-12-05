@@ -1,0 +1,708 @@
+-- The aarch64 steps of the boot sequence that kmain calls by name, and the aarch64 selftests: the device tree from the loader made a BootInfo, the UART its stdout-path names, the vectors, PSCI, the PL031 clock, fw_cfg, the GIC, the timer, the serial console as the shell's terminal (ADR 0132 to ADR 0135), the PCIe host bridge with its BARs and MSIs (ADR 0138) and the Pi's PCIe bridge (ADR 0142).
+
+use "kernel.tmxl"
+use "../../boot_info.tmxl"
+use "../../fdt.tmxl"
+use "../../serial.tmxl"
+use "../../selftest.tmxl"
+use "../../pmm.tmxl"
+use "../../paging.tmxl"
+use "../../serterm.tmxl"
+use "../../proc.tmxl"
+use "../../tamxl/run.tmxl"
+use "../../pci.tmxl"
+use "../../sdhci.tmxl"
+use "pcie.tmxl"
+
+-- The most the kernel reads of the tree the loader hands over.
+const A64_DTB_MAX: u64 = 2097152
+const A64_TICK_HZ: u64 = 100
+-- The virtual timer's PPI and the instruction ret, when the tree names no timer and for the nx probe.
+const A64_TIMER_PPI: u64 = 27
+const A64_RET: u32 = 0xD65F03C0
+-- The spaces of a host bridge's ranges, the first port handed out, and the buses whose ECAM is mapped: without firmware nothing numbers the buses behind bridges.
+const A64_PCI_IO: u64 = 1
+const A64_PCI_MEM32: u64 = 2
+const A64_PCI_IO_FIRST: u64 = 0x1000
+const A64_PCI_BUSES: u64 = 16
+-- The screen QEMU's ramfb shows from RAM, with 32-bit pixels in the order XRGB8888.
+const A64_RAMFB_WIDTH: u64 = 1280
+const A64_RAMFB_HEIGHT: u64 = 800
+const A64_RAMFB_XRGB8888: u32 = 0x34325258
+-- The firmware's clock of the card slot.
+const A64_CLOCK_EMMC2: u32 = 12
+const A64_CLOCK_EMMC: u32 = 1
+const A64_CLOCK_ARM: u32 = 3
+
+static a64_info : BootInfo
+static a64_dtb : u64
+static a64_uart_size : u64
+static a64_gic_ok : bool
+static a64_timer_ok : bool
+static a64_pci_node : u64
+-- What ramfb reads of the screen, every field big-endian: its address, format, flags, size and stride.
+static a64_ramfb : [u8; 28]
+
+-- The address of its own code.
+asm proc a64_here() -> u64
+.here:
+    adr x0, .here
+    ret
+end
+
+asm proc a64_midr() -> u64
+    mrs x0, midr_el1
+    ret
+end
+
+-- Enables interrupts after waiting for one: wfi wakes on a pending interrupt even while they are masked, which daifclr then takes.
+asm proc arch_sleep()
+    wfi
+    msr daifclr, #3
+    ret
+end
+
+proc a64_put_range(what: str, base: u64, size: u64) in any
+    serial_puts(what)
+    serial_put_hex(base)
+    serial_puts(" size ")
+    serial_put_hex(size)
+    serial_line("")
+end
+
+-- Prints the first string of the node's property name, at most cap bytes.
+proc a64_put_prop(node: u64, name: str, cap: u64) in boot
+    var len: u64 = 0
+    at = fdt_prop(node, name, &len)
+    if node == FDT_NONE or at == FDT_NONE then
+        serial_puts("unknown")
+        return
+    end
+    src = fdt_ptr(at)
+    var n: u64 = 0
+    while n < len and n < cap and src[n] != 0 do
+        serial_putc(src[n])
+        n <- n + 1
+    end
+end
+
+-- The loader hands over the device tree's address in place of a BootInfo: the vectors first, then the UART of stdout-path and the BootInfo made from the tree; without a tree the handed value stays, and kmain halts at its magic.
+proc arch_boot_start(handed: @BootInfo) -> @BootInfo in boot
+    a64_core_word_write(0)
+    a64_vectors_install()
+    dtb = trust u64 handed
+    if dtb == 0 or dtb % 8 != 0 or not fdt_open(trust @u8 dtb, A64_DTB_MAX) then return handed end
+    var uart: u64 = 0
+    node = fdt_stdout()
+    mini = node != FDT_NONE and fdt_has_string(node, "compatible", "brcm,bcm2835-aux-uart")
+    if node != FDT_NONE and (mini or fdt_has_string(node, "compatible", "arm,pl011")) then
+        if not fdt_reg(node, 0, &uart, &a64_uart_size) then uart <- 0 end
+    end
+    if mini then a64_uart_set_mini(uart) else a64_uart_set(uart) end
+    if not fdt_boot_info(&a64_info, dtb) then return handed end
+    a64_dtb <- dtb
+    return &a64_info
+end
+
+-- The tree, the UART, the vectors and the memory the tree names; the upper half, where the program windows lie, is translated from here on.
+proc arch_boot_tables(info: @BootInfo) in boot
+    a64_upper_half()
+    serial_puts("kernel: device tree of ")
+    serial_put_dec(fdt_size())
+    serial_puts(" bytes at ")
+    serial_put_hex(a64_dtb)
+    serial_line("")
+    if a64_uart_is_mini() then
+        a64_put_range("kernel: uart mini at ", a64_uart_base(), a64_uart_size)
+    else
+        a64_put_range("kernel: uart pl011 at ", a64_uart_base(), a64_uart_size)
+    end
+    a64_put_range("kernel: vectors at ", a64_vectors_base(), 0x800)
+    for i in 0 .. boot_map_count(info) do
+        e = boot_map_at(info, i)
+        if e.kind == E820_USABLE then
+            a64_put_range("kernel: memory at ", e.base, e.length)
+        else
+            a64_put_range("kernel: reserved at ", e.base, e.length)
+        end
+    end
+end
+
+-- The board, the first core, the conduit of PSCI and the PL031 clock.
+proc arch_boot_firmware(info: @BootInfo) in boot
+    serial_puts("kernel: machine ")
+    a64_put_prop(fdt_root(), "model", 64)
+    serial_puts(", cpu ")
+    a64_put_prop(fdt_find("/cpus/cpu@0"), "compatible", 32)
+    serial_puts(", midr ")
+    serial_put_hex(a64_midr())
+    serial_line("")
+    var node = fdt_find_compatible("arm,psci-0.2", FDT_NONE)
+    if node == FDT_NONE then node <- fdt_find_compatible("arm,psci", FDT_NONE) end
+    var conduit = A64_PSCI_NONE
+    if node != FDT_NONE and fdt_has_string(node, "method", "hvc") then conduit <- A64_PSCI_HVC end
+    if node != FDT_NONE and fdt_has_string(node, "method", "smc") then conduit <- A64_PSCI_SMC end
+    a64_psci_set(conduit)
+    if conduit == A64_PSCI_HVC then
+        serial_line("kernel: psci through hvc")
+    elif conduit == A64_PSCI_SMC then
+        serial_line("kernel: psci through smc")
+    else
+        serial_line("kernel: no psci")
+    end
+    rtc = fdt_find_compatible("arm,pl031", FDT_NONE)
+    var base: u64 = 0
+    var size: u64 = 0
+    if rtc != FDT_NONE and fdt_reg(rtc, 0, &base, &size) then
+        a64_rtc_set(base)
+        a64_put_range("kernel: clock pl031 at ", base, size)
+    end
+    fw = fdt_find_compatible("qemu,fw-cfg-mmio", FDT_NONE)
+    if fw != FDT_NONE and fdt_reg(fw, 0, &base, &size) then
+        a64_fwcfg_set(base)
+        a64_put_range("kernel: fw_cfg at ", base, size)
+    end
+    wdt = fdt_find_compatible("brcm,bcm2835-pm-wdt", FDT_NONE)
+    if wdt != FDT_NONE and fdt_reg(wdt, 0, &base, &size) then
+        a64_pm_set(base)
+        a64_put_range("kernel: watchdog at ", base, size)
+    end
+    mbox = fdt_find_compatible("brcm,bcm2835-mbox", FDT_NONE)
+    if mbox != FDT_NONE and fdt_reg(mbox, 0, &base, &size) then
+        a64_mbox_set(base)
+        a64_put_range("kernel: firmware mailbox at ", base, size)
+        a64_arm_full_clock()
+    end
+    -- The Pi's card slot, with the clock the firmware gives it, then the second SD host, where QEMU's raspi4b attaches its card and the Pi its Wi-Fi chip (M92, ADR 0140).
+    emmc = fdt_find_compatible("brcm,bcm2711-emmc2", FDT_NONE)
+    if emmc != FDT_NONE and fdt_reg(emmc, 0, &base, &size) then
+        sdhci_offer(base, a64_mbox_clock(A64_CLOCK_EMMC2))
+        a64_put_range("kernel: sd controller emmc2 at ", base, size)
+    end
+    host = fdt_find_compatible("brcm,bcm2835-sdhci", FDT_NONE)
+    if host != FDT_NONE and fdt_reg(host, 0, &base, &size) then
+        sdhci_offer(base, a64_mbox_clock(A64_CLOCK_EMMC))
+        a64_put_range("kernel: sd controller at ", base, size)
+    end
+    -- The Pi's Ethernet controller with the PHY its phy-handle names and the MAC address the firmware wrote into the tree, else the board's from the mailbox (M94, ADR 0144).
+    eth = fdt_find_compatible("brcm,bcm2711-genet-v5", FDT_NONE)
+    if eth != FDT_NONE and fdt_reg(eth, 0, &base, &size) then
+        var phy: u64 = 1
+        phy_node = fdt_phandle(fdt_prop_u32(eth, "phy-handle", FDT_NONE))
+        if phy_node != FDT_NONE then phy <- fdt_prop_u32(phy_node, "reg", 1) end
+        var mac: u64 = 0
+        var len: u64 = 0
+        at = fdt_prop(eth, "local-mac-address", &len)
+        if at != FDT_NONE and len == 6 then
+            for k in 0 .. 6 do mac <- mac << 8 | fdt_ptr(at)[k] as u64 end
+        end
+        if mac == 0 then mac <- a64_mbox_mac() end
+        genet_offer(base, phy, mac)
+        a64_put_range("kernel: ethernet controller at ", base, size)
+    end
+end
+
+-- Asks the firmware for the ARM clock's most, as Linux's cpufreq does: without an operating system's request the Pi's firmware runs the cores at their least, 600 MHz on the Pi 400, once its start-up turbo ends; it still caps the clock on under-voltage or heat (1.18.1).
+proc a64_arm_full_clock() in boot
+    most = arch_fw_query(FW_ARM_MAX)
+    if most == FW_NONE or most == 0 or most > 0xFFFFFFFF then return end
+    b = a64_mbox_buf()
+    i = a64_tag(b, 2, 0x00038002, 3, A64_CLOCK_ARM, most as u32)
+    b[i - 1] <- 0
+    b[i] <- 0
+    b[0] <- ((i + 1) * 4) as u32
+    if not a64_mbox_call() then
+        serial_line("kernel: the firmware did not raise the arm clock")
+        return
+    end
+    serial_puts("kernel: arm clock ")
+    serial_put_dec(arch_fw_query(FW_ARM_HZ) / 1000000)
+    serial_puts(" of ")
+    serial_put_dec(most / 1000000)
+    serial_line(" MHz")
+end
+
+-- The board's MAC address in the low 48 bits, from the firmware's mailbox; 0 without an answer.
+proc a64_mbox_mac() -> u64 in boot
+    if not a64_mbox_present() then return 0 end
+    b = a64_mbox_buf()
+    i = a64_tag(b, 2, 0x00010003, 2, 0, 0)
+    b[i] <- 0
+    b[0] <- ((i + 1) * 4) as u32
+    if not a64_mbox_call() then return 0 end
+    var mac: u64 = 0
+    p = trust @u8 &b[5]
+    for k in 0 .. 6 do mac <- mac << 8 | p[k] as u64 end
+    return mac
+end
+
+-- The rate in Hz the firmware gives clock id, 0 without a mailbox or an answer.
+proc a64_mbox_clock(id: u32) -> u64 in boot
+    if not a64_mbox_present() then return 0 end
+    b = a64_mbox_buf()
+    i = a64_tag(b, 2, 0x00030002, 2, id, 0)
+    b[i] <- 0
+    b[0] <- ((i + 1) * 4) as u32
+    if not a64_mbox_call() or b[5] != id then return 0 end
+    return b[6] as u64
+end
+
+-- Stores v as n big-endian bytes at p.
+proc a64_put_be(p: @u8, v: u64, n: u64) in any
+    for i in 0 .. n do p[i] <- (v >> ((n - 1 - i) * 8)) as u8 end
+end
+
+-- Puts tag id with n value words, the first two v and w, into the mailbox buffer at word i; the next tag's word.
+proc a64_tag(b: @u32, i: u64, id: u32, n: u64, v: u32, w: u32) -> u64 in any
+    b[i] <- id
+    b[i + 1] <- (n * 4) as u32
+    b[i + 2] <- 0
+    b[i + 3] <- v
+    if n > 1 then b[i + 4] <- w end
+    return i + 3 + n
+end
+
+-- The screen the Pi's firmware gives through its mailbox: the display's size, 1280x800 when it names less than 800x600 as QEMU's 640x480, at 32 bits, as the framebuffer of the BootInfo; false without a mailbox or when the firmware refuses.
+proc a64_mbox_screen(info: @BootInfo) -> bool in boot
+    if not a64_mbox_present() then return false end
+    b = a64_mbox_buf()
+    var i = a64_tag(b, 2, 0x00040003, 2, 0, 0)
+    b[i] <- 0
+    b[0] <- ((i + 1) * 4) as u32
+    var w: u32 = 0
+    var h: u32 = 0
+    if a64_mbox_call() then
+        w <- b[5]
+        h <- b[6]
+    end
+    if w < 800 or h < 600 then
+        w <- A64_RAMFB_WIDTH as u32
+        h <- A64_RAMFB_HEIGHT as u32
+    end
+    i <- a64_tag(b, 2, 0x00048003, 2, w, h)
+    i <- a64_tag(b, i, 0x00048004, 2, w, h)
+    i <- a64_tag(b, i, 0x00048009, 2, 0, 0)
+    i <- a64_tag(b, i, 0x00048005, 1, 32, 0)
+    -- Pixel order 0 keeps blue in the lowest byte, as the kernel draws.
+    i <- a64_tag(b, i, 0x00048006, 1, 0, 0)
+    i <- a64_tag(b, i, 0x00040001, 2, 4096, 0)
+    i <- a64_tag(b, i, 0x00040008, 1, 0, 0)
+    b[i] <- 0
+    b[0] <- ((i + 1) * 4) as u32
+    if not a64_mbox_call() or b[20] != 32 or b[28] == 0 or b[33] == 0 then
+        serial_puts("kernel: the firmware gave no screen: mailbox ")
+        serial_puts(a64_mbox_why())
+        serial_puts(" with code ")
+        serial_put_hex(b[1] as u64)
+        serial_puts(", ")
+        serial_put_dec(b[5] as u64)
+        serial_puts("x")
+        serial_put_dec(b[6] as u64)
+        serial_puts(" at ")
+        serial_put_dec(b[20] as u64)
+        serial_puts(" bits, buffer ")
+        serial_put_hex(b[28] as u64)
+        serial_puts(" of ")
+        serial_put_dec(b[29] as u64)
+        serial_puts(" bytes, pitch ")
+        serial_put_dec(b[33] as u64)
+        serial_line("")
+        return false
+    end
+    info.fb_addr <- (b[28] & 0x3FFFFFFF) as u64
+    info.fb_pitch <- b[33]
+    info.fb_width <- b[5]
+    info.fb_height <- b[6]
+    info.fb_bpp <- 32
+    -- The screen lies in the firmware's memory beyond the RAM, which the identity map gives as device memory; normal non-cacheable memory takes the pixel stores without a stall each, and the display reads past the caches anyway (M93b).
+    if not paging_map_range(info.fb_addr, info.fb_addr, b[33] as u64 * b[6] as u64, PAGE_WRITE | PAGE_WRITE_THROUGH | PAGE_NO_EXEC | PAGE_GLOBAL) then
+        serial_line("kernel: the firmware screen stays device memory")
+    end
+    serial_puts("kernel: firmware screen ")
+    serial_put_dec(b[5] as u64)
+    serial_puts("x")
+    serial_put_dec(b[6] as u64)
+    serial_puts(" at ")
+    serial_put_hex(info.fb_addr)
+    serial_line("")
+    return true
+end
+
+-- A screen in RAM that QEMU's ramfb shows, handed over by fw_cfg, or the screen of the Pi's firmware, as the framebuffer of the BootInfo; nothing without either.
+proc arch_boot_runtime(info: @BootInfo) in boot
+    if a64_mbox_screen(info) then return end
+    var size: u64 = 0
+    if not arch_host_files() or fwcfg_find("etc/ramfb", &size) == 0 or size != 28 then return end
+    pitch = A64_RAMFB_WIDTH * 4
+    pages = (pitch * A64_RAMFB_HEIGHT + FRAME_SIZE - 1) / FRAME_SIZE
+    fb = pmm_alloc_contiguous_as(pages, PMM_OWN_KERNEL)
+    if fb == 0 then
+        serial_line("kernel: no memory for the ramfb screen")
+        return
+    end
+    mem.set(trust @u8 fb, 0, pages * FRAME_SIZE)
+    c = &a64_ramfb[0]
+    a64_put_be(c, fb, 8)
+    a64_put_be(&c[8], A64_RAMFB_XRGB8888 as u64, 4)
+    a64_put_be(&c[12], 0, 4)
+    a64_put_be(&c[16], A64_RAMFB_WIDTH, 4)
+    a64_put_be(&c[20], A64_RAMFB_HEIGHT, 4)
+    a64_put_be(&c[24], pitch, 4)
+    if not a64_fwcfg_write("etc/ramfb", c, 28) then
+        serial_line("kernel: ramfb refused the screen")
+        return
+    end
+    info.fb_addr <- fb
+    info.fb_pitch <- pitch as u32
+    info.fb_width <- A64_RAMFB_WIDTH as u32
+    info.fb_height <- A64_RAMFB_HEIGHT as u32
+    info.fb_bpp <- 32
+    serial_puts("kernel: ramfb screen 1280x800 at ")
+    serial_put_hex(fb)
+    serial_line("")
+end
+
+-- The GIC the tree names, with its distributor and CPU interface; false without one.
+proc a64_gic_boot() -> bool in boot
+    var node = fdt_find_compatible("arm,gic-400", FDT_NONE)
+    if node == FDT_NONE then node <- fdt_find_compatible("arm,cortex-a15-gic", FDT_NONE) end
+    if node == FDT_NONE then return false end
+    var dist: u64 = 0
+    var cpu: u64 = 0
+    var size: u64 = 0
+    var cpu_size: u64 = 0
+    if not fdt_reg(node, 0, &dist, &size) or not fdt_reg(node, 1, &cpu, &cpu_size) then return false end
+    if not a64_gic_init(dist, cpu) then return false end
+    a64_put_range("kernel: gic v2 distributor at ", dist, size)
+    serial_puts("kernel: gic has ")
+    serial_put_dec(a64_gic_lines())
+    serial_line(" interrupts")
+    return true
+end
+
+-- The virtual timer at A64_TICK_HZ through the PPI the tree's timer names.
+proc a64_timer_boot() -> bool in boot
+    if not a64_timer_init() then return false end
+    var edge = false
+    var irq = A64_TIMER_PPI
+    node = fdt_find_compatible("arm,armv8-timer", FDT_NONE)
+    if node != FDT_NONE then
+        named = fdt_irq(node, 2, &edge)
+        if named != FDT_NONE then irq <- named end
+    end
+    if not a64_timer_start(irq, A64_TICK_HZ) then return false end
+    serial_puts("kernel: timer at ")
+    serial_put_dec(a64_timer_freq() / 1000)
+    serial_puts(" kHz, ticks at ")
+    serial_put_dec(A64_TICK_HZ)
+    serial_puts(" Hz in 10 steps on irq ")
+    serial_put_dec(irq)
+    serial_line("")
+    return true
+end
+
+-- The UART's receive interrupt, which its node names; false without one, and the console then polls.
+proc a64_uart_boot() -> bool in boot
+    var edge = false
+    irq = fdt_irq(fdt_stdout(), 0, &edge)
+    if irq == FDT_NONE or not a64_uart_listen(irq, edge) then return false end
+    serial_puts("kernel: uart receives on irq ")
+    serial_put_dec(irq)
+    serial_line("")
+    return true
+end
+
+-- The GIC, the timer and the UART's receive interrupt, the serial port as the shell's terminal, then interrupts on.
+proc arch_boot_interrupts() in boot
+    a64_gic_ok <- a64_gic_boot()
+    if a64_gic_ok then
+        a64_timer_ok <- a64_timer_boot()
+        if not a64_uart_boot() then serial_line("kernel: uart without its interrupt, the console polls") end
+    else
+        serial_line("kernel: no gic, no timer")
+    end
+    serterm_listen(a64_uart_read)
+    serial_line("kernel: the serial port is the console")
+    cpu.sti()
+    serial_line("kernel: interrupts enabled")
+end
+
+-- Hands faults in programs and the timer's steps to the process table once it exists, lets programs use floating point and has the compiler generate their code for aarch64.
+proc arch_boot_procs() in boot
+    a64_recover <- proc_recover
+    a64_watchdog <- proc_watchdog
+    a64_fpu_enable()
+    run_fpu_reset <- arch_fpu_reset
+    enter compile do
+        run_target <- TARGET_AARCH64
+    end
+end
+
+-- The GIC number the host bridge's interrupt-map gives the function's pin, 0xFF for none.
+proc a64_pci_line(d: @PciDevice, pin: u64) -> u64 in any
+    var edge = false
+    line = fdt_pci_irq(a64_pci_node, d.bus as u64, d.dev as u64, d.func as u64, pin, &edge)
+    if line == FDT_NONE or line >= 0xFF then return 0xFF end
+    return line
+end
+
+-- The GICv2m frame for MSIs, then the ECAM host bridge the tree names: its first buses, its I/O window behind arch_io_* and its 32-bit memory window, both below 4 GiB, where the identity map holds device memory; the functions scanned and their BARs and INTx lines assigned, which kmain's scan then reads.
+proc arch_boot_pci() in boot
+    var base: u64 = 0
+    var size: u64 = 0
+    frame = fdt_find_compatible("arm,gic-v2m-frame", FDT_NONE)
+    if frame != FDT_NONE and fdt_reg(frame, 0, &base, &size) and a64_msi_init(base) then
+        serial_puts("pci: msi through the gicv2m frame at ")
+        serial_put_hex(base)
+        serial_puts(", ")
+        serial_put_dec(a64_msi_spis())
+        serial_puts(" spis from ")
+        serial_put_dec(a64_msi_first_spi())
+        serial_line("")
+    end
+    brcm = fdt_find_compatible("brcm,bcm2711-pcie", FDT_NONE)
+    if brcm != FDT_NONE then
+        a64_pcie_boot(brcm)
+        return
+    end
+    node = fdt_find_compatible("pci-host-ecam-generic", FDT_NONE)
+    if node == FDT_NONE or not fdt_reg(node, 0, &base, &size) then
+        serial_line("pci: no host bridge in the device tree")
+        return
+    end
+    var first: u64 = 0
+    var last: u64 = 255
+    var len: u64 = 0
+    at = fdt_prop(node, "bus-range", &len)
+    if at != FDT_NONE and len == 8 then
+        first <- fdt_be32(at)
+        last <- fdt_be32(at + 4)
+    end
+    if last > first + A64_PCI_BUSES - 1 then last <- first + A64_PCI_BUSES - 1 end
+    if size / PCI_ECAM_BUS_SIZE < last - first + 1 then last <- first + size / PCI_ECAM_BUS_SIZE - 1 end
+    if size < PCI_ECAM_BUS_SIZE or last > 255 or last < first then
+        serial_line("pci: the host bridge's ecam is too small")
+        return
+    end
+    pci_use_ecam(base, first as u8, last as u8)
+    if not pci_ecam_active() then
+        serial_line("pci: the host bridge's ecam does not answer")
+        return
+    end
+    var w: PciWindows
+    w.io_next <- 0
+    w.io_end <- 0
+    w.mem_next <- 0
+    w.mem_end <- 0
+    var i: u64 = 0
+    var space: u64 = 0
+    var bus: u64 = 0
+    var cpu: u64 = 0
+    while fdt_pci_range(node, i, &space, &bus, &cpu, &size) do
+        if space == A64_PCI_IO and w.io_end == 0 and cpu + size <= PMM_4G and bus + size > A64_PCI_IO_FIRST then
+            a64_pio_set(cpu, bus, size)
+            w.io_next <- bus
+            if w.io_next < A64_PCI_IO_FIRST then w.io_next <- A64_PCI_IO_FIRST end
+            w.io_end <- bus + size
+            a64_put_range("pci: i/o window at ", cpu, size)
+        elif space == A64_PCI_MEM32 and w.mem_end == 0 and bus == cpu and cpu + size <= PMM_4G then
+            w.mem_next <- cpu
+            w.mem_end <- cpu + size
+            a64_put_range("pci: memory window at ", cpu, size)
+        end
+        i <- i + 1
+    end
+    pci_scan()
+    a64_pci_node <- node
+    assigned = pci_assign(&w, a64_pci_line)
+    serial_puts("pci: host bridge ecam at ")
+    serial_put_hex(base)
+    serial_puts(" for buses ")
+    serial_put_dec(first)
+    serial_puts(" to ")
+    serial_put_dec(last)
+    serial_puts(", ")
+    serial_put_dec(pci_count())
+    serial_puts(" functions, ")
+    serial_put_dec(assigned)
+    serial_line(" bars assigned")
+end
+
+-- The firmware's tag that loads the VL805's firmware into the USB controller at a PCI address (Linux's drivers/reset/reset-raspberrypi.c), and the class, subclass and interface of an xHCI.
+const BRCM_TAG_XHCI_RESET: u32 = 0x00030058
+const BRCM_XHCI_CLASS: u8 = 0x0C
+const BRCM_XHCI_SUBCLASS: u8 = 0x03
+const BRCM_XHCI_PROG_IF: u8 = 0x30
+
+-- Prints one entry of the bridge's ranges or dma-ranges.
+proc a64_pcie_put_window(what: str, space: u64, bus: u64, cpu: u64, len: u64) in boot
+    serial_puts(what)
+    serial_put_dec(space)
+    serial_puts(": bus ")
+    serial_put_hex(bus)
+    serial_puts(" cpu ")
+    serial_put_hex(cpu)
+    serial_puts(" size ")
+    serial_put_hex(len)
+    serial_line("")
+end
+
+-- No INTx line: the controllers behind the bridge are polled.
+proc a64_pcie_no_line(d: @PciDevice, pin: u64) -> u64 in any
+    return 0xFF
+end
+
+-- Asks the firmware to load the VL805's firmware into the USB controller d, which the Pi 400 keeps in no EEPROM of its own and loses with PERST#, and waits a millisecond for it to start; the BARs and decoding come back if the load reset them; false without an answer.
+proc a64_pcie_vl805(d: @PciDevice) -> bool in boot
+    if not a64_mbox_present() then return false end
+    b = a64_mbox_buf()
+    addr = (d.bus as u32) << 20 | (d.dev as u32) << 15 | (d.func as u32) << 12
+    i = a64_tag(b, 2, BRCM_TAG_XHCI_RESET, 1, addr, 0)
+    b[i] <- 0
+    b[0] <- ((i + 1) * 4) as u32
+    ok = a64_mbox_call()
+    a64_pcie_delay(1000)
+    if pci_read32(d.bus, d.dev, d.func, PCI_REG_BAR0) != d.bar[0] then
+        for k in 0 .. 6 do
+            pci_write32(d.bus, d.dev, d.func, PCI_REG_BAR0 + (k * 4) as u8, d.bar[k])
+        end
+        command = pci_read32(d.bus, d.dev, d.func, PCI_REG_COMMAND) & 0xFFFF
+        pci_write32(d.bus, d.dev, d.func, PCI_REG_COMMAND, command | PCI_COMMAND_MEMORY)
+        serial_line("pcie: the usb controller's bars came back after its firmware")
+    end
+    return ok
+end
+
+-- The Pi's PCIe bridge of the device tree node: up with its outbound window and the RAM its dma-ranges name, the root port opened onto bus 1, the functions behind it scanned and given BARs, and the VL805's firmware loaded; a log line either way.
+proc a64_pcie_boot(node: u64) in boot
+    var base: u64 = 0
+    var size: u64 = 0
+    if not fdt_reg(node, 0, &base, &size) or size < BRCM_REGS or not pci_map_uncached(base, BRCM_REGS) then
+        serial_line("pcie: the bridge's registers are missing")
+        return
+    end
+    var space: u64 = 0
+    var bus: u64 = 0
+    var cpu: u64 = 0
+    var len: u64 = 0
+    var win_bus: u64 = 0
+    var win_cpu: u64 = 0
+    var win_len: u64 = 0
+    var i: u64 = 0
+    while fdt_pci_range(node, i, &space, &bus, &cpu, &len) do
+        a64_pcie_put_window("pcie: range of space ", space, bus, cpu, len)
+        if space == A64_PCI_MEM32 and win_len == 0 and bus + len <= PMM_4G then
+            win_cpu <- fdt_translate(fdt_parent(node), cpu)
+            if win_cpu != FDT_NONE then
+                win_bus <- bus
+                win_len <- len
+            end
+        end
+        i <- i + 1
+    end
+    -- Devices reach the RAM at bus address 0 up to the outbound window, the most the inbound window at 0 can give; a dma-range at bus address 0 can only lower it, while one elsewhere, as the firmware may write, would need an offset for every DMA address.
+    var dma = win_bus
+    i <- 0
+    while fdt_pci_dma_range(node, i, &space, &bus, &cpu, &len) do
+        a64_pcie_put_window("pcie: dma-range of space ", space, bus, cpu, len)
+        if bus == 0 and cpu == 0 and len < dma then dma <- len end
+        i <- i + 1
+    end
+    if win_len == 0 or dma == 0 then
+        serial_line("pcie: the bridge has no 32-bit memory window")
+        return
+    end
+    a64_put_range("pcie: bridge at ", base, BRCM_REGS)
+    if not a64_pcie_start(base, win_cpu, win_bus, win_len, dma) then return end
+    a64_pcie_link <- true
+    a64_pcie_base <- base
+    pci_cfg_read <- a64_pcie_cfg_read
+    pci_cfg_write <- a64_pcie_cfg_write
+    pci_bridge_open(0, 0, 0, 1, 1, win_bus, win_bus + win_len)
+    pci_scan()
+    pci_use_offset(win_cpu - win_bus)
+    var coherent: u64 = 0
+    pci_use_dma(dma, fdt_prop(node, "dma-coherent", &coherent) == FDT_NONE)
+    var w: PciWindows
+    w.io_next <- 0
+    w.io_end <- 0
+    w.mem_next <- win_bus
+    w.mem_end <- win_bus + win_len
+    assigned = pci_assign(&w, a64_pcie_no_line)
+    var loaded: u64 = 0
+    for k in 0 .. pci_count() do
+        d = pci_device(k)
+        if d.bus != 0 and d.class == BRCM_XHCI_CLASS and d.subclass == BRCM_XHCI_SUBCLASS and d.prog_if == BRCM_XHCI_PROG_IF then
+            if a64_pcie_vl805(d) then loaded <- loaded + 1 end
+        end
+    end
+    link = a64_pcie_reg(base, BRCM_LINK_STATUS)[0] >> 16
+    serial_puts("pcie: link up at gen ")
+    serial_put_dec((link & 0xF) as u64)
+    serial_puts(" x")
+    serial_put_dec(((link >> 4) & 0x3F) as u64)
+    serial_puts(", memory window at ")
+    serial_put_hex(win_cpu)
+    serial_puts(" for bus ")
+    serial_put_hex(win_bus)
+    serial_puts(", dma below ")
+    serial_put_hex(dma)
+    serial_puts(", ")
+    serial_put_dec(pci_count())
+    serial_puts(" functions, ")
+    serial_put_dec(assigned)
+    serial_puts(" bars assigned, ")
+    serial_put_dec(loaded)
+    serial_line(" usb firmware loaded")
+end
+
+-- The other cores of the device tree through PSCI, with the GIC and the timer of the first core (M89c, ADR 0137).
+proc arch_boot_cores() in boot
+    if not a64_gic_ok then
+        serial_line("smp: 1 cpu (no gic)")
+        return
+    end
+    a64_smp_init(gic_base_dist, gic_base_cpu, a64_timer_irq())
+end
+
+-- A fetch from a fresh frame that holds ret faults and a store to the boot stub faults, and by the tables the kernel's code is executable and read-only and its stack, the last of its data, writable and not executable.
+proc a64_nx_check() -> bool in boot
+    frame = pmm_alloc()
+    if frame == 0 then return false end
+    (trust @u32 frame)^ <- A64_RET
+    a64_probe_hits <- 0
+    a64_probe_fetch <- frame
+    a64_call_at(frame)
+    a64_probe_fetch <- 0
+    pmm_free(frame)
+    fetched = a64_probe_hits == 1
+    a64_probe_write <- KERNEL_LOAD
+    a64_store_at(KERNEL_LOAD)
+    a64_probe_write <- 0
+    stored = a64_probe_hits == 2
+    code = paging_flags_of(a64_here())
+    data = paging_flags_of(kernel_end - 16)
+    rw = PAGE_WRITE | PAGE_NO_EXEC
+    return fetched and stored and code & PAGE_PRESENT != 0 and code & rw == 0 and data & rw == rw
+end
+
+-- The timer ticks twice within a second of the counter.
+proc a64_timer_check() -> bool in boot
+    start = arch_ticks()
+    begin = arch_us()
+    while arch_ticks() < start + 2 do
+        if arch_us() - begin > 1000000 then return false end
+        cpu.hlt()
+    end
+    return true
+end
+
+-- A brk that returns, the protection of code and data, the GIC and the timer.
+proc arch_selftest() in boot
+    a64_brk_count <- 0
+    a64_brk()
+    selftest_check("vectors", a64_brk_count == 1)
+    selftest_check("nx", a64_nx_check())
+    selftest_check("gic", a64_gic_ok)
+    selftest_check("timer", a64_timer_ok and a64_timer_check())
+end

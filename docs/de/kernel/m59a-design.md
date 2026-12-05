@@ -10,20 +10,20 @@ Hypervisor-Kern, auf dem dies aufbaut.
 
 | Datei | Was |
 | --- | --- |
-| `kernel/guest.tmxl` | die Records `VmBoot`, `VmMsrs`, `VmApic`, `VmSerial`, `VmDev` und die neuen Felder von `Guest`, der Konsolenring (`vm_con_put`, `vm_con_at`, `VM_CON_CAP`), die Austrittsgründe `VM_EXIT_*`, `VM_KIND_*`, `VM_MODE_*` |
-| `kernel/vmx.tmxl` | IA32_VMX_MISC Bit 5, die MSR-Bitmap (`vmx_msr_bitmap_*`), der Gast im Protected Mode (`vmx_prot_cr0`, `vmx_prot_cr4`, `vmx_write_guest(g)`), die CR-Masken, `vmx_sync`, `vmx_guest_load`, `vmx_guest_save`, `vmx_fxsave`, `vmx_fxrstor` |
-| `kernel/vmexit.tmxl` | RDMSR-, WRMSR-, CR-, WBINVD- und INVD-Austritte, `vmexit_cr`, die Ports über `vmdev.tmxl` |
-| `kernel/vmcpuid.tmxl` | `vmcpuid_answer`: was der Gast von CPUID sieht |
-| `kernel/vmmsr.tmxl` | `vmmsr_read`, `vmmsr_write`: die nachgebildeten MSRs und die Registerdatei des x2APIC |
-| `kernel/vmdev.tmxl` | `vmdev_in`, `vmdev_out`: die Portkarte, der 8254, die Masken der 8259, CMOS |
-| `kernel/vmserial.tmxl` | die 16550A: `vmserial_init`, `vmserial_in`, `vmserial_out`, `vmserial_push` |
-| `kernel/vmboot.tmxl` | das Linux-Boot-Protokoll: `vmboot_parse`, `vmboot_layout`, `vmboot_zero_page`, `vmboot_e820`, `vmboot_gdt`, `vmboot_mptable`, `vmboot_load`, `vmboot_mp` |
-| `kernel/vm.tmxl` | `vm_start_linux`, `vm_slot_of`, Pids und Nutzer des letzten Gasts je Platz |
-| `kernel/shellvm.tmxl` | `vm start`, `vm stop`, `vm output`, die Art und die Konsole in der Liste |
+| `kernel/virt/guest.tmxl` | die Records `VmBoot`, `VmMsrs`, `VmApic`, `VmSerial`, `VmDev` und die neuen Felder von `Guest`, der Konsolenring (`vm_con_put`, `vm_con_at`, `VM_CON_CAP`), die Austrittsgründe `VM_EXIT_*`, `VM_KIND_*`, `VM_MODE_*` |
+| `kernel/virt/vmx.tmxl` | IA32_VMX_MISC Bit 5, die MSR-Bitmap (`vmx_msr_bitmap_*`), der Gast im Protected Mode (`vmx_prot_cr0`, `vmx_prot_cr4`, `vmx_write_guest(g)`), die CR-Masken, `vmx_sync`, `vmx_guest_load`, `vmx_guest_save`, `vmx_fxsave`, `vmx_fxrstor` |
+| `kernel/virt/vmexit.tmxl` | RDMSR-, WRMSR-, CR-, WBINVD- und INVD-Austritte, `vmexit_cr`, die Ports über `vmdev.tmxl` |
+| `kernel/virt/vmcpuid.tmxl` | `vmcpuid_answer`: was der Gast von CPUID sieht |
+| `kernel/virt/vmmsr.tmxl` | `vmmsr_read`, `vmmsr_write`: die nachgebildeten MSRs und die Registerdatei des x2APIC |
+| `kernel/virt/vmdev.tmxl` | `vmdev_in`, `vmdev_out`: die Portkarte, der 8254, die Masken der 8259, CMOS |
+| `kernel/virt/vmserial.tmxl` | die 16550A: `vmserial_init`, `vmserial_in`, `vmserial_out`, `vmserial_push` |
+| `kernel/virt/vmboot.tmxl` | das Linux-Boot-Protokoll: `vmboot_parse`, `vmboot_layout`, `vmboot_zero_page`, `vmboot_e820`, `vmboot_gdt`, `vmboot_mptable`, `vmboot_load`, `vmboot_mp` |
+| `kernel/virt/vm.tmxl` | `vm_start_linux`, `vm_slot_of`, Pids und Nutzer des letzten Gasts je Platz |
+| `kernel/virt/shellvm.tmxl` | `vm start`, `vm stop`, `vm output`, die Art und die Konsole in der Liste |
 | `kernel/proc.tmxl` | `proc_start_guest` nimmt den Namen als Bytes |
 | `seed/src/x86/`, `kernel/tamxl/x86.tmxl` | `fxsave [reg]` und `fxrstor [reg]` in beiden Assemblern |
-| `kernel/tests/vmboot_test.tmxl`, `vmcpuid_test.tmxl`, `vmmsr_test.tmxl`, `vmdev_test.tmxl`, `vmserial_test.tmxl` | Host-Tests der neuen Module |
-| `kernel/tests/vmx_test.tmxl`, `vmexit_test.tmxl`, `shell_test.tmxl`, `x86_test.tmxl` | die Ergänzungen der bestehenden Tests |
+| `kernel/virt/tests/vmboot_test.tmxl`, `vmcpuid_test.tmxl`, `vmmsr_test.tmxl`, `vmdev_test.tmxl`, `vmserial_test.tmxl` | Host-Tests der neuen Module |
+| `kernel/virt/tests/vmx_test.tmxl`, `vmexit_test.tmxl`, `shell_test.tmxl`, `x86_test.tmxl` | die Ergänzungen der bestehenden Tests |
 | `docker/guest/` | der Hilfscontainer, der das Gast-Image baut |
 | `scripts/vm-linux-test.ps1` | der Test auf `tamxos-next` |
 
@@ -369,30 +369,30 @@ nicht bauen: mit `-Bootstrap` ausrollen, bis es ein neueres
 
 ## Tests
 
-- `kernel/tests/vmboot_test.tmxl`: ein von Hand gebauter Header mit
+- `kernel/virt/tests/vmboot_test.tmxl`: ein von Hand gebauter Header mit
   Protokoll 2.15; die Ablehnungen (keine Signatur, kein Boot-Flag, ein
   altes Protokoll, ein kurzer Header, nichts nach dem Setup); der
   Kernel bei 1 MiB und die initrd oben, vom Header begrenzt, genau
   passend oder eine Seite zu groß; die Zero Page, die Speicherkarte,
   die GDT, die Kommandozeile, wie der Gast startet, Gastnamen und Pfade;
   die MP-Tabelle Byte für Byte mit beiden Prüfsummen.
-- `kernel/tests/vmcpuid_test.tmxl`: jede Blattregel gegen Antworten wie
+- `kernel/virt/tests/vmcpuid_test.tmxl`: jede Blattregel gegen Antworten wie
   die des Lenovo (höchstes Blatt `0x16`) und die von `tamxos-next`
   (höchstes Blatt `0xD`).
-- `kernel/tests/vmmsr_test.tmxl`: die Reset-Werte, EFER mit LMA, die
+- `kernel/virt/tests/vmmsr_test.tmxl`: die Reset-Werte, EFER mit LMA, die
   APIC-Basis, die gespeicherten und stillen MSRs, die x2APIC-Register,
   unbekannte MSRs gezählt und genannt.
-- `kernel/tests/vmdev_test.tmxl`: die Portkarte mit einem von Hand
+- `kernel/virt/tests/vmdev_test.tmxl`: die Portkarte mit einem von Hand
   gegebenen TSC, CMOS, beide 8259, der 8254, wie die PIT-Kalibrierungen
   von Linux ihn nutzen (`pit_calibrate_tsc`, `quick_pit_calibrate`),
   Latches, Read-back, das Gate.
-- `kernel/tests/vmserial_test.tmxl`: die Erkennung des 8250-Treibers,
+- `kernel/virt/tests/vmserial_test.tmxl`: die Erkennung des 8250-Treibers,
   der Teiler, der Konsolenring, der FIFO, Loopback und IIR.
-- `kernel/tests/vmx_test.tmxl`: CR0 und CR4 im Protected Mode,
+- `kernel/virt/tests/vmx_test.tmxl`: CR0 und CR4 im Protected Mode,
   IA32_VMX_MISC Bit 5, die IA-32e-Steuerung aus EFER, Bytes und Bits der
   MSR-Bitmap und die zehn MSRs, die sie durchlässt, das frische
   `fxsave`-Abbild.
-- `kernel/tests/vmexit_test.tmxl`: RDMSR und WRMSR, jeder CR-Zugriff,
+- `kernel/virt/tests/vmexit_test.tmxl`: RDMSR und WRMSR, jeder CR-Zugriff,
   WBINVD und INVD, die neuen Fehlerzeilen, die Ports über `vmdev.tmxl`.
 - `kernel/tests/shell_test.tmxl`: `vm start`, `vm stop` und `vm output`
   ohne VT-x, ihre Größen und die Benutzungszeile.

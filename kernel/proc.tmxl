@@ -2,9 +2,7 @@
 
 use "tamxl/run.tmxl"
 use "tamxl/build.tmxl"
-use "fpu.tmxl"
 use "compiler.tmxl"
-use "pit.tmxl"
 use "clock.tmxl"
 use "fs.tmxl"
 use "users.tmxl"
@@ -19,8 +17,6 @@ use "deskpump.tmxl"
 use "winmap.tmxl"
 use "share.tmxl"
 use "swap.tmxl"
-use "vm.tmxl"
-use "vmint.tmxl"
 
 -- Where the windows start: the first entry of the upper half of the address space.
 const PROC_WIN_ROOT: u64 = 0xFFFF800000000000
@@ -34,7 +30,6 @@ const PROC_EVENTS: u64 = 32
 const PROC_NAME_MAX: u64 = 24
 const PROC_ARGS_MAX: u64 = 128
 const PROC_CLIP_CAP: u64 = 1048576
-const PROC_RFLAGS: u64 = 0x202
 const PROC_TICK_MS: u64 = 10
 
 -- States of an entry in use.
@@ -232,30 +227,6 @@ const PROC_START_OK: u64 = 0
 const PROC_START_DIAG: u64 = 1
 const PROC_START_FULL: u64 = 2
 const PROC_START_MEM: u64 = 3
-
--- The saved registers of a process; the asm procedures below use the field offsets, so the order stays.
-record ProcCtx
-    rax    : u64
-    rbx    : u64
-    rcx    : u64
-    rdx    : u64
-    rsi    : u64
-    rdi    : u64
-    rbp    : u64
-    r8     : u64
-    r9     : u64
-    r10    : u64
-    r11    : u64
-    r12    : u64
-    r13    : u64
-    r14    : u64
-    r15    : u64
-    rip    : u64
-    rflags : u64
-    rsp    : u64
-    cs     : u64
-    ss     : u64
-end
 
 -- The requests and answers a program hands to the services, laid out as lib/sys.tmxl declares them.
 record WinReq
@@ -472,11 +443,8 @@ end
 
 -- One process: its state, user, region, saved context, slice accounting, outcome, window, events, log and the words start gave it.
 record Process
-    used         : bool
     state        : u64
     pid          : u64
-    uid          : u32
-    admin        : bool
     base         : u64
     cap          : u64
     blob         : u64
@@ -510,22 +478,16 @@ record Process
     log_len      : u64
     log_total    : u64
     err          : u64
-    -- The process that started it with spawn_with, PROC_NONE otherwise, and whether that one has an event it has not asked about yet.
+    -- The process that started it with spawn_with, PROC_NONE otherwise.
     parent       : u64
-    told         : bool
-    -- The core it runs on plus one, 0 on the first core or none; a kill waits until the core gives it back.
+    -- The core it runs on plus one, 0 on the first core or none.
     core         : u64
-    kill_pending : bool
     -- The last core beyond the first it ran on plus one, 0 for none; ps shows it.
     last_core    : u64
     -- A file the process writes in pieces: on TamFS at growing offsets, elsewhere through the kernel's stream.
-    stream       : bool
-    stream_boot  : bool
     stream_len   : u64
     stream_off   : u64
     stream_path  : [u8; 256]
-    -- On TamFS a stream writes path.saving and replaces path with it at the end; direct when that name could not be made, and a program that ends during a stream leaves path.saving behind.
-    stream_direct : bool
     -- Where the heap starts, the low bytes the program was loaded with; reserve and grow map past it.
     heap         : u64
     -- Threads (M51): the program's entry for a thread (PROC_NONE for a program), the thread's stack slot from 1, a program's live threads and the slots they use, and the length of its code.
@@ -554,8 +516,6 @@ record Process
     stacks       : u64
     tstack       : u64
     tmax         : u64
-    -- True while the process waits at the call gate for a core to run its file service.
-    away         : bool
     -- A program's services in progress, which pin the memory they checked (ADR 0074).
     pins         : u64
     -- Since when, in microseconds, the entry waits for a page, and where the pixels a program keeps present end (ADR 0076).
@@ -571,9 +531,25 @@ record Process
     guest        : u64
     -- The entry's FXSAVE area (ADR 0111), loaded before it runs and saved when it comes back; 0 without one, as in host tests that ask for none.
     fpu          : u64
+    -- The narrow fields follow the words, since records have no padding and AArch64's atomics need every word on its 8-byte boundary (ADR 0130): whether the entry is used, its user and whether that one is an admin.
+    used         : bool
+    uid          : u32
+    admin        : bool
+    -- Whether the parent has an event it has not asked about yet.
+    told         : bool
+    -- A kill waits until the core gives the process back.
+    kill_pending : bool
+    -- Whether the process streams a file, and whether to TamFS; on TamFS a stream writes path.saving and replaces path with it at the end, direct when that name could not be made, and a program that ends during a stream leaves path.saving behind.
+    stream       : bool
+    stream_boot  : bool
+    stream_direct : bool
+    -- True while the process waits at the call gate for a core to run its file service.
+    away         : bool
+    -- Pads the record to a multiple of 8 bytes, so every entry of the table keeps its words on their boundaries (M89b, ADR 0136).
+    pad          : u32
 end
 
--- The kernel stack and the address proc_enter resumes at, like run_ctx; the asm procedures read both.
+-- The kernel stack and the address arch_enter resumes at, like run_ctx; the asm of the switch reads both.
 record ProcKernel
     kernel_rsp  : u64
     recover_rip : u64
@@ -603,7 +579,7 @@ static proc_bsp_pages : u64
 -- The address of the call gate, where a process waits whose file service a core is to run.
 static proc_gate_rip : u64 shared
 static proc_ctx : ProcKernel
--- The address of the current process's ProcCtx, for proc_yield_now.
+-- The address of the current process's ProcCtx, for arch_yield and arch_away.
 static proc_cur_ctx : u64
 static proc_why : u64
 -- rax of a returned program or the address a range check refused.
@@ -617,9 +593,6 @@ static proc_clip : [u8; 1048576]
 static proc_clip_len : u64
 -- The region's stack, like run's: 1 MiB below the region's top.
 static proc_stack_size : u64 = RUN_STACK_SIZE
--- The code and stack selectors of the kernel, read at proc_init so that the host test's contexts use the host's; proc_yield_now reads both.
-static proc_cs : u64
-static proc_ss : u64
 -- While not 0, the bytes proc_map_fresh leaves free.
 static proc_map_keep : u64
 -- The size of a thread's stack and the threads a program may have; host tests make both small.
@@ -627,7 +600,6 @@ static proc_thread_stack : u64 = 262144
 static proc_threads_max : u64 = 64
 -- What a program of a plain user or an admin may still take; host tests replace it.
 static proc_mem_avail : proc(bool) -> u64 in any = proc_mem_avail_frames
-
 
 -- The source readers proc_start gives the compiler; main points them at the shell's.
 
@@ -750,16 +722,9 @@ static proc_trap_rip : u64
 
 static proc_dir_buf : [u8; 16384] in fs
 
--- Procedure values whose words are the addresses the slots and the fresh stack receive.
+-- The procedures the gates of the switch go on to on the first core.
 static proc_service_entry : proc(u64, @u8, u64, u64) -> u64 in thread = proc_service
 static proc_write_entry : proc(@u8, u64) -> u64 = proc_write
-static proc_trap_entry : proc() = proc_trap
--- The gates a program's slots and fresh stack point at; on the first core they go on to the entries above.
-static proc_call_gate_entry : proc(u64, @u8, u64, u64) -> u64 = proc_call_gate
-static proc_write_gate_entry : proc(@u8, u64) -> u64 = proc_write_gate
-static proc_trap_gate_entry : proc() = proc_trap_gate
-static proc_index_gate_entry : proc() = proc_index_gate
-static proc_return_gate_entry : proc() = proc_return_gate
 -- Ticks the first core spent in processes, for the load of top.
 -- Microseconds the first core ran programs in all and at the last second, and its share of that second in percent.
 static proc_bsp_busy : u64
@@ -770,14 +735,13 @@ static proc_lat_now : u64
 static proc_lat_last : u64
 -- The most microseconds a key press waited for the main loop since cores last showed it.
 static proc_key_lat : u64
-static proc_returned_entry : proc() = proc_returned
 
 -- Takes the process table, what the windows use, the number of slots and the windows, slots + 1 of size bytes from base; with paged false the windows are memory already there.
--- Gives every entry its FXSAVE area from the table at base, slots areas of FPU_BYTES with base 16-byte aligned, each with the fresh state.
+-- Gives every entry its FXSAVE area from the table at base, slots areas of ARCH_FPU_BYTES with base 16-byte aligned, each with the fresh state.
 proc proc_fpu_setup(base: u64) in any
     for i in 0 .. proc_slots do
-        procs[i].fpu <- base + i * FPU_BYTES
-        fpu_fresh(procs[i].fpu)
+        procs[i].fpu <- base + i * ARCH_FPU_BYTES
+        arch_fpu_fresh(procs[i].fpu)
     end
 end
 
@@ -788,8 +752,7 @@ proc proc_init(table: @Process, wins: @WinUse, slots: u64, base: u64, size: u64,
     proc_win_base <- base
     proc_win_size <- size
     if paged then atomic.store(&proc_paged, 1) else atomic.store(&proc_paged, 0) end
-    gate = trust @u64 &proc_call_gate_entry
-    atomic.store(&proc_gate_rip, gate^)
+    atomic.store(&proc_gate_rip, arch_gate_call())
     run_set_buffer(trust @u8 proc_window_of(slots), size)
     -- The window's hooks run on the first core, inside the loads it makes; trust vouches for that.
     enter compile do
@@ -802,9 +765,7 @@ proc proc_init(table: @Process, wins: @WinUse, slots: u64, base: u64, size: u64,
         run_test_take <- proc_test_take
         run_test_give <- proc_test_give
     end
-    sel = proc_selectors()
-    proc_cs <- sel & 0xFFFF
-    proc_ss <- sel >> 16
+    arch_ctx_init()
     for i in 0 .. slots do
         procs[i].used <- false
         procs[i].fpu <- 0
@@ -823,7 +784,7 @@ proc proc_init(table: @Process, wins: @WinUse, slots: u64, base: u64, size: u64,
     end
     proc_current <- PROC_NONE
     proc_next_pid <- 0
-    proc_window_end <- pit_ticks() + PROC_WINDOW
+    proc_window_end <- arch_ticks() + PROC_WINDOW
     proc_clip_len <- 0
 end
 
@@ -894,7 +855,7 @@ proc proc_win_ready(out: @u8, cap: u64, used: u64, stack: u64, text: u64) -> boo
     -- The generator padded the text to a page, so its last page holds no data.
     code = (text + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
     if code > 0 and not paging_flags(a, a + code, 0, PAGE_WRITE | PAGE_NO_EXEC) then return false end
-    cpu.set_cr3(cpu.cr3())
+    arch_tlb_flush()
     return true
 end
 
@@ -918,7 +879,7 @@ proc proc_win_free(i: u64) in any
     w.low <- 0
     w.high <- 0
     w.stacks <- 0
-    if paging_release(base, base + proc_win_size) != 0 then cpu.set_cr3(cpu.cr3()) end
+    if paging_release(base, base + proc_win_size) != 0 then arch_tlb_flush() end
 end
 
 -- run_test_take: frames in a row on the identity map, executable while the test runs; 0 when there are none.
@@ -935,7 +896,7 @@ end
 
 -- run_test_give: the test area is not executable again and its frames go back.
 proc proc_test_give(at: u64, size: u64) in any
-    if paging_nx_on and paging_flags(at, at + size, PAGE_NO_EXEC, 0) then paging_flush_global() end
+    if paging_nx_on and paging_flags(at, at + size, PAGE_NO_EXEC, 0) then arch_tlb_flush_global() end
     for k in 0 .. size / PAGE_SIZE do
         pmm_free_as(at + k * PAGE_SIZE, PMM_OWN_PROGRAM)
     end
@@ -1009,9 +970,9 @@ proc proc_pin(p: @Process, addr: u64, len: u64) -> bool in any
         r = win_pin_at(p.base, addr, len)
         if r == 0 then return true end
         if r == WIN_NONE then return false end
-        t0 = timer_us()
+        t0 = arch_us()
         k = swap_page_in(p.base, r)
-        atomic.add(&proc_swap_wait_us, timer_since(t0))
+        atomic.add(&proc_swap_wait_us, arch_since(t0))
         if k != SWAP_IN_DONE then return false end
     end
     return false
@@ -1037,9 +998,9 @@ proc proc_page_fill(base: u64, addr: u64, filled: @u64) -> u64 in any
             filled^ <- filled^ + n
             return PROC_PAGE_OK
         end
-        t0 = timer_us()
+        t0 = arch_us()
         r = swap_page_in(base, addr)
-        atomic.add(&proc_swap_wait_us, timer_since(t0))
+        atomic.add(&proc_swap_wait_us, arch_since(t0))
         if r == SWAP_IN_BAD then return PROC_PAGE_FAULT end
         if r == SWAP_IN_NO_FRAME then return PROC_PAGE_WAIT end
     end
@@ -1082,7 +1043,7 @@ end
 -- The bytes program i maps: its image, heap and stack, and its thread stacks; for a guest the frames its memory and tables take.
 proc proc_mem_of(i: u64) -> u64 in any
     p = &procs[i]
-    if p.guest != 0 then return vm_guests[(p.guest - 1) % VM_SLOTS].frames * PAGE_SIZE end
+    if p.guest != 0 then return virt_guest_frames(p.guest - 1) * PAGE_SIZE end
     var n = p.low + p.high
     for k in 0 .. p.share_n % (PROC_SHARES + 1) do n <- n + p.share_pages[k % PROC_SHARES] * PAGE_SIZE end
     w = proc_window_at(p.base)
@@ -1101,13 +1062,13 @@ end
 -- True when the process waits at the call gate for a core to run its file service.
 proc proc_at_gate(p: @Process) -> bool in any
     g = atomic.load(&proc_gate_rip)
-    return p.away and g != 0 and p.ctx.rip == g
+    return p.away and g != 0 and arch_ctx_pc(&p.ctx) == g
 end
 
 -- True when a core may resume the process: in its region, or at the call gate; a guest always.
 proc proc_core_may(p: @Process) -> bool in any
     if p.guest != 0 then return true end
-    return proc_in_region(p, p.ctx.rip) or proc_at_gate(p)
+    return proc_in_region(p, arch_ctx_pc(&p.ctx)) or proc_at_gate(p)
 end
 
 -- Logs
@@ -1302,133 +1263,6 @@ end
 
 -- Switching
 
--- Saves the callee-saved registers and the kernel stack, builds an iretq frame from the context at c, loads its registers and enters the process; the ways back land at .back.
-asm proc proc_enter(c: u64)
-    push rbx
-    push rbp
-    push r12
-    push r13
-    push r14
-    push r15
-    lea rcx, [rip + proc_ctx]
-    mov [rcx], rsp
-    lea rax, [rip + .back]
-    mov [rcx + 8], rax
-    mov rcx, [rsp + 56]
-    mov rax, [rcx + 152]
-    push rax
-    mov rax, [rcx + 136]
-    push rax
-    mov rax, [rcx + 128]
-    push rax
-    mov rax, [rcx + 144]
-    push rax
-    mov rax, [rcx + 120]
-    push rax
-    mov rax, [rcx]
-    mov rbx, [rcx + 8]
-    mov rdx, [rcx + 24]
-    mov rsi, [rcx + 32]
-    mov rdi, [rcx + 40]
-    mov rbp, [rcx + 48]
-    mov r8, [rcx + 56]
-    mov r9, [rcx + 64]
-    mov r10, [rcx + 72]
-    mov r11, [rcx + 80]
-    mov r12, [rcx + 88]
-    mov r13, [rcx + 96]
-    mov r14, [rcx + 104]
-    mov r15, [rcx + 112]
-    mov rcx, [rcx + 16]
-    iretq
-.back:
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbp
-    pop rbx
-    ret
-end
-
--- The return address of a fresh process: keeps rax as the exit code and goes back to the kernel with PROC_WHY_RETURNED.
-asm proc proc_returned()
-    lea rcx, [rip + proc_ret]
-    mov [rcx], rax
-    lea rcx, [rip + proc_why]
-    mov qword [rcx], 1
-    lea rcx, [rip + proc_ctx]
-    mov rsp, [rcx]
-    jmp [rcx + 8]
-end
-
--- Target of sys_trap: keeps the refused address from rax and the return address into the trap block, and goes back with PROC_WHY_BOUNDS.
-asm proc proc_trap()
-    lea rcx, [rip + proc_ret]
-    mov [rcx], rax
-    mov rax, [rsp]
-    lea rcx, [rip + proc_trap_rip]
-    mov [rcx], rax
-    lea rcx, [rip + proc_why]
-    mov qword [rcx], 3
-    lea rcx, [rip + proc_ctx]
-    mov rsp, [rcx]
-    jmp [rcx + 8]
-end
-
--- Target of sys_index on the first core: keeps the address of what the failed check pushed, which stays on the program's stack, and goes back with PROC_WHY_INDEX.
-asm proc proc_index_trap()
-    lea rax, [rsp + 8]
-    lea rcx, [rip + proc_ret]
-    mov [rcx], rax
-    lea rcx, [rip + proc_why]
-    mov qword [rcx], 9
-    lea rcx, [rip + proc_ctx]
-    mov rsp, [rcx]
-    jmp [rcx + 8]
-end
-
--- Goes back to the kernel with the reason in why, from a service that does not return to the program.
-asm proc proc_leave(why: u64)
-    mov rax, [rsp + 8]
-    lea rcx, [rip + proc_why]
-    mov [rcx], rax
-    lea rcx, [rip + proc_ctx]
-    mov rsp, [rcx]
-    jmp [rcx + 8]
-end
-
--- Called by proc_service of a file service on the first core: saves the process as waiting at the call gate with the stack the gate had (proc_service's rbp + 8, the program's rbp at [rbp]) and goes back with PROC_WHY_AWAY, so a core runs the call again.
-asm proc proc_away_now()
-    lea rcx, [rip + proc_cur_ctx]
-    mov rcx, [rcx]
-    mov qword [rcx], 0
-    mov [rcx + 8], rbx
-    mov rax, [rbp]
-    mov [rcx + 48], rax
-    mov [rcx + 88], r12
-    mov [rcx + 96], r13
-    mov [rcx + 104], r14
-    mov [rcx + 112], r15
-    lea rax, [rip + proc_call_gate_entry]
-    mov rax, [rax]
-    mov [rcx + 120], rax
-    mov qword [rcx + 128], 0x202
-    lea rax, [rbp + 8]
-    mov [rcx + 136], rax
-    lea rax, [rip + proc_cs]
-    mov rax, [rax]
-    mov [rcx + 144], rax
-    lea rax, [rip + proc_ss]
-    mov rax, [rax]
-    mov [rcx + 152], rax
-    lea rcx, [rip + proc_why]
-    mov qword [rcx], 10
-    lea rcx, [rip + proc_ctx]
-    mov rsp, [rcx]
-    jmp [rcx + 8]
-end
-
 -- True when a core that takes programs is up, so the first core leaves file services to the cores.
 proc proc_files_away() -> bool in thread
     if not smp_on or sched_nq < 2 or atomic.load(&proc_gate_rip) == 0 then return false end
@@ -1439,222 +1273,22 @@ proc proc_files_away() -> bool in thread
     return false
 end
 
--- Called by a blocking service on the process's stack: saves the callee-saved registers, the stack after this call and its return address into the current context and goes back with PROC_WHY_BLOCKED; resumed, it returns to the service.
-asm proc proc_yield_now()
-    lea rcx, [rip + proc_cur_ctx]
-    mov rcx, [rcx]
-    mov [rcx + 8], rbx
-    mov [rcx + 48], rbp
-    mov [rcx + 88], r12
-    mov [rcx + 96], r13
-    mov [rcx + 104], r14
-    mov [rcx + 112], r15
-    mov rax, rsp
-    add rax, 8
-    mov [rcx + 136], rax
-    mov rax, [rsp]
-    mov [rcx + 120], rax
-    mov qword [rcx], 0
-    mov qword [rcx + 128], 0x202
-    lea rax, [rip + proc_cs]
-    mov rax, [rax]
-    mov [rcx + 144], rax
-    lea rax, [rip + proc_ss]
-    mov rax, [rax]
-    mov [rcx + 152], rax
-    lea rcx, [rip + proc_why]
-    mov qword [rcx], 4
-    lea rcx, [rip + proc_ctx]
-    mov rsp, [rcx]
-    jmp [rcx + 8]
-end
-
--- Gates (ADR 0052): on the first core each goes on to its entry; on another core the process goes back to the first core through the mailbox in the GS base.
-
--- sys.call: on a core the process is saved at the gate's start, so the first core enters it there and calls the service.
-asm proc proc_call_gate(n: u64, p: @u8, b: u64, c: u64) -> u64
-.again:
-    lea rax, [rip + smp_on]
-    cmp byte [rax], 0
-    je .first
-    mov ecx, 0xC0000101
-    rdmsr
-    shl rdx, 32
-    or rax, rdx
-    test rax, rax
-    jz .first
-    mov [rax + 24], rbx
-    mov [rax + 64], rbp
-    mov [rax + 104], r12
-    mov [rax + 112], r13
-    mov [rax + 120], r14
-    mov [rax + 128], r15
-    lea rcx, [rip + .again]
-    mov [rax + 136], rcx
-    mov qword [rax + 144], 0x202
-    mov [rax + 152], rsp
-    lea rcx, [rip + proc_cs]
-    mov rcx, [rcx]
-    mov [rax + 160], rcx
-    lea rcx, [rip + proc_ss]
-    mov rcx, [rcx]
-    mov [rax + 168], rcx
-    mov qword [rax + 176], 8
-    mov rsp, [rax]
-    jmp [rax + 8]
-.first:
-    lea rax, [rip + proc_service_entry]
-    jmp [rax]
-end
-
--- sys.write: the same as the call gate.
-asm proc proc_write_gate(p: @u8, n: u64) -> u64
-.again:
-    lea rax, [rip + smp_on]
-    cmp byte [rax], 0
-    je .first
-    mov ecx, 0xC0000101
-    rdmsr
-    shl rdx, 32
-    or rax, rdx
-    test rax, rax
-    jz .first
-    mov [rax + 24], rbx
-    mov [rax + 64], rbp
-    mov [rax + 104], r12
-    mov [rax + 112], r13
-    mov [rax + 120], r14
-    mov [rax + 128], r15
-    lea rcx, [rip + .again]
-    mov [rax + 136], rcx
-    mov qword [rax + 144], 0x202
-    mov [rax + 152], rsp
-    lea rcx, [rip + proc_cs]
-    mov rcx, [rcx]
-    mov [rax + 160], rcx
-    lea rcx, [rip + proc_ss]
-    mov rcx, [rcx]
-    mov [rax + 168], rcx
-    mov qword [rax + 176], 8
-    mov rsp, [rax]
-    jmp [rax + 8]
-.first:
-    lea rax, [rip + proc_write_entry]
-    jmp [rax]
-end
-
--- sys_trap: rax holds the refused address and [rsp] the return address into the trap block.
-asm proc proc_trap_gate()
-    mov r11, rax
-    lea rax, [rip + smp_on]
-    cmp byte [rax], 0
-    je .first
-    mov ecx, 0xC0000101
-    rdmsr
-    shl rdx, 32
-    or rax, rdx
-    test rax, rax
-    jz .first
-    mov [rax + 184], r11
-    mov rcx, [rsp]
-    mov [rax + 192], rcx
-    mov qword [rax + 176], 3
-    mov rsp, [rax]
-    jmp [rax + 8]
-.first:
-    mov rax, r11
-    jmp proc_trap
-end
-
--- sys_index: on a core the address of what the failed check pushed goes into the mailbox's ret with why 9, elsewhere to proc_index_trap.
-asm proc proc_index_gate()
-    lea r11, [rsp + 8]
-    lea rax, [rip + smp_on]
-    cmp byte [rax], 0
-    je .first
-    mov ecx, 0xC0000101
-    rdmsr
-    shl rdx, 32
-    or rax, rdx
-    test rax, rax
-    jz .first
-    mov [rax + 184], r11
-    mov qword [rax + 176], 9
-    mov rsp, [rax]
-    jmp [rax + 8]
-.first:
-    jmp proc_index_trap
-end
-
--- The return of kmain on the fresh stack: rax is the exit code.
-asm proc proc_return_gate()
-    mov r11, rax
-    lea rax, [rip + smp_on]
-    cmp byte [rax], 0
-    je .first
-    mov ecx, 0xC0000101
-    rdmsr
-    shl rdx, 32
-    or rax, rdx
-    test rax, rax
-    jz .first
-    mov [rax + 184], r11
-    mov qword [rax + 176], 1
-    mov rsp, [rax]
-    jmp [rax + 8]
-.first:
-    mov rax, r11
-    jmp proc_returned
-end
-
--- The current code selector in the low 16 bits and the stack selector above it.
-asm proc proc_selectors() -> u64
-    mov rax, ss
-    and rax, 0xFFFF
-    shl rax, 16
-    mov rcx, cs
-    and rcx, 0xFFFF
-    or rax, rcx
-    ret
-end
-
--- Points the interrupted frame at proc_enter's return, on the kernel stack with interrupts enabled.
+-- Points the interrupted frame at arch_enter's return, on the kernel stack with interrupts enabled.
 proc proc_unwind(f: @IrqFrame) in irq
-    f.rip <- proc_ctx.recover_rip
-    f.rsp <- proc_ctx.kernel_rsp
-    f.rflags <- f.rflags | RUN_RFLAGS_IF
+    arch_frame_resume(f, proc_ctx.kernel_rsp, proc_ctx.recover_rip)
 end
 
 -- Saves an interrupted frame as the registers of a process.
 proc proc_save_frame(c: @ProcCtx, f: @IrqFrame) in irq
-    c.rax <- f.rax
-    c.rbx <- f.rbx
-    c.rcx <- f.rcx
-    c.rdx <- f.rdx
-    c.rsi <- f.rsi
-    c.rdi <- f.rdi
-    c.rbp <- f.rbp
-    c.r8 <- f.r8
-    c.r9 <- f.r9
-    c.r10 <- f.r10
-    c.r11 <- f.r11
-    c.r12 <- f.r12
-    c.r13 <- f.r13
-    c.r14 <- f.r14
-    c.r15 <- f.r15
-    c.rip <- f.rip
-    c.rflags <- f.rflags
-    c.rsp <- f.rsp
-    c.cs <- f.cs
-    c.ss <- f.ss
+    arch_ctx_save(c, f)
 end
 
 -- A fault of the current process on the page at addr that is not there: it goes back to the kernel with its registers, which fills the page or ends it (ADR 0074); host tests call it with frames of their own.
 proc proc_page_fault(f: @IrqFrame, addr: u64) in irq
     p = &procs[proc_current]
     proc_save_frame(&p.ctx, f)
-    p.fault_vector <- f.vector
-    p.fault_rip <- f.rip
+    p.fault_vector <- arch_frame_vector(f)
+    p.fault_rip <- arch_frame_pc(f)
     p.fault_addr <- addr
     proc_why <- PROC_WHY_PAGE
     proc_unwind(f)
@@ -1664,15 +1298,14 @@ end
 proc proc_recover(f: @IrqFrame) -> bool in irq
     if proc_current == PROC_NONE then return run_recover(f) end
     p = &procs[proc_current]
-    if not proc_in_region(p, f.rip) then return false end
-    if f.vector == RUN_PAGE_FAULT and f.error & 1 == 0 then
-        proc_page_fault(f, cpu.cr2())
+    if not proc_in_region(p, arch_frame_pc(f)) then return false end
+    if arch_frame_missing(f) then
+        proc_page_fault(f, arch_frame_fault_addr(f))
         return true
     end
-    p.fault_vector <- f.vector
-    p.fault_rip <- f.rip
-    p.fault_addr <- 0
-    if f.vector == RUN_PAGE_FAULT then p.fault_addr <- cpu.cr2() end
+    p.fault_vector <- arch_frame_vector(f)
+    p.fault_rip <- arch_frame_pc(f)
+    p.fault_addr <- arch_frame_fault_addr(f)
     proc_why <- PROC_WHY_FAULT
     proc_unwind(f)
     return true
@@ -1686,7 +1319,7 @@ proc proc_watchdog(f: @IrqFrame) in irq
     end
     proc_slice_steps <- proc_slice_steps + 1
     p = &procs[proc_current]
-    if proc_slice_steps < 2 or not proc_in_region(p, f.rip) then return end
+    if proc_slice_steps < 2 or not proc_in_region(p, arch_frame_pc(f)) then return end
     proc_save_frame(&p.ctx, f)
     proc_why <- PROC_WHY_PREEMPTED
     proc_unwind(f)
@@ -1726,10 +1359,10 @@ proc proc_start_as(path: @u8, len: u64, name: @u8, name_len: u64, uid: u32, admi
     base = proc_window_of(i)
     if compile_busy() then return PROC_START_DIAG end
     compile_open(uid, admin)
-    write = trust @u64 &proc_write_gate_entry
-    call = trust @u64 &proc_call_gate_entry
-    trap = trust @u64 &proc_trap_gate_entry
-    index = trust @u64 &proc_index_gate_entry
+    write = arch_gate_write()
+    call = arch_gate_call()
+    trap = arch_gate_trap()
+    index = arch_gate_index()
     at = base
     cap = proc_win_size
     paged = atomic.load(&proc_paged) != 0
@@ -1743,7 +1376,7 @@ proc proc_start_as(path: @u8, len: u64, name: @u8, name_len: u64, uid: u32, admi
     dbg = &proc_dbg
     enter compile do
         run_page_text <- paged
-        loaded <- run_load_into(path, len, flags & PROC_SPAWN_TEST == 0, trust @u8 base, cap, stack, write^, call^, trap^, index^)
+        loaded <- run_load_into(path, len, flags & PROC_SPAWN_TEST == 0, trust @u8 base, cap, stack, write, call, trap, index)
         run_page_text <- false
         blob <- run_blob_len()
         bss <- run_bss_len()
@@ -1792,17 +1425,9 @@ proc proc_start_as(path: @u8, len: u64, name: @u8, name_len: u64, uid: u32, admi
     p.args_len <- args_len
     if p.args_len > PROC_ARGS_MAX then p.args_len <- PROC_ARGS_MAX end
     mem.copy(&p.args[0], args, p.args_len)
-    mem.set(trust @u8 &p.ctx, 0, sizeof(ProcCtx))
-    fpu_fresh(p.fpu)
+    arch_fpu_fresh(p.fpu)
     top = (at + cap) & ~0xF
-    ret = trust @u64 (top - 8)
-    returned = trust @u64 &proc_return_gate_entry
-    ret^ <- returned^
-    p.ctx.rip <- at
-    p.ctx.rsp <- top - 8
-    p.ctx.rflags <- PROC_RFLAGS
-    p.ctx.cs <- proc_cs
-    p.ctx.ss <- proc_ss
+    arch_ctx_call(&p.ctx, at, top, arch_gate_return())
     p.ticks <- 0
     p.window_ticks <- 0
     p.cpu_pct <- 0
@@ -1901,7 +1526,7 @@ proc proc_start_guest(name: @u8, name_len: u64, uid: u32, admin: bool, slot: u64
     p.away <- false
     atomic.store(&p.pins, 0)
     p.guest <- slot + 1
-    vm_guests[slot % VM_SLOTS].entry <- i
+    virt_guest_entry(slot, i)
     out^ <- p.pid
     return PROC_START_OK
 end
@@ -2006,7 +1631,7 @@ proc proc_end(i: u64, outcome: u64, code: u64) in any
     end
     -- A program's threads end with it, and so do the pins of services that never answer and its streams to guests (M64a).
     atomic.store(&p.pins, 0)
-    vm_stream_close_pid(p.pid)
+    virt_streams_close(p.pid)
     if proc_audio_owner == p.pid then
         proc_audio_owner <- 0
         proc_audio_hook(PROC_AUDIO_STOP, &proc_clip[0], 0, 0)
@@ -2032,7 +1657,7 @@ proc proc_end(i: u64, outcome: u64, code: u64) in any
     proc_tell_parent(p)
     -- A guest's VMCS, memory and slot go back with its entry (M58); no core holds the VMCS, since every slice ends with vmclear.
     if p.guest != 0 then
-        vm_end(p.guest - 1)
+        virt_guest_end(p.guest - 1)
         p.guest <- 0
     end
 end
@@ -2105,7 +1730,7 @@ end
 -- True while a process could run on the first core or an entry came back from a core, so the main loop does not sleep.
 proc proc_ready() -> bool in any
     if sched_len(0) > 0 or sched_len(sched_nq) > 0 then return true end
-    now = pit_ticks()
+    now = arch_ticks()
     for i in 0 .. proc_slots do
         p = &procs[i]
         if p.used and p.own == SCHED_OWN_KERNEL then
@@ -2121,9 +1746,7 @@ end
 -- True when the halted guest of entry p has an interrupt to take: its devices are sampled now, which the first core may do while the entry is in the kernel's hands and no core runs it (M59b).
 proc proc_halt_wakes(p: @Process) -> bool in any
     if p.guest == 0 then return false end
-    g = &vm_guests[(p.guest - 1) % VM_SLOTS]
-    vmint_poll(g, cpu.rdtsc())
-    return vmint_pending(g)
+    return virt_guest_pending(p.guest - 1)
 end
 
 -- The CPU share of every live process over the last second, as percent.
@@ -2253,18 +1876,18 @@ end
 
 -- Notes how long a device waited for the main loop; called at the start of each round.
 proc proc_note_latency() in any
-    if timer_tsc_ms == 0 then return end
-    k = irq_take_key() * 1000 / timer_tsc_ms
+    if arch_cycles_per_ms() == 0 then return end
+    k = irq_take_key() * 1000 / arch_cycles_per_ms()
     if k > proc_key_lat then proc_key_lat <- k end
     w = irq_take_wait()
     if w == 0 then return end
-    us = w * 1000 / timer_tsc_ms
+    us = w * 1000 / arch_cycles_per_ms()
     if us > proc_lat_now then proc_lat_now <- us end
 end
 
 -- One round of the scheduler from the main loop: rolls the CPU window, takes back what the cores handed back, wakes sleepers, queues what became ready, and runs the best entry of the first core's queue for a slice of 1 ms.
 proc proc_poll() in thread
-    now = pit_ticks()
+    now = arch_ticks()
     if now >= proc_window_end then
         proc_window_end <- now + PROC_WINDOW
         proc_roll_window()
@@ -2306,12 +1929,12 @@ proc proc_poll() in thread
     proc_cur_ctx <- trust u64 &p.ctx
     proc_slice_steps <- 0
     proc_why <- PROC_WHY_NONE
-    t0 = timer_us()
-    if p.fpu != 0 then fpu_load(p.fpu) end
-    proc_enter(proc_cur_ctx)
-    if p.fpu != 0 then fpu_save(p.fpu) end
-    var used = timer_since(t0)
-    if timer_tsc_ms == 0 then used <- proc_slice_steps * 1000 end
+    t0 = arch_us()
+    if p.fpu != 0 then arch_fpu_load(p.fpu) end
+    arch_enter(proc_cur_ctx)
+    if p.fpu != 0 then arch_fpu_save(p.fpu) end
+    var used = arch_since(t0)
+    if arch_cycles_per_ms() == 0 then used <- proc_slice_steps * 1000 end
     proc_current <- PROC_NONE
     proc_bsp_busy <- proc_bsp_busy + used
     sched_charge(i, used)
@@ -2367,7 +1990,7 @@ proc proc_after(i: u64) in thread
         -- No frame is left above the low mark: the entry waits while the main loop takes pages out.
         if r == PROC_PAGE_WAIT then
             p.state <- PROC_PAGE
-            p.page_since <- timer_us()
+            p.page_since <- arch_us()
             return
         end
         why <- PROC_WHY_FAULT
@@ -2473,51 +2096,31 @@ proc proc_cores() in thread
     end
 end
 
--- The probe selftest smp runs on each core: its mailbox's index plus 0x5A00, returned through the return gate.
-asm proc proc_core_probe() -> u64
-    mov ecx, 0xC0000101
-    rdmsr
-    shl rdx, 32
-    or rax, rdx
-    mov rax, [rax + 200]
-    add rax, 0x5A00
-    ret
-end
-
 -- Runs the probe on every core in turn on a stack of one page and checks each answer.
 proc proc_smp_selftest() -> bool in boot
     if not smp_on then return true end
     stack = pmm_alloc()
     if stack == 0 then return false end
     var ok = true
-    probe = trust @u64 &proc_core_probe_entry
-    returned = trust @u64 &proc_return_gate_entry
+    probe = arch_core_probe()
+    returned = arch_gate_return()
     for k in 0 .. smp_count do
         c = &core_slots[k]
-        mem.set(trust @u8 &c.ctx, 0, sizeof(ProcCtx))
         top = stack + FRAME_SIZE - 16
-        ret = trust @u64 (top - 8)
-        ret^ <- returned^
-        c.ctx.rip <- probe^
-        c.ctx.rsp <- top - 8
-        c.ctx.rflags <- PROC_RFLAGS
-        c.ctx.cs <- proc_cs
-        c.ctx.ss <- proc_ss
+        arch_ctx_call(&c.ctx, probe, top, returned)
         c.base <- 0
         c.cap <- 0
         c.stop <- 0
         atomic.store(&c.probe, CORE_PROBE_ASK)
         smp_wake(k)
-        until = pit_ticks() + 100
-        while atomic.load(&c.probe) != CORE_PROBE_DONE and pit_ticks() < until do cpu.hlt() end
+        until = arch_ticks() + 100
+        while atomic.load(&c.probe) != CORE_PROBE_DONE and arch_ticks() < until do cpu.hlt() end
         if atomic.load(&c.probe) != CORE_PROBE_DONE or c.why != PROC_WHY_RETURNED or c.ret != 0x5A00 + k then ok <- false end
         atomic.store(&c.probe, 0)
     end
     pmm_free(stack)
     return ok
 end
-
-static proc_core_probe_entry : proc() -> u64 = proc_core_probe
 
 -- The number of the core process i runs on, 0 for the first core or none.
 proc proc_core_of(i: u64) -> u64 in any
@@ -3185,7 +2788,7 @@ proc proc_service(n: u64, p: @u8, b: u64, c: u64) -> u64 in thread
     pr = &procs[mi]
     -- The file services run inside the domain fs, on this core as on the others (ADR 0070).
     if proc_file_number(n) then
-        if proc_files_away() then proc_away_now() end
+        if proc_files_away() then arch_away() end
         var r: u64 = 0
         atomic.add(&pr.pins, 1)
         enter fs do
@@ -3204,7 +2807,7 @@ end
 -- Yields inside a blocking service without its pin, so that the program's pages may go out meanwhile (ADR 0076); memory the service touches afterwards is checked again.
 proc proc_block_now(pr: @Process) in thread
     atomic.add(&pr.pins, PROC_NONE)
-    proc_yield_now()
+    arch_yield()
     atomic.add(&pr.pins, 1)
 end
 
@@ -3213,7 +2816,7 @@ proc proc_serve(me: @Process, mi: u64, pr: @Process, n: u64, p: @u8, b: u64, c: 
     addr = trust u64 p
     if n == PROC_SYS_EXIT then
         proc_ret <- b
-        proc_leave(PROC_WHY_EXIT)
+        arch_leave(PROC_WHY_EXIT)
         return 0
     elif n == PROC_SYS_YIELD then
         me.state <- PROC_READY
@@ -3221,13 +2824,13 @@ proc proc_serve(me: @Process, mi: u64, pr: @Process, n: u64, p: @u8, b: u64, c: 
         return 0
     elif n == PROC_SYS_SLEEP then
         me.state <- PROC_SLEEP
-        me.wake_at <- pit_ticks() + (b + PROC_TICK_MS - 1) / PROC_TICK_MS
+        me.wake_at <- arch_ticks() + (b + PROC_TICK_MS - 1) / PROC_TICK_MS
         proc_block_now(pr)
         return 0
     elif n == PROC_SYS_TIME then
         if b == 1 then return clock_unix() end
         if b == 2 then return clock_local() end
-        return pit_ticks() * PROC_TICK_MS
+        return arch_ticks() * PROC_TICK_MS
     elif n == PROC_SYS_WINDOW then
         if not proc_range_ok(pr, addr, sizeof(WinReq)) then return proc_fail(pr, PROC_E_ARG) end
         return proc_req_done(me, pr, addr, sizeof(WinReq), proc_sys_window(pr, trust @WinReq proc_req_in(me, addr, sizeof(WinReq))))
@@ -3266,7 +2869,7 @@ proc proc_serve(me: @Process, mi: u64, pr: @Process, n: u64, p: @u8, b: u64, c: 
         if procs[i].uid != pr.uid and not pr.admin then return proc_fail(pr, FS_E_DENIED) end
         if i == mi then
             proc_end(i, PROC_END_KILLED, 0)
-            proc_leave(PROC_WHY_KILLED)
+            arch_leave(PROC_WHY_KILLED)
         end
         proc_kill_index(i)
         return 0
@@ -3410,159 +3013,24 @@ proc proc_serve(me: @Process, mi: u64, pr: @Process, n: u64, p: @u8, b: u64, c: 
         return smp_online()
     elif n == PROC_SYS_GUEST_ASK then
         if not proc_range_ok(pr, addr, sizeof(ProcGuestAskReq)) then return proc_fail(pr, PROC_E_ARG) end
-        return proc_req_done(me, pr, addr, sizeof(ProcGuestAskReq), proc_sys_guest_ask(me, pr, trust @ProcGuestAskReq proc_req_in(me, addr, sizeof(ProcGuestAskReq))))
+        return proc_req_done(me, pr, addr, sizeof(ProcGuestAskReq), virt_sys_guest_ask(me, pr, trust @ProcGuestAskReq proc_req_in(me, addr, sizeof(ProcGuestAskReq))))
     elif n == PROC_SYS_GUEST_SHM then
-        return proc_sys_guest_shm(pr, b)
+        return virt_sys_guest_shm(pr, b)
     elif n == PROC_SYS_GUEST_OPEN then
         if not proc_range_ok(pr, addr, sizeof(ProcGuestOpenReq)) then return proc_fail(pr, PROC_E_ARG) end
-        return proc_req_done(me, pr, addr, sizeof(ProcGuestOpenReq), proc_sys_guest_open(me, pr, trust @ProcGuestOpenReq proc_req_in(me, addr, sizeof(ProcGuestOpenReq))))
+        return proc_req_done(me, pr, addr, sizeof(ProcGuestOpenReq), virt_sys_guest_open(me, pr, trust @ProcGuestOpenReq proc_req_in(me, addr, sizeof(ProcGuestOpenReq))))
     elif n == PROC_SYS_GUEST_READ then
         if not proc_range_ok(pr, addr, sizeof(ProcGuestReadReq)) then return proc_fail(pr, PROC_E_ARG) end
-        return proc_req_done(me, pr, addr, sizeof(ProcGuestReadReq), proc_sys_guest_read(me, pr, trust @ProcGuestReadReq proc_req_in(me, addr, sizeof(ProcGuestReadReq))))
+        return proc_req_done(me, pr, addr, sizeof(ProcGuestReadReq), virt_sys_guest_read(me, pr, trust @ProcGuestReadReq proc_req_in(me, addr, sizeof(ProcGuestReadReq))))
     elif n == PROC_SYS_GUEST_CLOSE then
-        if b == 0 or not vm_stream_owned(b - 1, pr.pid) then return VM_ASK_NO_STREAM end
-        vm_stream_close(b - 1)
-        return VM_ASK_OK
+        return virt_sys_guest_close(pr, b)
     elif n == PROC_SYS_GUEST_FIND then
         if not proc_range_ok(pr, addr, sizeof(ProcGuestFindReq)) then return proc_fail(pr, PROC_E_ARG) end
-        return proc_sys_guest_find(pr, trust @ProcGuestFindReq proc_req_in(me, addr, sizeof(ProcGuestFindReq)))
+        return virt_sys_guest_find(pr, trust @ProcGuestFindReq proc_req_in(me, addr, sizeof(ProcGuestFindReq)))
     elif n == PROC_SYS_AUDIO then
         return proc_sys_audio(pr, p, addr, b, c)
     end
     return proc_fail(pr, PROC_E_ARG)
-end
-
--- Lets the thread me of program pr wait for a stream: a yield for the first PROC_ASK_SPINS empty rounds, then a tick's sleep per round.
-proc proc_guest_wait(me: @Process, pr: @Process, idle: u64) in thread
-    if idle <= PROC_ASK_SPINS then
-        me.state <- PROC_READY
-    else
-        me.state <- PROC_SLEEP
-        me.wake_at <- pit_ticks() + 1
-    end
-    proc_block_now(pr)
-end
-
--- Service 54: opens a stream of program pr to the daemon of the guest r.id and waits until its request went out; the code, with the handle (the stream's index plus one) in r.handle; PROC_SYS_FAIL for a request outside the program.
-proc proc_sys_guest_open(me: @Process, pr: @Process, r: @ProcGuestOpenReq) -> u64 in thread
-    r.handle <- 0
-    if r.n > VM_ASK_MAX then return VM_ASK_TOO_BIG end
-    if not proc_range_ok(pr, r.req, r.n) then return proc_fail(pr, PROC_E_ARG) end
-    var s: u64 = 0
-    code = vm_stream_open(pr.pid, r.id, pr.uid, pr.admin, trust @u8 r.req, r.n, &s)
-    if code != VM_ASK_OK then return code end
-    var idle: u64 = 0
-    loop
-        if not vm_stream_owned(s, pr.pid) then return VM_ASK_NO_STREAM end
-        c = vm_stream_sent(s)
-        if c == VM_ASK_OK then
-            r.handle <- s + 1
-            return VM_ASK_OK
-        end
-        if c != VM_STREAM_WAIT then
-            vm_stream_close(s)
-            return c
-        end
-        if vm_stream_at(s).moved then idle <- 0 else idle <- idle + 1 end
-        proc_guest_wait(me, pr, idle)
-    end
-    return VM_ASK_NO_STREAM
-end
-
--- Service 55: puts the next whole frame of the stream r.handle into r.out, waiting while none is complete; the code with the frame's length in r.got, VM_ASK_OK with r.got 0 at the stream's end; PROC_SYS_FAIL for a buffer outside the program, which ends the stream.
-proc proc_sys_guest_read(me: @Process, pr: @Process, r: @ProcGuestReadReq) -> u64 in thread
-    r.got <- 0
-    if r.handle == 0 or not vm_stream_owned(r.handle - 1, pr.pid) then return VM_ASK_NO_STREAM end
-    s = r.handle - 1
-    var idle: u64 = 0
-    loop
-        if not vm_stream_owned(s, pr.pid) then return VM_ASK_NO_STREAM end
-        if not proc_range_ok(pr, r.out, r.cap) then
-            vm_stream_fail(s, VM_ASK_ARG)
-            return proc_fail(pr, PROC_E_ARG)
-        end
-        var got: u64 = 0
-        code = vm_stream_read(s, trust @u8 r.out, r.cap, &got)
-        if code != VM_STREAM_WAIT then
-            r.got <- got
-            return code
-        end
-        if vm_stream_at(s).moved then idle <- 0 else idle <- idle + 1 end
-        proc_guest_wait(me, pr, idle)
-    end
-    return VM_ASK_NO_STREAM
-end
-
--- Service 57: the process id of the newest live guest started from /vm/<name>/ that program pr's user may reach, 0 for none; PROC_SYS_FAIL for a name outside the program.
-proc proc_sys_guest_find(pr: @Process, r: @ProcGuestFindReq) -> u64 in thread
-    if r.n == 0 or r.n > VMBOOT_NAME_MAX then return 0 end
-    if not proc_range_ok(pr, r.name, r.n) then return proc_fail(pr, PROC_E_ARG) end
-    var name: [u8; 32]
-    mem.copy(&name[0], trust @u8 r.name, r.n)
-    return vm_guest_find(&name[0], r.n, pr.uid, pr.admin)
-end
-
--- Service 53: the id of the shared memory of the guest with process id pid, 0 when it has none or the program's user may not reach it.
-proc proc_sys_guest_shm(pr: @Process, pid: u64) -> u64 in thread
-    k = vm_guest_of(pid, pr.uid, pr.admin)
-    if k == VM_NONE then return 0 end
-    return vmshm_id(&vm_guests[k % VM_SLOTS])
-end
-
--- The framed request of service 52, filled from the program's bytes right before each attempt to send, so no yield lies between.
-static proc_ask_msg : [u8; 65536]
-
--- Service 52: sends the program's request to the daemon of the guest r.guest and puts the answer into r.out, waiting in rounds that yield, then sleep a tick each; the code, also in r.code, with the answer's length in r.got; PROC_SYS_FAIL for a buffer outside the program.
-proc proc_sys_guest_ask(me: @Process, pr: @Process, r: @ProcGuestAskReq) -> u64 in thread
-    r.got <- 0
-    r.code <- VM_ASK_OK
-    if r.n > VM_ASK_MAX then
-        r.code <- VM_ASK_TOO_BIG
-        return r.code
-    end
-    if not proc_range_ok(pr, r.req, r.n) or not proc_range_ok(pr, r.out, r.cap) then return proc_fail(pr, PROC_E_ARG) end
-    var a: VmAsk
-    if not vm_ask_begin(&a, r.guest, pr.uid, pr.admin, r.cap) then
-        r.code <- a.code
-        return r.code
-    end
-    var buf: [u8; 512]
-    var off: u64 = 0
-    var idle: u64 = 0
-    while a.phase != VM_ASK_DONE do
-        var framed: u64 = 0
-        if a.phase == VM_ASK_SEND then
-            if not proc_range_ok(pr, r.req, r.n) then
-                vm_ask_end(&a, VM_ASK_ARG)
-                break
-            end
-            framed <- vm_ask_frame(&proc_ask_msg[0], trust @u8 r.req, r.n)
-        end
-        m = vm_ask_step(&a, &proc_ask_msg[0], framed, &buf[0], 512)
-        if m != 0 then
-            if off + m > r.cap or not proc_range_ok(pr, r.out + off, m) then
-                vm_ask_end(&a, VM_ASK_ARG)
-                break
-            end
-            mem.copy(trust @u8 (r.out + off), &buf[0], m)
-            off <- off + m
-        end
-        if a.phase != VM_ASK_DONE and not a.moved then
-            idle <- idle + 1
-            if idle <= PROC_ASK_SPINS then
-                me.state <- PROC_READY
-            else
-                me.state <- PROC_SLEEP
-                me.wake_at <- pit_ticks() + 1
-            end
-            proc_block_now(pr)
-        elif a.moved then
-            idle <- 0
-        end
-    end
-    r.got <- off
-    r.code <- a.code
-    return r.code
 end
 
 -- True for the services on files: they run inside the domain fs on the caller's core.
@@ -3659,12 +3127,6 @@ proc proc_sys_thread(i: u64, r: @ProcThreadReq) -> u64 in thread
         w.stacks <- w.stacks | bit
         atomic.store(&m.stacks, w.stacks)
     end
-    -- The thread starts as if called with its argument: the return address at the top of the frame, the argument above it.
-    ret = trust @u64 (top - 16)
-    returned = trust @u64 &proc_return_gate_entry
-    ret^ <- returned^
-    arg = trust @u64 (top - 8)
-    arg^ <- r.arg
     t = &procs[j]
     proc_next_pid <- proc_next_pid + 1
     t.used <- true
@@ -3685,13 +3147,9 @@ proc proc_sys_thread(i: u64, r: @ProcThreadReq) -> u64 in thread
     t.cwd_len <- m.cwd_len
     mem.copy(&t.cwd[0], &m.cwd[0], m.cwd_len)
     t.args_len <- 0
-    mem.set(trust @u8 &t.ctx, 0, sizeof(ProcCtx))
-    fpu_fresh(t.fpu)
-    t.ctx.rip <- r.entry
-    t.ctx.rsp <- top - 16
-    t.ctx.rflags <- PROC_RFLAGS
-    t.ctx.cs <- proc_cs
-    t.ctx.ss <- proc_ss
+    arch_fpu_fresh(t.fpu)
+    -- The thread starts as if called with its argument.
+    arch_ctx_call_arg(&t.ctx, r.entry, top, arch_gate_return(), r.arg)
     t.ticks <- 0
     t.window_ticks <- 0
     t.cpu_pct <- 0
@@ -4065,51 +3523,43 @@ static proc_core_flush : proc(u64, u32, u32, u32, u32) in desk in desk = proc_co
 
 -- Draws the window of the entry i on core c as sys_flush asked; false without a window, which the first core then refuses.
 proc proc_core_flush_service(c: @Core, i: u64) -> bool in core
-    sp = c.ctx.rsp
-    a = trust @u64 sp
     me = &sched_procs[i]
     var mi = i
     if me.owner != PROC_NONE then mi <- me.owner end
     pr = &sched_procs[mi]
     w = pr.win
     if w == PROC_NONE then return false end
-    b = a[2]
-    cc = a[1]
-    -- The desktop may read windows mapped since this core's last cr3 load.
-    core_flush()
+    b = arch_ctx_gate_arg(&c.ctx, 2)
+    cc = arch_ctx_gate_arg(&c.ctx, 3)
+    -- The desktop may read windows mapped since this core's last flush.
+    arch_tlb_flush()
     enter desk do
         proc_core_flush(w, (b >> 32) as u32, (b & 0xFFFFFFFF) as u32, (cc >> 32) as u32, (cc & 0xFFFFFFFF) as u32)
     end
-    c.ctx.rax <- 0
-    c.ctx.rip <- a[0]
-    c.ctx.rsp <- sp + 8
+    arch_ctx_return(&c.ctx, 0)
     atomic.add(&c.desk, 1)
     return true
 end
 
 -- Runs the file service or the flush the entry i asked for on core c, inside its domain, and makes the entry return from the call gate with its answer; false for every other service, which goes to the first core.
 proc proc_core_service(c: @Core, i: u64) -> bool in core
-    sp = c.ctx.rsp
-    a = trust @u64 sp
-    n = a[4]
+    n = arch_ctx_gate_arg(&c.ctx, 0)
     if n == PROC_SYS_FLUSH then return proc_core_flush_service(c, i) end
     if not proc_file_number(n) then return false end
     me = &sched_procs[i]
     var mi = i
     if me.owner != PROC_NONE then mi <- me.owner end
     pr = &sched_procs[mi]
-    arg = trust @u8 a[3]
-    b = a[2]
-    cc = a[1]
+    arg = trust @u8 arch_ctx_gate_arg(&c.ctx, 1)
+    b = arch_ctx_gate_arg(&c.ctx, 2)
+    cc = arch_ctx_gate_arg(&c.ctx, 3)
     var r: u64 = 0
     atomic.add(&pr.pins, 1)
     enter fs do
         r <- proc_file_service(me, pr, n, arg, b, cc)
     end
     atomic.add(&pr.pins, CORE_NONE)
-    c.ctx.rax <- r
-    c.ctx.rip <- a[0]
-    c.ctx.rsp <- sp + 8
+    arch_ctx_return(&c.ctx, r)
     atomic.add(&c.files, 1)
     return true
 end
@@ -4147,7 +3597,7 @@ end
 
 -- At the end of each second: swap stalls while programs waited for pages more than a tenth of the time they waited and ran.
 proc proc_swap_window() in thread
-    now = timer_us()
+    now = arch_us()
     for i in 0 .. proc_slots do
         p = &procs[i]
         if p.used and p.state == PROC_PAGE then
@@ -4231,7 +3681,7 @@ proc proc_swap_poll() in thread
         if not waiting and pmm_frames_left() >= proc_swap_low then break end
     end
     if not waiting then return end
-    now = timer_us()
+    now = arch_us()
     for i in 0 .. proc_slots do
         p = &procs[i]
         if p.used and p.state == PROC_PAGE and atomic.load(&p.own) == SCHED_OWN_KERNEL then

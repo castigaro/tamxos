@@ -6,7 +6,7 @@ use super::host_tests::run_program;
 use super::sema::check_with;
 use super::sema_tests::{fails, ok, KMAIN};
 
-/// A descriptor table in the guest and the readers that copy one value out, as kernel/guestmem.tmxl does.
+/// A descriptor table in the guest and the readers that copy one value out, as kernel/virt/guestmem.tmxl does.
 const READERS: &str = "record Desc
     addr : u64
     len : u32

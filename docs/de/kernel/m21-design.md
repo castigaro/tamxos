@@ -78,7 +78,7 @@ proc <p>_selftest() -> bool in any        -- the card is set up and its MAC is n
   vom Chip entfernt, Broadcast angenommen, kein Multicast-Filter
   (Multicast also auch annehmen).
 - **Warten.** Jedes Warten pollt mit einem Zeitlimit, gemessen mit
-  `pit_ticks()`, und endet auch nach 200 Millionen `cpu.pause()` ohne
+  `arch_ticks()`, und endet auch nach 200 Millionen `cpu.pause()` ohne
   Tick, wie in M20.
 - **Interrupts.** Der Treiber schaltet nur die Empfangs- und Link-Ursachen
   im Maskenregister des Chips ein. Nach einem erfolgreichen Probe ruft
@@ -94,7 +94,7 @@ proc <p>_selftest() -> bool in any        -- the card is set up and its MAC is n
   `static <p>_map : proc(u64, u64) -> bool = pci_map_uncached`, das
   Protokoll über `static <p>_log : proc(@u8, u64) = serial_line_bytes`,
   die Uhr für die Zeitlimits über `static <p>_clock : proc() -> u64 =
-  pit_ticks`.
+  arch_ticks`.
   Das Modell des Tests beobachtet die Schreibzugriffe auf das
   Tail-Register, verbraucht Sendedeskriptoren, füllt Empfangsdeskriptoren
   mit Frames, die es liefern will, und setzt die Done-Bits.

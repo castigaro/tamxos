@@ -195,7 +195,7 @@ ineinander oder in Ganzzahlen, außer über `trust`
 | ein Arena-Name | ein Element dieser Arena | wie `mem`, in Prozeduren der Lebensdauer der Arena ([unten](#arenen-und-lebensdauern)) |
 
 ```
-static com1 : port@u8 = 0x3F8          -- serial.tmxl: COM1 base port
+static com1 : port@u8 = 0x3F8          -- arch/x86/uart.tmxl: COM1 base port
 
 proc serial_putc(c: u8) in any
     while com1[5] & LSR_THR_EMPTY == 0 do cpu.pause() end   -- in al, dx on 0x3FD
@@ -550,8 +550,11 @@ er nur berührt, was der erste Kern mit ihm teilt:
 - `core`-Code ruft `core`-Prozeduren und **kernsichere** `any`-Prozeduren
   auf. Eine `any`-Prozedur ist kernsicher, wenn sie kein Static außerhalb
   von `in core` benutzt, über keinen Prozedurwert aufruft, kein
-  `sys`-Intrinsic benutzt, kein `asm proc` ist und nur kernsichere
-  Prozeduren aufruft. Der Checker ermittelt das über das ganze Programm,
+  `sys`-Intrinsic benutzt, kein `asm proc` ist, dessen Rumpf ein Static
+  oder eine Prozedur des Programms nennt, und nur kernsichere Prozeduren
+  aufruft. Ein `asm proc`, dessen Rumpf keins von beiden nennt, ist wie
+  ein Intrinsic sicher, auch für `worker` und die Domains (M89a, ADR
+  0135). Der Checker ermittelt das über das ganze Programm,
   nachdem jeder Rumpf geprüft ist, und nennt den ersten Grund: „cannot call
   'lapic_write' (context any) from context core: it calls through a
   procedure value“.
@@ -593,8 +596,8 @@ einem Übersetzungsfehler:
 - `worker`-Code ruft `worker`-Prozeduren und **workersichere**
   `any`-Prozeduren auf: solche, die kein Static außer geteilten und
   bewachten benutzen, über keinen Prozedurwert außer einem `in worker`
-  aufrufen, keine `asm proc` sind und nur workersichere Prozeduren
-  aufrufen. Wie bei `core` rechnet der Checker das nach allen Rümpfen
+  aufrufen, keine `asm proc` sind, die ein Static oder eine Prozedur
+  nennt, und nur workersichere Prozeduren aufrufen. Wie bei `core` rechnet der Checker das nach allen Rümpfen
   aus und nennt den ersten Grund: „cannot call 'touch' (context any) from
   context worker: it calls 'deeper', which is not worker-safe“.
   `sys`-Intrinsics sind erlaubt.
@@ -627,7 +630,8 @@ also keine Sperre, und der Prüfer macht jeden Weg hinein ausdrücklich.
   „cannot call 'add_file' (context fs) from context thread“.
 - **`any`-Prozeduren** tragen mit, was sie erreichen: die Domains, deren
   Statics sie benutzen, und die Statics des ersten Kerns, also jedes
-  einfache Static, `asm`-Prozeduren und Aufrufe über Werte. Wie bei `core`
+  einfache Static, `asm`-Prozeduren, die ein Static oder eine Prozedur
+  nennen, und Aufrufe über Werte. Wie bei `core`
   überträgt der Prüfer das nach allen Rümpfen vom Aufgerufenen auf den
   Aufrufer, über die Aufrufe außerhalb von `enter`, und prüft jeden Aufruf
   aus einem anderen Kontext: Aus einer Domain darf eine `any`-Prozedur nur

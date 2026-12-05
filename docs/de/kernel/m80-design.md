@@ -85,19 +85,19 @@ VS-Code-Erweiterung färbt die Literale und `float.*`.
 
 ## Der Kernel
 
-- `kernel/fpu.tmxl`: `fpu_enable` löscht CR0.EM und TS, setzt MP, setzt
+- `kernel/arch/x86/fpu.tmxl`: `fpu_enable` löscht CR0.EM und TS, setzt MP, setzt
   CR4.OSFXSR und OSXMMEXCPT und löscht EFER.FFXSR; kmain ruft es vor
   `smp_init` auf, dessen Trampolin den Kernen dasselbe CR0 und CR4 gibt
-  (`smp_cr4() & 0x6B0`). `fpu_fresh` schreibt den frischen Zustand
+  (`smp_cr4() & 0x6B0`). `fpu_fresh` (seit M85d `arch_fpu_fresh`) schreibt den frischen Zustand
   (alles null außer FCW 0x37F und MXCSR 0x1F80: Ausnahmen maskiert,
-  Rundung zum nächsten Wert); `fpu_load`, `fpu_save` und ihre Formen für
+  Rundung zum nächsten Wert); `fpu_load` (seit M85d `arch_fpu_load`), `fpu_save` (seit M85d `arch_fpu_save`) und ihre Formen für
   die Kerne sind `fxrstor` und `fxsave`.
 - `Process.fpu` (angehängt) zeigt auf den Bereich des Eintrags in einer
   Tabelle von `slots × 512` Bytes aus `smp_room` (`proc_fpu_setup`); der
   Start eines Programms und der Start eines Threads schreiben den
   frischen Zustand.
-- `proc_poll` lädt den Bereich direkt vor `proc_enter` und sichert ihn
-  direkt danach; `core_run` tut dasselbe rund um `core_enter`. Jeder
+- `proc_poll` lädt den Bereich direkt vor `proc_enter` (seit M85c `arch_enter`) und sichert ihn
+  direkt danach; `core_run` tut dasselbe rund um `core_enter` (seit M85c `arch_core_enter`). Jeder
   Rückweg eines Programms landet hinter diesen Aufrufen, und kein
   Kernel-Code dazwischen fasst SSE an: Der Kernel-Build weist Gleitkomma
   zurück, Interrupt-Einstiege sind Kernel-Code, und die asm-Prozeduren
@@ -107,7 +107,7 @@ VS-Code-Erweiterung färbt die Literale und `float.*`.
   (`vmx_guest_load`); das Programm, das vorher auf diesem Kern lief, hat
   seinen Zustand schon gesichert.
 - `run` und `test` laden den frischen Zustand vor dem Programm
-  (`run_fpu_reset` → `fpu_reset`), sodass sie keinen Rundungsmodus
+  (`run_fpu_reset` → `fpu_reset` (seit M85d `arch_fpu_reset`)), sodass sie keinen Rundungsmodus
   erben.
 - Host-Tests übergeben keinen Bereich (`Process.fpu` 0) und wechseln
   nichts, außer `proc_test`, das seinen Einträgen Bereiche gibt und

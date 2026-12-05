@@ -42,7 +42,7 @@ with the region and `proc_write`, `proc_service`, `proc_trap`.
 while the kernel runs), `uid`, `admin`, the region's `base` and `cap`,
 `blob`, `bss`, the name (the file's stem, at most 24 bytes), the
 working directory it was started in, the saved context `ctx`
-(`ProcCtx`: every general register, `rip`, `rflags`, `rsp`, `cs`, `ss`,
+(`ProcCtx` (since M85c in `kernel/arch/x86/ctx.tmxl`): every general register, `rip`, `rflags`, `rsp`, `cs`, `ss`,
 and `fresh` for a context that has never run), the slice accounting
 (`ticks` all in all, `window_ticks` and `cpu_pct` for the last
 second), the sleep deadline, the exit code and the outcome
@@ -59,8 +59,8 @@ one, else answers `too many processes`.
 All ways back into the kernel end at `proc_ctx.recover_rip` on
 `proc_ctx.kernel_rsp`, with `proc_why` saying why:
 
-- `proc_enter(c)` saves the callee-saved registers and the kernel stack
-  like `run_call`, loads `rsp`, `rip`, `rflags`, `cs` and `ss` of the
+- `proc_enter(c)` (since M85c `arch_enter` in `kernel/arch/x86/switch.tmxl`) saves the callee-saved registers and the kernel stack
+  like `run_call` (since M85c `arch_run_call` in `kernel/arch/x86/switch.tmxl`), loads `rsp`, `rip`, `rflags`, `cs` and `ss` of the
   context into an `iretq` frame on the kernel stack, restores the
   general registers from the context and executes `iretq`. A fresh
   context has `rip` at the program's entry, `rsp` at the stack top
@@ -76,11 +76,11 @@ All ways back into the kernel end at `proc_ctx.recover_rip` on
   (`run_unwind` does the same for `run`); otherwise it hands the frame
   to `run_recover`.
 - `proc_watchdog(f)` in the timer hook: counts the tick for the current
-  process and, once `pit_ticks() >= proc_slice_end` and `f.rip` lies in
+  process and, once `arch_ticks() >= proc_slice_end` and `f.rip` lies in
   the region, copies the frame into the context (`fresh` false), sets
   `PROC_WHY_PREEMPTED` and rewrites the frame; without a current process
   it calls `run_watchdog`.
-- `proc_yield_now()` (asm) is called by a blocking service on the
+- `proc_yield_now()` (since M85c `arch_yield`) (asm) is called by a blocking service on the
   process's stack: it stores `rbx`, `rbp`, `r12` to `r15`, the stack
   pointer and the address of its own `.resume` label into the context
   with `rflags` 0x202 and the kernel's selectors, sets
@@ -90,7 +90,7 @@ All ways back into the kernel end at `proc_ctx.recover_rip` on
 `proc_poll()` runs from the main loop once per round: it wakes sleepers
 whose deadline passed, rolls the CPU window every 100 ticks, picks the
 next `READY` process after the last one that ran (round robin), sets
-`proc_current`, `proc_slice_end = pit_ticks() + PROC_SLICE` (2 ticks),
+`proc_current`, `proc_slice_end = arch_ticks() + PROC_SLICE` (2 ticks),
 enters it and afterwards acts on `proc_why`: `RETURNED` ends it with
 the exit code, `FAULT` and `BOUNDS` write a line into the log and end
 it, `PREEMPTED` and `BLOCKED` keep it (`READY`, or `SLEEP`/`WAIT` as the
@@ -220,7 +220,7 @@ and reads the fault from its log.
 
 - Rule: the asm procedures use the field offsets of `ProcCtx`, so the
   record's order stays.
-- `proc_leave(why)` (asm) is the way back for a service that does not
+- `proc_leave(why)` (since M85c `arch_leave`) (asm) is the way back for a service that does not
   return to the program, beside `proc_returned`, `proc_trap` and
   `proc_yield_now`.
 - A new service changes `PROC_SYS_*` in the kernel and `SYS_*` in
@@ -230,7 +230,7 @@ and reads the fault from its log.
   when the session ends. `top` is also pumped from `ssh_step`.
   Shift+Insert arrives as `ESC[2;2~`; the clipboard is `proc_clip_*`.
 - The host test resumes through a real `iretq` with the host's
-  selectors (`proc_selectors`); `users_init` faults on the host, so
+  selectors (`proc_selectors` (since M85c `ctx_selectors` in `kernel/arch/x86/ctx.tmxl`, read by `arch_ctx_init`)); `users_init` faults on the host, so
   tests do not call it.
 - Since M49 the regions are windows, pointers are checked with
   `proc_range_ok` and every core has a TSS with interrupt stacks (see

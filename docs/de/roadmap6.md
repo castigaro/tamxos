@@ -141,7 +141,7 @@ auf `tamxos-next` die Seite des Shares mit QEMUs übergebener VGA, in
 `pass-test`.
 
 Erreicht am 10.11.2026 (ADR 0103, `docs/kernel/m69-design.md`): Geht
-die Anzeige an einen Gast, bittet `kernel/screenshare.tmxl` dessen
+die Anzeige an einen Gast, bittet `kernel/virt/screenshare.tmxl` dessen
 Dienst mit einer `desktop`-Anfrage um eine Region des gemeinsamen
 Speichers, kopiert die geänderten Kacheln des freigegebenen Bildschirms
 hinein und zählt eine Generation hoch, und der Viewer des Dienstes legt
@@ -335,7 +335,7 @@ TCP-Testmodus des Dienstes im Gast weiter und fragt ihn aus dem
 Container über eine Abbildung, die QEMU für den Test über QMP bekommt.
 
 Erreicht am 11.11.2026 (ADR 0105, `docs/kernel/m74-design.md`):
-`kernel/vmfwd.tmxl` verbindet jede auf einem weitergeleiteten Port
+`kernel/virt/vmfwd.tmxl` verbindet jede auf einem weitergeleiteten Port
 angenommene Verbindung mit einer vsock-Verbindung zum `tcp
 <Port>`-Relais des Dienstes, liest vom Client nur, solange der Gast
 mitkommt, und schließt jede Seite nach den letzten Bytes der anderen;

@@ -1,0 +1,2617 @@
+-- AArch64 instruction encoder, a port of seed/src/a64/types.rs and encode.rs: one 32-bit word per instruction, no optimizations (M86, ADR 0127).
+
+use "strings.tmxl"
+use "diag.tmxl"
+
+-- Operand kinds.
+const A64_OP_NONE: u64 = 0
+const A64_OP_REG: u64 = 1
+const A64_OP_FREG: u64 = 2
+const A64_OP_IMM: u64 = 3
+const A64_OP_SHIFT: u64 = 4
+const A64_OP_EXTEND: u64 = 5
+const A64_OP_MEM: u64 = 6
+const A64_OP_REL: u64 = 7
+const A64_OP_COND: u64 = 8
+const A64_OP_SYSREG: u64 = 9
+const A64_OP_PSTATE: u64 = 10
+const A64_OP_BARRIER: u64 = 11
+const A64_OP_SYSOP: u64 = 12
+
+-- Sizes of floating-point and SIMD registers.
+const A64_FS_S: u64 = 0
+const A64_FS_D: u64 = 1
+const A64_FS_Q: u64 = 2
+
+-- Shifts and extends in hardware order.
+const A64_LSL: u64 = 0
+const A64_LSR: u64 = 1
+const A64_ASR: u64 = 2
+const A64_ROR: u64 = 3
+const A64_UXTB: u64 = 0
+const A64_UXTH: u64 = 1
+const A64_UXTW: u64 = 2
+const A64_UXTX: u64 = 3
+const A64_SXTB: u64 = 4
+const A64_SXTH: u64 = 5
+const A64_SXTW: u64 = 6
+const A64_SXTX: u64 = 7
+
+-- How a memory operand adds to its base.
+const A64_IDX_OFF: u64 = 0
+const A64_IDX_PRE: u64 = 1
+const A64_IDX_POST: u64 = 2
+const A64_IDX_REG: u64 = 3
+
+-- The fields of msr with an immediate.
+const A64_PS_SPSEL: u64 = 0
+const A64_PS_DAIFSET: u64 = 1
+const A64_PS_DAIFCLR: u64 = 2
+
+-- Condition codes in hardware order.
+const A64_EQ: u64 = 0
+const A64_NE: u64 = 1
+const A64_HS: u64 = 2
+const A64_LO: u64 = 3
+const A64_MI: u64 = 4
+const A64_PL: u64 = 5
+const A64_VS: u64 = 6
+const A64_VC: u64 = 7
+const A64_HI: u64 = 8
+const A64_LS: u64 = 9
+const A64_GE: u64 = 10
+const A64_LT: u64 = 11
+const A64_GT: u64 = 12
+const A64_LE: u64 = 13
+const A64_AL: u64 = 14
+const A64_NV: u64 = 15
+
+-- The PC-relative field of a word: b and bl, b.cond with cbz, cbnz and ldr literal, tbz and tbnz, adr, adrp.
+const A64_REL_NONE: u64 = 0
+const A64_REL_B26: u64 = 1
+const A64_REL_B19: u64 = 2
+const A64_REL_B14: u64 = 3
+const A64_REL_ADR: u64 = 4
+const A64_REL_ADRP: u64 = 5
+
+-- Lookups answer A64_NONE for an unknown condition, shift, extend, PState or barrier and A64_NO_CODE for an unknown system register or operation.
+const A64_NONE: u64 = 0xFF
+const A64_NO_CODE: u64 = 0xFFFFFFFF
+
+-- One operand: n/x/sp for A64_OP_REG; n/sub (the size) for A64_OP_FREG; value for A64_OP_IMM and A64_OP_REL; sub/amount for A64_OP_SHIFT; sub/amount/has_amount for A64_OP_EXTEND; the base in n/x/sp, sub (the A64_IDX_* mode), value (the offset) and index/index_x/index_sp/ext/amount/has_amount for A64_OP_MEM; sub for A64_OP_COND, A64_OP_PSTATE and A64_OP_BARRIER; value for A64_OP_SYSREG and A64_OP_SYSOP.
+record A64Operand
+    kind       : u64
+    n          : u64
+    sub        : u64
+    amount     : u64
+    index      : u64
+    ext        : u64
+    value      : i64
+    x          : bool
+    sp         : bool
+    has_amount : bool
+    index_x    : bool
+    index_sp   : bool
+end
+
+-- The emitted word and its PC-relative field.
+record A64Encoded
+    word : u64
+    rel  : u64
+end
+
+-- Encoder state of one instruction.
+record A64Enc
+    mn   : u64
+    word : u64
+    rel  : u64
+end
+
+-- size, opc, V and the log2 of the access size of a single load or store.
+record A64Shape
+    size : u64
+    opc  : u64
+    v    : u64
+    log2 : u64
+end
+
+-- Mnemonics in the order of the seed's PLAIN table; b.<cond> is A64_MN_BCOND_BASE plus the condition.
+const A64_MN_ADD: u64 = 1
+const A64_MN_ADDS: u64 = 2
+const A64_MN_SUB: u64 = 3
+const A64_MN_SUBS: u64 = 4
+const A64_MN_CMP: u64 = 5
+const A64_MN_CMN: u64 = 6
+const A64_MN_NEG: u64 = 7
+const A64_MN_NEGS: u64 = 8
+const A64_MN_MOV: u64 = 9
+const A64_MN_MOVZ: u64 = 10
+const A64_MN_MOVN: u64 = 11
+const A64_MN_MOVK: u64 = 12
+const A64_MN_AND: u64 = 13
+const A64_MN_ANDS: u64 = 14
+const A64_MN_ORR: u64 = 15
+const A64_MN_EOR: u64 = 16
+const A64_MN_BIC: u64 = 17
+const A64_MN_BICS: u64 = 18
+const A64_MN_ORN: u64 = 19
+const A64_MN_EON: u64 = 20
+const A64_MN_TST: u64 = 21
+const A64_MN_MVN: u64 = 22
+const A64_MN_LSL: u64 = 23
+const A64_MN_LSR: u64 = 24
+const A64_MN_ASR: u64 = 25
+const A64_MN_ROR: u64 = 26
+const A64_MN_UBFM: u64 = 27
+const A64_MN_SBFM: u64 = 28
+const A64_MN_UBFX: u64 = 29
+const A64_MN_SBFX: u64 = 30
+const A64_MN_UBFIZ: u64 = 31
+const A64_MN_SBFIZ: u64 = 32
+const A64_MN_UXTB: u64 = 33
+const A64_MN_UXTH: u64 = 34
+const A64_MN_SXTB: u64 = 35
+const A64_MN_SXTH: u64 = 36
+const A64_MN_SXTW: u64 = 37
+const A64_MN_EXTR: u64 = 38
+const A64_MN_ADR: u64 = 39
+const A64_MN_ADRP: u64 = 40
+const A64_MN_MADD: u64 = 41
+const A64_MN_MSUB: u64 = 42
+const A64_MN_MUL: u64 = 43
+const A64_MN_SMULH: u64 = 44
+const A64_MN_UMULH: u64 = 45
+const A64_MN_UDIV: u64 = 46
+const A64_MN_SDIV: u64 = 47
+const A64_MN_CSEL: u64 = 48
+const A64_MN_CSINC: u64 = 49
+const A64_MN_CSINV: u64 = 50
+const A64_MN_CSNEG: u64 = 51
+const A64_MN_CSET: u64 = 52
+const A64_MN_CSETM: u64 = 53
+const A64_MN_CINC: u64 = 54
+const A64_MN_CNEG: u64 = 55
+const A64_MN_CLZ: u64 = 56
+const A64_MN_RBIT: u64 = 57
+const A64_MN_REV: u64 = 58
+const A64_MN_REV16: u64 = 59
+const A64_MN_REV32: u64 = 60
+const A64_MN_LDR: u64 = 61
+const A64_MN_STR: u64 = 62
+const A64_MN_LDRB: u64 = 63
+const A64_MN_STRB: u64 = 64
+const A64_MN_LDRH: u64 = 65
+const A64_MN_STRH: u64 = 66
+const A64_MN_LDRSB: u64 = 67
+const A64_MN_LDRSH: u64 = 68
+const A64_MN_LDRSW: u64 = 69
+const A64_MN_LDUR: u64 = 70
+const A64_MN_STUR: u64 = 71
+const A64_MN_LDURB: u64 = 72
+const A64_MN_STURB: u64 = 73
+const A64_MN_LDURH: u64 = 74
+const A64_MN_STURH: u64 = 75
+const A64_MN_LDURSB: u64 = 76
+const A64_MN_LDURSH: u64 = 77
+const A64_MN_LDURSW: u64 = 78
+const A64_MN_LDP: u64 = 79
+const A64_MN_STP: u64 = 80
+const A64_MN_LDXR: u64 = 81
+const A64_MN_STXR: u64 = 82
+const A64_MN_LDAXR: u64 = 83
+const A64_MN_STLXR: u64 = 84
+const A64_MN_LDXRB: u64 = 85
+const A64_MN_STXRB: u64 = 86
+const A64_MN_LDAXRB: u64 = 87
+const A64_MN_STLXRB: u64 = 88
+const A64_MN_LDXRH: u64 = 89
+const A64_MN_STXRH: u64 = 90
+const A64_MN_LDAXRH: u64 = 91
+const A64_MN_STLXRH: u64 = 92
+const A64_MN_LDAR: u64 = 93
+const A64_MN_STLR: u64 = 94
+const A64_MN_LDARB: u64 = 95
+const A64_MN_STLRB: u64 = 96
+const A64_MN_LDARH: u64 = 97
+const A64_MN_STLRH: u64 = 98
+const A64_MN_CLREX: u64 = 99
+const A64_MN_B: u64 = 100
+const A64_MN_BL: u64 = 101
+const A64_MN_CBZ: u64 = 102
+const A64_MN_CBNZ: u64 = 103
+const A64_MN_TBZ: u64 = 104
+const A64_MN_TBNZ: u64 = 105
+const A64_MN_BR: u64 = 106
+const A64_MN_BLR: u64 = 107
+const A64_MN_RET: u64 = 108
+const A64_MN_NOP: u64 = 109
+const A64_MN_YIELD: u64 = 110
+const A64_MN_WFE: u64 = 111
+const A64_MN_WFI: u64 = 112
+const A64_MN_SEV: u64 = 113
+const A64_MN_SEVL: u64 = 114
+const A64_MN_ISB: u64 = 115
+const A64_MN_DSB: u64 = 116
+const A64_MN_DMB: u64 = 117
+const A64_MN_SVC: u64 = 118
+const A64_MN_HVC: u64 = 119
+const A64_MN_SMC: u64 = 120
+const A64_MN_BRK: u64 = 121
+const A64_MN_ERET: u64 = 122
+const A64_MN_MRS: u64 = 123
+const A64_MN_MSR: u64 = 124
+const A64_MN_TLBI: u64 = 125
+const A64_MN_DC: u64 = 126
+const A64_MN_IC: u64 = 127
+const A64_MN_AT: u64 = 128
+const A64_MN_FMOV: u64 = 129
+const A64_MN_FADD: u64 = 130
+const A64_MN_FSUB: u64 = 131
+const A64_MN_FMUL: u64 = 132
+const A64_MN_FDIV: u64 = 133
+const A64_MN_FNEG: u64 = 134
+const A64_MN_FABS: u64 = 135
+const A64_MN_FSQRT: u64 = 136
+const A64_MN_FCMP: u64 = 137
+const A64_MN_FCVT: u64 = 138
+const A64_MN_SCVTF: u64 = 139
+const A64_MN_UCVTF: u64 = 140
+const A64_MN_FCVTZS: u64 = 141
+const A64_MN_FCVTZU: u64 = 142
+const A64_MN_COUNT: u64 = 142
+const A64_MN_BCOND_BASE: u64 = 160
+
+-- Names.
+
+-- Name of a mnemonic outside b.<cond>, "" otherwise.
+proc a64_mn_name(mn: u64) -> str in any
+    if mn == A64_MN_ADD then return "add" end
+    if mn == A64_MN_ADDS then return "adds" end
+    if mn == A64_MN_SUB then return "sub" end
+    if mn == A64_MN_SUBS then return "subs" end
+    if mn == A64_MN_CMP then return "cmp" end
+    if mn == A64_MN_CMN then return "cmn" end
+    if mn == A64_MN_NEG then return "neg" end
+    if mn == A64_MN_NEGS then return "negs" end
+    if mn == A64_MN_MOV then return "mov" end
+    if mn == A64_MN_MOVZ then return "movz" end
+    if mn == A64_MN_MOVN then return "movn" end
+    if mn == A64_MN_MOVK then return "movk" end
+    if mn == A64_MN_AND then return "and" end
+    if mn == A64_MN_ANDS then return "ands" end
+    if mn == A64_MN_ORR then return "orr" end
+    if mn == A64_MN_EOR then return "eor" end
+    if mn == A64_MN_BIC then return "bic" end
+    if mn == A64_MN_BICS then return "bics" end
+    if mn == A64_MN_ORN then return "orn" end
+    if mn == A64_MN_EON then return "eon" end
+    if mn == A64_MN_TST then return "tst" end
+    if mn == A64_MN_MVN then return "mvn" end
+    if mn == A64_MN_LSL then return "lsl" end
+    if mn == A64_MN_LSR then return "lsr" end
+    if mn == A64_MN_ASR then return "asr" end
+    if mn == A64_MN_ROR then return "ror" end
+    if mn == A64_MN_UBFM then return "ubfm" end
+    if mn == A64_MN_SBFM then return "sbfm" end
+    if mn == A64_MN_UBFX then return "ubfx" end
+    if mn == A64_MN_SBFX then return "sbfx" end
+    if mn == A64_MN_UBFIZ then return "ubfiz" end
+    if mn == A64_MN_SBFIZ then return "sbfiz" end
+    if mn == A64_MN_UXTB then return "uxtb" end
+    if mn == A64_MN_UXTH then return "uxth" end
+    if mn == A64_MN_SXTB then return "sxtb" end
+    if mn == A64_MN_SXTH then return "sxth" end
+    if mn == A64_MN_SXTW then return "sxtw" end
+    if mn == A64_MN_EXTR then return "extr" end
+    if mn == A64_MN_ADR then return "adr" end
+    if mn == A64_MN_ADRP then return "adrp" end
+    if mn == A64_MN_MADD then return "madd" end
+    if mn == A64_MN_MSUB then return "msub" end
+    if mn == A64_MN_MUL then return "mul" end
+    if mn == A64_MN_SMULH then return "smulh" end
+    if mn == A64_MN_UMULH then return "umulh" end
+    if mn == A64_MN_UDIV then return "udiv" end
+    if mn == A64_MN_SDIV then return "sdiv" end
+    if mn == A64_MN_CSEL then return "csel" end
+    if mn == A64_MN_CSINC then return "csinc" end
+    if mn == A64_MN_CSINV then return "csinv" end
+    if mn == A64_MN_CSNEG then return "csneg" end
+    if mn == A64_MN_CSET then return "cset" end
+    if mn == A64_MN_CSETM then return "csetm" end
+    if mn == A64_MN_CINC then return "cinc" end
+    if mn == A64_MN_CNEG then return "cneg" end
+    if mn == A64_MN_CLZ then return "clz" end
+    if mn == A64_MN_RBIT then return "rbit" end
+    if mn == A64_MN_REV then return "rev" end
+    if mn == A64_MN_REV16 then return "rev16" end
+    if mn == A64_MN_REV32 then return "rev32" end
+    if mn == A64_MN_LDR then return "ldr" end
+    if mn == A64_MN_STR then return "str" end
+    if mn == A64_MN_LDRB then return "ldrb" end
+    if mn == A64_MN_STRB then return "strb" end
+    if mn == A64_MN_LDRH then return "ldrh" end
+    if mn == A64_MN_STRH then return "strh" end
+    if mn == A64_MN_LDRSB then return "ldrsb" end
+    if mn == A64_MN_LDRSH then return "ldrsh" end
+    if mn == A64_MN_LDRSW then return "ldrsw" end
+    if mn == A64_MN_LDUR then return "ldur" end
+    if mn == A64_MN_STUR then return "stur" end
+    if mn == A64_MN_LDURB then return "ldurb" end
+    if mn == A64_MN_STURB then return "sturb" end
+    if mn == A64_MN_LDURH then return "ldurh" end
+    if mn == A64_MN_STURH then return "sturh" end
+    if mn == A64_MN_LDURSB then return "ldursb" end
+    if mn == A64_MN_LDURSH then return "ldursh" end
+    if mn == A64_MN_LDURSW then return "ldursw" end
+    if mn == A64_MN_LDP then return "ldp" end
+    if mn == A64_MN_STP then return "stp" end
+    if mn == A64_MN_LDXR then return "ldxr" end
+    if mn == A64_MN_STXR then return "stxr" end
+    if mn == A64_MN_LDAXR then return "ldaxr" end
+    if mn == A64_MN_STLXR then return "stlxr" end
+    if mn == A64_MN_LDXRB then return "ldxrb" end
+    if mn == A64_MN_STXRB then return "stxrb" end
+    if mn == A64_MN_LDAXRB then return "ldaxrb" end
+    if mn == A64_MN_STLXRB then return "stlxrb" end
+    if mn == A64_MN_LDXRH then return "ldxrh" end
+    if mn == A64_MN_STXRH then return "stxrh" end
+    if mn == A64_MN_LDAXRH then return "ldaxrh" end
+    if mn == A64_MN_STLXRH then return "stlxrh" end
+    if mn == A64_MN_LDAR then return "ldar" end
+    if mn == A64_MN_STLR then return "stlr" end
+    if mn == A64_MN_LDARB then return "ldarb" end
+    if mn == A64_MN_STLRB then return "stlrb" end
+    if mn == A64_MN_LDARH then return "ldarh" end
+    if mn == A64_MN_STLRH then return "stlrh" end
+    if mn == A64_MN_CLREX then return "clrex" end
+    if mn == A64_MN_B then return "b" end
+    if mn == A64_MN_BL then return "bl" end
+    if mn == A64_MN_CBZ then return "cbz" end
+    if mn == A64_MN_CBNZ then return "cbnz" end
+    if mn == A64_MN_TBZ then return "tbz" end
+    if mn == A64_MN_TBNZ then return "tbnz" end
+    if mn == A64_MN_BR then return "br" end
+    if mn == A64_MN_BLR then return "blr" end
+    if mn == A64_MN_RET then return "ret" end
+    if mn == A64_MN_NOP then return "nop" end
+    if mn == A64_MN_YIELD then return "yield" end
+    if mn == A64_MN_WFE then return "wfe" end
+    if mn == A64_MN_WFI then return "wfi" end
+    if mn == A64_MN_SEV then return "sev" end
+    if mn == A64_MN_SEVL then return "sevl" end
+    if mn == A64_MN_ISB then return "isb" end
+    if mn == A64_MN_DSB then return "dsb" end
+    if mn == A64_MN_DMB then return "dmb" end
+    if mn == A64_MN_SVC then return "svc" end
+    if mn == A64_MN_HVC then return "hvc" end
+    if mn == A64_MN_SMC then return "smc" end
+    if mn == A64_MN_BRK then return "brk" end
+    if mn == A64_MN_ERET then return "eret" end
+    if mn == A64_MN_MRS then return "mrs" end
+    if mn == A64_MN_MSR then return "msr" end
+    if mn == A64_MN_TLBI then return "tlbi" end
+    if mn == A64_MN_DC then return "dc" end
+    if mn == A64_MN_IC then return "ic" end
+    if mn == A64_MN_AT then return "at" end
+    if mn == A64_MN_FMOV then return "fmov" end
+    if mn == A64_MN_FADD then return "fadd" end
+    if mn == A64_MN_FSUB then return "fsub" end
+    if mn == A64_MN_FMUL then return "fmul" end
+    if mn == A64_MN_FDIV then return "fdiv" end
+    if mn == A64_MN_FNEG then return "fneg" end
+    if mn == A64_MN_FABS then return "fabs" end
+    if mn == A64_MN_FSQRT then return "fsqrt" end
+    if mn == A64_MN_FCMP then return "fcmp" end
+    if mn == A64_MN_FCVT then return "fcvt" end
+    if mn == A64_MN_SCVTF then return "scvtf" end
+    if mn == A64_MN_UCVTF then return "ucvtf" end
+    if mn == A64_MN_FCVTZS then return "fcvtzs" end
+    if mn == A64_MN_FCVTZU then return "fcvtzu" end
+    return ""
+end
+
+proc a64_cond_name(c: u64) -> str in any
+    if c == 0 then return "eq" end
+    if c == 1 then return "ne" end
+    if c == 2 then return "hs" end
+    if c == 3 then return "lo" end
+    if c == 4 then return "mi" end
+    if c == 5 then return "pl" end
+    if c == 6 then return "vs" end
+    if c == 7 then return "vc" end
+    if c == 8 then return "hi" end
+    if c == 9 then return "ls" end
+    if c == 10 then return "ge" end
+    if c == 11 then return "lt" end
+    if c == 12 then return "gt" end
+    if c == 13 then return "le" end
+    if c == 14 then return "al" end
+    if c == 15 then return "nv" end
+    return ""
+end
+
+-- The system registers known by name, as the seed's SYSREGS.
+const A64_SYSREG_COUNT: u64 = 61
+
+proc a64_sysreg_name_at(i: u64) -> str in any
+    if i == 0 then return "midr_el1" end
+    if i == 1 then return "mpidr_el1" end
+    if i == 2 then return "id_aa64pfr0_el1" end
+    if i == 3 then return "id_aa64isar0_el1" end
+    if i == 4 then return "id_aa64mmfr0_el1" end
+    if i == 5 then return "sctlr_el1" end
+    if i == 6 then return "actlr_el1" end
+    if i == 7 then return "cpacr_el1" end
+    if i == 8 then return "ttbr0_el1" end
+    if i == 9 then return "ttbr1_el1" end
+    if i == 10 then return "tcr_el1" end
+    if i == 11 then return "spsr_el1" end
+    if i == 12 then return "elr_el1" end
+    if i == 13 then return "sp_el0" end
+    if i == 14 then return "spsel" end
+    if i == 15 then return "currentel" end
+    if i == 16 then return "esr_el1" end
+    if i == 17 then return "far_el1" end
+    if i == 18 then return "par_el1" end
+    if i == 19 then return "mair_el1" end
+    if i == 20 then return "vbar_el1" end
+    if i == 21 then return "isr_el1" end
+    if i == 22 then return "contextidr_el1" end
+    if i == 23 then return "tpidr_el1" end
+    if i == 24 then return "cntkctl_el1" end
+    if i == 25 then return "ccsidr_el1" end
+    if i == 26 then return "clidr_el1" end
+    if i == 27 then return "csselr_el1" end
+    if i == 28 then return "ctr_el0" end
+    if i == 29 then return "dczid_el0" end
+    if i == 30 then return "nzcv" end
+    if i == 31 then return "daif" end
+    if i == 32 then return "fpcr" end
+    if i == 33 then return "fpsr" end
+    if i == 34 then return "tpidr_el0" end
+    if i == 35 then return "tpidrro_el0" end
+    if i == 36 then return "cntfrq_el0" end
+    if i == 37 then return "cntpct_el0" end
+    if i == 38 then return "cntvct_el0" end
+    if i == 39 then return "cntp_tval_el0" end
+    if i == 40 then return "cntp_ctl_el0" end
+    if i == 41 then return "cntp_cval_el0" end
+    if i == 42 then return "cntv_tval_el0" end
+    if i == 43 then return "cntv_ctl_el0" end
+    if i == 44 then return "cntv_cval_el0" end
+    if i == 45 then return "vpidr_el2" end
+    if i == 46 then return "vmpidr_el2" end
+    if i == 47 then return "sctlr_el2" end
+    if i == 48 then return "hcr_el2" end
+    if i == 49 then return "cptr_el2" end
+    if i == 50 then return "hstr_el2" end
+    if i == 51 then return "spsr_el2" end
+    if i == 52 then return "elr_el2" end
+    if i == 53 then return "sp_el1" end
+    if i == 54 then return "esr_el2" end
+    if i == 55 then return "vbar_el2" end
+    if i == 56 then return "cntvoff_el2" end
+    if i == 57 then return "cnthctl_el2" end
+    if i == 58 then return "scr_el3" end
+    if i == 59 then return "spsr_el3" end
+    if i == 60 then return "elr_el3" end
+    return ""
+end
+
+proc a64_sysreg_code_at(i: u64) -> u64 in any
+    if i == 0 then return 0xC000 end
+    if i == 1 then return 0xC005 end
+    if i == 2 then return 0xC020 end
+    if i == 3 then return 0xC030 end
+    if i == 4 then return 0xC038 end
+    if i == 5 then return 0xC080 end
+    if i == 6 then return 0xC081 end
+    if i == 7 then return 0xC082 end
+    if i == 8 then return 0xC100 end
+    if i == 9 then return 0xC101 end
+    if i == 10 then return 0xC102 end
+    if i == 11 then return 0xC200 end
+    if i == 12 then return 0xC201 end
+    if i == 13 then return 0xC208 end
+    if i == 14 then return 0xC210 end
+    if i == 15 then return 0xC212 end
+    if i == 16 then return 0xC290 end
+    if i == 17 then return 0xC300 end
+    if i == 18 then return 0xC3A0 end
+    if i == 19 then return 0xC510 end
+    if i == 20 then return 0xC600 end
+    if i == 21 then return 0xC608 end
+    if i == 22 then return 0xC681 end
+    if i == 23 then return 0xC684 end
+    if i == 24 then return 0xC708 end
+    if i == 25 then return 0xC800 end
+    if i == 26 then return 0xC801 end
+    if i == 27 then return 0xD000 end
+    if i == 28 then return 0xD801 end
+    if i == 29 then return 0xD807 end
+    if i == 30 then return 0xDA10 end
+    if i == 31 then return 0xDA11 end
+    if i == 32 then return 0xDA20 end
+    if i == 33 then return 0xDA21 end
+    if i == 34 then return 0xDE82 end
+    if i == 35 then return 0xDE83 end
+    if i == 36 then return 0xDF00 end
+    if i == 37 then return 0xDF01 end
+    if i == 38 then return 0xDF02 end
+    if i == 39 then return 0xDF10 end
+    if i == 40 then return 0xDF11 end
+    if i == 41 then return 0xDF12 end
+    if i == 42 then return 0xDF18 end
+    if i == 43 then return 0xDF19 end
+    if i == 44 then return 0xDF1A end
+    if i == 45 then return 0xE000 end
+    if i == 46 then return 0xE005 end
+    if i == 47 then return 0xE080 end
+    if i == 48 then return 0xE088 end
+    if i == 49 then return 0xE08A end
+    if i == 50 then return 0xE08B end
+    if i == 51 then return 0xE200 end
+    if i == 52 then return 0xE201 end
+    if i == 53 then return 0xE208 end
+    if i == 54 then return 0xE290 end
+    if i == 55 then return 0xE600 end
+    if i == 56 then return 0xE703 end
+    if i == 57 then return 0xE708 end
+    if i == 58 then return 0xF088 end
+    if i == 59 then return 0xF200 end
+    if i == 60 then return 0xF201 end
+    return A64_NO_CODE
+end
+
+-- The operations of tlbi, dc, ic and at, as the seed's SYSOPS: name, mnemonic, code and whether they take a register.
+const A64_SYSOP_COUNT: u64 = 34
+
+proc a64_sysop_name_at(i: u64) -> str in any
+    if i == 0 then return "vmalle1is" end
+    if i == 1 then return "vae1is" end
+    if i == 2 then return "aside1is" end
+    if i == 3 then return "vaae1is" end
+    if i == 4 then return "vale1is" end
+    if i == 5 then return "vaale1is" end
+    if i == 6 then return "vmalle1" end
+    if i == 7 then return "vae1" end
+    if i == 8 then return "aside1" end
+    if i == 9 then return "vaae1" end
+    if i == 10 then return "vale1" end
+    if i == 11 then return "vaale1" end
+    if i == 12 then return "alle2is" end
+    if i == 13 then return "alle1is" end
+    if i == 14 then return "vmalls12e1is" end
+    if i == 15 then return "alle2" end
+    if i == 16 then return "vae2" end
+    if i == 17 then return "alle1" end
+    if i == 18 then return "vmalls12e1" end
+    if i == 19 then return "ivac" end
+    if i == 20 then return "isw" end
+    if i == 21 then return "csw" end
+    if i == 22 then return "cisw" end
+    if i == 23 then return "zva" end
+    if i == 24 then return "cvac" end
+    if i == 25 then return "cvau" end
+    if i == 26 then return "civac" end
+    if i == 27 then return "ialluis" end
+    if i == 28 then return "iallu" end
+    if i == 29 then return "ivau" end
+    if i == 30 then return "s1e1r" end
+    if i == 31 then return "s1e1w" end
+    if i == 32 then return "s1e0r" end
+    if i == 33 then return "s1e0w" end
+    return ""
+end
+
+proc a64_sysop_mn_at(i: u64) -> u64 in any
+    if i == 0 then return A64_MN_TLBI end
+    if i == 1 then return A64_MN_TLBI end
+    if i == 2 then return A64_MN_TLBI end
+    if i == 3 then return A64_MN_TLBI end
+    if i == 4 then return A64_MN_TLBI end
+    if i == 5 then return A64_MN_TLBI end
+    if i == 6 then return A64_MN_TLBI end
+    if i == 7 then return A64_MN_TLBI end
+    if i == 8 then return A64_MN_TLBI end
+    if i == 9 then return A64_MN_TLBI end
+    if i == 10 then return A64_MN_TLBI end
+    if i == 11 then return A64_MN_TLBI end
+    if i == 12 then return A64_MN_TLBI end
+    if i == 13 then return A64_MN_TLBI end
+    if i == 14 then return A64_MN_TLBI end
+    if i == 15 then return A64_MN_TLBI end
+    if i == 16 then return A64_MN_TLBI end
+    if i == 17 then return A64_MN_TLBI end
+    if i == 18 then return A64_MN_TLBI end
+    if i == 19 then return A64_MN_DC end
+    if i == 20 then return A64_MN_DC end
+    if i == 21 then return A64_MN_DC end
+    if i == 22 then return A64_MN_DC end
+    if i == 23 then return A64_MN_DC end
+    if i == 24 then return A64_MN_DC end
+    if i == 25 then return A64_MN_DC end
+    if i == 26 then return A64_MN_DC end
+    if i == 27 then return A64_MN_IC end
+    if i == 28 then return A64_MN_IC end
+    if i == 29 then return A64_MN_IC end
+    if i == 30 then return A64_MN_AT end
+    if i == 31 then return A64_MN_AT end
+    if i == 32 then return A64_MN_AT end
+    if i == 33 then return A64_MN_AT end
+    return 0
+end
+
+proc a64_sysop_code_at(i: u64) -> u64 in any
+    if i == 0 then return 0x0418 end
+    if i == 1 then return 0x0419 end
+    if i == 2 then return 0x041A end
+    if i == 3 then return 0x041B end
+    if i == 4 then return 0x041D end
+    if i == 5 then return 0x041F end
+    if i == 6 then return 0x0438 end
+    if i == 7 then return 0x0439 end
+    if i == 8 then return 0x043A end
+    if i == 9 then return 0x043B end
+    if i == 10 then return 0x043D end
+    if i == 11 then return 0x043F end
+    if i == 12 then return 0x2418 end
+    if i == 13 then return 0x241C end
+    if i == 14 then return 0x241E end
+    if i == 15 then return 0x2438 end
+    if i == 16 then return 0x2439 end
+    if i == 17 then return 0x243C end
+    if i == 18 then return 0x243E end
+    if i == 19 then return 0x03B1 end
+    if i == 20 then return 0x03B2 end
+    if i == 21 then return 0x03D2 end
+    if i == 22 then return 0x03F2 end
+    if i == 23 then return 0x1BA1 end
+    if i == 24 then return 0x1BD1 end
+    if i == 25 then return 0x1BD9 end
+    if i == 26 then return 0x1BF1 end
+    if i == 27 then return 0x0388 end
+    if i == 28 then return 0x03A8 end
+    if i == 29 then return 0x1BA9 end
+    if i == 30 then return 0x03C0 end
+    if i == 31 then return 0x03C1 end
+    if i == 32 then return 0x03C2 end
+    if i == 33 then return 0x03C3 end
+    return A64_NO_CODE
+end
+
+proc a64_sysop_reg_at(i: u64) -> bool in any
+    if i == 1 then return true end
+    if i == 2 then return true end
+    if i == 3 then return true end
+    if i == 4 then return true end
+    if i == 5 then return true end
+    if i == 7 then return true end
+    if i == 8 then return true end
+    if i == 9 then return true end
+    if i == 10 then return true end
+    if i == 11 then return true end
+    if i == 16 then return true end
+    if i == 19 then return true end
+    if i == 20 then return true end
+    if i == 21 then return true end
+    if i == 22 then return true end
+    if i == 23 then return true end
+    if i == 24 then return true end
+    if i == 25 then return true end
+    if i == 26 then return true end
+    if i == 29 then return true end
+    if i == 30 then return true end
+    if i == 31 then return true end
+    if i == 32 then return true end
+    if i == 33 then return true end
+    return false
+end
+
+proc a64_is_bcond(mn: u64) -> bool in any
+    return mn >= A64_MN_BCOND_BASE and mn < A64_MN_BCOND_BASE + 16
+end
+
+proc a64_shift_name(k: u64) -> str in any
+    if k == A64_LSL then return "lsl" end
+    if k == A64_LSR then return "lsr" end
+    if k == A64_ASR then return "asr" end
+    if k == A64_ROR then return "ror" end
+    return ""
+end
+
+proc a64_extend_name(k: u64) -> str in any
+    if k == A64_UXTB then return "uxtb" end
+    if k == A64_UXTH then return "uxth" end
+    if k == A64_UXTW then return "uxtw" end
+    if k == A64_UXTX then return "uxtx" end
+    if k == A64_SXTB then return "sxtb" end
+    if k == A64_SXTH then return "sxth" end
+    if k == A64_SXTW then return "sxtw" end
+    if k == A64_SXTX then return "sxtx" end
+    return ""
+end
+
+proc a64_pstate_name(p: u64) -> str in any
+    if p == A64_PS_SPSEL then return "spsel" end
+    if p == A64_PS_DAIFSET then return "daifset" end
+    if p == A64_PS_DAIFCLR then return "daifclr" end
+    return ""
+end
+
+-- The name of a barrier option, "" for one without a name.
+proc a64_barrier_name(b: u64) -> str in any
+    if b == 1 then return "oshld" end
+    if b == 2 then return "oshst" end
+    if b == 3 then return "osh" end
+    if b == 5 then return "nshld" end
+    if b == 6 then return "nshst" end
+    if b == 7 then return "nsh" end
+    if b == 9 then return "ishld" end
+    if b == 10 then return "ishst" end
+    if b == 11 then return "ish" end
+    if b == 13 then return "ld" end
+    if b == 14 then return "st" end
+    if b == 15 then return "sy" end
+    return ""
+end
+
+-- Writes a mnemonic as the seed's Mn::name does, b.cond included.
+proc a64_diag_mn(mn: u64) in any
+    if a64_is_bcond(mn) then
+        diag_text("b.")
+        diag_text(a64_cond_name(mn - A64_MN_BCOND_BASE))
+        return
+    end
+    diag_text(a64_mn_name(mn))
+end
+
+-- Lookups for the assembler.
+
+proc a64_cond_lookup(p: @u8, n: u64) -> u64 in any
+    if bytes_equal_lit(p, n, "cs") then return A64_HS end
+    if bytes_equal_lit(p, n, "cc") then return A64_LO end
+    for c in 0 .. 16 do
+        if bytes_equal_lit(p, n, a64_cond_name(c)) then return c end
+    end
+    return A64_NONE
+end
+
+-- Returns the mnemonic of a name, 0 when unknown; b.<cond> takes the aliases cs and cc.
+proc a64_mn_lookup(p: @u8, n: u64) -> u64 in any
+    for mn in 1 .. A64_MN_COUNT + 1 do
+        if bytes_equal_lit(p, n, a64_mn_name(mn)) then return mn end
+    end
+    if n > 2 and p[0] == 'b' and p[1] == '.' then
+        c = a64_cond_lookup(&p[2], n - 2)
+        if c != A64_NONE then return A64_MN_BCOND_BASE + c end
+    end
+    return 0
+end
+
+-- The number of one or two decimal digits without a leading zero, 100 when the digits are no such number.
+proc a64_small_number(p: @u8, n: u64) -> u64 in any
+    if n == 0 or n > 2 then return 100 end
+    if n == 2 and p[0] == '0' then return 100 end
+    var v: u64 = 0
+    for i in 0 .. n do
+        if p[i] < '0' or p[i] > '9' then return 100 end
+        v <- v * 10 + (p[i] - '0') as u64
+    end
+    return v
+end
+
+proc a64_shift_lookup(p: @u8, n: u64) -> u64 in any
+    for k in 0 .. 4 do
+        if bytes_equal_lit(p, n, a64_shift_name(k)) then return k end
+    end
+    return A64_NONE
+end
+
+proc a64_extend_lookup(p: @u8, n: u64) -> u64 in any
+    for k in 0 .. 8 do
+        if bytes_equal_lit(p, n, a64_extend_name(k)) then return k end
+    end
+    return A64_NONE
+end
+
+proc a64_pstate_lookup(p: @u8, n: u64) -> u64 in any
+    for k in 0 .. 3 do
+        if bytes_equal_lit(p, n, a64_pstate_name(k)) then return k end
+    end
+    return A64_NONE
+end
+
+proc a64_barrier_lookup(p: @u8, n: u64) -> u64 in any
+    for b in 0 .. 16 do
+        s = a64_barrier_name(b)
+        if s.len > 0 and bytes_equal_lit(p, n, s) then return b end
+    end
+    return A64_NONE
+end
+
+proc a64_sysreg_lookup(p: @u8, n: u64) -> u64 in any
+    for i in 0 .. A64_SYSREG_COUNT do
+        if bytes_equal_lit(p, n, a64_sysreg_name_at(i)) then return a64_sysreg_code_at(i) end
+    end
+    return A64_NO_CODE
+end
+
+-- A system register by name or in the generic form s3_0_c15_c2_0, A64_NO_CODE when it is neither.
+proc a64_sysreg_parse(p: @u8, n: u64) -> u64 in any
+    named = a64_sysreg_lookup(p, n)
+    if named != A64_NO_CODE then return named end
+    if n < 1 or p[0] != 's' then return A64_NO_CODE end
+    var f: [u64; 5]
+    var k: u64 = 0
+    var start: u64 = 1
+    for i in 1 .. n + 1 do
+        if i == n or p[i] == '_' then
+            if k >= 5 then return A64_NO_CODE end
+            var s = start
+            if k == 2 or k == 3 then
+                if s >= i or p[s] != 'c' then return A64_NO_CODE end
+                s <- s + 1
+            end
+            v = a64_small_number(&p[s], i - s)
+            if v > 15 then return A64_NO_CODE end
+            f[k] <- v
+            k <- k + 1
+            start <- i + 1
+        end
+    end
+    if k != 5 or f[0] > 3 or f[1] > 7 or f[4] > 7 then return A64_NO_CODE end
+    return (f[0] << 14) | (f[1] << 11) | (f[2] << 7) | (f[3] << 3) | f[4]
+end
+
+-- The table index of an operation's code, A64_SYSOP_COUNT when the code is not in the table.
+proc a64_sysop_index(code: u64) -> u64 in any
+    for i in 0 .. A64_SYSOP_COUNT do
+        if a64_sysop_code_at(i) == code then return i end
+    end
+    return A64_SYSOP_COUNT
+end
+
+proc a64_sysop_lookup(mn: u64, p: @u8, n: u64) -> u64 in any
+    for i in 0 .. A64_SYSOP_COUNT do
+        if a64_sysop_mn_at(i) == mn and bytes_equal_lit(p, n, a64_sysop_name_at(i)) then return a64_sysop_code_at(i) end
+    end
+    return A64_NO_CODE
+end
+
+-- Operand constructors; each one resets the whole operand first.
+
+proc a64_op_clear(op: @A64Operand) in any
+    op.kind <- A64_OP_NONE
+    op.n <- 0
+    op.sub <- 0
+    op.amount <- 0
+    op.index <- 0
+    op.ext <- 0
+    op.value <- 0
+    op.x <- false
+    op.sp <- false
+    op.has_amount <- false
+    op.index_x <- false
+    op.index_sp <- false
+end
+
+-- A general register; number 31 is sp or wsp when sp is set and xzr or wzr otherwise.
+proc a64_op_reg(op: @A64Operand, n: u64, x: bool, sp: bool) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_REG
+    op.n <- n
+    op.x <- x
+    op.sp <- sp
+end
+
+-- Reads x0..x30, w0..w30, sp, wsp, xzr and wzr into op.
+proc a64_reg_lookup(p: @u8, n: u64, op: @A64Operand) -> bool in any
+    if bytes_equal_lit(p, n, "sp") then
+        a64_op_reg(op, 31, true, true)
+        return true
+    end
+    if bytes_equal_lit(p, n, "wsp") then
+        a64_op_reg(op, 31, false, true)
+        return true
+    end
+    if bytes_equal_lit(p, n, "xzr") then
+        a64_op_reg(op, 31, true, false)
+        return true
+    end
+    if bytes_equal_lit(p, n, "wzr") then
+        a64_op_reg(op, 31, false, false)
+        return true
+    end
+    if n < 2 or (p[0] != 'x' and p[0] != 'w') then return false end
+    v = a64_small_number(&p[1], n - 1)
+    if v > 30 then return false end
+    a64_op_reg(op, v, p[0] == 'x', false)
+    return true
+end
+
+proc a64_op_freg(op: @A64Operand, n: u64, size: u64) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_FREG
+    op.n <- n
+    op.sub <- size
+end
+
+-- Reads s0..s31, d0..d31 and q0..q31 into op.
+proc a64_freg_lookup(p: @u8, n: u64, op: @A64Operand) -> bool in any
+    if n < 2 then return false end
+    var size = A64_NONE
+    if p[0] == 's' then size <- A64_FS_S end
+    if p[0] == 'd' then size <- A64_FS_D end
+    if p[0] == 'q' then size <- A64_FS_Q end
+    if size == A64_NONE then return false end
+    v = a64_small_number(&p[1], n - 1)
+    if v > 31 then return false end
+    a64_op_freg(op, v, size)
+    return true
+end
+
+proc a64_op_imm(op: @A64Operand, v: i64) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_IMM
+    op.value <- v
+end
+
+proc a64_op_shift(op: @A64Operand, kind: u64, amount: u64) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_SHIFT
+    op.sub <- kind
+    op.amount <- amount
+end
+
+proc a64_op_extend(op: @A64Operand, kind: u64, amount: u64, has_amount: bool) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_EXTEND
+    op.sub <- kind
+    op.amount <- amount
+    op.has_amount <- has_amount
+end
+
+-- A memory operand with an offset; mode is A64_IDX_OFF, A64_IDX_PRE or A64_IDX_POST.
+proc a64_op_mem(op: @A64Operand, base: u64, x: bool, sp: bool, mode: u64, off: i64) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_MEM
+    op.n <- base
+    op.x <- x
+    op.sp <- sp
+    op.sub <- mode
+    op.value <- off
+end
+
+-- A memory operand with a register offset; lsl with an x register is A64_UXTX.
+proc a64_op_mem_reg(op: @A64Operand, base: u64, x: bool, sp: bool, index: u64, index_x: bool, index_sp: bool, ext: u64, amount: u64, has_amount: bool) in any
+    a64_op_mem(op, base, x, sp, A64_IDX_REG, 0)
+    op.index <- index
+    op.index_x <- index_x
+    op.index_sp <- index_sp
+    op.ext <- ext
+    op.amount <- amount
+    op.has_amount <- has_amount
+end
+
+-- A byte offset from the instruction, or from its page for adrp.
+proc a64_op_rel(op: @A64Operand, v: i64) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_REL
+    op.value <- v
+end
+
+proc a64_op_cond(op: @A64Operand, c: u64) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_COND
+    op.sub <- c
+end
+
+-- A system register as op0:op1:CRn:CRm:op2 in 16 bits.
+proc a64_op_sysreg(op: @A64Operand, code: u64) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_SYSREG
+    op.value <- code as i64
+end
+
+proc a64_op_pstate(op: @A64Operand, p: u64) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_PSTATE
+    op.sub <- p
+end
+
+proc a64_op_barrier(op: @A64Operand, b: u64) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_BARRIER
+    op.sub <- b
+end
+
+-- An operation of tlbi, dc, ic or at as op1:CRn:CRm:op2 in 14 bits.
+proc a64_op_sysop(op: @A64Operand, code: u64) in any
+    a64_op_clear(op)
+    op.kind <- A64_OP_SYSOP
+    op.value <- code as i64
+end
+
+-- Errors carry the mnemonic first, as the seed's carry the instruction's text.
+
+proc a64_fail(e: @A64Enc, s: str) -> bool in any
+    diag_begin(0, 0)
+    if e.mn != 0 then
+        a64_diag_mn(e.mn)
+        diag_text(": ")
+    end
+    diag_text(s)
+    return diag_end()
+end
+
+proc a64_is_sp(op: @A64Operand) -> bool in any
+    return op.n == 31 and op.sp
+end
+
+proc a64_sf(op: @A64Operand) -> u64 in any
+    if op.x then
+        return 1
+    end
+    return 0
+end
+
+proc a64_bits(op: @A64Operand) -> u64 in any
+    if op.x then
+        return 64
+    end
+    return 32
+end
+
+proc a64_is_reg(e: @A64Enc, op: @A64Operand) -> bool in any
+    if op.kind != A64_OP_REG then
+        return a64_fail(e, "expected a general register")
+    end
+    return true
+end
+
+-- A register in a field where 31 is the zero register.
+proc a64_zreg(e: @A64Enc, op: @A64Operand) -> bool in any
+    if not a64_is_reg(e, op) then
+        return false
+    end
+    if a64_is_sp(op) then
+        return a64_fail(e, "sp is not allowed here")
+    end
+    return true
+end
+
+-- A register in a field where 31 is the stack pointer.
+proc a64_sreg(e: @A64Enc, op: @A64Operand) -> bool in any
+    if not a64_is_reg(e, op) then
+        return false
+    end
+    if op.n == 31 and not op.sp then
+        return a64_fail(e, "the zero register is not allowed here")
+    end
+    return true
+end
+
+proc a64_xreg(e: @A64Enc, op: @A64Operand) -> bool in any
+    if not a64_zreg(e, op) then
+        return false
+    end
+    if not op.x then
+        return a64_fail(e, "needs an x register")
+    end
+    return true
+end
+
+proc a64_wreg(e: @A64Enc, op: @A64Operand) -> bool in any
+    if not a64_zreg(e, op) then
+        return false
+    end
+    if op.x then
+        return a64_fail(e, "needs a w register")
+    end
+    return true
+end
+
+proc a64_same(e: @A64Enc, a: @A64Operand, b: @A64Operand) -> bool in any
+    if a.x != b.x then
+        return a64_fail(e, "registers of different widths")
+    end
+    return true
+end
+
+proc a64_amount_ok(e: @A64Enc, r: @A64Operand, amt: u64) -> bool in any
+    if amt >= a64_bits(r) then
+        return a64_fail(e, "shift amount out of range")
+    end
+    return true
+end
+
+-- An immediate of a w register's operation as 32 bits, signed or unsigned.
+proc a64_value_for(e: @A64Enc, r: @A64Operand, v: i64, out: @u64) -> bool in any
+    if r.x then
+        out^ <- v as u64
+        return true
+    end
+    if v < -2147483648 or v > 0xFFFFFFFF then
+        return a64_fail(e, "immediate out of range")
+    end
+    out^ <- (v as u64) & 0xFFFFFFFF
+    return true
+end
+
+-- PC-relative fields.
+
+proc a64_rel_field(e: @A64Enc, off: i64, bits: u64, out: @u64) -> bool in any
+    if off & 3 != 0 then
+        return a64_fail(e, "branch target not a multiple of 4")
+    end
+    v = off >> 2
+    var lim: i64 = 1
+    lim <- lim << (bits - 1)
+    if v < -lim or v >= lim then
+        return a64_fail(e, "branch target out of range")
+    end
+    out^ <- (v as u64) & ((1 << bits) - 1)
+    return true
+end
+
+proc a64_adr_field(e: @A64Enc, v: i64, out: @u64) -> bool in any
+    if v < -1048576 or v >= 1048576 then
+        return a64_fail(e, "address out of range")
+    end
+    u = v as u64
+    out^ <- ((u & 3) << 29) | (((u >> 2) & 0x7FFFF) << 5)
+    return true
+end
+
+proc a64_page(e: @A64Enc, off: i64, out: @i64) -> bool in any
+    if off & 0xFFF != 0 then
+        return a64_fail(e, "page offset not a multiple of 4096")
+    end
+    out^ <- off >> 12
+    return true
+end
+
+-- Puts a byte offset into the PC-relative field of a word, as a layout does for symbols; adrp takes the offset between the pages.
+proc a64_patch(word: u64, kind: u64, off: i64, out: @u64) -> bool in any
+    var e: A64Enc
+    var f: u64 = 0
+    if kind == A64_REL_B26 then
+        if not a64_rel_field(&e, off, 26, &f) then return false end
+        out^ <- (word & ~0x03FFFFFF) | f
+        return true
+    end
+    if kind == A64_REL_B19 then
+        if not a64_rel_field(&e, off, 19, &f) then return false end
+        out^ <- (word & ~(0x7FFFF << 5)) | (f << 5)
+        return true
+    end
+    if kind == A64_REL_B14 then
+        if not a64_rel_field(&e, off, 14, &f) then return false end
+        out^ <- (word & ~(0x3FFF << 5)) | (f << 5)
+        return true
+    end
+    var v = off
+    if kind == A64_REL_ADRP then
+        if not a64_page(&e, off, &v) then return false end
+    elif kind != A64_REL_ADR then
+        return a64_fail(&e, "unknown field")
+    end
+    if not a64_adr_field(&e, v, &f) then return false end
+    out^ <- (word & ~((3 << 29) | (0x7FFFF << 5))) | f
+    return true
+end
+
+-- The N, immr and imms fields of a logical immediate; false when the value is no rotated run of ones in a repeated element.
+proc a64_bitmask(value: u64, x: bool, nn: @u64, immr: @u64, imms: @u64) -> bool in any
+    var v = value
+    if not x then
+        low = value & 0xFFFFFFFF
+        v <- low | (low << 32)
+    end
+    if v == 0 or v == 0xFFFFFFFFFFFFFFFF then
+        return false
+    end
+    var size: u64 = 64
+    while size > 2 do
+        half = size / 2
+        m = (1 << half) - 1
+        if v & m != (v >> half) & m then
+            break
+        end
+        size <- half
+    end
+    var mask: u64 = 0xFFFFFFFFFFFFFFFF
+    if size < 64 then
+        mask <- (1 << size) - 1
+    end
+    elem = v & mask
+    var ones: u64 = 0
+    for i in 0 .. size do
+        if (elem >> i) & 1 == 1 then
+            ones <- ones + 1
+        end
+    end
+    run = (1 << ones) - 1
+    for r in 0 .. size do
+        var rot = elem
+        if r > 0 then
+            rot <- ((elem >> r) | (elem << (size - r))) & mask
+        end
+        if rot == run then
+            immr^ <- (size - r) % size
+            imms^ <- (~(size * 2 - 1) & 0x3F) | (ones - 1)
+            nn^ <- 0
+            if size == 64 then
+                nn^ <- 1
+            end
+            return true
+        end
+    end
+    return false
+end
+
+-- Encodes one instruction into out[0..4] and fills enc; false after recording the error in diag.
+proc a64_encode(mn: u64, ops: @A64Operand, count: u64, out: @u8, cap: u64, enc: @A64Encoded) -> bool in any
+    var e: A64Enc
+    e.mn <- mn
+    e.rel <- A64_REL_NONE
+    enc.word <- 0
+    enc.rel <- A64_REL_NONE
+    if not a64_encode_into(&e, mn, ops, count) then
+        return false
+    end
+    if cap < 4 then
+        return a64_fail(&e, "output buffer is full")
+    end
+    for i in 0 .. 4 do
+        out[i] <- ((e.word >> (i * 8)) & 0xFF) as u8
+    end
+    enc.word <- e.word
+    enc.rel <- e.rel
+    return true
+end
+
+proc a64_encode_into(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    if mn == A64_MN_ADD or mn == A64_MN_ADDS or mn == A64_MN_SUB or mn == A64_MN_SUBS then
+        return a64_addsub(e, mn, &ops[0], &ops[1], &ops[2], &ops[3], count)
+    end
+    if mn == A64_MN_CMP or mn == A64_MN_CMN or mn == A64_MN_TST then
+        if count == 0 then
+            return a64_fail(e, "expected a register")
+        end
+        if not a64_is_reg(e, &ops[0]) then
+            return false
+        end
+        var z: A64Operand
+        a64_op_reg(&z, 31, ops[0].x, false)
+        if mn == A64_MN_CMP then
+            return a64_addsub(e, A64_MN_SUBS, &z, &ops[0], &ops[1], &ops[2], count + 1)
+        end
+        if mn == A64_MN_CMN then
+            return a64_addsub(e, A64_MN_ADDS, &z, &ops[0], &ops[1], &ops[2], count + 1)
+        end
+        return a64_logical(e, A64_MN_ANDS, &z, &ops[0], &ops[1], &ops[2], count + 1)
+    end
+    if mn == A64_MN_NEG or mn == A64_MN_NEGS or mn == A64_MN_MVN then
+        if count == 0 then
+            return a64_fail(e, "expected a register")
+        end
+        if not a64_is_reg(e, &ops[0]) then
+            return false
+        end
+        var z: A64Operand
+        a64_op_reg(&z, 31, ops[0].x, false)
+        if mn == A64_MN_NEG then
+            return a64_addsub(e, A64_MN_SUB, &ops[0], &z, &ops[1], &ops[2], count + 1)
+        end
+        if mn == A64_MN_NEGS then
+            return a64_addsub(e, A64_MN_SUBS, &ops[0], &z, &ops[1], &ops[2], count + 1)
+        end
+        return a64_logical(e, A64_MN_ORN, &ops[0], &z, &ops[1], &ops[2], count + 1)
+    end
+    if mn == A64_MN_MOV then
+        return a64_mov(e, ops, count)
+    end
+    if mn == A64_MN_MOVZ or mn == A64_MN_MOVN or mn == A64_MN_MOVK then
+        return a64_movw(e, mn, ops, count)
+    end
+    if mn >= A64_MN_AND and mn <= A64_MN_EON then
+        return a64_logical(e, mn, &ops[0], &ops[1], &ops[2], &ops[3], count)
+    end
+    if mn >= A64_MN_LSL and mn <= A64_MN_ROR then
+        return a64_shift(e, mn, ops, count)
+    end
+    if mn >= A64_MN_UBFM and mn <= A64_MN_SBFIZ then
+        return a64_bitfield_op(e, mn, ops, count)
+    end
+    if mn >= A64_MN_UXTB and mn <= A64_MN_SXTW then
+        return a64_extend_op(e, mn, ops, count)
+    end
+    if mn == A64_MN_EXTR then
+        return a64_extr_op(e, ops, count)
+    end
+    if mn == A64_MN_ADR or mn == A64_MN_ADRP then
+        return a64_adr(e, mn, ops, count)
+    end
+    if mn >= A64_MN_MADD and mn <= A64_MN_SDIV then
+        return a64_muldiv(e, mn, ops, count)
+    end
+    if mn >= A64_MN_CSEL and mn <= A64_MN_CNEG then
+        return a64_csel_op(e, mn, ops, count)
+    end
+    if mn >= A64_MN_CLZ and mn <= A64_MN_REV32 then
+        return a64_onesrc(e, mn, ops, count)
+    end
+    if mn >= A64_MN_LDR and mn <= A64_MN_LDURSW then
+        return a64_ldst(e, mn, ops, count)
+    end
+    if mn == A64_MN_LDP or mn == A64_MN_STP then
+        return a64_ldstp(e, mn, ops, count)
+    end
+    if mn >= A64_MN_LDXR and mn <= A64_MN_STLRH then
+        return a64_exclusive(e, mn, ops, count)
+    end
+    if mn >= A64_MN_CLREX and mn <= A64_MN_AT then
+        return a64_control(e, mn, ops, count)
+    end
+    if a64_is_bcond(mn) then
+        return a64_control(e, mn, ops, count)
+    end
+    if mn >= A64_MN_FMOV and mn <= A64_MN_FCVTZU then
+        return a64_float(e, mn, ops, count)
+    end
+    return a64_fail(e, "unknown mnemonic")
+end
+
+-- add, adds, sub and subs; count counts the operands from d on.
+proc a64_addsub(e: @A64Enc, mn: u64, d: @A64Operand, a: @A64Operand, m: @A64Operand, t: @A64Operand, count: u64) -> bool in any
+    var op: u64 = 0
+    var s: u64 = 0
+    if mn == A64_MN_ADDS or mn == A64_MN_SUBS then
+        s <- 1
+    end
+    if mn == A64_MN_SUB or mn == A64_MN_SUBS then
+        op <- 1
+    end
+    head = (op << 30) | (s << 29)
+    if count == 3 and m.kind == A64_OP_IMM then
+        return a64_addsub_imm(e, head, s, d, a, m.value, false, 0, 0)
+    end
+    if count == 4 and m.kind == A64_OP_IMM and t.kind == A64_OP_SHIFT then
+        return a64_addsub_imm(e, head, s, d, a, m.value, true, t.sub, t.amount)
+    end
+    if count == 3 and m.kind == A64_OP_REG then
+        return a64_addsub_reg(e, head, s, d, a, m, false, 0, 0)
+    end
+    if count == 4 and m.kind == A64_OP_REG and t.kind == A64_OP_SHIFT then
+        return a64_addsub_reg(e, head, s, d, a, m, true, t.sub, t.amount)
+    end
+    if count == 4 and m.kind == A64_OP_REG and t.kind == A64_OP_EXTEND then
+        var amt: u64 = 0
+        if t.has_amount then
+            amt <- t.amount
+        end
+        return a64_addsub_ext(e, head, s, d, a, m, t.sub, amt)
+    end
+    return a64_fail(e, "expected registers and an immediate or a register")
+end
+
+proc a64_addsub_dest(e: @A64Enc, s: u64, d: @A64Operand) -> bool in any
+    if s == 1 then
+        return a64_zreg(e, d)
+    end
+    return a64_sreg(e, d)
+end
+
+proc a64_addsub_imm(e: @A64Enc, head: u64, s: u64, d: @A64Operand, a: @A64Operand, v: i64, shifted: bool, kind: u64, amt: u64) -> bool in any
+    if not a64_addsub_dest(e, s, d) or not a64_sreg(e, a) or not a64_same(e, d, a) then
+        return false
+    end
+    var imm12: i64 = 0
+    var sh: u64 = 0
+    if not shifted then
+        if v >= 0 and v < 4096 then
+            imm12 <- v
+        elif v > 0 and v & 0xFFF == 0 and (v >> 12) < 4096 then
+            imm12 <- v >> 12
+            sh <- 1
+        else
+            return a64_fail(e, "immediate out of range")
+        end
+    elif kind == A64_LSL and (amt == 0 or amt == 12) then
+        if v < 0 or v >= 4096 then
+            return a64_fail(e, "immediate out of range")
+        end
+        imm12 <- v
+        if amt == 12 then
+            sh <- 1
+        end
+    else
+        return a64_fail(e, "the shift must be lsl #0 or lsl #12")
+    end
+    e.word <- (a64_sf(d) << 31) | head | 0x11000000 | (sh << 22) | ((imm12 as u64) << 10) | (a.n << 5) | d.n
+    return true
+end
+
+proc a64_addsub_reg(e: @A64Enc, head: u64, s: u64, d: @A64Operand, a: @A64Operand, m: @A64Operand, shifted: bool, kind: u64, amt: u64) -> bool in any
+    if not a64_is_reg(e, d) or not a64_is_reg(e, a) then
+        return false
+    end
+    if (s == 0 and a64_is_sp(d)) or a64_is_sp(a) then
+        if shifted and kind != A64_LSL then
+            return a64_fail(e, "only lsl may follow a register beside sp")
+        end
+        var ext = A64_UXTW
+        if d.x then
+            ext <- A64_UXTX
+        end
+        var k: u64 = 0
+        if shifted then
+            k <- amt
+        end
+        return a64_addsub_ext(e, head, s, d, a, m, ext, k)
+    end
+    if not a64_zreg(e, d) or not a64_zreg(e, a) or not a64_zreg(e, m) then
+        return false
+    end
+    if not a64_same(e, d, a) or not a64_same(e, d, m) then
+        return false
+    end
+    var k = A64_LSL
+    var n: u64 = 0
+    if shifted then
+        k <- kind
+        n <- amt
+    end
+    if k == A64_ROR then
+        return a64_fail(e, "ror is not allowed here")
+    end
+    if not a64_amount_ok(e, d, n) then
+        return false
+    end
+    e.word <- (a64_sf(d) << 31) | head | 0x0B000000 | (k << 22) | (m.n << 16) | (n << 10) | (a.n << 5) | d.n
+    return true
+end
+
+proc a64_addsub_ext(e: @A64Enc, head: u64, s: u64, d: @A64Operand, a: @A64Operand, m: @A64Operand, k: u64, amt: u64) -> bool in any
+    if not a64_addsub_dest(e, s, d) or not a64_sreg(e, a) or not a64_same(e, d, a) then
+        return false
+    end
+    if not a64_zreg(e, m) then
+        return false
+    end
+    wants_x = d.x and k & 3 == 3
+    if m.x != wants_x then
+        if wants_x then
+            return a64_fail(e, "the extended register must be an x register")
+        end
+        return a64_fail(e, "the extended register must be a w register")
+    end
+    if amt > 4 then
+        return a64_fail(e, "extend amount out of range")
+    end
+    e.word <- (a64_sf(d) << 31) | head | 0x0B200000 | (m.n << 16) | (k << 13) | (amt << 10) | (a.n << 5) | d.n
+    return true
+end
+
+proc a64_mov(e: @A64Enc, ops: @A64Operand, count: u64) -> bool in any
+    d = &ops[0]
+    if count == 2 and d.kind == A64_OP_REG and ops[1].kind == A64_OP_REG then
+        if a64_is_sp(d) or a64_is_sp(&ops[1]) then
+            var zero: A64Operand
+            a64_op_imm(&zero, 0)
+            return a64_addsub(e, A64_MN_ADD, d, &ops[1], &zero, &zero, 3)
+        end
+        var z: A64Operand
+        a64_op_reg(&z, 31, d.x, false)
+        return a64_logical(e, A64_MN_ORR, d, &z, &ops[1], &ops[1], 3)
+    end
+    if count != 2 or ops[1].kind != A64_OP_IMM then
+        return a64_fail(e, "expected a register and a register or an immediate")
+    end
+    if not a64_zreg(e, d) then
+        return false
+    end
+    var u: u64 = 0
+    if not a64_value_for(e, d, ops[1].value, &u) then
+        return false
+    end
+    var mask: u64 = 0xFFFFFFFF
+    if d.x then
+        mask <- 0xFFFFFFFFFFFFFFFF
+    end
+    var imm16: u64 = 0
+    var hw: u64 = 0
+    if a64_wide(u, d, &imm16, &hw) then
+        e.word <- a64_movw_word(2, d, imm16, hw)
+        return true
+    end
+    if a64_wide(~u & mask, d, &imm16, &hw) then
+        e.word <- a64_movw_word(0, d, imm16, hw)
+        return true
+    end
+    var nn: u64 = 0
+    var immr: u64 = 0
+    var imms: u64 = 0
+    if a64_bitmask(u, d.x, &nn, &immr, &imms) then
+        if d.n == 31 then
+            return a64_fail(e, "the zero register is not allowed here")
+        end
+        e.word <- (a64_sf(d) << 31) | (1 << 29) | 0x12000000 | (nn << 22) | (immr << 16) | (imms << 10) | (31 << 5) | d.n
+        return true
+    end
+    return a64_fail(e, "immediate needs movz and movk")
+end
+
+-- The 16-bit chunk and its position when only one chunk of the value is not zero.
+proc a64_wide(u: u64, r: @A64Operand, imm16: @u64, hw: @u64) -> bool in any
+    for h in 0 .. a64_bits(r) / 16 do
+        if u & ~(0xFFFF << (16 * h)) == 0 then
+            imm16^ <- (u >> (16 * h)) & 0xFFFF
+            hw^ <- h
+            return true
+        end
+    end
+    return false
+end
+
+proc a64_movw_word(opc: u64, rd: @A64Operand, imm16: u64, hw: u64) -> u64 in any
+    return (a64_sf(rd) << 31) | (opc << 29) | 0x12800000 | (hw << 21) | (imm16 << 5) | rd.n
+end
+
+proc a64_movw(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    var s: u64 = 0
+    var ok = count == 2 and ops[1].kind == A64_OP_IMM
+    if count == 3 and ops[1].kind == A64_OP_IMM and ops[2].kind == A64_OP_SHIFT and ops[2].sub == A64_LSL then
+        s <- ops[2].amount
+        ok <- true
+    end
+    if not ok then
+        return a64_fail(e, "expected a register, an immediate and an optional lsl")
+    end
+    d = &ops[0]
+    if not a64_zreg(e, d) then
+        return false
+    end
+    v = ops[1].value
+    if v < 0 or v > 0xFFFF then
+        return a64_fail(e, "immediate out of range")
+    end
+    if s % 16 != 0 or s >= a64_bits(d) then
+        return a64_fail(e, "the shift must be a multiple of 16 below the register's width")
+    end
+    var opc: u64 = 3
+    if mn == A64_MN_MOVN then
+        opc <- 0
+    elif mn == A64_MN_MOVZ then
+        opc <- 2
+    end
+    e.word <- a64_movw_word(opc, d, v as u64, s / 16)
+    return true
+end
+
+proc a64_logical(e: @A64Enc, mn: u64, d: @A64Operand, a: @A64Operand, m: @A64Operand, t: @A64Operand, count: u64) -> bool in any
+    var opc: u64 = 0
+    var inv: u64 = 0
+    if mn == A64_MN_BIC or mn == A64_MN_ORN or mn == A64_MN_EON or mn == A64_MN_BICS then
+        inv <- 1
+    end
+    if mn == A64_MN_ORR or mn == A64_MN_ORN then
+        opc <- 1
+    elif mn == A64_MN_EOR or mn == A64_MN_EON then
+        opc <- 2
+    elif mn == A64_MN_ANDS or mn == A64_MN_BICS then
+        opc <- 3
+    end
+    if count == 3 and m.kind == A64_OP_IMM then
+        if inv == 1 then
+            return a64_fail(e, "no immediate form")
+        end
+        if opc == 3 then
+            if not a64_zreg(e, d) then return false end
+        else
+            if not a64_sreg(e, d) then return false end
+        end
+        if not a64_zreg(e, a) or not a64_same(e, d, a) then
+            return false
+        end
+        var u: u64 = 0
+        if not a64_value_for(e, d, m.value, &u) then
+            return false
+        end
+        var nn: u64 = 0
+        var immr: u64 = 0
+        var imms: u64 = 0
+        if not a64_bitmask(u, d.x, &nn, &immr, &imms) then
+            return a64_fail(e, "the immediate is not a bitmask")
+        end
+        e.word <- (a64_sf(d) << 31) | (opc << 29) | 0x12000000 | (nn << 22) | (immr << 16) | (imms << 10) | (a.n << 5) | d.n
+        return true
+    end
+    if count == 3 then
+        return a64_logical_reg(e, opc, inv, d, a, m, A64_LSL, 0)
+    end
+    if count == 4 and t.kind == A64_OP_SHIFT then
+        return a64_logical_reg(e, opc, inv, d, a, m, t.sub, t.amount)
+    end
+    return a64_fail(e, "expected registers and an immediate or a register")
+end
+
+proc a64_logical_reg(e: @A64Enc, opc: u64, inv: u64, d: @A64Operand, a: @A64Operand, m: @A64Operand, k: u64, amt: u64) -> bool in any
+    if not a64_zreg(e, d) or not a64_zreg(e, a) or not a64_zreg(e, m) then
+        return false
+    end
+    if not a64_same(e, d, a) or not a64_same(e, d, m) or not a64_amount_ok(e, d, amt) then
+        return false
+    end
+    e.word <- (a64_sf(d) << 31) | (opc << 29) | 0x0A000000 | (k << 22) | (inv << 21) | (m.n << 16) | (amt << 10) | (a.n << 5) | d.n
+    return true
+end
+
+proc a64_bitfield(opc: u64, rd: @A64Operand, rn: u64, immr: u64, imms: u64) -> u64 in any
+    sf = a64_sf(rd)
+    return (sf << 31) | (opc << 29) | 0x13000000 | (sf << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd.n
+end
+
+proc a64_extr(rd: @A64Operand, rn: u64, rm: u64, lsb: u64) -> u64 in any
+    sf = a64_sf(rd)
+    return (sf << 31) | 0x13800000 | (sf << 22) | (rm << 16) | (lsb << 10) | (rn << 5) | rd.n
+end
+
+proc a64_shift(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    d = &ops[0]
+    a = &ops[1]
+    m = &ops[2]
+    if count == 3 and m.kind == A64_OP_REG then
+        if not a64_zreg(e, d) or not a64_zreg(e, a) or not a64_zreg(e, m) then
+            return false
+        end
+        if not a64_same(e, d, a) or not a64_same(e, d, m) then
+            return false
+        end
+        op2 = mn - A64_MN_LSL
+        e.word <- (a64_sf(d) << 31) | 0x1AC02000 | (m.n << 16) | (op2 << 10) | (a.n << 5) | d.n
+        return true
+    end
+    if count == 3 and m.kind == A64_OP_IMM then
+        if not a64_zreg(e, d) or not a64_zreg(e, a) or not a64_same(e, d, a) then
+            return false
+        end
+        size = a64_bits(d)
+        if m.value < 0 or m.value >= size as i64 then
+            return a64_fail(e, "shift amount out of range")
+        end
+        s = m.value as u64
+        if mn == A64_MN_LSL then
+            e.word <- a64_bitfield(2, d, a.n, (size - s) % size, size - 1 - s)
+        elif mn == A64_MN_LSR then
+            e.word <- a64_bitfield(2, d, a.n, s, size - 1)
+        elif mn == A64_MN_ASR then
+            e.word <- a64_bitfield(0, d, a.n, s, size - 1)
+        else
+            e.word <- a64_extr(d, a.n, a.n, s)
+        end
+        return true
+    end
+    return a64_fail(e, "expected two registers and a register or an immediate")
+end
+
+proc a64_bitfield_op(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    if count != 4 or ops[2].kind != A64_OP_IMM or ops[3].kind != A64_OP_IMM then
+        return a64_fail(e, "expected two registers and two immediates")
+    end
+    d = &ops[0]
+    a = &ops[1]
+    if not a64_zreg(e, d) or not a64_zreg(e, a) or not a64_same(e, d, a) then
+        return false
+    end
+    size = a64_bits(d) as i64
+    p = ops[2].value
+    q = ops[3].value
+    var opc: u64 = 2
+    if mn == A64_MN_SBFM or mn == A64_MN_SBFX or mn == A64_MN_SBFIZ then
+        opc <- 0
+    end
+    var immr: i64 = 0
+    var imms: i64 = 0
+    if mn == A64_MN_UBFM or mn == A64_MN_SBFM then
+        if p < 0 or p >= size or q < 0 or q >= size then
+            return a64_fail(e, "bit position out of range")
+        end
+        immr <- p
+        imms <- q
+    else
+        if p < 0 or p >= size or q < 1 or q > size - p then
+            return a64_fail(e, "bit field out of range")
+        end
+        if mn == A64_MN_UBFX or mn == A64_MN_SBFX then
+            immr <- p
+            imms <- p + q - 1
+        else
+            immr <- (size - p) % size
+            imms <- q - 1
+        end
+    end
+    e.word <- a64_bitfield(opc, d, a.n, immr as u64, imms as u64)
+    return true
+end
+
+proc a64_extend_op(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    if count != 2 then
+        return a64_fail(e, "expected two registers")
+    end
+    d = &ops[0]
+    a = &ops[1]
+    if not a64_wreg(e, a) then
+        return false
+    end
+    if mn == A64_MN_UXTB or mn == A64_MN_UXTH then
+        if not a64_wreg(e, d) then return false end
+    elif mn == A64_MN_SXTW then
+        if not a64_xreg(e, d) then return false end
+    else
+        if not a64_zreg(e, d) then return false end
+    end
+    if mn == A64_MN_UXTB then
+        e.word <- a64_bitfield(2, d, a.n, 0, 7)
+    elif mn == A64_MN_UXTH then
+        e.word <- a64_bitfield(2, d, a.n, 0, 15)
+    elif mn == A64_MN_SXTB then
+        e.word <- a64_bitfield(0, d, a.n, 0, 7)
+    elif mn == A64_MN_SXTH then
+        e.word <- a64_bitfield(0, d, a.n, 0, 15)
+    else
+        e.word <- a64_bitfield(0, d, a.n, 0, 31)
+    end
+    return true
+end
+
+proc a64_extr_op(e: @A64Enc, ops: @A64Operand, count: u64) -> bool in any
+    if count != 4 or ops[3].kind != A64_OP_IMM then
+        return a64_fail(e, "expected three registers and an immediate")
+    end
+    d = &ops[0]
+    a = &ops[1]
+    m = &ops[2]
+    if not a64_zreg(e, d) or not a64_zreg(e, a) or not a64_zreg(e, m) then
+        return false
+    end
+    if not a64_same(e, d, a) or not a64_same(e, d, m) then
+        return false
+    end
+    lsb = ops[3].value
+    if lsb < 0 or lsb >= a64_bits(d) as i64 then
+        return a64_fail(e, "bit position out of range")
+    end
+    e.word <- a64_extr(d, a.n, m.n, lsb as u64)
+    return true
+end
+
+proc a64_adr(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    if count != 2 or ops[1].kind != A64_OP_REL then
+        return a64_fail(e, "expected a register and a target")
+    end
+    d = &ops[0]
+    if not a64_xreg(e, d) then
+        return false
+    end
+    var f: u64 = 0
+    if mn == A64_MN_ADR then
+        if not a64_adr_field(e, ops[1].value, &f) then
+            return false
+        end
+        e.word <- 0x10000000 | f | d.n
+        e.rel <- A64_REL_ADR
+        return true
+    end
+    var pg: i64 = 0
+    if not a64_page(e, ops[1].value, &pg) or not a64_adr_field(e, pg, &f) then
+        return false
+    end
+    e.word <- 0x90000000 | f | d.n
+    e.rel <- A64_REL_ADRP
+    return true
+end
+
+proc a64_muldiv(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    four = mn == A64_MN_MADD or mn == A64_MN_MSUB
+    if four and count != 4 then
+        return a64_fail(e, "expected four registers")
+    end
+    if not four and count != 3 then
+        return a64_fail(e, "expected three registers")
+    end
+    d = &ops[0]
+    a = &ops[1]
+    m = &ops[2]
+    if not a64_zreg(e, d) or not a64_zreg(e, a) or not a64_zreg(e, m) then
+        return false
+    end
+    if not a64_same(e, d, a) or not a64_same(e, d, m) then
+        return false
+    end
+    var ra: u64 = 31
+    if four then
+        if not a64_zreg(e, &ops[3]) or not a64_same(e, d, &ops[3]) then
+            return false
+        end
+        ra <- ops[3].n
+    end
+    sf = a64_sf(d) << 31
+    if mn == A64_MN_MADD or mn == A64_MN_MUL then
+        e.word <- sf | 0x1B000000 | (m.n << 16) | (ra << 10) | (a.n << 5) | d.n
+    elif mn == A64_MN_MSUB then
+        e.word <- sf | 0x1B008000 | (m.n << 16) | (ra << 10) | (a.n << 5) | d.n
+    elif mn == A64_MN_SMULH or mn == A64_MN_UMULH then
+        if not d.x then
+            return a64_fail(e, "needs x registers")
+        end
+        var base: u64 = 0x9BC07C00
+        if mn == A64_MN_SMULH then
+            base <- 0x9B407C00
+        end
+        e.word <- base | (m.n << 16) | (a.n << 5) | d.n
+    elif mn == A64_MN_UDIV then
+        e.word <- sf | 0x1AC00800 | (m.n << 16) | (a.n << 5) | d.n
+    else
+        e.word <- sf | 0x1AC00C00 | (m.n << 16) | (a.n << 5) | d.n
+    end
+    return true
+end
+
+proc a64_csel_word(op: u64, o2: u64, rd: @A64Operand, rn: u64, rm: u64, c: u64) -> u64 in any
+    return (a64_sf(rd) << 31) | (op << 30) | 0x1A800000 | (rm << 16) | (c << 12) | (o2 << 10) | (rn << 5) | rd.n
+end
+
+proc a64_csel_op(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    d = &ops[0]
+    a = &ops[1]
+    m = &ops[2]
+    if mn <= A64_MN_CSNEG and count == 4 and ops[3].kind == A64_OP_COND then
+        if not a64_zreg(e, d) or not a64_zreg(e, a) or not a64_zreg(e, m) then
+            return false
+        end
+        if not a64_same(e, d, a) or not a64_same(e, d, m) then
+            return false
+        end
+        var op: u64 = 0
+        var o2: u64 = 0
+        if mn == A64_MN_CSINC or mn == A64_MN_CSNEG then
+            o2 <- 1
+        end
+        if mn == A64_MN_CSINV or mn == A64_MN_CSNEG then
+            op <- 1
+        end
+        e.word <- a64_csel_word(op, o2, d, a.n, m.n, ops[3].sub)
+        return true
+    end
+    if (mn == A64_MN_CSET or mn == A64_MN_CSETM) and count == 2 and a.kind == A64_OP_COND then
+        if not a64_zreg(e, d) then
+            return false
+        end
+        if a.sub >= 14 then
+            return a64_fail(e, "al and nv are not allowed here")
+        end
+        var op: u64 = 0
+        if mn == A64_MN_CSETM then
+            op <- 1
+        end
+        e.word <- a64_csel_word(op, 1 - op, d, 31, 31, a.sub xor 1)
+        return true
+    end
+    if (mn == A64_MN_CINC or mn == A64_MN_CNEG) and count == 3 and m.kind == A64_OP_COND then
+        if not a64_zreg(e, d) or not a64_zreg(e, a) or not a64_same(e, d, a) then
+            return false
+        end
+        if m.sub >= 14 then
+            return a64_fail(e, "al and nv are not allowed here")
+        end
+        var op: u64 = 0
+        if mn == A64_MN_CNEG then
+            op <- 1
+        end
+        e.word <- a64_csel_word(op, 1, d, a.n, a.n, m.sub xor 1)
+        return true
+    end
+    return a64_fail(e, "expected registers and a condition")
+end
+
+proc a64_onesrc(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    if count != 2 then
+        return a64_fail(e, "expected two registers")
+    end
+    d = &ops[0]
+    a = &ops[1]
+    if not a64_zreg(e, d) or not a64_zreg(e, a) or not a64_same(e, d, a) then
+        return false
+    end
+    var opcode: u64 = 4
+    if mn == A64_MN_RBIT then
+        opcode <- 0
+    elif mn == A64_MN_REV16 then
+        opcode <- 1
+    elif mn == A64_MN_REV32 then
+        if not d.x then
+            return a64_fail(e, "needs x registers")
+        end
+        opcode <- 2
+    elif mn == A64_MN_REV then
+        opcode <- 2
+        if d.x then
+            opcode <- 3
+        end
+    end
+    e.word <- (a64_sf(d) << 31) | 0x5AC00000 | (opcode << 10) | (a.n << 5) | d.n
+    return true
+end
+
+proc a64_set_shape(sh: @A64Shape, size: u64, opc: u64, v: u64, log2: u64) in any
+    sh.size <- size
+    sh.opc <- opc
+    sh.v <- v
+    sh.log2 <- log2
+end
+
+proc a64_ldst_shape(e: @A64Enc, mn: u64, t: @A64Operand, sh: @A64Shape) -> bool in any
+    var l: u64 = 0
+    if mn == A64_MN_LDR or mn == A64_MN_LDUR then
+        l <- 1
+    end
+    full = mn == A64_MN_LDR or mn == A64_MN_STR or mn == A64_MN_LDUR or mn == A64_MN_STUR
+    if full and t.kind == A64_OP_REG then
+        if not a64_zreg(e, t) then
+            return false
+        end
+        if t.x then
+            a64_set_shape(sh, 3, l, 0, 3)
+        else
+            a64_set_shape(sh, 2, l, 0, 2)
+        end
+        return true
+    end
+    if full and t.kind == A64_OP_FREG then
+        if t.sub == A64_FS_S then
+            a64_set_shape(sh, 2, l, 1, 2)
+        elif t.sub == A64_FS_D then
+            a64_set_shape(sh, 3, l, 1, 3)
+        else
+            a64_set_shape(sh, 0, 2 + l, 1, 4)
+        end
+        return true
+    end
+    if t.kind == A64_OP_REG then
+        if not a64_zreg(e, t) then
+            return false
+        end
+        var sx: u64 = 3
+        if t.x then
+            sx <- 2
+        end
+        if mn == A64_MN_LDRB or mn == A64_MN_LDURB or mn == A64_MN_STRB or mn == A64_MN_STURB or mn == A64_MN_LDRH or mn == A64_MN_LDURH or mn == A64_MN_STRH or mn == A64_MN_STURH then
+            if t.x then
+                return a64_fail(e, "needs a w register")
+            end
+            var size: u64 = 0
+            if mn == A64_MN_LDRH or mn == A64_MN_LDURH or mn == A64_MN_STRH or mn == A64_MN_STURH then
+                size <- 1
+            end
+            var opc: u64 = 0
+            if mn == A64_MN_LDRB or mn == A64_MN_LDURB or mn == A64_MN_LDRH or mn == A64_MN_LDURH then
+                opc <- 1
+            end
+            a64_set_shape(sh, size, opc, 0, size)
+        elif mn == A64_MN_LDRSB or mn == A64_MN_LDURSB then
+            a64_set_shape(sh, 0, sx, 0, 0)
+        elif mn == A64_MN_LDRSH or mn == A64_MN_LDURSH then
+            a64_set_shape(sh, 1, sx, 0, 1)
+        else
+            if not t.x then
+                return a64_fail(e, "needs an x register")
+            end
+            a64_set_shape(sh, 2, 2, 0, 2)
+        end
+        return true
+    end
+    if t.kind == A64_OP_FREG then
+        return a64_fail(e, "needs a general register")
+    end
+    return a64_fail(e, "expected a register")
+end
+
+proc a64_base(e: @A64Enc, m: @A64Operand) -> bool in any
+    if not m.x or (m.n == 31 and not m.sp) then
+        return a64_fail(e, "the base must be an x register or sp")
+    end
+    return true
+end
+
+proc a64_ldst(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    unscaled = mn >= A64_MN_LDUR and mn <= A64_MN_LDURSW
+    if count != 2 then
+        return a64_fail(e, "expected a register and a memory operand")
+    end
+    t = &ops[0]
+    m = &ops[1]
+    var sh: A64Shape
+    if not a64_ldst_shape(e, mn, t, &sh) then
+        return false
+    end
+    rt = t.n
+    if m.kind == A64_OP_REL then
+        if mn != A64_MN_LDR and mn != A64_MN_LDRSW then
+            return a64_fail(e, "no literal form")
+        end
+        var lopc: u64 = 0
+        if mn == A64_MN_LDRSW then
+            lopc <- 2
+        elif t.kind == A64_OP_REG then
+            lopc <- a64_sf(t)
+        elif t.sub == A64_FS_D then
+            lopc <- 1
+        elif t.sub == A64_FS_Q then
+            lopc <- 2
+        end
+        var f: u64 = 0
+        if not a64_rel_field(e, m.value, 19, &f) then
+            return false
+        end
+        e.word <- (lopc << 30) | 0x18000000 | (sh.v << 26) | (f << 5) | rt
+        e.rel <- A64_REL_B19
+        return true
+    end
+    if m.kind != A64_OP_MEM then
+        return a64_fail(e, "expected a memory operand")
+    end
+    if not a64_base(e, m) then
+        return false
+    end
+    rn = m.n
+    head = (sh.size << 30) | (sh.v << 26) | (sh.opc << 22)
+    off = m.value
+    if m.sub == A64_IDX_OFF then
+        if not unscaled and off >= 0 and off & ((1 << sh.log2) - 1) == 0 and (off >> sh.log2) < 4096 then
+            e.word <- head | 0x39000000 | (((off >> sh.log2) as u64) << 10) | (rn << 5) | rt
+            return true
+        end
+        if off < -256 or off > 255 then
+            return a64_fail(e, "offset out of range")
+        end
+        e.word <- head | 0x38000000 | (((off as u64) & 0x1FF) << 12) | (rn << 5) | rt
+        return true
+    end
+    if m.sub == A64_IDX_PRE or m.sub == A64_IDX_POST then
+        if unscaled then
+            return a64_fail(e, "no writeback form")
+        end
+        if off < -256 or off > 255 then
+            return a64_fail(e, "offset out of range")
+        end
+        if t.kind == A64_OP_REG and rt == rn and rt != 31 then
+            return a64_fail(e, "writeback to the loaded or stored register")
+        end
+        var mode: u64 = 1
+        if m.sub == A64_IDX_PRE then
+            mode <- 3
+        end
+        e.word <- head | 0x38000000 | (((off as u64) & 0x1FF) << 12) | (mode << 10) | (rn << 5) | rt
+        return true
+    end
+    if unscaled then
+        return a64_fail(e, "no register offset form")
+    end
+    if m.index == 31 and m.index_sp then
+        return a64_fail(e, "sp is not allowed here")
+    end
+    var fits = m.ext == A64_UXTW or m.ext == A64_SXTW
+    if m.index_x then
+        fits <- m.ext == A64_UXTX or m.ext == A64_SXTX
+    end
+    if not fits then
+        return a64_fail(e, "the index register does not fit the extend")
+    end
+    var s: u64 = 0
+    if m.has_amount then
+        if m.amount == sh.log2 then
+            s <- 1
+        elif m.amount != 0 then
+            return a64_fail(e, "the index shift must be 0 or the access size")
+        end
+    end
+    e.word <- head | 0x38200800 | (m.index << 16) | (m.ext << 13) | (s << 12) | (rn << 5) | rt
+    return true
+end
+
+proc a64_ldstp(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    var l: u64 = 0
+    if mn == A64_MN_LDP then
+        l <- 1
+    end
+    if count != 3 or ops[2].kind != A64_OP_MEM then
+        return a64_fail(e, "expected two registers and a memory operand")
+    end
+    a = &ops[0]
+    b = &ops[1]
+    m = &ops[2]
+    var opc: u64 = 0
+    var v: u64 = 0
+    var log2: u64 = 2
+    if a.kind == A64_OP_REG and b.kind == A64_OP_REG then
+        if not a64_zreg(e, a) or not a64_zreg(e, b) or not a64_same(e, a, b) then
+            return false
+        end
+        if a.x then
+            opc <- 2
+            log2 <- 3
+        end
+    elif a.kind == A64_OP_FREG and b.kind == A64_OP_FREG then
+        if a.sub != b.sub then
+            return a64_fail(e, "registers of different sizes")
+        end
+        v <- 1
+        if a.sub == A64_FS_D then
+            opc <- 1
+            log2 <- 3
+        elif a.sub == A64_FS_Q then
+            opc <- 2
+            log2 <- 4
+        end
+    else
+        return a64_fail(e, "expected two registers of one kind")
+    end
+    ta = a.n
+    tb = b.n
+    if l == 1 and ta == tb then
+        return a64_fail(e, "ldp loads one register twice")
+    end
+    if not a64_base(e, m) then
+        return false
+    end
+    rn = m.n
+    var mode: u64 = 2
+    if m.sub == A64_IDX_PRE then
+        mode <- 3
+    elif m.sub == A64_IDX_POST then
+        mode <- 1
+    elif m.sub == A64_IDX_REG then
+        return a64_fail(e, "no register offset form")
+    end
+    off = m.value
+    if off & ((1 << log2) - 1) != 0 then
+        return a64_fail(e, "offset not a multiple of the access size")
+    end
+    i = off >> log2
+    if i < -64 or i > 63 then
+        return a64_fail(e, "offset out of range")
+    end
+    if mode != 2 and v == 0 and rn != 31 and (ta == rn or tb == rn) then
+        return a64_fail(e, "writeback to the loaded or stored register")
+    end
+    e.word <- (opc << 30) | 0x28000000 | (v << 26) | (mode << 23) | (l << 22) | (((i as u64) & 0x7F) << 15) | (tb << 10) | (rn << 5) | ta
+    return true
+end
+
+-- ldxr, stxr, ldaxr and stlxr come in groups of four (plain, b, h), ldar and stlr in pairs after them.
+proc a64_exclusive(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    k = mn - A64_MN_LDXR
+    var group: u64 = 0
+    var o2: u64 = 0
+    var l: u64 = 0
+    var o0: u64 = 1
+    var status = false
+    if k < 12 then
+        group <- k / 4
+        w = k % 4
+        if w == 0 or w == 2 then
+            l <- 1
+        end
+        if w < 2 then
+            o0 <- 0
+        end
+        status <- w == 1 or w == 3
+    else
+        group <- (k - 12) / 2
+        o2 <- 1
+        if (k - 12) % 2 == 0 then
+            l <- 1
+        end
+    end
+    if status and count != 3 then
+        return a64_fail(e, "expected a status register, a register and a memory operand")
+    end
+    if not status and count != 2 then
+        return a64_fail(e, "expected a register and a memory operand")
+    end
+    t = &ops[count - 2]
+    m = &ops[count - 1]
+    if not a64_zreg(e, t) then
+        return false
+    end
+    var size: u64 = 2 + a64_sf(t)
+    if group > 0 then
+        if t.x then
+            return a64_fail(e, "needs a w register")
+        end
+        size <- group - 1
+    end
+    if m.kind != A64_OP_MEM or m.sub != A64_IDX_OFF or m.value != 0 then
+        return a64_fail(e, "only a base register is allowed here")
+    end
+    if not a64_base(e, m) then
+        return false
+    end
+    rn = m.n
+    var rs: u64 = 31
+    if status then
+        s = &ops[0]
+        if not a64_wreg(e, s) then
+            return false
+        end
+        if s.n == t.n or (s.n == rn and rn != 31) then
+            return a64_fail(e, "the status register must differ from the others")
+        end
+        rs <- s.n
+    end
+    e.word <- (size << 30) | 0x08000000 | (o2 << 23) | (l << 22) | (rs << 16) | (o0 << 15) | 0x7C00 | (rn << 5) | t.n
+    return true
+end
+
+-- clrex, branches, hints, barriers, exceptions and system registers.
+proc a64_control(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    a = &ops[0]
+    b = &ops[1]
+    var f: u64 = 0
+    if mn == A64_MN_CLREX then
+        if count != 0 then
+            return a64_fail(e, "takes no operands")
+        end
+        e.word <- 0xD5033F5F
+        return true
+    end
+    if mn == A64_MN_B or mn == A64_MN_BL then
+        if count != 1 or a.kind != A64_OP_REL then
+            return a64_fail(e, "expected a target")
+        end
+        if not a64_rel_field(e, a.value, 26, &f) then
+            return false
+        end
+        var base: u64 = 0x94000000
+        if mn == A64_MN_B then
+            base <- 0x14000000
+        end
+        e.word <- base | f
+        e.rel <- A64_REL_B26
+        return true
+    end
+    if a64_is_bcond(mn) then
+        if count != 1 or a.kind != A64_OP_REL then
+            return a64_fail(e, "expected a target")
+        end
+        if not a64_rel_field(e, a.value, 19, &f) then
+            return false
+        end
+        e.word <- 0x54000000 | (f << 5) | (mn - A64_MN_BCOND_BASE)
+        e.rel <- A64_REL_B19
+        return true
+    end
+    if mn == A64_MN_CBZ or mn == A64_MN_CBNZ then
+        if count != 2 or b.kind != A64_OP_REL then
+            return a64_fail(e, "expected a register and a target")
+        end
+        if not a64_zreg(e, a) or not a64_rel_field(e, b.value, 19, &f) then
+            return false
+        end
+        var nz: u64 = 0
+        if mn == A64_MN_CBNZ then
+            nz <- 1
+        end
+        e.word <- (a64_sf(a) << 31) | 0x34000000 | (nz << 24) | (f << 5) | a.n
+        e.rel <- A64_REL_B19
+        return true
+    end
+    if mn == A64_MN_TBZ or mn == A64_MN_TBNZ then
+        if count != 3 or b.kind != A64_OP_IMM or ops[2].kind != A64_OP_REL then
+            return a64_fail(e, "expected a register, a bit number and a target")
+        end
+        if not a64_zreg(e, a) then
+            return false
+        end
+        if b.value < 0 or b.value > 63 then
+            return a64_fail(e, "bit number out of range")
+        end
+        if b.value >= 32 and not a.x then
+            return a64_fail(e, "bit numbers from 32 need an x register")
+        end
+        if not a64_rel_field(e, ops[2].value, 14, &f) then
+            return false
+        end
+        bit = b.value as u64
+        var nz: u64 = 0
+        if mn == A64_MN_TBNZ then
+            nz <- 1
+        end
+        e.word <- ((bit >> 5) << 31) | 0x36000000 | (nz << 24) | ((bit & 31) << 19) | (f << 5) | a.n
+        e.rel <- A64_REL_B14
+        return true
+    end
+    if mn == A64_MN_BR or mn == A64_MN_BLR then
+        if count != 1 then
+            return a64_fail(e, "expected a register")
+        end
+        if not a64_xreg(e, a) then
+            return false
+        end
+        var base: u64 = 0xD63F0000
+        if mn == A64_MN_BR then
+            base <- 0xD61F0000
+        end
+        e.word <- base | (a.n << 5)
+        return true
+    end
+    if mn == A64_MN_RET then
+        if count == 0 then
+            e.word <- 0xD65F03C0
+            return true
+        end
+        if count != 1 then
+            return a64_fail(e, "expected at most a register")
+        end
+        if not a64_xreg(e, a) then
+            return false
+        end
+        e.word <- 0xD65F0000 | (a.n << 5)
+        return true
+    end
+    if (mn >= A64_MN_NOP and mn <= A64_MN_SEVL) or mn == A64_MN_ERET then
+        if count != 0 then
+            return a64_fail(e, "takes no operands")
+        end
+        if mn == A64_MN_ERET then
+            e.word <- 0xD69F03E0
+        else
+            e.word <- 0xD503201F | ((mn - A64_MN_NOP) << 5)
+        end
+        return true
+    end
+    if mn == A64_MN_ISB or mn == A64_MN_DSB or mn == A64_MN_DMB then
+        var base: u64 = 0xD50330BF
+        if mn == A64_MN_ISB then
+            base <- 0xD50330DF
+        elif mn == A64_MN_DSB then
+            base <- 0xD503309F
+        end
+        if count == 0 and mn == A64_MN_ISB then
+            e.word <- base | (15 << 8)
+            return true
+        end
+        if count == 1 and a.kind == A64_OP_BARRIER and a.sub < 16 then
+            e.word <- base | (a.sub << 8)
+            return true
+        end
+        return a64_fail(e, "expected a barrier option")
+    end
+    if mn >= A64_MN_SVC and mn <= A64_MN_BRK then
+        if count != 1 or a.kind != A64_OP_IMM then
+            return a64_fail(e, "expected an immediate")
+        end
+        if a.value < 0 or a.value > 0xFFFF then
+            return a64_fail(e, "immediate out of range")
+        end
+        var base: u64 = 0xD4200000
+        if mn != A64_MN_BRK then
+            base <- 0xD4000000 | (mn - A64_MN_SVC + 1)
+        end
+        e.word <- base | ((a.value as u64) << 5)
+        return true
+    end
+    if mn == A64_MN_MRS then
+        if count != 2 or b.kind != A64_OP_SYSREG then
+            return a64_fail(e, "expected a register and a system register")
+        end
+        if not a64_sysreg_ok(e, b) or not a64_xreg(e, a) then
+            return false
+        end
+        e.word <- 0xD5200000 | ((b.value as u64) << 5) | a.n
+        return true
+    end
+    if mn == A64_MN_MSR then
+        if count == 2 and a.kind == A64_OP_SYSREG then
+            if not a64_sysreg_ok(e, a) or not a64_xreg(e, b) then
+                return false
+            end
+            e.word <- 0xD5000000 | ((a.value as u64) << 5) | b.n
+            return true
+        end
+        if count == 2 and a.kind == A64_OP_PSTATE and b.kind == A64_OP_IMM then
+            if b.value < 0 or b.value > 15 then
+                return a64_fail(e, "immediate out of range")
+            end
+            var op1: u64 = 0
+            var op2: u64 = 5
+            if a.sub == A64_PS_DAIFSET then
+                op1 <- 3
+                op2 <- 6
+            elif a.sub == A64_PS_DAIFCLR then
+                op1 <- 3
+                op2 <- 7
+            end
+            e.word <- 0xD500401F | (op1 << 16) | ((b.value as u64) << 8) | (op2 << 5)
+            return true
+        end
+        return a64_fail(e, "expected a system register and a register")
+    end
+    if (count != 1 and count != 2) or a.kind != A64_OP_SYSOP then
+        return a64_fail(e, "expected an operation")
+    end
+    code = a.value as u64
+    i = a64_sysop_index(code)
+    if i == A64_SYSOP_COUNT or a64_sysop_mn_at(i) != mn then
+        return a64_fail(e, "unknown operation")
+    end
+    var rt: u64 = 31
+    if count == 2 then
+        if not a64_sysop_reg_at(i) then
+            return a64_fail(e, "the operation takes no register")
+        end
+        if not a64_xreg(e, b) then
+            return false
+        end
+        rt <- b.n
+    elif a64_sysop_reg_at(i) then
+        return a64_fail(e, "the operation needs a register")
+    end
+    e.word <- 0xD5080000 | (code << 5) | rt
+    return true
+end
+
+proc a64_sysreg_ok(e: @A64Enc, op: @A64Operand) -> bool in any
+    if (op.value as u64) >> 14 < 2 then
+        return a64_fail(e, "not a system register")
+    end
+    return true
+end
+
+-- The number and type (0 for s, 1 for d) of a scalar floating-point register.
+proc a64_fsd(e: @A64Enc, op: @A64Operand, t: @u64) -> bool in any
+    if op.kind != A64_OP_FREG then
+        return a64_fail(e, "expected a floating-point register")
+    end
+    if op.sub == A64_FS_Q then
+        return a64_fail(e, "needs an s or d register")
+    end
+    t^ <- op.sub
+    return true
+end
+
+proc a64_float(e: @A64Enc, mn: u64, ops: @A64Operand, count: u64) -> bool in any
+    a = &ops[0]
+    b = &ops[1]
+    c = &ops[2]
+    var t: u64 = 0
+    var u: u64 = 0
+    var w: u64 = 0
+    if mn == A64_MN_FMOV and count == 2 then
+        if a.kind == A64_OP_FREG and b.kind == A64_OP_FREG then
+            if not a64_fsd(e, a, &t) or not a64_fsd(e, b, &u) then
+                return false
+            end
+            if t != u then
+                return a64_fail(e, "registers of different sizes")
+            end
+            e.word <- 0x1E204000 | (t << 22) | (b.n << 5) | a.n
+            return true
+        end
+        if a.kind == A64_OP_REG then
+            if not a64_zreg(e, a) or not a64_fsd(e, b, &t) then
+                return false
+            end
+            if a64_sf(a) != t then
+                return a64_fail(e, "registers of different sizes")
+            end
+            var base: u64 = 0x1E260000
+            if a.x then
+                base <- 0x9E660000
+            end
+            e.word <- base | (b.n << 5) | a.n
+            return true
+        end
+        if b.kind == A64_OP_REG then
+            if not a64_fsd(e, a, &t) or not a64_zreg(e, b) then
+                return false
+            end
+            if a64_sf(b) != t then
+                return a64_fail(e, "registers of different sizes")
+            end
+            var base: u64 = 0x1E270000
+            if b.x then
+                base <- 0x9E670000
+            end
+            e.word <- base | (b.n << 5) | a.n
+            return true
+        end
+    end
+    if mn >= A64_MN_FADD and mn <= A64_MN_FDIV and count == 3 then
+        if not a64_fsd(e, a, &t) or not a64_fsd(e, b, &u) or not a64_fsd(e, c, &w) then
+            return false
+        end
+        if t != u or t != w then
+            return a64_fail(e, "registers of different sizes")
+        end
+        var opcode: u64 = 3
+        if mn == A64_MN_FMUL then
+            opcode <- 0
+        elif mn == A64_MN_FDIV then
+            opcode <- 1
+        elif mn == A64_MN_FADD then
+            opcode <- 2
+        end
+        e.word <- 0x1E200800 | (t << 22) | (c.n << 16) | (opcode << 12) | (b.n << 5) | a.n
+        return true
+    end
+    if ((mn >= A64_MN_FNEG and mn <= A64_MN_FSQRT) or mn == A64_MN_FCVT) and count == 2 then
+        if not a64_fsd(e, a, &t) or not a64_fsd(e, b, &u) then
+            return false
+        end
+        if mn == A64_MN_FCVT then
+            if t == u then
+                return a64_fail(e, "fcvt converts between s and d")
+            end
+            e.word <- 0x1E224000 | (u << 22) | (t << 15) | (b.n << 5) | a.n
+            return true
+        end
+        if t != u then
+            return a64_fail(e, "registers of different sizes")
+        end
+        var opc: u64 = 3
+        if mn == A64_MN_FABS then
+            opc <- 1
+        elif mn == A64_MN_FNEG then
+            opc <- 2
+        end
+        e.word <- 0x1E204000 | (t << 22) | (opc << 15) | (b.n << 5) | a.n
+        return true
+    end
+    if mn == A64_MN_FCMP and count == 2 and b.kind == A64_OP_IMM then
+        if not a64_fsd(e, a, &t) then
+            return false
+        end
+        if b.value != 0 then
+            return a64_fail(e, "fcmp compares only with #0.0")
+        end
+        e.word <- 0x1E202008 | (t << 22) | (a.n << 5)
+        return true
+    end
+    if mn == A64_MN_FCMP and count == 2 then
+        if not a64_fsd(e, a, &t) or not a64_fsd(e, b, &u) then
+            return false
+        end
+        if t != u then
+            return a64_fail(e, "registers of different sizes")
+        end
+        e.word <- 0x1E202000 | (t << 22) | (b.n << 16) | (a.n << 5)
+        return true
+    end
+    if (mn == A64_MN_SCVTF or mn == A64_MN_UCVTF) and count == 2 then
+        if not a64_fsd(e, a, &t) or not a64_zreg(e, b) then
+            return false
+        end
+        var un: u64 = 0
+        if mn == A64_MN_UCVTF then
+            un <- 1
+        end
+        e.word <- (a64_sf(b) << 31) | 0x1E220000 | (t << 22) | (un << 16) | (b.n << 5) | a.n
+        return true
+    end
+    if (mn == A64_MN_FCVTZS or mn == A64_MN_FCVTZU) and count == 2 then
+        if not a64_zreg(e, a) or not a64_fsd(e, b, &t) then
+            return false
+        end
+        var un: u64 = 0
+        if mn == A64_MN_FCVTZU then
+            un <- 1
+        end
+        e.word <- (a64_sf(a) << 31) | 0x1E380000 | (t << 22) | (un << 16) | (b.n << 5) | a.n
+        return true
+    end
+    return a64_fail(e, "unsupported operand combination")
+end

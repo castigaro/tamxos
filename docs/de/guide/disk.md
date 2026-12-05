@@ -420,9 +420,11 @@ nimmt es die erste Platte in der Reihenfolge der Tabelle oben, die
 TamXOs enthält, und enthält keine es, `vd0`. Das Startprotokoll sagt
 `kernel: root disk sd0 (ahci, 524288 sectors, boot disk)` (ohne `, boot
 disk`, wenn die Reihenfolge der Tabelle entschieden hat) oder `kernel: no
-root disk`, und dann läuft TamXOs ohne Dateisystem. Da dann kein
-Passwort gespeichert werden könnte, öffnet die Konsole die Sitzung ohne
-eines (seit 0.33.1), und jede Shell beginnt mit `No disk was found, so
+root disk`, und dann hält TamXOs seine Dateien bis zum Ausschalten auf
+einer RAM-Platte von einem Achtel des Speichers, höchstens 256 MiB
+(`kernel: files on a RAM disk of N MiB, gone at power off`, seit M89b;
+vorher lief es ohne Dateisystem). Da kein Passwort gespeichert werden
+könnte, öffnet die Konsole die Sitzung ohne eines (seit 0.33.1), und jede Shell beginnt mit `No disk was found, so
 nothing is kept: disks, usb, pci and bootlog show why.` Nennt der Hinweis
 keine TamXOs-Platte, folgt `kernel: the boot disk is not among the
 TamXOs disks`. `disk` nennt die Root in seiner ersten Zeile.

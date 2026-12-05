@@ -2,9 +2,12 @@
 
 *Deutsche Fassung von [docs/language/codegen.md](../../language/codegen.md); das englische Original ist maßgeblich.*
 
-Der Code-Generator (`seed/src/lang/codegen.rs`, portiert als
-`kernel/tamxl/gen.tmxl`) übersetzt das geprüfte Programm mit dem
-projekteigenen Encoder in x86-64-Maschinencode. Er ist bewusst einfach
+Der Code-Generator (`seed/src/lang/codegen/`, portiert als
+`kernel/tamxl/gen.tmxl` und `gen_x86.tmxl`) übersetzt das geprüfte
+Programm mit dem projekteigenen Encoder in x86-64-Maschinencode: Eine
+Absenkung durchläuft das Programm und steuert einen Emitter von
+Operationen einer Stapelmaschine (ADR 0129,
+[m87-design.md](../kernel/m87-design.md)). Er ist bewusst einfach
 (ADR 0002): Jeder Ausdruck läuft über einen Akkumulator, es gibt keine
 Registerzuteilung und keinen Optimierer, und das ganze Programm wird ein
 einziger Byte-Vektor. Das Label `secret` erreicht ihn nicht: Ein `secret T`
@@ -576,7 +579,7 @@ iretq
   sodass der Frame ein einheitliches Layout hat (ADR 0005).
 - Der Frame, von der niedrigsten Adresse: `r15` ... `r8`, `rdi`, `rsi`,
   `rbp`, `rbx`, `rdx`, `rcx`, `rax`, `vector`, `error`, danach `rip`, `cs`,
-  `rflags`, `rsp`, `ss` der CPU. `IrqFrame` in `kernel/irq.tmxl` bildet ihn
+  `rflags`, `rsp`, `ss` der CPU. `IrqFrame` in `kernel/arch/x86/ctx.tmxl` bildet ihn
   nach.
 - Die Register werden aus dem Frame wiederhergestellt, daher ändert ein
   Handler, der `f.rax` schreibt, das `rax` des unterbrochenen Codes.
@@ -634,6 +637,39 @@ Das Disk-Image legt Stage 1 in Sektor 0, Stage 2 in die nächsten
 Sektoren; die Sektoranzahlen von Kernel und Stage 2 werden in Stage 1 an den
 Offsets `0x1F8` (`u32`) und `0x1FC` (`u16`) eingetragen. Siehe
 `docs/boot/protocol.md`.
+
+## AArch64
+
+Der AArch64-Emitter des Seeds (M87b, ADR 0130,
+`seed/src/lang/codegen/a64.rs`) steuert dieselbe Absenkung mit x0 als
+Akkumulator und x1 als zweitem Register; der Compiler in TamXL hat seinen
+Port in `kernel/tamxl/gen_a64.tmxl` (M87c, ADR 0131). Seine Maschine, der Rahmen von `tamxlc run --target aarch64` und
+seine Tests stehen auf der Designseite
+[m87-design.md](../kernel/m87-design.md#m87b--der-aarch64-emitter-des-seeds-181).
+
+- Jeder Push nimmt 16 Bytes; Argumente kommen von links nach rechts,
+  Parameter `i` von `n` liegt bei `x29 + 16 + 16 × (n - 1 - i)`, der
+  Aufrufer räumt sie ab, das Ergebnis kommt in x0 zurück, und eine
+  Prozedur erhält sp und x29.
+- Die Adresse eines Symbols ist `adrp` und `add`, daher lädt ein
+  AArch64-Image an einer 4-KiB-Grenze.
+- Auf ein Laden über `mmio@` folgt `dmb oshld`, einem Speichern über
+  `mmio@` geht `dmb oshst` voraus; eine Division durch null erreicht
+  `brk #0xD1`.
+- Gleitkomma läuft über d0 und d1 (s0 und s1); Umwandlungen in ganze
+  Zahlen sättigen und geben für NaN 0 wie auf x86, und `float.flags`
+  und `float.rounding` geben die Zahlen von MXCSR.
+- Zwischen Operationen geradlinigen Codes hält der Emitter die Spitze
+  der Maschine in Registern (M96b, ADR 0145): Ein Push wird
+  zurückgehalten, solange sein Wert in x0 oder x1 liegt, ein linker
+  Operand bleibt auf dem Stack, bis sein Operator ihn holt, und ein
+  `f64` bleibt in d0 oder d1. Jede Marke, jeder Sprung und jeder Aufruf
+  renkt zuerst nach x0 und x1 ein, sodass kein Wert über sie hinweg in
+  einem Register liegt.
+- Atomics sind `ldar`, `stlr` und Schleifen aus `ldxr`/`stlxr` mit
+  `dmb ish` und brauchen ihr Wort auf einer 8-Byte-Grenze.
+- Der Rumpf eines `asm proc` wird an seinem Versatz im Code assembliert,
+  also zählt `align` vom Anfang des Codes (M88c, ADR 0134).
 
 ## Bekannte Probleme
 

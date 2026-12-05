@@ -21,7 +21,7 @@ Dateisystems (ADR 0038). Sicht des Nutzers: `mount` und `cp` in
 - `kernel/mounts.tmxl` – Wiedereinspielen und die Prüfung, ob ein Mount
   beschrieben wird, geschehen bei `mount`; die Tabelle behält den Grund
   als `ro_code`.
-- `kernel/rtc.tmxl` – die CMOS-Uhr als Sekunden seit 1970, als UTC
+- `kernel/arch/x86/rtc.tmxl` – die CMOS-Uhr als Sekunden seit 1970, als UTC
   gelesen.
 
 ## Eine Änderung

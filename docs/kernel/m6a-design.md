@@ -39,7 +39,7 @@ points them at the driver and sets `blk_sectors`. The file system calls
 `blk_read_sectors` and `blk_write_sectors` (bounds-checked wrappers with
 counters), never the hooks directly. `fs.tmxl` gets its clock through
 `static fs_clock : proc() -> u64 = fs_clock_zero` so it has no hardware
-dependency; `main.tmxl` points it at `pit_ticks`.
+dependency; `main.tmxl` points it at `arch_ticks`.
 
 ## File system TamFS (`kernel/fs.tmxl`, agent A)
 

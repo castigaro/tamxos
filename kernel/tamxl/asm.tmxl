@@ -1,6 +1,7 @@
 -- Assembler for boot code and asm proc bodies, a port of seed/src/asm (lexer.rs, parser.rs, mod.rs): two passes over the lines, fixed-size branches.
 
 use "x86.tmxl"
+use "a64.tmxl"
 use "lexer.tmxl"
 
 -- Token kinds of the assembler dialect, the seed's Tok.
@@ -30,8 +31,10 @@ const ASM_P_RPAREN: u64 = 13
 const ASM_P_LBRACKET: u64 = 14
 const ASM_P_RBRACKET: u64 = 15
 const ASM_P_COMMA: u64 = 16
-const ASM_P_COLON: u64 = 17
-const ASM_P_TABLE: u64 = 16
+const ASM_P_HASH: u64 = 17
+const ASM_P_BANG: u64 = 18
+const ASM_P_COLON: u64 = 19
+const ASM_P_TABLE: u64 = 18
 
 -- Expression kinds, the seed's Expr; a binary node keeps its operator as an ASM_P_* number.
 const ASM_E_NUM: u64 = 1
@@ -50,6 +53,12 @@ const ASM_O_MEM: u64 = 4
 const ASM_O_IMM: u64 = 5
 const ASM_O_FAR: u64 = 6
 const ASM_O_XMM: u64 = 7
+-- AArch64 operands: a register, a floating-point register, #expr, a shift or extend name with an optional amount, and memory.
+const ASM_O_A64REG: u64 = 8
+const ASM_O_A64FREG: u64 = 9
+const ASM_O_HASH: u64 = 10
+const ASM_O_MOD: u64 = 11
+const ASM_O_A64MEM: u64 = 12
 
 -- Item kinds, the seed's Item.
 const ASM_I_LABEL: u64 = 1
@@ -68,6 +77,8 @@ const ASM_D_STR: u64 = 2
 -- Fixup kinds: FIX_REL patches symbol + addend - (blob base + end), FIX_ABS patches symbol + addend.
 const FIX_REL: u64 = 1
 const FIX_ABS: u64 = 2
+-- An AArch64 fixup's kind is FIX_A64_BASE plus its A64_REL_* field, 3 to 7; it patches the word at its position.
+const FIX_A64_BASE: u64 = 2
 
 -- Encoded fields a pending fixup refers to, the seed's FieldSel.
 const ASM_F_IMM: u64 = 1
@@ -103,7 +114,7 @@ record AsmExpr
     val  : i64
 end
 
--- One operand: reg/width/high for registers, the number for segment and control registers, the memory fields, a and b as expressions.
+-- One operand: reg/width/high for registers, the number for segment and control registers, the memory fields, a and b as expressions. AArch64: reg, width 8 or 4 and high for sp in a register and the base; reg and size for a floating-point register; a for #expr; reg as the name and amount as the expression of a shift or extend; disp as the offset, the index fields, ext as the extend's name, amount, pre for ! and post as the expression after ] in memory.
 record AsmOpnd
     kind        : u64
     reg         : u64
@@ -125,6 +136,10 @@ record AsmOpnd
     rip         : bool
     wide        : bool
     spare       : u8
+    ext         : u64
+    amount      : u64
+    post        : u64
+    pre         : bool
 end
 
 -- One item: name is the label, equ or instruction name, name2 the word after rep or lock, expr the count or value, first/count the operands or data items, sub the item under times.
@@ -212,6 +227,15 @@ static asm_tmp : [u8; 32] in compile
 static asm_enc0 : X86Encoded in compile
 static asm_enc1 : X86Encoded in compile
 
+-- The AArch64 dialect of asm_assemble_a64: its operands, its word and the fixup an operand asks for.
+static asm_a64 : bool in compile
+static asm_a64_tmp : A64Operand in compile
+static asm_a64_ops : [A64Operand; 8] in compile
+static asm_a64_enc : A64Encoded in compile
+static asm_a64_pend : bool in compile
+static asm_a64_pend_sym : u64 in compile
+static asm_a64_pend_addend : i64 in compile
+
 static asm_file : u64 in compile
 static asm_mode : u64 in compile
 static asm_org : i64 in compile
@@ -242,6 +266,8 @@ proc alx_punct_text(p: u64) -> str in any
     if p == ASM_P_LBRACKET then return "[" end
     if p == ASM_P_RBRACKET then return "]" end
     if p == ASM_P_COMMA then return "," end
+    if p == ASM_P_HASH then return "#" end
+    if p == ASM_P_BANG then return "!" end
     if p == ASM_P_COLON then return ":" end
     return ""
 end
@@ -560,6 +586,10 @@ proc aspr_opnd(kind: u64) -> u64 in any
     o.rip <- false
     o.wide <- false
     o.spare <- 0
+    o.ext <- 0
+    o.amount <- 0
+    o.post <- 0
+    o.pre <- false
     asm_opnd_count <- id + 1
     return id
 end
@@ -695,7 +725,7 @@ proc aspr_parse_item() -> u64 in compile
         asm_items[it].sub <- sub
         return it
     end
-    if name_is(name, "rep") or name_is(name, "lock") then
+    if not asm_a64 and (name_is(name, "rep") or name_is(name, "lock")) then
         second = aspr_ident()
         if second == 0 then return 0 end
         return aspr_instr(name, second)
@@ -719,7 +749,11 @@ proc aspr_instr(name: u64, name2: u64) -> u64 in compile
     k = aspr_kind()
     if k != ASM_TK_NEWLINE and k != ASM_TK_EOF then
         loop
-            if not aspr_parse_operand() then return 0 end
+            if asm_a64 then
+                if not aspr_parse_operand_a64() then return 0 end
+            elif not aspr_parse_operand() then
+                return 0
+            end
             if not aspr_eat(ASM_P_COMMA) then
                 break
             end
@@ -945,6 +979,171 @@ proc aspr_parse_mem(size: u64) -> bool in compile
     m.scale <- scale
     m.rip <- rip
     m.disp <- disp
+    return true
+end
+
+-- The shift and extend names, which the AArch64 dialect reserves.
+proc aspr_is_modifier(id: u64) -> bool in compile
+    if name_is(id, "lsl") or name_is(id, "lsr") or name_is(id, "asr") or name_is(id, "ror") then return true end
+    if name_is(id, "uxtb") or name_is(id, "uxth") or name_is(id, "uxtw") or name_is(id, "uxtx") then return true end
+    return name_is(id, "sxtb") or name_is(id, "sxth") or name_is(id, "sxtw") or name_is(id, "sxtx")
+end
+
+-- The expression after #; #0.0 of fcmp is 0, since the lexer reads it as 0 and the name .0.
+proc aspr_parse_hash() -> u64 in compile
+    e = aspr_parse_expr()
+    if e == 0 then return 0 end
+    if asm_exprs[e].kind as u64 == ASM_E_NUM and asm_exprs[e].val == 0 and aspr_kind() == ASM_TK_IDENT and name_is(aspr_val(), ".0") then
+        aspr_next()
+    end
+    return e
+end
+
+-- Records an AArch64 register into operand slot o.
+proc aspr_a64_reg(o: u64) in compile
+    d = &asm_opnds[o]
+    d.reg <- asm_a64_tmp.n
+    d.width <- 4
+    if asm_a64_tmp.x then
+        d.width <- 8
+    end
+    d.high <- asm_a64_tmp.sp
+    d.size <- asm_a64_tmp.sub
+end
+
+proc aspr_parse_operand_a64() -> bool in compile
+    if aspr_is_punct(ASM_P_LBRACKET) then
+        return aspr_parse_mem_a64()
+    end
+    if aspr_eat(ASM_P_HASH) then
+        e = aspr_parse_hash()
+        if e == 0 then return false end
+        o = aspr_opnd(ASM_O_HASH)
+        if o == 0 then return false end
+        asm_opnds[o].a <- e
+        return true
+    end
+    if aspr_kind() == ASM_TK_IDENT then
+        id = aspr_val()
+        p = name_ptr(id)
+        n = name_len(id)
+        if a64_reg_lookup(p, n, &asm_a64_tmp) then
+            aspr_next()
+            o = aspr_opnd(ASM_O_A64REG)
+            if o == 0 then return false end
+            aspr_a64_reg(o)
+            return true
+        end
+        if a64_freg_lookup(p, n, &asm_a64_tmp) then
+            aspr_next()
+            o = aspr_opnd(ASM_O_A64FREG)
+            if o == 0 then return false end
+            aspr_a64_reg(o)
+            return true
+        end
+        if aspr_is_modifier(id) then
+            aspr_next()
+            var amount: u64 = 0
+            if aspr_eat(ASM_P_HASH) then
+                amount <- aspr_parse_expr()
+                if amount == 0 then return false end
+            end
+            o = aspr_opnd(ASM_O_MOD)
+            if o == 0 then return false end
+            asm_opnds[o].reg <- id
+            asm_opnds[o].amount <- amount
+            return true
+        end
+    end
+    e = aspr_parse_expr()
+    if e == 0 then return false end
+    o = aspr_opnd(ASM_O_IMM)
+    if o == 0 then return false end
+    asm_opnds[o].a <- e
+    return true
+end
+
+-- [base], [base, #off], [base, #off]!, [base], #off and [base, index{, extend {#n}}].
+proc aspr_parse_mem_a64() -> bool in compile
+    if not aspr_expect(ASM_P_LBRACKET) then return false end
+    if aspr_kind() != ASM_TK_IDENT or not a64_reg_lookup(name_ptr(aspr_val()), name_len(aspr_val()), &asm_a64_tmp) then
+        return aspr_error_found("expected a base register", aspr_pos)
+    end
+    aspr_next()
+    base = asm_a64_tmp.n
+    base_x = asm_a64_tmp.x
+    base_sp = asm_a64_tmp.sp
+    var off: u64 = 0
+    var has_index = false
+    var index: u64 = 0
+    var index_x = false
+    var index_sp = false
+    var ext: u64 = 0
+    var amount: u64 = 0
+    if aspr_eat(ASM_P_COMMA) then
+        if aspr_eat(ASM_P_HASH) then
+            off <- aspr_parse_expr()
+            if off == 0 then return false end
+        else
+            if aspr_kind() != ASM_TK_IDENT or not a64_reg_lookup(name_ptr(aspr_val()), name_len(aspr_val()), &asm_a64_tmp) then
+                return aspr_error_found("expected '#' or an index register", aspr_pos)
+            end
+            aspr_next()
+            has_index <- true
+            index <- asm_a64_tmp.n
+            index_x <- asm_a64_tmp.x
+            index_sp <- asm_a64_tmp.sp
+            if aspr_eat(ASM_P_COMMA) then
+                ext <- aspr_ident()
+                if ext == 0 then return false end
+                if not aspr_is_modifier(ext) then
+                    diag_begin(asm_file, aspr_line())
+                    diag_text("expected an extend, found '")
+                    diag_name(ext)
+                    diag_byte('\'')
+                    return diag_end()
+                end
+                if aspr_eat(ASM_P_HASH) then
+                    amount <- aspr_parse_expr()
+                    if amount == 0 then return false end
+                end
+            end
+        end
+    end
+    if not aspr_expect(ASM_P_RBRACKET) then return false end
+    pre = aspr_eat(ASM_P_BANG)
+    if pre and off == 0 then
+        return aspr_error("writeback needs an offset")
+    end
+    var post: u64 = 0
+    if not pre and off == 0 and not has_index and aspr_is_punct(ASM_P_COMMA) and aspr_kind_at(1) == ASM_TK_PUNCT and aspr_val_at(1) == ASM_P_HASH then
+        aspr_next()
+        aspr_next()
+        post <- aspr_parse_expr()
+        if post == 0 then return false end
+    end
+    o = aspr_opnd(ASM_O_A64MEM)
+    if o == 0 then return false end
+    m = &asm_opnds[o]
+    m.has_base <- true
+    m.base <- base
+    m.base_width <- 4
+    if base_x then
+        m.base_width <- 8
+    end
+    m.base_high <- base_sp
+    m.disp <- off
+    m.has_index <- has_index
+    m.index <- index
+    m.index_width <- 4
+    if index_x then
+        m.index_width <- 8
+    end
+    m.index_high <- index_sp
+    m.ext <- ext
+    m.amount <- amount
+    m.pre <- pre
+    m.post <- post
     return true
 end
 
@@ -1459,6 +1658,9 @@ proc asm_do_item(id: u64) -> bool in compile
         return true
     end
     if k == ASM_I_BITS then
+        if asm_a64 then
+            return asm_error("bits is an x86 directive")
+        end
         var bits: i64 = 0
         if not asm_known(it.expr, &bits) then return false end
         b = (bits as u64) & 0xFFFFFFFF
@@ -1640,7 +1842,222 @@ proc asm_mnemonic(it: @AsmItem) -> u64 in compile
     return x86_mn_lookup(&asm_name_buf[0], a + 1 + b)
 end
 
+-- A number for an AArch64 operand; unknown in pass 1 counts as 0.
+proc asm_num(e: u64, out: @i64) -> bool in compile
+    var v: AsmVal
+    if not asm_eval(e, &v) then return false end
+    if v.sym != 0 then
+        return asm_error("external symbols are only allowed as targets and in data")
+    end
+    out^ <- v.value
+    return true
+end
+
+-- The amount of a shift or extend, 0 to 255; has tells whether one was written.
+proc asm_amount(e: u64, out: @u64) -> bool in compile
+    var v: i64 = 0
+    if not asm_num(e, &v) then return false end
+    if v < 0 or v > 255 then
+        return asm_error("shift amount out of range")
+    end
+    out^ <- v as u64
+    return true
+end
+
+-- Records a, then the quoted name of an operand that is a single name.
+proc asm_a64_name_error(a: str, e: u64) -> bool in compile
+    return asm_error_name(a, asm_exprs[e].val as u64, "")
+end
+
+-- The seed's convert_a64: names take their meaning from the mnemonic and the position.
+proc asm_convert_a64(mn: u64, it: @AsmItem, pc: i64) -> bool in compile
+    asm_a64_pend <- false
+    if it.count > 8 then
+        return asm_error("too many operands")
+    end
+    var target_at: u64 = 99
+    if mn == A64_MN_B or mn == A64_MN_BL or a64_is_bcond(mn) then
+        target_at <- 0
+    elif mn == A64_MN_CBZ or mn == A64_MN_CBNZ or mn == A64_MN_ADR or mn == A64_MN_ADRP or mn == A64_MN_LDR or mn == A64_MN_LDRSW then
+        target_at <- 1
+    elif mn == A64_MN_TBZ or mn == A64_MN_TBNZ then
+        target_at <- 2
+    end
+    var cond_at: u64 = 99
+    if mn == A64_MN_CSEL or mn == A64_MN_CSINC or mn == A64_MN_CSINV or mn == A64_MN_CSNEG then
+        cond_at <- 3
+    elif mn == A64_MN_CSET or mn == A64_MN_CSETM then
+        cond_at <- 1
+    elif mn == A64_MN_CINC or mn == A64_MN_CNEG then
+        cond_at <- 2
+    end
+    var sysreg_at: u64 = 99
+    if mn == A64_MN_MRS then
+        sysreg_at <- 1
+    elif mn == A64_MN_MSR then
+        sysreg_at <- 0
+    end
+    barrier = mn == A64_MN_DSB or mn == A64_MN_DMB or mn == A64_MN_ISB
+    sysop = mn == A64_MN_TLBI or mn == A64_MN_DC or mn == A64_MN_IC or mn == A64_MN_AT
+    for k in 0 .. it.count do
+        src = &asm_opnds[it.first + k]
+        dst = &asm_a64_ops[k]
+        sk = src.kind
+        var named = false
+        if sk == ASM_O_IMM then
+            named <- asm_exprs[src.a].kind as u64 == ASM_E_SYM
+        end
+        if sk == ASM_O_A64REG then
+            a64_op_reg(dst, src.reg, src.width == 8, src.high)
+        elif sk == ASM_O_A64FREG then
+            a64_op_freg(dst, src.reg, src.size)
+        elif (sk == ASM_O_HASH or sk == ASM_O_IMM) and target_at == k then
+            var v: AsmVal
+            if not asm_eval(src.a, &v) then return false end
+            if v.sym != 0 then
+                asm_a64_pend <- true
+                asm_a64_pend_sym <- v.sym
+                asm_a64_pend_addend <- v.value
+                a64_op_rel(dst, 0)
+            elif v.unknown then
+                a64_op_rel(dst, 0)
+            elif mn == A64_MN_ADRP then
+                a64_op_rel(dst, (v.value & ~0xFFF) - (pc & ~0xFFF))
+            else
+                a64_op_rel(dst, v.value - pc)
+            end
+        elif sk == ASM_O_HASH and barrier and k == 0 then
+            var b: i64 = 0
+            if not asm_num(src.a, &b) then return false end
+            if b < 0 or b > 15 then
+                return asm_error("barrier option out of range")
+            end
+            a64_op_barrier(dst, b as u64)
+        elif sk == ASM_O_HASH then
+            var v: i64 = 0
+            if not asm_num(src.a, &v) then return false end
+            a64_op_imm(dst, v)
+        elif named and cond_at == k then
+            id = asm_exprs[src.a].val as u64
+            c = a64_cond_lookup(name_ptr(id), name_len(id))
+            if c == A64_NONE then
+                return asm_a64_name_error("unknown condition ", src.a)
+            end
+            a64_op_cond(dst, c)
+        elif named and sysreg_at == k then
+            id = asm_exprs[src.a].val as u64
+            ps = a64_pstate_lookup(name_ptr(id), name_len(id))
+            if ps != A64_NONE and mn == A64_MN_MSR then
+                a64_op_pstate(dst, ps)
+            else
+                code = a64_sysreg_parse(name_ptr(id), name_len(id))
+                if code == A64_NO_CODE then
+                    return asm_a64_name_error("unknown system register ", src.a)
+                end
+                a64_op_sysreg(dst, code)
+            end
+        elif named and barrier and k == 0 then
+            id = asm_exprs[src.a].val as u64
+            b = a64_barrier_lookup(name_ptr(id), name_len(id))
+            if b == A64_NONE then
+                return asm_a64_name_error("unknown barrier option ", src.a)
+            end
+            a64_op_barrier(dst, b)
+        elif named and sysop and k == 0 then
+            id = asm_exprs[src.a].val as u64
+            code = a64_sysop_lookup(mn, name_ptr(id), name_len(id))
+            if code == A64_NO_CODE then
+                return asm_a64_name_error("unknown operation ", src.a)
+            end
+            a64_op_sysop(dst, code)
+        elif named then
+            return asm_a64_name_error("unknown operand ", src.a)
+        elif sk == ASM_O_IMM then
+            return asm_error("immediates are written with '#'")
+        elif sk == ASM_O_MOD then
+            var a: u64 = 0
+            if src.amount != 0 then
+                if not asm_amount(src.amount, &a) then return false end
+            end
+            shift = a64_shift_lookup(name_ptr(src.reg), name_len(src.reg))
+            if shift != A64_NONE then
+                if src.amount == 0 then
+                    diag_begin(asm_file, asm_cur_line)
+                    diag_name(src.reg)
+                    diag_text(" needs an amount")
+                    return diag_end()
+                end
+                a64_op_shift(dst, shift, a)
+            else
+                a64_op_extend(dst, a64_extend_lookup(name_ptr(src.reg), name_len(src.reg)), a, src.amount != 0)
+            end
+        elif sk == ASM_O_A64MEM then
+            if src.post != 0 then
+                var v: i64 = 0
+                if not asm_num(src.post, &v) then return false end
+                a64_op_mem(dst, src.base, src.base_width == 8, src.base_high, A64_IDX_POST, v)
+            elif src.has_index then
+                var ext = A64_UXTX
+                if src.ext != 0 and not name_is(src.ext, "lsl") then
+                    ext <- a64_extend_lookup(name_ptr(src.ext), name_len(src.ext))
+                    if ext == A64_NONE then
+                        return asm_error_name("expected an extend, found ", src.ext, "")
+                    end
+                end
+                var a: u64 = 0
+                if src.amount != 0 then
+                    if not asm_amount(src.amount, &a) then return false end
+                end
+                a64_op_mem_reg(dst, src.base, src.base_width == 8, src.base_high, src.index, src.index_width == 8, src.index_high, ext, a, src.amount != 0)
+            elif src.disp != 0 then
+                var v: i64 = 0
+                if not asm_num(src.disp, &v) then return false end
+                var mode = A64_IDX_OFF
+                if src.pre then
+                    mode <- A64_IDX_PRE
+                end
+                a64_op_mem(dst, src.base, src.base_width == 8, src.base_high, mode, v)
+            else
+                a64_op_mem(dst, src.base, src.base_width == 8, src.base_high, A64_IDX_OFF, 0)
+            end
+        else
+            return asm_error("not an AArch64 operand")
+        end
+    end
+    return true
+end
+
+-- Pass 1 checks the name and the operands' symbols and counts four bytes; pass 2 encodes.
+proc asm_do_instr_a64(it: @AsmItem) -> bool in compile
+    mn = a64_mn_lookup(name_ptr(it.name), name_len(it.name))
+    if mn == 0 then
+        diag_begin(asm_file, asm_cur_line)
+        diag_text("unknown instruction '")
+        asm_diag_instr(it)
+        diag_byte('\'')
+        return diag_end()
+    end
+    if not asm_convert_a64(mn, it, asm_here()) then return false end
+    if asm_pass == 1 then
+        return asm_emit(&asm_tmp[0], 4, true)
+    end
+    was_ok = diag_ok()
+    if not a64_encode(mn, &asm_a64_ops[0], it.count, &asm_tmp[0], ASM_TMP_CAP, &asm_a64_enc) then
+        return asm_locate(was_ok)
+    end
+    if asm_a64_pend then
+        if asm_a64_enc.rel == A64_REL_NONE then
+            return asm_error("internal error: fixup field missing")
+        end
+        if not asm_fixup_add(asm_offset, 4, FIX_A64_BASE + asm_a64_enc.rel, 0, asm_a64_pend_sym, asm_a64_pend_addend) then return false end
+    end
+    return asm_emit(&asm_tmp[0], 4, false)
+end
+
 proc asm_do_instr(it: @AsmItem) -> bool in compile
+    if asm_a64 then
+        return asm_do_instr_a64(it)
+    end
     var mn = asm_mnemonic(it)
     if mn == 0 then
         diag_begin(asm_file, asm_cur_line)
@@ -1779,8 +2196,21 @@ proc asm_reset() in any
     asm_line_count <- 0
 end
 
--- Assembles src into out[0 .. cap] with extern names from asm_is_extern; false after recording the error with file and line in diag.
+-- Assembles x86 src into out[0 .. cap] with extern names from asm_is_extern; false after recording the error with file and line in diag.
 proc asm_assemble(src: @u8, len: u64, file: u64, mode: u64, org: i64, out: @u8, cap: u64) -> bool in compile
+    asm_a64 <- false
+    return asm_assemble_arch(src, len, file, mode, org, out, cap)
+end
+
+-- Assembles AArch64 src in the dialect of docs/language/asm-a64.md, as the seed's assemble_a64.
+proc asm_assemble_a64(src: @u8, len: u64, file: u64, org: i64, out: @u8, cap: u64) -> bool in compile
+    asm_a64 <- true
+    ok = asm_assemble_arch(src, len, file, MODE_64, org, out, cap)
+    asm_a64 <- false
+    return ok
+end
+
+proc asm_assemble_arch(src: @u8, len: u64, file: u64, mode: u64, org: i64, out: @u8, cap: u64) -> bool in compile
     asm_reset()
     asm_file <- file
     asm_out <- out

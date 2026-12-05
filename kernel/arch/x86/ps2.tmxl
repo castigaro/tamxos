@@ -1,0 +1,364 @@
+-- i8042 PS/2 controller: setup with bounded waits, the IRQ 1 and IRQ 12 handlers and one byte ring per device.
+
+use "../../irq.tmxl"
+use "intr.tmxl"
+use "../../serial.tmxl"
+
+-- Port indices from 0x60: the data port and the status (read) and command (write) port 0x64.
+const PS2_DATA: u64 = 0
+const PS2_STATUS: u64 = 4
+const PS2_OUT_FULL: u8 = 0x01
+const PS2_IN_FULL: u8 = 0x02
+-- Set while the byte in the output buffer comes from the second port, the mouse.
+const PS2_AUX_DATA: u8 = 0x20
+-- A missing controller reads as a floating bus.
+const PS2_FLOATING: u8 = 0xFF
+
+const PS2_CMD_READ_CONFIG: u8 = 0x20
+const PS2_CMD_WRITE_CONFIG: u8 = 0x60
+const PS2_CMD_DISABLE_PORT2: u8 = 0xA7
+const PS2_CMD_ENABLE_PORT2: u8 = 0xA8
+const PS2_CMD_SELF_TEST: u8 = 0xAA
+const PS2_CMD_DISABLE_PORT1: u8 = 0xAD
+const PS2_CMD_ENABLE_PORT1: u8 = 0xAE
+const PS2_CMD_WRITE_PORT2: u8 = 0xD4
+const PS2_SELF_TEST_OK: u8 = 0x55
+
+const PS2_CONFIG_IRQ1: u8 = 0x01
+const PS2_CONFIG_IRQ12: u8 = 0x02
+const PS2_CONFIG_CLOCK1_OFF: u8 = 0x10
+const PS2_CONFIG_CLOCK2_OFF: u8 = 0x20
+-- The controller translates the keyboard's scan code set 2 into set 1.
+const PS2_CONFIG_TRANSLATE: u8 = 0x40
+
+const PS2_DEV_RESET: u8 = 0xFF
+const PS2_DEV_DEFAULTS: u8 = 0xF6
+const PS2_DEV_STREAM: u8 = 0xF4
+const PS2_DEV_RATE: u8 = 0xF3
+const PS2_DEV_ID: u8 = 0xF2
+-- The device ID a mouse answers after the sample rates 200, 100 and 80: it has a wheel and sends four-byte packets.
+const PS2_MOUSE_WHEEL_ID: u8 = 3
+const PS2_MOUSE_RATE: u8 = 100
+const PS2_ACK: u8 = 0xFA
+const PS2_RESEND: u8 = 0xFE
+const PS2_RESET_OK: u8 = 0xAA
+const PS2_RESET_FAIL: u8 = 0xFC
+const PS2_RESET_FAIL2: u8 = 0xFD
+
+const PS2_KEY_IRQ: u8 = 1
+const PS2_MOUSE_IRQ: u8 = 12
+const PS2_RING: u64 = 256
+const PS2_RING_MASK: u64 = 255
+-- Waits in timer ticks of 10 ms: half a second for a reply, a second for a device's self-test after a reset.
+const PS2_WAIT_TICKS: u64 = 50
+const PS2_RESET_TICKS: u64 = 100
+-- A second bound in status reads, for the case that the timer does not tick.
+const PS2_SPIN_MAX: u64 = 4000000
+const PS2_FLUSH_MAX: u64 = 64
+const PS2_REPLY_MAX: u64 = 8
+
+-- Bytes from one device: the handler appends at head, the thread takes at tail, both count up and wrap through the mask.
+record Ps2Ring
+    head    : u64
+    tail    : u64
+    dropped : u64
+    bytes   : [u8; 256]
+end
+
+static ps2_ports : port@u8 = 0x60
+static ps2_has_controller : bool
+static ps2_has_keyboard : bool
+static ps2_has_mouse : bool
+-- The handler on the first core fills the rings and the domain desk empties them, so head and tail go through atomics.
+static ps2_key_ring : Ps2Ring shared
+static ps2_mouse_ring : Ps2Ring shared
+-- What arch_input_init found, for every context: bit 0 the controller, 1 a keyboard, 2 a mouse, 3 its wheel.
+static ps2_state : u64 shared
+-- Set by the handlers while bytes may wait in a ring, cleared by whoever reads them (ADR 0072).
+static ps2_kick : u64 shared
+
+proc ps2_wake_none() in any
+end
+
+-- Wakes a core to read the rings; kmain points it at desk_wake_idle once the cores run.
+static ps2_irq_wake : proc() = ps2_wake_none
+
+-- Rings
+
+-- Appends a byte; a full ring drops it and counts.
+proc ps2_ring_put(r: @Ps2Ring, b: u8) in any
+    head = atomic.load(&r.head)
+    if head - atomic.load(&r.tail) >= PS2_RING then
+        atomic.add(&r.dropped, 1)
+        return
+    end
+    r.bytes[head & PS2_RING_MASK] <- b
+    atomic.store(&r.head, head + 1)
+end
+
+proc ps2_ring_get(r: @Ps2Ring, out: @u8) -> bool in any
+    tail = atomic.load(&r.tail)
+    if tail == atomic.load(&r.head) then return false end
+    out^ <- r.bytes[tail & PS2_RING_MASK]
+    atomic.store(&r.tail, tail + 1)
+    return true
+end
+
+proc arch_kbd_byte(out: @u8) -> bool in any
+    return ps2_ring_get(&ps2_key_ring, out)
+end
+
+proc arch_mouse_byte(out: @u8) -> bool in any
+    return ps2_ring_get(&ps2_mouse_ring, out)
+end
+
+-- Bytes both rings dropped because the thread did not take them in time.
+proc ps2_dropped() -> u64 in any
+    k = &ps2_key_ring
+    m = &ps2_mouse_ring
+    return atomic.load(&k.dropped) + atomic.load(&m.dropped)
+end
+
+proc arch_input_present() -> bool in any
+    return atomic.load(&ps2_state) & 1 != 0
+end
+
+proc arch_kbd_present() -> bool in any
+    return atomic.load(&ps2_state) & 2 != 0
+end
+
+proc ps2_mouse_ok() -> bool in any
+    return atomic.load(&ps2_state) & 4 != 0
+end
+
+proc arch_mouse_wheel() -> bool in any
+    return atomic.load(&ps2_state) & 8 != 0
+end
+
+-- Makes what arch_input_init found readable in every context.
+proc ps2_publish() in any
+    var s: u64 = 0
+    if ps2_has_controller then s <- s | 1 end
+    if ps2_has_keyboard then s <- s | 2 end
+    if ps2_has_mouse then s <- s | 4 end
+    if ps2_mouse_wheel then s <- s | 8 end
+    atomic.store(&ps2_state, s)
+end
+
+-- True when a key or the mouse woke a core to read them.
+proc arch_input_kicked() -> bool in any
+    return atomic.load(&ps2_kick) != 0
+end
+
+proc arch_input_unkick() in any
+    atomic.store(&ps2_kick, 0)
+end
+
+-- Sets what a key or the mouse calls to wake a core.
+proc arch_input_wake(p: proc()) in boot
+    ps2_irq_wake <- p
+end
+
+-- Interrupts
+
+-- Moves the byte in the output buffer into the ring of the device the status names, as both lines share the buffer.
+proc ps2_take() in any
+    status = ps2_ports[PS2_STATUS]
+    if status & PS2_OUT_FULL == 0 then return end
+    b = ps2_ports[PS2_DATA]
+    if status & PS2_AUX_DATA != 0 then
+        ps2_ring_put(&ps2_mouse_ring, b)
+    else
+        ps2_ring_put(&ps2_key_ring, b)
+    end
+end
+
+handler ps2_key_irq at 33 (f: @IrqFrame)
+    irq_wake_key()
+    ps2_take()
+    ps2_kicked()
+    intr_eoi(PS2_KEY_IRQ)
+end
+
+handler ps2_mouse_irq at 44 (f: @IrqFrame)
+    irq_wake()
+    ps2_take()
+    ps2_kicked()
+    intr_eoi(PS2_MOUSE_IRQ)
+end
+
+-- Notes that a byte waits and wakes a core for it.
+proc ps2_kicked() in any
+    atomic.store(&ps2_kick, 1)
+    ps2_irq_wake()
+end
+
+-- Controller
+
+-- Waits until the controller takes a byte; false when its input buffer stays full past the limit.
+proc ps2_wait_input() -> bool in any
+    deadline = arch_ticks() + PS2_WAIT_TICKS
+    var spins: u64 = 0
+    while ps2_ports[PS2_STATUS] & PS2_IN_FULL != 0 do
+        if arch_ticks() > deadline or spins >= PS2_SPIN_MAX then return false end
+        spins <- spins + 1
+        cpu.pause()
+    end
+    return true
+end
+
+-- Waits up to ticks timer ticks for a byte from the controller or a device.
+proc ps2_read(ticks: u64, out: @u8) -> bool in any
+    deadline = arch_ticks() + ticks
+    var spins: u64 = 0
+    while ps2_ports[PS2_STATUS] & PS2_OUT_FULL == 0 do
+        if arch_ticks() > deadline or spins >= PS2_SPIN_MAX then return false end
+        spins <- spins + 1
+        cpu.pause()
+    end
+    out^ <- ps2_ports[PS2_DATA]
+    return true
+end
+
+proc ps2_command(cmd: u8) -> bool in any
+    if not ps2_wait_input() then return false end
+    ps2_ports[PS2_STATUS] <- cmd
+    return true
+end
+
+proc ps2_write_data(b: u8) -> bool in any
+    if not ps2_wait_input() then return false end
+    ps2_ports[PS2_DATA] <- b
+    return true
+end
+
+proc ps2_write_config(config: u8) -> bool in any
+    return ps2_command(PS2_CMD_WRITE_CONFIG) and ps2_write_data(config)
+end
+
+proc ps2_read_config(out: @u8) -> bool in any
+    return ps2_command(PS2_CMD_READ_CONFIG) and ps2_read(PS2_WAIT_TICKS, out)
+end
+
+-- Reads and discards what the output buffer holds, a bounded number of bytes.
+proc ps2_flush() in any
+    var n: u64 = 0
+    while n < PS2_FLUSH_MAX and ps2_ports[PS2_STATUS] & PS2_OUT_FULL != 0 do
+        stale = ps2_ports[PS2_DATA]
+        n <- n + 1
+    end
+end
+
+-- Sends a byte to the keyboard or, with second set, to the mouse.
+proc ps2_send(second: bool, b: u8) -> bool in any
+    if second and not ps2_command(PS2_CMD_WRITE_PORT2) then return false end
+    return ps2_write_data(b)
+end
+
+-- Sends a device command and waits for its acknowledgement, skipping other bytes such as a mouse's device number.
+proc ps2_device(second: bool, b: u8) -> bool in any
+    if not ps2_send(second, b) then return false end
+    for i in 0 .. PS2_REPLY_MAX do
+        var r: u8 = 0
+        if not ps2_read(PS2_WAIT_TICKS, &r) then return false end
+        if r == PS2_ACK then return true end
+        if r == PS2_RESEND then return false end
+    end
+    return false
+end
+
+-- Resets a device; true when it acknowledged and did not report a failed self-test.
+proc ps2_reset(second: bool) -> bool in any
+    if not ps2_device(second, PS2_DEV_RESET) then return false end
+    for i in 0 .. PS2_REPLY_MAX do
+        var r: u8 = 0
+        if not ps2_read(PS2_RESET_TICKS, &r) then return true end
+        if r == PS2_RESET_OK then return true end
+        if r == PS2_RESET_FAIL or r == PS2_RESET_FAIL2 then return false end
+    end
+    return true
+end
+
+-- True once the mouse answered the IntelliMouse probe and sends its wheel in a fourth byte.
+static ps2_mouse_wheel : bool
+
+proc ps2_mouse_rate(rate: u8) -> bool in boot
+    return ps2_device(true, PS2_DEV_RATE) and ps2_device(true, rate)
+end
+
+-- Asks the mouse for a wheel the way every driver does, with three sample rates and the ID; the rate goes back to its default afterwards.
+proc ps2_mouse_probe_wheel() -> bool in boot
+    if not ps2_mouse_rate(200) or not ps2_mouse_rate(100) or not ps2_mouse_rate(80) then return false end
+    if not ps2_device(true, PS2_DEV_ID) then return false end
+    var id: u8 = 0
+    if not ps2_read(PS2_WAIT_TICKS, &id) then return false end
+    ps2_mouse_rate(PS2_MOUSE_RATE)
+    return id == PS2_MOUSE_WHEEL_ID
+end
+
+-- Brings the controller up; false without a working controller, which the serial console reports like the devices found.
+proc arch_input_init() -> bool in boot
+    ps2_has_controller <- false
+    ps2_has_keyboard <- false
+    ps2_has_mouse <- false
+    if ps2_ports[PS2_STATUS] == PS2_FLOATING then
+        serial_line("ps2: no controller")
+        return false
+    end
+    if not ps2_command(PS2_CMD_DISABLE_PORT1) or not ps2_command(PS2_CMD_DISABLE_PORT2) then
+        serial_line("ps2: no controller")
+        return false
+    end
+    ps2_flush()
+    var config: u8 = 0
+    if not ps2_read_config(&config) then
+        serial_line("ps2: no controller")
+        return false
+    end
+    config <- (config & ~(PS2_CONFIG_IRQ1 | PS2_CONFIG_IRQ12)) | PS2_CONFIG_TRANSLATE
+    var reply: u8 = 0
+    if not ps2_write_config(config) or not ps2_command(PS2_CMD_SELF_TEST) or not ps2_read(PS2_WAIT_TICKS, &reply) or reply != PS2_SELF_TEST_OK then
+        serial_line("ps2: no controller")
+        return false
+    end
+    -- The self-test resets some controllers, so the configuration is written again.
+    ps2_write_config(config)
+    -- Only a dual controller sets the clock bit of port 2 when it is disabled and clears it when it is enabled.
+    var dual = false
+    var after: u8 = 0
+    if ps2_command(PS2_CMD_ENABLE_PORT2) and ps2_read_config(&after) then
+        dual <- config & PS2_CONFIG_CLOCK2_OFF != 0 and after & PS2_CONFIG_CLOCK2_OFF == 0
+    end
+    ps2_command(PS2_CMD_ENABLE_PORT1)
+    ps2_has_keyboard <- ps2_reset(false)
+    ps2_mouse_wheel <- false
+    if dual then
+        ps2_has_mouse <- ps2_reset(true) and ps2_device(true, PS2_DEV_DEFAULTS)
+        if ps2_has_mouse then
+            ps2_mouse_wheel <- ps2_mouse_probe_wheel()
+            ps2_has_mouse <- ps2_device(true, PS2_DEV_STREAM)
+        end
+    end
+    var final = (config & ~(PS2_CONFIG_CLOCK1_OFF | PS2_CONFIG_CLOCK2_OFF)) | PS2_CONFIG_IRQ1
+    if ps2_has_mouse then
+        final <- final | PS2_CONFIG_IRQ12
+    else
+        ps2_command(PS2_CMD_DISABLE_PORT2)
+        final <- final | PS2_CONFIG_CLOCK2_OFF
+    end
+    ps2_flush()
+    intr_enable_isa(PS2_KEY_IRQ)
+    if ps2_has_mouse then intr_enable_isa(PS2_MOUSE_IRQ) end
+    ps2_write_config(final)
+    ps2_has_controller <- true
+    ps2_publish()
+    if ps2_has_keyboard then serial_puts("ps2: keyboard ok, ") else serial_puts("ps2: no keyboard, ") end
+    if ps2_has_mouse and ps2_mouse_wheel then
+        serial_line("mouse ok, wheel")
+    elif ps2_has_mouse then
+        serial_line("mouse ok")
+    else
+        serial_line("no mouse")
+    end
+    return true
+end

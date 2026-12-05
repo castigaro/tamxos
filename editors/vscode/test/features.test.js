@@ -20,9 +20,31 @@ test('use resolution reaches files transitively, once each, in the compiler orde
   for (const f of ['net/net.tmxl', 'net/tcp.tmxl', 'ssh/random.tmxl', 'serial.tmxl', 'tamxl/run.tmxl']) assert.ok(reach.includes(f), f);
   assert.equal(new Set(reach).size, reach.length);
   const test1 = ix.reachable(repo('kernel/tests/pci_test.tmxl')).map((i) => path.basename(i.file));
-  assert.deepEqual(test1, ['pci_test.tmxl', 'pci.tmxl', 'serial.tmxl', 'klog.tmxl', 'domain.tmxl', 'paging.tmxl', 'pmm.tmxl', 'boot_info.tmxl', 'intr.tmxl', 'pic.tmxl', 'irq.tmxl', 'acpi.tmxl', 'lapic.tmxl', 'ioapic.tmxl']);
-  assert.ok(ix.lookupValue(repo('kernel/tests/pci_test.tmxl'), 'pci_address').length === 1);
+  assert.deepEqual(test1, ['pci_test.tmxl', 'pci.tmxl', 'serial.tmxl', 'klog.tmxl', 'domain.tmxl', 'paging.tmxl', 'pmm.tmxl', 'boot_info.tmxl', 'page_flags.tmxl', 'arch.tmxl', 'fwstatus.tmxl']);
+  assert.ok(ix.lookupValue(repo('kernel/tests/pci_test.tmxl'), 'pci_ecam_address').length === 1);
+  assert.equal(ix.lookupValue(repo('kernel/tests/pci_test.tmxl'), 'pci_address').length, 0);
   assert.equal(ix.lookupValue(repo('kernel/tests/pci_test.tmxl'), 'shell_puts').length, 0);
+});
+
+test('a file whose uses reach no provider of the arch names gets the x86 one', () => {
+  const ix = new Index();
+  const x86 = repo('kernel', 'arch', 'x86', 'arch.tmxl');
+  assert.equal(ix.provider(repo('kernel/fs.tmxl')), x86);
+  assert.equal(ix.provider(repo('kernel/arch/x86/uart.tmxl')), x86);
+  assert.equal(ix.provider(repo('kernel/smp.tmxl')), repo('kernel', 'arch', 'x86', 'kernel.tmxl'));
+  assert.equal(ix.provider(repo('kernel/shell.tmxl')), repo('kernel', 'arch', 'x86', 'kernel.tmxl'));
+  assert.equal(ix.provider(repo('kernel/tamxl/run.tmxl')), repo('kernel', 'arch', 'x86', 'kernel.tmxl'));
+  assert.equal(ix.provider(repo('kernel/tamxl/gen.tmxl')), repo('kernel', 'arch', 'x86', 'arch.tmxl'));
+  assert.deepEqual(ix.lookupValue(repo('kernel/tamxl/run.tmxl'), 'arch_run_call').map((d) => path.basename(d.file)), ['switch.tmxl']);
+  assert.equal(ix.provider(repo('kernel/arch/x86/cores.tmxl')), null);
+  assert.deepEqual(ix.lookupValue(repo('kernel/proc.tmxl'), 'arch_enter').map((d) => path.basename(d.file)), ['switch.tmxl']);
+  assert.equal(ix.provider(repo('kernel/main.tmxl')), repo('kernel', 'arch', 'x86', 'root.tmxl'));
+  assert.equal(ix.provider(repo('kernel/arch/x86/root.tmxl')), null);
+  assert.deepEqual(ix.lookupValue(repo('kernel/main.tmxl'), 'arch_boot_cores').map((d) => path.basename(d.file)), ['boot.tmxl']);
+  assert.equal(ix.provider(repo('kernel/tests/pci_test.tmxl')), null);
+  assert.equal(ix.provider(repo('lib/sys.tmxl')), null);
+  assert.deepEqual(ix.lookupValue(repo('kernel/fs.tmxl'), 'arch_ticks').map((d) => path.basename(d.file)), ['pit.tmxl']);
+  assert.deepEqual(ix.lookupValue(repo('kernel/tests/pci_test.tmxl'), 'arch_ticks').map((d) => path.relative(repo('kernel'), d.file).split(path.sep).join('/')), ['arch/test/arch.tmxl']);
 });
 
 test('cycles and missing files are harmless; open documents join the index', () => {
@@ -151,10 +173,10 @@ test('definition: procedures in used files, fields, locals and use paths', () =>
   const ix = new Index();
   const testFile = repo('kernel/tests/pci_test.tmxl');
   const text = read('kernel/tests/pci_test.tmxl');
-  const call = find(text, 'pci_address(0, 0', 2);
+  const call = find(text, 'pci_ecam_address(0xB0000000, 1', 2);
   const [loc] = F.definition(ix, testFile, call.line, call.ch);
   assert.equal(loc.file, repo('kernel/pci.tmxl'));
-  assert.match(read('kernel/pci.tmxl').split('\n')[loc.line], /^proc pci_address\(/);
+  assert.match(read('kernel/pci.tmxl').split('\n')[loc.line], /^proc pci_ecam_address\(/);
   assert.deepEqual(F.definition(ix, testFile, 1, 8), [{ file: repo('kernel/pci.tmxl'), line: 0, col: 0, end: 0 }]);
   const shell = repo('kernel/shell.tmxl');
   const st = read('kernel/shell.tmxl');
@@ -223,14 +245,13 @@ test('the features never throw at positions spread over every source', () => {
 
 test('document and workspace symbols', () => {
   const ix = new Index();
-  const info = ix.info(repo('kernel/irq.tmxl'));
-  const syms = F.documentSymbols(info);
+  const syms = F.documentSymbols(ix.info(repo('kernel/arch/x86/ctx.tmxl')));
   const frame = syms.find((s) => s.name === 'IrqFrame');
   assert.equal(frame.kind, 'struct');
   assert.equal(frame.children.length, 22);
   assert.ok(frame.range.startLine <= frame.selection.line && frame.selection.line <= frame.range.endLine);
-  assert.equal(syms.find((s) => s.name === 'IRQ_BASE').kind, 'constant');
+  assert.equal(F.documentSymbols(ix.info(repo('kernel/irq.tmxl'))).find((s) => s.name === 'IRQ_BASE').kind, 'constant');
   ix.addKnown([repo('kernel/irq.tmxl'), repo('kernel/pci.tmxl')]);
-  const ws = F.workspaceSymbols(ix, 'pciaddr');
-  assert.ok(ws.some((s) => s.name === 'pci_address' && s.container === 'pci.tmxl'));
+  const ws = F.workspaceSymbols(ix, 'pciecam');
+  assert.ok(ws.some((s) => s.name === 'pci_ecam_address' && s.container === 'pci.tmxl'));
 });

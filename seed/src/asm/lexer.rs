@@ -18,7 +18,7 @@ pub struct Token {
     pub line: usize,
 }
 
-const PUNCTS: [&str; 16] = ["<<", ">>", "+", "-", "*", "/", "%", "&", "|", "^", "~", "(", ")", "[", "]", ","];
+const PUNCTS: [&str; 18] = ["<<", ">>", "+", "-", "*", "/", "%", "&", "|", "^", "~", "(", ")", "[", "]", ",", "#", "!"];
 
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
     let b = src.as_bytes();

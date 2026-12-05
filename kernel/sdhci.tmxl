@@ -1,0 +1,356 @@
+-- The SD host controller of the Raspberry Pi 400's card slot, EMMC2, an SDHCI 3.0: one card set up at 3.3 V, then read and written in 512-byte blocks through the data port; every register is reached in 32 bits, as the BCM2711's controller needs, so the command goes out with its transfer mode in one write (M92, ADR 0140).
+
+use "blk.tmxl"
+use "serial.tmxl"
+
+-- The registers as u32 indices: block size and count, argument, transfer mode with command, the four response words, the data port, the present state, host control with power, clock with timeout and reset, the interrupt status, its enable and its signal, the capabilities and the version.
+const SDHCI_BLOCK: u64 = 1
+const SDHCI_ARG: u64 = 2
+const SDHCI_CMD: u64 = 3
+const SDHCI_RESP: u64 = 4
+const SDHCI_DATA: u64 = 8
+const SDHCI_STATE: u64 = 9
+const SDHCI_HOST: u64 = 10
+const SDHCI_CLOCK: u64 = 11
+const SDHCI_INT: u64 = 12
+const SDHCI_INT_ENABLE: u64 = 13
+const SDHCI_INT_SIGNAL: u64 = 14
+const SDHCI_CAPS: u64 = 16
+const SDHCI_VERSION: u64 = 63
+
+-- Present state: a command or data still on the lines.
+const SDHCI_STATE_CMD: u32 = 0x1
+const SDHCI_STATE_DATA: u32 = 0x2
+-- Interrupt status: command done, transfer done, room to write, data to read, any error.
+const SDHCI_INT_CMD: u32 = 0x1
+const SDHCI_INT_DONE: u32 = 0x2
+const SDHCI_INT_WRITE: u32 = 0x10
+const SDHCI_INT_READ: u32 = 0x20
+const SDHCI_INT_ERROR: u32 = 0x8000
+-- Clock control: the internal clock, its being stable and the card's clock; the reset bits of all, the command line and the data lines.
+const SDHCI_CLOCK_INTERNAL: u32 = 0x1
+const SDHCI_CLOCK_STABLE: u32 = 0x2
+const SDHCI_CLOCK_CARD: u32 = 0x4
+const SDHCI_RESET_ALL: u32 = 0x01000000
+const SDHCI_RESET_LINES: u32 = 0x06000000
+const SDHCI_TIMEOUT_MAX: u32 = 0x000E0000
+-- Host control: four data lines; power control: 3.3 V and on.
+const SDHCI_HOST_4BIT: u32 = 0x2
+const SDHCI_POWER_33: u32 = 0x0F00
+
+-- What the command register's flags say of the response and the data: none, 136 bits, 48 bits, 48 bits with busy; the CRC and index checks; data follows.
+const SD_RESP_NONE: u32 = 0x00
+const SD_RESP_R1: u32 = 0x1A
+const SD_RESP_R1B: u32 = 0x1B
+const SD_RESP_R2: u32 = 0x09
+const SD_RESP_R3: u32 = 0x02
+const SD_DATA: u32 = 0x20
+-- Transfer mode: the block count counts, CMD12 after the last block, the data comes to the host, more than one block.
+const SD_MODE_COUNT: u32 = 0x2
+const SD_MODE_STOP: u32 = 0x4
+const SD_MODE_READ: u32 = 0x10
+const SD_MODE_MULTI: u32 = 0x20
+-- The blocks of one command, and how long the waits last.
+const SDHCI_BLOCKS: u64 = 128
+const SDHCI_SPINS: u64 = 20000000
+const SDHCI_INIT_CLOCK: u64 = 400000
+const SDHCI_RUN_CLOCK: u64 = 25000000
+
+-- The controllers the architecture found at boot, in the order they are tried, with their base clocks.
+const SDHCI_OFFERS: u64 = 2
+static sdhci_offer_base : [u64; 2]
+static sdhci_offer_clock : [u64; 2]
+static sdhci_offers : u64
+
+static sdhci_base : u64 in fs
+static sdhci_ready : bool in fs
+static sdhci_clock_hz : u64 in fs
+static sdhci_high : bool in fs
+static sdhci_rca : u64 in fs
+static sdhci_capacity : u64 in fs
+static sdhci_resp : [u32; 4] in fs
+static sdhci_errors : u64 in fs
+-- Why the card did not come up, as sdhci_why names it.
+static sdhci_fail : u64 in fs
+
+proc sdhci_regs() -> mmio@u32 in fs
+    return trust mmio@u32 sdhci_base
+end
+
+proc sdhci_present() -> bool in fs
+    return sdhci_ready
+end
+
+proc sdhci_sectors() -> u64 in fs
+    return sdhci_capacity
+end
+
+-- Why the card did not come up, by the step sdhci_start stopped at.
+proc sdhci_why(fail: u64) -> str in any
+    if fail == 1 then return "no controller" end
+    if fail == 2 then return "the controller did not reset" end
+    if fail == 3 then return "the clock did not run" end
+    if fail == 4 then return "no card answered" end
+    if fail == 5 then return "the card did not leave its busy state" end
+    if fail == 6 then return "the card gave no address" end
+    if fail == 7 then return "the card's size is unknown" end
+    if fail == 8 then return "the card was not selected" end
+    return "none"
+end
+
+-- Takes a controller the architecture found: its registers and its base clock in Hz, 0 when the controller names its own.
+proc sdhci_offer(base: u64, clock: u64) in boot
+    if sdhci_offers == SDHCI_OFFERS or base == 0 then return end
+    sdhci_offer_base[sdhci_offers] <- base
+    sdhci_offer_clock[sdhci_offers] <- clock
+    sdhci_offers <- sdhci_offers + 1
+end
+
+-- Starts the card behind the first offered controller that has one, inside the domain, and logs its size or why the last did not come up; false without one.
+proc sdhci_init() -> bool in boot
+    var fail: u64 = 0
+    for k in 0 .. sdhci_offers do
+        base = sdhci_offer_base[k]
+        clock = sdhci_offer_clock[k]
+        var ok = false
+        var sectors: u64 = 0
+        enter fs do
+            ok <- sdhci_start(base, clock)
+            sectors <- sdhci_capacity
+            fail <- sdhci_fail
+        end
+        if ok then
+            serial_puts("kernel: sd card at ")
+            serial_put_hex(base)
+            serial_puts(" with ")
+            serial_put_dec(sectors)
+            serial_line(" sectors")
+            return true
+        end
+    end
+    if sdhci_offers > 0 then
+        serial_puts("kernel: sd card: ")
+        serial_line(sdhci_why(fail))
+    end
+    return false
+end
+
+-- Waits until the bits of mask in register reg are all clear; false after too long.
+proc sdhci_wait_clear(reg: u64, mask: u32) -> bool in fs
+    r = sdhci_regs()
+    for i in 0 .. SDHCI_SPINS do
+        if r[reg] & mask == 0 then return true end
+    end
+    return false
+end
+
+-- Waits for one of the interrupt bits of mask or an error; the status, 0 after too long.
+proc sdhci_wait_int(mask: u32) -> u32 in fs
+    r = sdhci_regs()
+    for i in 0 .. SDHCI_SPINS do
+        s = r[SDHCI_INT]
+        if s & (mask | SDHCI_INT_ERROR) != 0 then return s end
+    end
+    return 0
+end
+
+-- Resets the command and the data lines after an error and clears every status.
+proc sdhci_recover() in fs
+    r = sdhci_regs()
+    sdhci_errors <- sdhci_errors + 1
+    r[SDHCI_CLOCK] <- r[SDHCI_CLOCK] | SDHCI_RESET_LINES
+    sdhci_wait_clear(SDHCI_CLOCK, SDHCI_RESET_LINES)
+    r[SDHCI_INT] <- 0xFFFFFFFF
+end
+
+-- Sends command index with arg and the flags of its response and data, in the transfer mode mode; keeps the response and gives false on a timeout or an error.
+proc sdhci_cmd(index: u64, arg: u32, flags: u32, mode: u32) -> bool in fs
+    r = sdhci_regs()
+    var busy = SDHCI_STATE_CMD
+    if flags & SD_DATA != 0 or flags == SD_RESP_R1B then busy <- busy | SDHCI_STATE_DATA end
+    if not sdhci_wait_clear(SDHCI_STATE, busy) then
+        sdhci_recover()
+        return false
+    end
+    r[SDHCI_INT] <- 0xFFFFFFFF
+    r[SDHCI_ARG] <- arg
+    r[SDHCI_CMD] <- ((index as u32 & 0x3F) << 24) | (flags << 16) | mode
+    s = sdhci_wait_int(SDHCI_INT_CMD)
+    if s == 0 or s & SDHCI_INT_ERROR != 0 then
+        sdhci_recover()
+        return false
+    end
+    r[SDHCI_INT] <- SDHCI_INT_CMD
+    for k in 0 .. 4 do sdhci_resp[k] <- r[SDHCI_RESP + k] end
+    if flags == SD_RESP_R1B then
+        s2 = sdhci_wait_int(SDHCI_INT_DONE)
+        r[SDHCI_INT] <- SDHCI_INT_DONE
+        if s2 == 0 or s2 & SDHCI_INT_ERROR != 0 then
+            sdhci_recover()
+            return false
+        end
+    end
+    return true
+end
+
+-- An application command: CMD55 with the card's address first.
+proc sdhci_acmd(index: u64, arg: u32, flags: u32) -> bool in fs
+    if not sdhci_cmd(55, (sdhci_rca << 16) as u32, SD_RESP_R1, 0) then return false end
+    return sdhci_cmd(index, arg, flags, 0)
+end
+
+-- Runs the card's clock at hz or the nearest slower rate the 10-bit divider of SDHCI 3.0 gives; false when the internal clock does not settle.
+proc sdhci_set_clock(hz: u64) -> bool in fs
+    r = sdhci_regs()
+    keep = r[SDHCI_CLOCK] & 0xFFFF0000 & ~(SDHCI_RESET_ALL | SDHCI_RESET_LINES)
+    r[SDHCI_CLOCK] <- keep
+    var div: u64 = 0
+    if sdhci_clock_hz > hz then
+        div <- (sdhci_clock_hz + 2 * hz - 1) / (2 * hz)
+        if div > 1023 then div <- 1023 end
+    end
+    ctl = ((div & 0xFF) << 8 | ((div >> 8) & 3) << 6) as u32 | SDHCI_CLOCK_INTERNAL
+    r[SDHCI_CLOCK] <- keep | ctl
+    for i in 0 .. SDHCI_SPINS do
+        if r[SDHCI_CLOCK] & SDHCI_CLOCK_STABLE != 0 then
+            r[SDHCI_CLOCK] <- keep | ctl | SDHCI_CLOCK_CARD
+            return true
+        end
+    end
+    return false
+end
+
+-- The card's size in sectors from its CSD, which the 136-bit response holds without its CRC byte, shifted down by 8 bits.
+proc sdhci_csd_sectors() -> u64 in fs
+    w = &sdhci_resp[0]
+    structure = (w[3] >> 22) & 3
+    if structure == 1 then
+        c_size = (w[1] >> 8) & 0x3FFFFF
+        return (c_size as u64 + 1) * 1024
+    end
+    if structure == 0 then
+        read_bl_len = (w[2] >> 8) & 0xF
+        c_size = ((w[2] & 0x3) << 10) | (w[1] >> 22)
+        mult = (w[1] >> 7) & 0x7
+        bytes = (c_size as u64 + 1) << (mult as u64 + 2) << read_bl_len as u64
+        return bytes / BLK_SECTOR
+    end
+    return 0
+end
+
+-- Resets the controller at base, powers the card and walks it from idle to ready, selected, four lines wide at 25 MHz; clock is the controller's base clock when its capabilities name none.
+proc sdhci_start(base: u64, clock: u64) -> bool in fs
+    sdhci_ready <- false
+    sdhci_fail <- 1
+    if base == 0 then return false end
+    sdhci_base <- base
+    r = sdhci_regs()
+    r[SDHCI_CLOCK] <- r[SDHCI_CLOCK] | SDHCI_RESET_ALL
+    sdhci_fail <- 2
+    if not sdhci_wait_clear(SDHCI_CLOCK, SDHCI_RESET_ALL) then return false end
+    caps_mhz = (r[SDHCI_CAPS] >> 8) & 0xFF
+    sdhci_clock_hz <- clock
+    if caps_mhz != 0 then sdhci_clock_hz <- caps_mhz as u64 * 1000000 end
+    if sdhci_clock_hz == 0 then sdhci_clock_hz <- 100000000 end
+    r[SDHCI_HOST] <- (r[SDHCI_HOST] & ~(0xFF00 as u32)) | SDHCI_POWER_33
+    r[SDHCI_INT_ENABLE] <- 0xFFFFFFFF
+    r[SDHCI_INT_SIGNAL] <- 0
+    sdhci_fail <- 3
+    if not sdhci_set_clock(SDHCI_INIT_CLOCK) then return false end
+    r[SDHCI_CLOCK] <- (r[SDHCI_CLOCK] & ~(0x000F0000 as u32) & ~(SDHCI_RESET_ALL | SDHCI_RESET_LINES)) | SDHCI_TIMEOUT_MAX
+    -- The card needs 74 clocks after power before its first command; a millisecond at 400 kHz gives 400.
+    start = fs_ticks()
+    while fs_ticks() < start + 2 do cpu.pause() end
+    sdhci_rca <- 0
+    sdhci_fail <- 4
+    if not sdhci_cmd(0, 0, SD_RESP_NONE, 0) then return false end
+    v2 = sdhci_cmd(8, 0x1AA, SD_RESP_R1, 0) and sdhci_resp[0] & 0xFFF == 0x1AA
+    var hcs: u32 = 0
+    if v2 then hcs <- 0x40000000 end
+    var ready = false
+    -- A card may take up to a second to leave its busy state; it gets two.
+    deadline = fs_ticks() + 200
+    while not ready and fs_ticks() < deadline do
+        if not sdhci_acmd(41, hcs | 0x00FF8000, SD_RESP_R3) then return false end
+        ready <- sdhci_resp[0] & 0x80000000 != 0
+    end
+    sdhci_fail <- 5
+    if not ready then return false end
+    sdhci_high <- sdhci_resp[0] & 0x40000000 != 0
+    sdhci_fail <- 6
+    if not sdhci_cmd(2, 0, SD_RESP_R2, 0) or not sdhci_cmd(3, 0, SD_RESP_R1, 0) then return false end
+    sdhci_rca <- (sdhci_resp[0] >> 16) as u64
+    sdhci_fail <- 7
+    if not sdhci_cmd(9, (sdhci_rca << 16) as u32, SD_RESP_R2, 0) then return false end
+    sdhci_capacity <- sdhci_csd_sectors()
+    if sdhci_capacity == 0 then return false end
+    sdhci_fail <- 8
+    if not sdhci_cmd(7, (sdhci_rca << 16) as u32, SD_RESP_R1B, 0) then return false end
+    if sdhci_acmd(6, 2, SD_RESP_R1) then r[SDHCI_HOST] <- r[SDHCI_HOST] | SDHCI_HOST_4BIT end
+    if not sdhci_high and not sdhci_cmd(16, BLK_SECTOR as u32, SD_RESP_R1, 0) then return false end
+    if not sdhci_set_clock(SDHCI_RUN_CLOCK) then return false end
+    sdhci_fail <- 0
+    sdhci_ready <- true
+    return true
+end
+
+-- Moves count blocks from sector on through the data port, at most SDHCI_BLOCKS a command; false on any error.
+proc sdhci_rw(sector: u64, count: u64, buf: @u8, write: bool) -> bool in fs
+    if not sdhci_ready or sector + count > sdhci_capacity then return false end
+    r = sdhci_regs()
+    var done: u64 = 0
+    while done < count do
+        var n = count - done
+        if n > SDHCI_BLOCKS then n <- SDHCI_BLOCKS end
+        var addr = sector + done
+        if not sdhci_high then addr <- addr * BLK_SECTOR end
+        r[SDHCI_BLOCK] <- (BLK_SECTOR | n << 16) as u32
+        var mode = SD_MODE_COUNT
+        if n > 1 then mode <- mode | SD_MODE_MULTI | SD_MODE_STOP end
+        var index: u64 = 24
+        if n > 1 then index <- 25 end
+        var ready = SDHCI_INT_WRITE
+        if not write then
+            mode <- mode | SD_MODE_READ
+            index <- index - 7
+            ready <- SDHCI_INT_READ
+        end
+        if not sdhci_cmd(index, addr as u32, SD_RESP_R1 | SD_DATA, mode) then return false end
+        for b in 0 .. n do
+            s = sdhci_wait_int(ready)
+            if s == 0 or s & SDHCI_INT_ERROR != 0 then
+                sdhci_recover()
+                return false
+            end
+            r[SDHCI_INT] <- ready
+            words = trust @u32 &buf[(done + b) * BLK_SECTOR]
+            if write then
+                for k in 0 .. BLK_SECTOR / 4 do r[SDHCI_DATA] <- words[k] end
+            else
+                for k in 0 .. BLK_SECTOR / 4 do words[k] <- r[SDHCI_DATA] end
+            end
+        end
+        s = sdhci_wait_int(SDHCI_INT_DONE)
+        if s == 0 or s & SDHCI_INT_ERROR != 0 then
+            sdhci_recover()
+            return false
+        end
+        r[SDHCI_INT] <- SDHCI_INT_DONE
+        done <- done + n
+    end
+    return true
+end
+
+proc sdhci_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    return sdhci_rw(sector, count, buf, false)
+end
+
+proc sdhci_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    return sdhci_rw(sector, count, buf, true)
+end
+
+-- Every write has reached the card when its transfer completed and the data lines are free.
+proc sdhci_flush() -> bool in fs
+    if not sdhci_ready then return false end
+    return sdhci_wait_clear(SDHCI_STATE, SDHCI_STATE_DATA)
+end
