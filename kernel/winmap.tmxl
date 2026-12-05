@@ -2,12 +2,14 @@
 
 use "domain.tmxl"
 use "pmm.tmxl"
+use "page_flags.tmxl"
 
+-- The x86 entry format, which the host tests check; present entries go through the arch_pte_* procedures (M88b, ADR 0133).
 const WIN_PRESENT: u64 = 0x1
 const WIN_WRITE: u64 = 0x2
 const WIN_ACCESSED: u64 = 0x20
 const WIN_HUGE: u64 = 0x80
--- A swapped page (ADR 0076): the present bit clear, this bit set and the slot from bit 12 on.
+-- A swapped page (ADR 0076): the valid bit clear, this bit set and the slot from bit 12 on, which every architecture's tables ignore.
 const WIN_SWAPPED: u64 = 0x400
 -- A page of a share (ADR 0078): its frame belongs to the share, so no unmap gives it back.
 const WIN_SHARED: u64 = 0x200
@@ -138,14 +140,14 @@ end
 proc win_step(table: u64, va: u64, shift: u64, create: bool, h: u64) -> u64 in win
     e = trust @u64 (table + ((va >> shift) & 0x1FF) * 8)
     v = e^
-    if v & WIN_PRESENT != 0 then
-        if v & WIN_HUGE != 0 then return 0 end
-        return v & WIN_ADDR
+    if arch_pte_present(v) then
+        if arch_pte_big(v) then return 0 end
+        return arch_pte_addr(v)
     end
     if not create then return 0 end
     f = win_frame(h, PMM_OWN_TABLE, false)
     if f == 0 then return 0 end
-    e^ <- f | WIN_PRESENT | WIN_WRITE
+    e^ <- arch_pte_table(f, 0)
     return f
 end
 
@@ -173,21 +175,21 @@ proc win_leaf(va: u64, create: bool, h: u64) -> u64 in win
 end
 
 proc win_flush(va: u64) in win
-    if win_live then cpu.invlpg(va) end
+    if win_live then arch_tlb_flush_page(va) end
 end
 
 -- True when the page at va is mapped.
 proc win_present_in(va: u64) -> bool in win
     e = win_leaf(va, false, WIN_NONE)
     if e == 0 then return false end
-    return (trust @u64 e)^ & WIN_PRESENT != 0
+    return arch_pte_present((trust @u64 e)^)
 end
 
 -- Maps the page at va to frame, writable and not executable, its tables from heap h's promises first.
 proc win_map_in(va: u64, frame: u64, h: u64) -> bool in win
     e = win_leaf(va, true, h)
     if e == 0 then return false end
-    (trust @u64 e)^ <- (frame & WIN_ADDR) | WIN_PRESENT | WIN_WRITE | WIN_NO_EXEC
+    (trust @u64 e)^ <- arch_pte_leaf(frame, PAGE_WRITE | PAGE_NO_EXEC, false)
     win_flush(va)
     return true
 end
@@ -198,7 +200,7 @@ proc win_unmap_in(va: u64) -> u64 in win
     if e == 0 then return 0 end
     p = trust @u64 e
     v = p^
-    if v & WIN_PRESENT == 0 then
+    if not arch_pte_present(v) then
         if v & WIN_SWAPPED != 0 then
             win_slot_free(v >> 12)
             win_unswapped <- win_unswapped + 1
@@ -208,8 +210,8 @@ proc win_unmap_in(va: u64) -> u64 in win
     end
     p^ <- 0
     win_flush(va)
-    if v & WIN_SHARED != 0 then return 0 end
-    return v & WIN_ADDR
+    if arch_pte_flags(v) & PAGE_SHARED != 0 then return 0 end
+    return arch_pte_addr(v)
 end
 
 -- Maps a share's frame at va, writable or read-only, never executable; its tables come from the kernel's frames.
@@ -218,9 +220,9 @@ proc win_share_map(va: u64, frame: u64, write: bool) -> bool in any
     enter win do
         e = win_leaf(va, true, WIN_NONE)
         if e != 0 then
-            var v = (frame & WIN_ADDR) | WIN_PRESENT | WIN_SHARED | WIN_NO_EXEC
-            if write then v <- v | WIN_WRITE end
-            (trust @u64 e)^ <- v
+            var flags = PAGE_SHARED | PAGE_NO_EXEC
+            if write then flags <- flags | PAGE_WRITE end
+            (trust @u64 e)^ <- arch_pte_leaf(frame, flags, false)
             win_flush(va)
             ok <- true
         end
@@ -234,7 +236,7 @@ proc win_share_unmap(va: u64) in any
         e = win_leaf(va, false, WIN_NONE)
         if e != 0 then
             p = trust @u64 e
-            if p^ & WIN_SHARED != 0 then
+            if arch_pte_present(p^) and arch_pte_flags(p^) & PAGE_SHARED != 0 then
                 p^ <- 0
                 win_flush(va)
             end
@@ -373,7 +375,7 @@ proc win_fill_page(i: u64, va: u64, low: bool) -> u64 in win
     e = win_leaf(va, false, WIN_NONE)
     if e != 0 then
         v = (trust @u64 e)^
-        if v & WIN_PRESENT != 0 then return 0 end
+        if arch_pte_present(v) then return 0 end
         if v & WIN_SWAPPED != 0 then return WIN_IN_SLOT end
     end
     f = win_frame(i, PMM_OWN_PROGRAM, low)
@@ -664,14 +666,14 @@ proc win_victim(base: u64, out: @WinVictim) -> bool in any
                         hp.hand <- hp.hand + WIN_PAGE
                         at <- at + 8
                         steps <- steps - 1
-                        if v & WIN_PRESENT != 0 and not (here >= hp.keep_lo and here < hp.keep_hi) then
-                            if v & WIN_ACCESSED != 0 then
-                                p^ <- v & ~WIN_ACCESSED
+                        if arch_pte_present(v) and not (here >= hp.keep_lo and here < hp.keep_hi) then
+                            if arch_pte_flags(v) & PAGE_ACCESSED != 0 then
+                                p^ <- arch_pte_change(v, 0, PAGE_ACCESSED)
                             else
                                 s = win_slot_take()
                                 if s != WIN_NONE then
                                     out.va <- here
-                                    out.frame <- v & WIN_ADDR
+                                    out.frame <- arch_pte_addr(v)
                                     out.slot <- s
                                     ok <- true
                                 end
@@ -695,7 +697,7 @@ proc win_swap_out(base: u64, v: @WinVictim, tag: @u8, counter: u64) -> bool in a
         if i < win_count and e != 0 then
             p = trust @u64 e
             w = p^
-            if w & WIN_PRESENT != 0 and w & WIN_ADDR == v.frame then
+            if arch_pte_present(w) and arch_pte_addr(w) == v.frame then
                 p^ <- (v.slot << 12) | WIN_SWAPPED
                 win_flush(v.va)
                 s = win_slot_entry(v.slot)
@@ -722,7 +724,7 @@ proc win_slot_of(va: u64, out: @WinSwapped) -> u64 in any
         e = win_leaf(va & ~(WIN_PAGE - 1), false, WIN_NONE)
         if e != 0 then
             v = (trust @u64 e)^
-            if v & WIN_PRESENT != 0 then
+            if arch_pte_present(v) then
                 r <- 1
             elif v & WIN_SWAPPED != 0 and (v >> 12) < win_slots then
                 s = win_slot_entry(v >> 12)
@@ -746,7 +748,7 @@ proc win_swap_in(base: u64, va: u64, slot: u64, frame: u64) -> bool in any
         if i < win_count and e != 0 then
             p = trust @u64 e
             if p^ == (slot << 12) | WIN_SWAPPED then
-                p^ <- (frame & WIN_ADDR) | WIN_PRESENT | WIN_WRITE | WIN_NO_EXEC
+                p^ <- arch_pte_leaf(frame, PAGE_WRITE | PAGE_NO_EXEC, false)
                 win_flush(page)
                 win_slot_free(slot)
                 hp = &win_heaps[i]

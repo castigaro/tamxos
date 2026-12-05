@@ -18,14 +18,14 @@ its only display device belongs to a guest.
 | --- | --- |
 | `kernel/pci.tmxl` | `pci_bar_size`, `pci_claim_framebuffer`, `pci_display_index`; `pci_claim_class` stays for host tests |
 | `kernel/main.tmxl` | `pci_claim_framebuffer(info.fb_addr)` instead of `pci_claim_class(3)`, the boot line `kernel: display claimed by its framebuffer` |
-| `kernel/guest.tmxl` | `VM_PASS_MMIO_BASE` `0xC0000000`, `VM_PASS_VECTORS` 8, `VM_PASS_ROM_MAX` 0x200000; the `VmPciDev` fields `pass_rom_size`, `pass_rom_host`, `pass_rom_bar`, `pass_rom_written`, `pass_rom_pages`, `pass_vec`, `pass_pending` |
-| `kernel/vmpass.tmxl` | `vmpass_place`, the new `vmpass_layout`; `vmpass_rom_probe`, `vmpass_rom_shadow`, `vmpass_rom_drop`, `vmpass_rom_dword`, the hook `vmpass_rom_map` (`vmpass_rom_map_real`); `vmpass_free_vec`, the handlers `vmpass_irq0` to `vmpass_irq7` at 53 to 60; a device without MSI, MSI-X and an interrupt pin goes over without interrupts |
+| `kernel/virt/guest.tmxl` | `VM_PASS_MMIO_BASE` `0xC0000000`, `VM_PASS_VECTORS` 8, `VM_PASS_ROM_MAX` 0x200000; the `VmPciDev` fields `pass_rom_size`, `pass_rom_host`, `pass_rom_bar`, `pass_rom_written`, `pass_rom_pages`, `pass_vec`, `pass_pending` |
+| `kernel/virt/vmpass.tmxl` | `vmpass_place`, the new `vmpass_layout`; `vmpass_rom_probe`, `vmpass_rom_shadow`, `vmpass_rom_drop`, `vmpass_rom_dword`, the hook `vmpass_rom_map` (`vmpass_rom_map_real`); `vmpass_free_vec`, the handlers `vmpass_irq0` to `vmpass_irq7` at 53 to 60; a device without MSI, MSI-X and an interrupt pin goes over without interrupts |
 | `kernel/fb.tmxl` | `fb_release`, `fb_released`, `fb_released_frames`, `FbInfo.released` |
-| `kernel/vm.tmxl` | the hook `vm_display_release` (`vm_display_release_real`); `vm_pass_give` takes the display function |
-| `kernel/shellvm.tmxl`, `kernel/shell.tmxl` | ` rom <KiB>K` in the `vm` listing, `, released to a guest` on the first line of `screen` |
+| `kernel/virt/vm.tmxl` | the hook `vm_display_release` (`vm_display_release_real`); `vm_pass_give` takes the display function |
+| `kernel/virt/shellvm.tmxl`, `kernel/shell.tmxl` | ` rom <KiB>K` in the `vm` listing, `, released to a guest` on the first line of `screen` |
 | `docker/guest/Dockerfile`, `docker/guest/make-guest.sh` | the second image set `gpu`: NVIDIA's open modules built by DKMS, the GSP firmware, `nvidia-smi`, `/init`'s GPU branch |
 | `kernel/tests/fb_release_test.tmxl` | host test of the screen's release |
-| `kernel/tests/vmpass_test.tmxl`, `pci_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl` | the additions to the existing tests |
+| `kernel/virt/tests/vmpass_test.tmxl`, `pci_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl` | the additions to the existing tests |
 | `scripts/pass-test.ps1` | the sections 5a (the ROM under SeaBIOS) and 5b (the display) |
 
 ## The display claim
@@ -302,7 +302,7 @@ more than the 60 MiB TamFS of `tamxos-next` has free beside the
   claimed, the claim of the function holding `0xF1000000` and not of
   the other, the registers put back after the probe, a claim at the end
   of the 256 MiB BAR.
-- `kernel/tests/vmpass_test.tmxl`: the addresses moved to `0xC0000000`;
+- `kernel/virt/tests/vmpass_test.tmxl`: the addresses moved to `0xC0000000`;
   the checks 6, 11, 14 to 17 and 20 changed for the vectors; 22 the
   ROM sized (8 KiB), its register written back, its decoding on during
   the copy, its shadow after the memory BARs aligned to its span in two

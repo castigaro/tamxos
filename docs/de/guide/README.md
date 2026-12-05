@@ -25,6 +25,7 @@ voneinander abweichen, hat das System recht.
 | [files.md](files.md) | TamFS 3: Verzeichnisse, Pfade, Rechte-Bits, `scp` und `sftp`, Grenzen, das Upgrade von TamFS 1 |
 | [disk.md](disk.md) | die verschlüsselte Platte: wann sie gewählt wird, `TAMXOS_DISK_PASSPHRASE`, die Boot-Abfrage, `disk`, `disk check`, `encrypt`, `diskpass`, was geschützt ist, das Journal und Stromausfall, die Partitionen und die EFI-Systempartition, die SATA- und NVMe-Platten, `disks` und `install-disk` |
 | [install.md](install.md) | von den Quellen auf den PC: unterstützte Hardware und Platten, bauen, der Stick, ausprobieren, auf eine ganze Platte oder neben Linux installieren, aktualisieren, entfernen, Lösungen |
+| [pi.md](pi.md) | TamXOs auf dem Raspberry Pi 400: was geht, die SD-Karte mit der Firmware schreiben, den Pi starten, die serielle Konsole, Lösungen |
 | [stick.md](stick.md) | der Live- und der beständige Stick für einen echten PC: bauen und schreiben, davon starten, der erste Start, der Befehl `stick`, `BOOTLOG.TXT` |
 | [dualboot.md](dualboot.md) | TamXOs neben Linux oder Windows auf einer MBR- oder GPT-Platte: `parts`, `ext4 info` oder `ntfs info`, `shrink`, `install-part`, der GRUB- oder Firmware-Eintrag, was TamXOs anfasst |
 | [host-tool.md](host-tool.md) | `tamfs` unter Windows oder Linux: bauen, ein Plattenabbild oder ein Laufwerk, die Passphrase einer verschlüsselten Platte, `info`, `ls`, `cat`, `get`, `check` und `mount` über FUSE unter Linux |
@@ -35,17 +36,18 @@ TamXOs läuft als Docker-Container auf einem Server; QEMU ist die Maschine.
 Der Container leitet fünf Ports weiter, und QEMU zeigt den eigenen
 Bildschirm der Maschine auf einem sechsten, den nur der Server selbst
 erreicht. Die Entwicklung des Projekts läuft in `tamxos-next`; die Ports von
-`tamxos` sind die der Compose-Datei. Seit M40 lauscht nur SSH, bis `access`
+`tamxos` sind die der Compose-Datei, und `tamxos-arm` führt den ARM-Kernel
+in QEMUs `virt`-Maschine nur aus, während Tests laufen. Seit M40 lauscht nur SSH, bis `access`
 die anderen Zugänge öffnet ([shell.md](shell.md#access-zugang-onoff--admins)).
 
-| Dienst | `tamxos` | `tamxos-next` |
-| --- | --- | --- |
-| SSH, `scp`, `sftp` | 2222 | 2223 |
-| Desktop im Browser | 8080 | 8081 |
-| Desktop über HTTPS (TLS 1.3) | 8444 | 8445 |
-| nativer Viewer `tamxos-view` | 5900 | 5901 |
-| TCP- und UDP-Echo | 7007 | 7008 |
-| lokaler Bildschirm (VNC, nur Server) | 5910 | 5911 |
+| Dienst | `tamxos` | `tamxos-next` | `tamxos-arm` |
+| --- | --- | --- | --- |
+| SSH, `scp`, `sftp` | 2222 | 2223 | 2224 |
+| Desktop im Browser | 8080 | 8081 | 8082 |
+| Desktop über HTTPS (TLS 1.3) | 8444 | 8445 | 8446 |
+| nativer Viewer `tamxos-view` | 5900 | 5901 | 5902 |
+| TCP- und UDP-Echo | 7007 | 7008 | 7009 |
+| lokaler Bildschirm (VNC, nur Server) | 5910 | 5911 | 5912 |
 
 Jede Instanz hat ihre eigene Platte; Nutzer, Passwörter und Dateien der einen
 sieht die andere nicht.

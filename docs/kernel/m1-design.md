@@ -57,7 +57,7 @@ end
 The compiler emits the entry stub (push of all general registers, uniform
 frame, call, pops, `iretq`) and fills the static `handler_stubs: [u64; 256]`
 with the stub addresses; `idt.tmxl` installs them. The body runs `in irq` and
-sees the saved state through `f`:
+sees the saved state through `f` (the record lies in `kernel/arch/x86/ctx.tmxl` since M85c):
 
 ```
 record IrqFrame
@@ -101,7 +101,7 @@ and halt.
   second and enables IRQ 0.
 - `handler pit_tick at 32 (f: @IrqFrame)` – increments the tick counter and
   sends the EOI.
-- `proc pit_ticks() -> u64 in any`
+- `proc arch_ticks() -> u64 in any`
 - `proc pit_sleep(ticks: u64) in any` – busy waits with `cpu.hlt()` in the
   loop.
 - `proc pit_selftest() -> bool in any` – ticks advance during a wait.
@@ -156,7 +156,7 @@ and halt.
   mapping, creates tables on demand and splits a 2 MiB page when needed.
 - `proc unmap_page(virt: u64) in any`
 - `proc virt_to_phys(virt: u64) -> u64 in any` – 0 when unmapped.
-- `static paging_dry_run: bool` – when true, `set_cr3` and `invlpg` are
+- `static paging_dry_run: bool` – when true, `set_cr3` and `invlpg` (since M85c `arch_mmu_load` and `arch_tlb_flush_page`) are
   skipped so the logic runs on the host.
 - `proc paging_selftest() -> bool in any`
 

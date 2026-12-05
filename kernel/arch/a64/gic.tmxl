@@ -1,0 +1,179 @@
+-- The GICv2 of QEMU's virt machine and of the Raspberry Pi 400's GIC-400 (M88c, ADR 0134): the distributor and the CPU interface the device tree names, and the aarch64 side of arch_irq_attach, with the vectors of portable drivers led to MSIs through a GICv2m frame or to INTx lines (M90a, ADR 0138).
+
+use "../../irq.tmxl"
+
+-- Registers as u32 indices: the distributor's control, type, enable, pending, priority, target and configuration banks, the CPU interface's control, priority mask, binary point, acknowledge and end of interrupt.
+const GICD_CTLR: u64 = 0
+const GICD_TYPER: u64 = 1
+const GICD_ISENABLER: u64 = 64
+const GICD_ICENABLER: u64 = 96
+const GICD_ICPENDR: u64 = 160
+const GICD_IPRIORITYR: u64 = 256
+const GICD_ITARGETSR: u64 = 512
+const GICD_ICFGR: u64 = 768
+const GICC_CTLR: u64 = 0
+const GICC_PMR: u64 = 1
+const GICC_BPR: u64 = 2
+const GICC_IAR: u64 = 3
+const GICC_EOIR: u64 = 4
+-- Interrupt numbers from 1020 on are no interrupt; SPIs start at 32.
+const GIC_SPURIOUS: u64 = 1020
+const GIC_SPI: u64 = 32
+-- Every interrupt has priority 0xA0, which the mask 0xF0 lets through.
+const GIC_PRIORITY4: u32 = 0xA0A0A0A0
+const GIC_MASK: u32 = 0xF0
+-- The numbers a driver can attach to: the PPIs and the SPIs of both machines.
+const GIC_ATTACH: u64 = 256
+
+static gicd : mmio@u32
+static gicc : mmio@u32
+static gic_base_dist : u64
+static gic_base_cpu : u64
+static gic_lines : u64
+static gic_ready : bool
+-- Interrupts taken per number, the last slot for every number from GIC_ATTACH on.
+static gic_counts : [u64; 257]
+static gic_procs : [proc() in irq; 256]
+static gic_attached : [bool; 256]
+-- What portable drivers attached to their vectors from IRQ_BASE on, and the GICv2m frame that turns an MSI's data into an SPI: its registers, its first SPI and how many follow.
+static a64_vector_procs : [proc() in irq; 256]
+static a64_vector_set : [bool; 256]
+static a64_msi_frame : u64
+static a64_msi_first : u64
+static a64_msi_count : u64
+
+-- The frame's type register (u32 index 2) and the offset an MSI writes its SPI to.
+const V2M_TYPER: u64 = 2
+const V2M_SETSPI: u64 = 0x40
+
+-- Sets up the distributor at dist and the CPU interface at cpu: every interrupt off, not pending, at one priority and aimed at the first core; false without either.
+proc a64_gic_init(dist: u64, cpu: u64) -> bool in boot
+    if dist == 0 or cpu == 0 then return false end
+    gicd <- trust mmio@u32 dist
+    gicc <- trust mmio@u32 cpu
+    gic_base_dist <- dist
+    gic_base_cpu <- cpu
+    gicd[GICD_CTLR] <- 0
+    var lines = ((gicd[GICD_TYPER] & 0x1F) as u64 + 1) * 32
+    if lines > GIC_SPURIOUS then lines <- GIC_SPURIOUS end
+    gic_lines <- lines
+    for i in 0 .. (lines + 31) / 32 do
+        gicd[GICD_ICENABLER + i] <- 0xFFFFFFFF
+        gicd[GICD_ICPENDR + i] <- 0xFFFFFFFF
+    end
+    for i in 0 .. lines / 4 do
+        gicd[GICD_IPRIORITYR + i] <- GIC_PRIORITY4
+        if i >= GIC_SPI / 4 then gicd[GICD_ITARGETSR + i] <- 0x01010101 end
+    end
+    gicd[GICD_CTLR] <- 1
+    gicc[GICC_PMR] <- GIC_MASK
+    gicc[GICC_BPR] <- 0
+    gicc[GICC_CTLR] <- 1
+    gic_ready <- true
+    return true
+end
+
+proc a64_gic_lines() -> u64 in any
+    return gic_lines
+end
+
+proc a64_gic_count(id: u64) -> u64 in any
+    if id >= GIC_ATTACH then return gic_counts[GIC_ATTACH] end
+    return gic_counts[id]
+end
+
+-- Attaches p to GIC interrupt number id at boot; false for a number beyond GIC_ATTACH.
+proc a64_gic_attach(id: u64, p: proc() in irq) -> bool in boot
+    if id >= GIC_ATTACH then return false end
+    gic_procs[id] <- p
+    gic_attached[id] <- true
+    return true
+end
+
+-- Takes the GICv2m frame at base, whose type register names its SPIs; false when it names none a driver can attach to.
+proc a64_msi_init(base: u64) -> bool in boot
+    if base == 0 then return false end
+    regs = trust mmio@u32 base
+    typer = regs[V2M_TYPER] as u64
+    first = (typer >> 16) & 0x3FF
+    var count = typer & 0x3FF
+    if first < GIC_SPI or first >= GIC_ATTACH then return false end
+    if first + count > GIC_ATTACH then count <- GIC_ATTACH - first end
+    if count == 0 then return false end
+    a64_msi_frame <- base
+    a64_msi_first <- first
+    a64_msi_count <- count
+    return true
+end
+
+proc a64_msi_first_spi() -> u64 in any
+    return a64_msi_first
+end
+
+proc a64_msi_spis() -> u64 in any
+    return a64_msi_count
+end
+
+-- The SPI an MSI of vector signals, GIC_SPURIOUS for a vector outside the frame.
+proc a64_msi_spi(vector: u64) -> u64 in any
+    if vector < IRQ_BASE as u64 or vector - IRQ_BASE as u64 >= a64_msi_count then return GIC_SPURIOUS end
+    return a64_msi_first + vector - IRQ_BASE as u64
+end
+
+-- Keeps what a portable driver attaches to vector for arch_irq_line_on and, with a GICv2m frame, attaches it to the vector's SPI, edge-triggered; false for a vector below IRQ_BASE or beyond 255.
+proc arch_irq_attach(vector: u64, p: proc() in irq) -> bool in boot
+    if vector < IRQ_BASE as u64 or vector >= GIC_ATTACH then return false end
+    a64_vector_procs[vector] <- p
+    a64_vector_set[vector] <- true
+    spi = a64_msi_spi(vector)
+    if spi != GIC_SPURIOUS and a64_gic_attach(spi, p) then a64_gic_enable(spi, true) end
+    return true
+end
+
+-- Leads INTx line, the GIC number pci_assign wrote, level-triggered to what is attached to vector; false without either.
+proc arch_irq_line_on(line: u8, vector: u64) -> bool in boot
+    if vector >= GIC_ATTACH or not a64_vector_set[vector] or (line as u64) < GIC_SPI then return false end
+    if not a64_gic_attach(line as u64, a64_vector_procs[vector]) then return false end
+    a64_gic_enable(line as u64, false)
+    return true
+end
+
+-- MSIs need the GICv2m frame.
+proc arch_msi_ok() -> bool in any
+    return a64_msi_count != 0
+end
+
+proc arch_msi_address() -> u64 in any
+    return a64_msi_frame + V2M_SETSPI
+end
+
+proc arch_msi_data(vector: u8) -> u32 in any
+    return a64_msi_spi(vector as u64) as u32
+end
+
+-- Turns interrupt id on, an SPI edge- or level-triggered as edge says; PPIs keep the configuration the GIC gives them.
+proc a64_gic_enable(id: u64, edge: bool) in boot
+    if not gic_ready or id >= gic_lines then return end
+    if id >= GIC_SPI then
+        reg = GICD_ICFGR + id / 16
+        bit = ((1 as u64) << ((id % 16) * 2 + 1)) as u32
+        if edge then gicd[reg] <- gicd[reg] | bit else gicd[reg] <- gicd[reg] & ~bit end
+    end
+    gicd[GICD_ISENABLER + id / 32] <- ((1 as u64) << (id % 32)) as u32
+end
+
+-- Acknowledges the interrupt the CPU interface signals, calls what is attached to it and ends it; its number, GIC_SPURIOUS or above for none.
+proc a64_gic_take() -> u64 in irq
+    if not gic_ready then return GIC_SPURIOUS end
+    iar = gicc[GICC_IAR]
+    id = (iar & 0x3FF) as u64
+    if id >= GIC_SPURIOUS then return id end
+    if id < GIC_ATTACH then
+        gic_counts[id] <- gic_counts[id] + 1
+        if gic_attached[id] then gic_procs[id]() end
+    else
+        gic_counts[GIC_ATTACH] <- gic_counts[GIC_ATTACH] + 1
+    end
+    gicc[GICC_EOIR] <- iar
+    return id
+end

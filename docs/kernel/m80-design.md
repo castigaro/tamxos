@@ -77,17 +77,17 @@ has `TL_FLOAT`, and the VS Code extension colours the literals and
 
 ## The kernel
 
-- `kernel/fpu.tmxl`: `fpu_enable` clears CR0.EM and TS, sets MP, sets
+- `kernel/arch/x86/fpu.tmxl`: `fpu_enable` clears CR0.EM and TS, sets MP, sets
   CR4.OSFXSR and OSXMMEXCPT and clears EFER.FFXSR; kmain calls it before
   `smp_init`, whose trampoline gives the cores the same CR0 and CR4
-  (`smp_cr4() & 0x6B0`). `fpu_fresh` writes the fresh state (all zero but
+  (`smp_cr4() & 0x6B0`). `fpu_fresh` (since M85d `arch_fpu_fresh`) writes the fresh state (all zero but
   FCW 0x37F and MXCSR 0x1F80: exceptions masked, rounding to nearest);
-  `fpu_load`, `fpu_save` and their core forms are `fxrstor` and `fxsave`.
+  `fpu_load` (since M85d `arch_fpu_load`), `fpu_save` (since M85d `arch_fpu_save`) and their core forms are `fxrstor` and `fxsave`.
 - `Process.fpu` (appended) points at the entry's area in a table of
   `slots × 512` bytes from `smp_room` (`proc_fpu_setup`); a program's
   start and a thread's start write the fresh state.
-- `proc_poll` loads the area right before `proc_enter` and saves it right
-  after; `core_run` does the same around `core_enter`. Every way back of a
+- `proc_poll` loads the area right before `proc_enter` (since M85c `arch_enter`) and saves it right
+  after; `core_run` does the same around `core_enter` (since M85c `arch_core_enter`). Every way back of a
   program lands behind those calls, and no kernel code between them
   touches SSE: the kernel build refuses floating point, interrupt entries
   are kernel code, and the asm procedures use no SSE. A service of the
@@ -95,7 +95,7 @@ has `TL_FLOAT`, and the VS Code extension colours the literals and
 - A guest's slice loads the guest's own state (`vmx_guest_load`); the
   program that ran on that core before has saved its state already.
 - `run` and `test` load the fresh state before the program
-  (`run_fpu_reset` → `fpu_reset`), so they inherit no rounding mode.
+  (`run_fpu_reset` → `fpu_reset` (since M85d `arch_fpu_reset`)), so they inherit no rounding mode.
 - Host tests pass no area (`Process.fpu` 0) and switch nothing, except
   `proc_test`, which gives its entries areas and checks that two programs
   keep their rounding modes across yields.

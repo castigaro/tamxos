@@ -7,8 +7,8 @@ Version 0.14.0.
 
 | File | What |
 | --- | --- |
-| `kernel/acpi.tmxl` | the MADT's enabled local APIC ids in `acpi_cpu_ids` |
-| `kernel/smp.tmxl` | the trampoline, starting the cores, the cores' IDT, the `Core` mailboxes, `core_start`, `core_loop` and `core_trap` (`in core`), the IPIs |
+| `kernel/arch/x86/acpi.tmxl` | the MADT's enabled local APIC ids in `acpi_cpu_ids` |
+| `kernel/smp.tmxl` (the x86 parts since M85c in `kernel/arch/x86/cores.tmxl`) | the trampoline, starting the cores, the cores' IDT, the `Core` mailboxes, `core_start`, `core_loop` and `core_trap` (`in core`), the IPIs |
 | `kernel/proc.tmxl` | the gates, `proc_cores` handing processes to cores and taking them back, `kill` of a process on a core, `selftest: smp` |
 | `kernel/shell.tmxl` | `start -t`, the core in `ps`, the load of every core in `top` |
 | `kernel/main.tmxl` | `smp_note_page` after `pmm_init`, `smp_init` before the selftest |
@@ -55,7 +55,7 @@ loads the cores' IDT, enables the local APIC (spurious vector 255,
 LINT0 and error masked), starts the timer periodic with the first
 core's calibrated `timer_counts`, sets `alive`, enables interrupts and
 enters `core_loop`: wait with `hlt` until `go != done`, run the
-process with `core_enter`, raise `done`, send vector 51 to the first
+process with `core_enter` (since M85c `arch_core_enter` in `kernel/arch/x86/cores.tmxl`), raise `done`, send vector 51 to the first
 core.
 
 The first core starts the cores one by one: the block, INIT (ICR
@@ -102,7 +102,7 @@ adds a line with every core's ticks in programs over the last second,
 `cpu0` counted by the first core's timer while a process runs there.
 
 `selftest: smp` (`proc_smp_selftest`) hands each core the asm procedure
-`proc_core_probe` on a page of stack, with the return gate as return
+`proc_core_probe` (since M85c `cores_probe` in `kernel/arch/x86/cores.tmxl`) on a page of stack, with the return gate as return
 address; the probe answers its mailbox's index plus `0x5A00`.
 
 ## The gates
@@ -152,7 +152,8 @@ order, calls `core_trap(frame)` and returns with `iretq`. `core_trap`:
 - A call from `core` to an `any` procedure that is not core-safe is
   `cannot call 'touch' (context any) from context core: it uses the
   static 'procs'`, or `: it calls through a procedure value`, `: it
-  uses sys.write`, `: it is an asm procedure`, `: it calls 'x', which
+  uses sys.write`, `: it is an asm procedure` (since M89a only one
+  whose body names a static or a procedure, ADR 0135), `: it calls 'x', which
   is not core-safe`; a call to another context is `(context thread)
   from context core` as for every context.
 - Core-safety is computed after all bodies are checked: each procedure

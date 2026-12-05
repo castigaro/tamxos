@@ -1,0 +1,111 @@
+-- The mailbox of the Raspberry Pi's firmware (M91a, ADR 0139): a buffer of property tags handed to channel 8 by its bus address, cleaned to the point of coherency before and after, since the firmware reads and writes it in RAM.
+
+use "../../fwstatus.tmxl"
+
+-- The mailbox's registers as u32 indices: what the firmware answers and its state, what the kernel writes and its state.
+const MBOX_READ: u64 = 0
+const MBOX_READ_STATUS: u64 = 6
+const MBOX_WRITE: u64 = 8
+const MBOX_WRITE_STATUS: u64 = 14
+const MBOX_FULL: u32 = 0x80000000
+const MBOX_EMPTY: u32 = 0x40000000
+const MBOX_PROPERTY: u32 = 8
+-- The firmware's answer code for a buffer it handled, and where the first GiB of RAM lies on its bus.
+const MBOX_DONE: u32 = 0x80000000
+const MBOX_BUS: u64 = 0xC0000000
+const MBOX_SPINS: u64 = 50000000
+const MBOX_WORDS: u64 = 64
+
+static a64_mbox_base : u64
+-- How the last call ended, for the log: 0 answered, 1 no mailbox or a bad buffer, 2 no room to write, 3 no answer.
+static a64_mbox_last : u64
+-- The buffer, of which MBOX_WORDS words from a cache line's start are used: whole lines of their own, so no store to a neighbour dirties a line the firmware writes and the clean after its answer writes it back over the answer (M93).
+static a64_mbox_room : [u32; 96]
+
+proc a64_mbox_set(base: u64) in boot
+    a64_mbox_base <- base
+end
+
+proc a64_mbox_present() -> bool in any
+    return a64_mbox_base != 0
+end
+
+-- How the last call ended: answered, with the firmware's code in the buffer's second word, or why not.
+proc a64_mbox_why() -> str in any
+    if a64_mbox_last == 0 then return "answered" end
+    if a64_mbox_last == 2 then return "no room to write" end
+    if a64_mbox_last == 3 then return "no answer" end
+    return "no mailbox"
+end
+
+-- The buffer of MBOX_WORDS words at the first 64-byte boundary of the room, which leaves at least 64 bytes behind it.
+proc a64_mbox_buf() -> @u32 in any
+    return trust @u32 ((trust u64 &a64_mbox_room[0] + 63) & ~(63 as u64))
+end
+
+-- Hands the buffer, whose first word gives its length in bytes, to the firmware and waits for its answer; false without a mailbox, after too long or when the firmware did not handle it. Answers left from before, as the bootloader leaves after a start over the network, are read away first, and only an answer naming this buffer counts (M93).
+proc a64_mbox_call() -> bool in any
+    a64_mbox_last <- 1
+    if a64_mbox_base == 0 then return false end
+    buf = a64_mbox_buf()
+    at = trust u64 buf
+    len = buf[0] as u64
+    if len < 12 or len > MBOX_WORDS * 4 or at >= MBOX_BUS then return false end
+    buf[1] <- 0
+    a64_clean_poc(at, len)
+    regs = trust mmio@u32 a64_mbox_base
+    var spins: u64 = 0
+    while regs[MBOX_READ_STATUS] & MBOX_EMPTY == 0 and spins < MBOX_WORDS do
+        stale = regs[MBOX_READ]
+        spins <- spins + 1
+    end
+    spins <- 0
+    a64_mbox_last <- 2
+    while regs[MBOX_WRITE_STATUS] & MBOX_FULL != 0 do
+        spins <- spins + 1
+        if spins > MBOX_SPINS then return false end
+    end
+    a64_mbox_last <- 3
+    message = ((at + MBOX_BUS) as u32 & 0xFFFFFFF0) | MBOX_PROPERTY
+    regs[MBOX_WRITE] <- message
+    loop
+        while regs[MBOX_READ_STATUS] & MBOX_EMPTY != 0 do
+            spins <- spins + 1
+            if spins > MBOX_SPINS then return false end
+        end
+        if regs[MBOX_READ] == message then
+            a64_clean_poc(at, len)
+            a64_mbox_last <- 0
+            return buf[1] == MBOX_DONE
+        end
+    end
+    return false
+end
+
+-- What the firmware answers to a question of kernel/fwstatus.tmxl through its property tags: the throttle flags, the temperature, the ARM clock as set, as measured and at most; FW_NONE without a mailbox or an answer, as in QEMU's virt machine.
+proc arch_fw_query(what: u64) -> u64 in any
+    if not a64_mbox_present() then return FW_NONE end
+    var id: u32 = 0x00030046
+    var arg: u32 = 0
+    if what == FW_TEMP then
+        id <- 0x00030006
+    elif what == FW_ARM_HZ then
+        id <- 0x00030002
+        arg <- 3
+    elif what == FW_ARM_MEASURED then
+        id <- 0x00030047
+        arg <- 3
+    elif what == FW_ARM_MAX then
+        id <- 0x00030004
+        arg <- 3
+    elif what != FW_THROTTLED then
+        return FW_NONE
+    end
+    b = a64_mbox_buf()
+    i = a64_tag(b, 2, id, 2, arg, 0)
+    b[i] <- 0
+    b[0] <- ((i + 1) * 4) as u32
+    if not a64_mbox_call() or b[4] & 0x80000000 == 0 then return FW_NONE end
+    if what == FW_THROTTLED then return b[5] as u64 end
+    return b[6] as u64
+end

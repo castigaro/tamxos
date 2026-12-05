@@ -19,14 +19,14 @@ sein einziges Anzeigegerät einem Gast gehört.
 | --- | --- |
 | `kernel/pci.tmxl` | `pci_bar_size`, `pci_claim_framebuffer`, `pci_display_index`; `pci_claim_class` bleibt für Host-Tests |
 | `kernel/main.tmxl` | `pci_claim_framebuffer(info.fb_addr)` statt `pci_claim_class(3)`, die Boot-Zeile `kernel: display claimed by its framebuffer` |
-| `kernel/guest.tmxl` | `VM_PASS_MMIO_BASE` `0xC0000000`, `VM_PASS_VECTORS` 8, `VM_PASS_ROM_MAX` 0x200000; die Felder `pass_rom_size`, `pass_rom_host`, `pass_rom_bar`, `pass_rom_written`, `pass_rom_pages`, `pass_vec`, `pass_pending` von `VmPciDev` |
-| `kernel/vmpass.tmxl` | `vmpass_place`, das neue `vmpass_layout`; `vmpass_rom_probe`, `vmpass_rom_shadow`, `vmpass_rom_drop`, `vmpass_rom_dword`, der Hook `vmpass_rom_map` (`vmpass_rom_map_real`); `vmpass_free_vec`, die Handler `vmpass_irq0` bis `vmpass_irq7` auf 53 bis 60; ein Gerät ohne MSI, MSI-X und Interrupt-Pin geht ohne Interrupts hinüber |
+| `kernel/virt/guest.tmxl` | `VM_PASS_MMIO_BASE` `0xC0000000`, `VM_PASS_VECTORS` 8, `VM_PASS_ROM_MAX` 0x200000; die Felder `pass_rom_size`, `pass_rom_host`, `pass_rom_bar`, `pass_rom_written`, `pass_rom_pages`, `pass_vec`, `pass_pending` von `VmPciDev` |
+| `kernel/virt/vmpass.tmxl` | `vmpass_place`, das neue `vmpass_layout`; `vmpass_rom_probe`, `vmpass_rom_shadow`, `vmpass_rom_drop`, `vmpass_rom_dword`, der Hook `vmpass_rom_map` (`vmpass_rom_map_real`); `vmpass_free_vec`, die Handler `vmpass_irq0` bis `vmpass_irq7` auf 53 bis 60; ein Gerät ohne MSI, MSI-X und Interrupt-Pin geht ohne Interrupts hinüber |
 | `kernel/fb.tmxl` | `fb_release`, `fb_released`, `fb_released_frames`, `FbInfo.released` |
-| `kernel/vm.tmxl` | der Hook `vm_display_release` (`vm_display_release_real`); `vm_pass_give` nimmt die Anzeigefunktion |
-| `kernel/shellvm.tmxl`, `kernel/shell.tmxl` | ` rom <KiB>K` in der Liste von `vm`, `, released to a guest` auf der ersten Zeile von `screen` |
+| `kernel/virt/vm.tmxl` | der Hook `vm_display_release` (`vm_display_release_real`); `vm_pass_give` nimmt die Anzeigefunktion |
+| `kernel/virt/shellvm.tmxl`, `kernel/shell.tmxl` | ` rom <KiB>K` in der Liste von `vm`, `, released to a guest` auf der ersten Zeile von `screen` |
 | `docker/guest/Dockerfile`, `docker/guest/make-guest.sh` | der zweite Image-Satz `gpu`: NVIDIAs offene Module, von DKMS gebaut, die GSP-Firmware, `nvidia-smi`, der GPU-Zweig von `/init` |
 | `kernel/tests/fb_release_test.tmxl` | Host-Test der Freigabe des Bildschirms |
-| `kernel/tests/vmpass_test.tmxl`, `pci_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl` | die Ergänzungen der bestehenden Tests |
+| `kernel/virt/tests/vmpass_test.tmxl`, `pci_test.tmxl`, `proc_test.tmxl`, `shell_test.tmxl` | die Ergänzungen der bestehenden Tests |
 | `scripts/pass-test.ps1` | die Abschnitte 5a (das ROM unter SeaBIOS) und 5b (die Anzeige) |
 
 ## Das Beanspruchen der Anzeige
@@ -322,7 +322,7 @@ hat Platz.
   BARs, ohne dass etwas beansprucht wird, das Beanspruchen der Funktion,
   die `0xF1000000` hält, und nicht der anderen, die Register nach der
   Probe zurückgestellt, ein Beanspruchen am Ende des BARs von 256 MiB.
-- `kernel/tests/vmpass_test.tmxl`: die Adressen nach `0xC0000000`
+- `kernel/virt/tests/vmpass_test.tmxl`: die Adressen nach `0xC0000000`
   verschoben; die Prüfungen 6, 11, 14 bis 17 und 20 für die Vektoren
   geändert; 22 das ROM gemessen (8 KiB), sein Register
   zurückgeschrieben, seine Dekodierung während der Kopie an, sein

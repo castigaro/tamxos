@@ -1,4 +1,4 @@
-﻿# Writes the live stick image onto a USB stick: lists the USB disks, refuses system, boot and large disks, writes only after the disk number is typed again, and moves the backup GPT to the end of the stick; -List only lists, -TargetFile writes into a file of -TargetMiB for tests; -GuestsFrom <folder> puts an exFAT partition TAMXGUEST into the stick's free room and copies the folder (vm\<name>\... and anything beside it) onto it (M76b).
+﻿# Writes the live stick image onto a USB stick, or the Raspberry Pi's SD card image of tamxlc sdcard (-Image build\tamxos-sd.img, an MBR whose TamFS partition grows to the card's end) onto an SD card in a USB or built-in reader: lists the USB and SD disks, refuses system, boot and large disks, writes only after the disk number is typed again, and moves a GPT's backup to the end of the stick; -List only lists, -TargetFile writes into a file of -TargetMiB for tests; -GuestsFrom <folder> puts an exFAT partition TAMXGUEST into the stick's free room and copies the folder (vm\<name>\... and anything beside it) onto it (M76b).
 param(
     [string]$Image = "",
     [int]$Disk = -1,
@@ -109,6 +109,24 @@ function Move-BackupGpt($stream, [uint64]$imageSectors, [uint64]$targetSectors) 
     Write-At $stream 0 $mbr
 }
 
+# Grows the TamFS partition (type 0x7F) of an SD card's MBR to the target's end and zeroes the partition's last 4 KiB, so TamXOs formats the whole card at its first start; the image's own blank first block of TamFS stays (M93).
+function Grow-CardPartition($stream, [uint64]$imageSectors, [uint64]$targetSectors) {
+    if ($targetSectors -le $imageSectors) { return $false }
+    $mbr = Read-At $stream 0 1
+    for ($slot = 0; $slot -lt 4; $slot++) {
+        $e = 0x1BE + $slot * 16
+        if ($mbr[$e + 4] -ne 0x7F) { continue }
+        $first = [uint64][BitConverter]::ToUInt32($mbr, $e + 8)
+        $sectors = [math]::Min([uint64]($targetSectors - $first), [uint64][uint32]::MaxValue)
+        if ($first -eq 0 -or $first -ge $targetSectors) { return $false }
+        Write-At $stream ($first + $sectors - 8) (New-Object byte[] (8 * $sector))
+        Set-U32 $mbr ($e + 12) $sectors
+        Write-At $stream 0 $mbr
+        return $true
+    }
+    return $false
+}
+
 if (-not (Test-Path $Image)) {
     Write-Output "No image at $Image; build it with: seed\target\release\tamxlc.exe stick tamxos.toml"
     exit 1
@@ -119,9 +137,19 @@ if ($imageSize % 1MB -ne 0) {
     exit 1
 }
 $imageSectors = [uint64]($imageSize / $sector)
+# An image without a GPT header in sector 1, as the SD card's, keeps its MBR and is written as it is.
+$probe = [System.IO.File]::OpenRead($Image)
+try {
+    $head = New-Object byte[] 1024
+    [void]$probe.Read($head, 0, 1024)
+} finally {
+    $probe.Dispose()
+}
+$hasGpt = [System.Text.Encoding]::ASCII.GetString($head, 512, 8) -eq "EFI PART"
 if ($GuestsFrom -ne "") {
     if (-not (Test-Path (Join-Path $GuestsFrom "vm") -PathType Container)) { Write-Output "$GuestsFrom has no folder vm with the guest sets."; exit 1 }
     if ($TargetFile -ne "") { Write-Output "-GuestsFrom needs a real stick; Windows makes the exFAT partition."; exit 1 }
+    if (-not $hasGpt) { Write-Output "-GuestsFrom needs the stick image; the SD card has no room for guests."; exit 1 }
 }
 
 # Test mode: the target is a file of TargetMiB.
@@ -133,19 +161,20 @@ if ($TargetFile -ne "") {
     try {
         $out.SetLength($targetSize)
         Copy-Image $in $out $imageSize
-        Move-BackupGpt $out $imageSectors ([uint64]($targetSize / $sector))
+        $grown = $false
+        if ($hasGpt) { Move-BackupGpt $out $imageSectors ([uint64]($targetSize / $sector)) } else { $grown = Grow-CardPartition $out $imageSectors ([uint64]($targetSize / $sector)) }
         $out.Flush()
     } finally {
         $in.Dispose()
         $out.Dispose()
     }
-    Write-Output "Wrote $Image into $TargetFile ($TargetMiB MiB) with the backup GPT at its end."
+    if ($hasGpt) { Write-Output "Wrote $Image into $TargetFile ($TargetMiB MiB) with the backup GPT at its end." } elseif ($grown) { Write-Output "Wrote $Image into $TargetFile ($TargetMiB MiB) with its TamFS partition grown to the end." } else { Write-Output "Wrote $Image into $TargetFile ($TargetMiB MiB) with its MBR." }
     exit 0
 }
 
-# The USB disks Windows sees, with the drive letters of their volumes.
+# The USB disks and SD cards Windows sees, with the drive letters of their volumes.
 function Get-UsbDisks {
-    return @(Get-Disk | Where-Object { $_.BusType -eq "USB" } | Sort-Object Number | ForEach-Object {
+    return @(Get-Disk | Where-Object { $_.BusType -eq "USB" -or $_.BusType -eq "SD" } | Sort-Object Number | ForEach-Object {
         $letters = @(Get-Partition -DiskNumber $_.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | ForEach-Object { "$($_.DriveLetter):" })
         [pscustomobject]@{
             Number      = $_.Number
@@ -162,7 +191,7 @@ function Get-UsbDisks {
 
 $disks = Get-UsbDisks
 if ($disks.Count -eq 0) {
-    Write-Output "No USB disk found."
+    Write-Output "No USB disk or SD card found."
     exit 1
 }
 $disks | Format-Table Number, Model, GiB, Letters -AutoSize | Out-String | Write-Output
@@ -179,7 +208,7 @@ if ($Disk -lt 0) {
     if (-not [int]::TryParse($answer, [ref]$Disk)) { Write-Output "Cancelled."; exit 1 }
 }
 $target = $disks | Where-Object { $_.Number -eq $Disk }
-if ($null -eq $target) { Write-Output "Disk $Disk is not a USB disk; nothing written."; exit 1 }
+if ($null -eq $target) { Write-Output "Disk $Disk is neither a USB disk nor an SD card; nothing written."; exit 1 }
 if ($target.IsSystem -or $target.IsBoot) { Write-Output "Disk $Disk holds the running system; nothing written."; exit 1 }
 if ($target.GiB -gt $MaxGiB) { Write-Output "Disk $Disk has $($target.GiB) GiB, more than a stick should ($MaxGiB GiB, -MaxGiB raises it); nothing written."; exit 1 }
 if ($target.Size -lt $imageSize) { Write-Output "Disk $Disk is smaller than the image; nothing written."; exit 1 }
@@ -197,7 +226,8 @@ $in = [System.IO.File]::OpenRead($Image)
 $out = New-Object System.IO.FileStream("\\.\PhysicalDrive$Disk", [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
 try {
     Copy-Image $in $out $imageSize
-    Move-BackupGpt $out $imageSectors ([uint64]($target.Size / $sector))
+    $grown = $false
+    if ($hasGpt) { Move-BackupGpt $out $imageSectors ([uint64]($target.Size / $sector)) } else { $grown = Grow-CardPartition $out $imageSectors ([uint64]($target.Size / $sector)) }
     $out.Flush()
 } finally {
     $in.Dispose()
@@ -216,4 +246,10 @@ if ($GuestsFrom -ne "") {
     $guests = @(Get-ChildItem (Join-Path "${letter}:\" "vm") -Directory | ForEach-Object { $_.Name }) -join ", "
     Write-Output "The partition TAMXGUEST holds the guest sets $guests."
 }
-Write-Output "Wrote $imageSize bytes to disk $Disk and moved the backup GPT to its end. Remove the stick safely, then boot the PC from it (UEFI, Secure Boot off)."
+if ($hasGpt) {
+    Write-Output "Wrote $imageSize bytes to disk $Disk and moved the backup GPT to its end. Remove the stick safely, then boot the PC from it (UEFI, Secure Boot off)."
+} else {
+    $how = "with its MBR"
+    if ($grown) { $how = "with its TamFS partition grown to the card's end, which TamXOs formats at the first start" }
+    Write-Output "Wrote $imageSize bytes to disk $Disk $how. Remove the card safely, then put it into the Raspberry Pi and switch it on."
+}

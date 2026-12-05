@@ -1,0 +1,210 @@
+-- The guest's memory and its EPT tables (M58, ADR 0083): four levels of 4 KiB pages that map the guest's RAM (below 3 GiB and, since M64a, from 4 GiB on) to frames of the owner PMM_OWN_GUEST, read through the identity map.
+
+use "../pmm.tmxl"
+use "guest.tmxl"
+
+-- EPT entry bits (Intel SDM vol. 3, 29.3): read, write and execute in every entry; a leaf adds the memory type in bits 5:3 and ignore PAT in bit 6; bits 51:12 hold the next table or the frame.
+const EPT_READ: u64 = 0x1
+const EPT_WRITE: u64 = 0x2
+const EPT_EXEC: u64 = 0x4
+const EPT_RWX: u64 = 0x7
+const EPT_MEM_WB: u64 = 0x30
+const EPT_IGNORE_PAT: u64 = 0x40
+-- A leaf of guest RAM: read, write, execute and write-back without ignore PAT (since 0.50.0), so the guest's PAT, loaded into the VMCS, picks uncached or write-combining where its page tables ask for it.
+const EPT_LEAF: u64 = 0x37
+const EPT_ADDR: u64 = 0x000FFFFFFFFFF000
+-- A leaf whose frame belongs to a share (M61): bit 52, which the processor and the IOMMU of M62 ignore, and ept_free leaves alone.
+const EPT_SHARED: u64 = 0x10000000000000
+const EPT_ENTRIES: u64 = 512
+-- The most memory a guest gets (16 GiB since M64a), and the top of what a four-level walk can name.
+const EPT_MAX_BYTES: u64 = 0x400000000
+const EPT_SPAN: u64 = 0x1000000000000
+-- The low bits of the EPTP: memory type 6 (write-back) in bits 2:0 and a walk of four levels in bits 5:3.
+const EPT_POINTER_BITS: u64 = 0x1E
+
+-- Points at the 512 entries of the table at a physical address, valid through the identity map.
+proc ept_table(phys: u64) -> @u64 in any
+    return trust @u64 phys
+end
+
+-- A fresh frame of the guest's owner, 0 when none is left; pmm_take zeroes every frame it hands out, so nothing is cleared here.
+proc ept_frame() -> u64 in any
+    return pmm_alloc_as(PMM_OWN_GUEST)
+end
+
+-- The page table that covers gpa, with every missing table on the way added and counted in taken; 0 when a frame runs out.
+proc ept_table_for(root: u64, gpa: u64, taken: @u64) -> u64 in any
+    var table = root
+    var shift: u64 = 39
+    while shift > 12 do
+        entries = ept_table(table)
+        index = (gpa >> shift) & 0x1FF
+        var entry = entries[index]
+        if entry & EPT_RWX == 0 then
+            next = ept_frame()
+            if next == 0 then return 0 end
+            taken^ <- taken^ + 1
+            entry <- next | EPT_RWX
+            entries[index] <- entry
+        end
+        table <- entry & EPT_ADDR
+        shift <- shift - 9
+    end
+    return table
+end
+
+-- The guest physical address of byte off of a guest's RAM whose low range ends at low_top (M64a): below it the same, from it on VM_RAM_HIGH_BASE further.
+proc ept_ram_gpa(off: u64, low_top: u64) -> u64 in any
+    if off < low_top then return off end
+    return VM_RAM_HIGH_BASE + (off - low_top)
+end
+
+-- Builds the tables that map bytes of RAM to fresh frames, guest physical [0, VM_RAM_LOW_TOP) and the rest from VM_RAM_HIGH_BASE on, and returns the PML4's address, 0 with everything taken freed again when a frame runs out; frames^ receives the frames taken for memory and tables.
+proc ept_build(bytes: u64, frames: @u64) -> u64 in any
+    return ept_build_split(bytes, VM_RAM_LOW_TOP, frames)
+end
+
+-- ept_build with the low range ending at low_top, a multiple of the page size below 4 GiB, so that host tests reach the high range with little memory.
+proc ept_build_split(bytes: u64, low_top: u64, frames: @u64) -> u64 in any
+    frames^ <- 0
+    if bytes == 0 or bytes & (VM_PAGE - 1) != 0 or bytes > EPT_MAX_BYTES then return 0 end
+    if low_top == 0 or low_top & (VM_PAGE - 1) != 0 or low_top > VM_RAM_HIGH_BASE then return 0 end
+    root = ept_frame()
+    if root == 0 then return 0 end
+    var taken: u64 = 1
+    var off: u64 = 0
+    var ok = true
+    while ok and off < bytes do
+        gpa = ept_ram_gpa(off, low_top)
+        pt = ept_table_for(root, gpa, &taken)
+        if pt == 0 then
+            ok <- false
+        else
+            f = ept_frame()
+            if f == 0 then
+                ok <- false
+            else
+                taken <- taken + 1
+                ept_table(pt)[(gpa >> 12) & 0x1FF] <- f | EPT_LEAF
+                off <- off + VM_PAGE
+            end
+        end
+    end
+    if not ok then
+        ept_free(root)
+        return 0
+    end
+    frames^ <- taken
+    return root
+end
+
+-- Frees the frames a page table maps, except those of a share, and the table itself; the frames freed.
+proc ept_free_pt(pt: u64) -> u64 in any
+    var freed: u64 = 0
+    entries = ept_table(pt)
+    for i in 0 .. EPT_ENTRIES do
+        e = entries[i]
+        if e & EPT_RWX != 0 and e & EPT_SHARED == 0 then
+            pmm_free_as(e & EPT_ADDR, PMM_OWN_GUEST)
+            freed <- freed + 1
+        end
+    end
+    pmm_free_as(pt, PMM_OWN_GUEST)
+    return freed + 1
+end
+
+-- Frees everything below a page directory and the directory itself; the frames freed.
+proc ept_free_pd(pd: u64) -> u64 in any
+    var freed: u64 = 0
+    entries = ept_table(pd)
+    for i in 0 .. EPT_ENTRIES do
+        e = entries[i]
+        if e & EPT_RWX != 0 then freed <- freed + ept_free_pt(e & EPT_ADDR) end
+    end
+    pmm_free_as(pd, PMM_OWN_GUEST)
+    return freed + 1
+end
+
+-- Frees everything below a page directory pointer table and the table itself; the frames freed.
+proc ept_free_pdpt(pdpt: u64) -> u64 in any
+    var freed: u64 = 0
+    entries = ept_table(pdpt)
+    for i in 0 .. EPT_ENTRIES do
+        e = entries[i]
+        if e & EPT_RWX != 0 then freed <- freed + ept_free_pd(e & EPT_ADDR) end
+    end
+    pmm_free_as(pdpt, PMM_OWN_GUEST)
+    return freed + 1
+end
+
+-- Walks the tables under root, frees every mapped guest frame and every table, root last; the frames freed, 0 for no root.
+proc ept_free(root: u64) -> u64 in any
+    if root == 0 then return 0 end
+    var freed: u64 = 0
+    entries = ept_table(root)
+    for i in 0 .. EPT_ENTRIES do
+        e = entries[i]
+        if e & EPT_RWX != 0 then freed <- freed + ept_free_pdpt(e & EPT_ADDR) end
+    end
+    pmm_free_as(root, PMM_OWN_GUEST)
+    return freed + 1
+end
+
+-- Maps guest physical page gpa to the frame with the leaf bits, with every missing table on the way added and counted in taken; false when the page is mapped already or a frame runs out, with nothing changed then except tables added.
+proc ept_map_bits(root: u64, gpa: u64, frame: u64, bits: u64, taken: @u64) -> bool in any
+    if root == 0 or gpa >= EPT_SPAN or gpa & (VM_PAGE - 1) != 0 or frame == 0 then return false end
+    pt = ept_table_for(root, gpa, taken)
+    if pt == 0 then return false end
+    entries = ept_table(pt)
+    if entries[(gpa >> 12) & 0x1FF] & EPT_RWX != 0 then return false end
+    entries[(gpa >> 12) & 0x1FF] <- frame | bits
+    return true
+end
+
+-- Maps guest physical page gpa (M60a, a page outside the guest's RAM such as a device's MSI-X table) to the frame, which ept_free then frees with the guest; false as ept_map_bits.
+proc ept_map(root: u64, gpa: u64, frame: u64, taken: @u64) -> bool in any
+    return ept_map_bits(root, gpa, frame, EPT_LEAF, taken)
+end
+
+-- Maps guest physical page gpa to a frame of a share (M61), which ept_free leaves alone; false as ept_map_bits.
+proc ept_map_shared(root: u64, gpa: u64, frame: u64, taken: @u64) -> bool in any
+    return ept_map_bits(root, gpa, frame, EPT_LEAF | EPT_SHARED, taken)
+end
+
+-- Clears the leaf of guest physical page gpa and returns the frame it mapped, 0 when none; the tables stay.
+proc ept_unmap(root: u64, gpa: u64) -> u64 in any
+    if root == 0 or gpa >= EPT_SPAN then return 0 end
+    var table = root
+    var shift: u64 = 39
+    while shift > 12 do
+        entry = ept_table(table)[(gpa >> shift) & 0x1FF]
+        if entry & EPT_RWX == 0 then return 0 end
+        table <- entry & EPT_ADDR
+        shift <- shift - 9
+    end
+    entries = ept_table(table)
+    e = entries[(gpa >> 12) & 0x1FF]
+    if e & EPT_RWX == 0 then return 0 end
+    entries[(gpa >> 12) & 0x1FF] <- 0
+    return e & EPT_ADDR
+end
+
+-- The host physical address of the frame that holds guest physical page gpa, aligned down; 0 when it is not mapped.
+proc ept_host_frame(root: u64, gpa: u64) -> u64 in any
+    if root == 0 or gpa >= EPT_SPAN then return 0 end
+    var table = root
+    var shift: u64 = 39
+    loop
+        entry = ept_table(table)[(gpa >> shift) & 0x1FF]
+        if entry & EPT_RWX == 0 then return 0 end
+        if shift == 12 then return entry & EPT_ADDR end
+        table <- entry & EPT_ADDR
+        shift <- shift - 9
+    end
+    return 0
+end
+
+-- The EPTP for the VMCS: the PML4's address with write-back memory type and a four-level walk, no accessed and dirty flags.
+proc ept_pointer(root: u64) -> u64 in any
+    return root | EPT_POINTER_BITS
+end

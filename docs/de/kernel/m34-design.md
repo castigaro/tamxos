@@ -43,7 +43,7 @@ der Region und `proc_write`, `proc_service`, `proc_trap`.
 nicht, solange der Kernel läuft), `uid`, `admin`, `base` und `cap` der
 Region, `blob`, `bss`, der Name (der Stamm der Datei, höchstens 24
 Bytes), das Arbeitsverzeichnis, in dem er gestartet wurde, der gesicherte
-Kontext `ctx` (`ProcCtx`: jedes allgemeine Register, `rip`, `rflags`,
+Kontext `ctx` (`ProcCtx` (seit M85c in `kernel/arch/x86/ctx.tmxl`): jedes allgemeine Register, `rip`, `rflags`,
 `rsp`, `cs`, `ss`), die Zeitscheiben-Buchführung (`ticks` insgesamt,
 `window_ticks` und `cpu_pct` für die letzte Sekunde), die Weckzeit, der
 Exit-Code und das Ende (`PROC_END_EXIT`, `PROC_END_FAULT`,
@@ -59,8 +59,8 @@ beendeten, sonst antwortet es `too many processes`.
 Alle Wege zurück in den Kernel enden an `proc_ctx.recover_rip` auf
 `proc_ctx.kernel_rsp`, mit `proc_why` als Grund:
 
-- `proc_enter(c)` sichert die callee-saved Register und den Kernel-Stack
-  wie `run_call`, legt `rsp`, `rip`, `rflags`, `cs` und `ss` des
+- `proc_enter(c)` (seit M85c `arch_enter` in `kernel/arch/x86/switch.tmxl`) sichert die callee-saved Register und den Kernel-Stack
+  wie `run_call` (seit M85c `arch_run_call` in `kernel/arch/x86/switch.tmxl`), legt `rsp`, `rip`, `rflags`, `cs` und `ss` des
   Kontexts als `iretq`-Frame auf den Kernel-Stack, lädt die allgemeinen
   Register aus dem Kontext und führt `iretq` aus. Ein frischer Kontext
   hat `rip` am Einstieg des Programms, `rsp` an der Stackspitze mit der
@@ -75,11 +75,11 @@ Alle Wege zurück in den Kernel enden an `proc_ctx.recover_rip` auf
   Kernel-Stack um (`run_unwind` tut dasselbe für `run`); sonst gibt es
   den Frame an `run_recover` weiter.
 - `proc_watchdog(f)` im Timer-Hook: zählt den Tick für den aktuellen
-  Prozess und kopiert, sobald `pit_ticks() >= proc_slice_end` und `f.rip`
+  Prozess und kopiert, sobald `arch_ticks() >= proc_slice_end` und `f.rip`
   in der Region liegt, den Frame in den Kontext, setzt
   `PROC_WHY_PREEMPTED` und schreibt den Frame um; ohne aktuellen Prozess
   ruft es `run_watchdog`.
-- `proc_yield_now()` (asm) ruft ein blockierender Dienst auf dem Stack
+- `proc_yield_now()` (seit M85c `arch_yield`) (asm) ruft ein blockierender Dienst auf dem Stack
   des Prozesses: Es legt `rbx`, `rbp`, `r12` bis `r15`, den Stackzeiger
   und die Adresse seines eigenen Rücksprungs in den Kontext, mit
   `rflags` 0x202 und den Selektoren des Kernels (`proc_cs`, `proc_ss`,
@@ -89,7 +89,7 @@ Alle Wege zurück in den Kernel enden an `proc_ctx.recover_rip` auf
 `proc_poll()` läuft einmal je Runde der Hauptschleife: Es weckt
 Schläfer, deren Zeit um ist, rollt das CPU-Fenster alle 100 Ticks, wählt
 den nächsten `READY`-Prozess nach dem zuletzt gelaufenen (Round Robin),
-setzt `proc_current`, `proc_slice_end = pit_ticks() + PROC_SLICE`
+setzt `proc_current`, `proc_slice_end = arch_ticks() + PROC_SLICE`
 (2 Ticks), betritt ihn und handelt danach in `proc_after` nach
 `proc_why`: `RETURNED` und `EXIT` beenden ihn mit dem Exit-Code, `FAULT`
 und `BOUNDS` schreiben eine Zeile ins Log und beenden ihn, `PREEMPTED`
@@ -228,7 +228,7 @@ ihren Logs.
 
 - Regel: Die asm-Prozeduren nutzen die Feldoffsets von `ProcCtx`, daher
   bleibt die Reihenfolge des Records.
-- `proc_leave(why)` (asm) ist der Rückweg eines Dienstes, der nicht zum
+- `proc_leave(why)` (seit M85c `arch_leave`) (asm) ist der Rückweg eines Dienstes, der nicht zum
   Programm zurückkehrt, neben `proc_returned`, `proc_trap` und
   `proc_yield_now`.
 - Ein neuer Dienst ändert `PROC_SYS_*` im Kernel und `SYS_*` in
@@ -239,7 +239,7 @@ ihren Logs.
   `ssh_step` gepumpt. Umschalt+Einfg kommt als `ESC[2;2~` an; die
   Zwischenablage ist `proc_clip_*`.
 - Der Host-Test setzt über ein echtes `iretq` mit den Selektoren des
-  Hosts fort (`proc_selectors`); `users_init` stürzt auf dem Host ab,
+  Hosts fort (`proc_selectors` (seit M85c `ctx_selectors` in `kernel/arch/x86/ctx.tmxl`, read by `arch_ctx_init`)); `users_init` stürzt auf dem Host ab,
   daher rufen Tests es nicht auf.
 - Seit M49 sind die Regionen Fenster, Zeiger prüft `proc_range_ok`, und
   jeder Kern hat ein TSS mit Interrupt-Stacks (siehe den M49-Entwurf).

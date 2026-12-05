@@ -12,18 +12,22 @@ firmware and a browser as the remote-desktop client.
 
 The X in the names stands for cross, as in cross-platform or cross
 compiler: TamXOs is a cross operating system, and TamXL, the TamX
-Language, the language it is written in.
+Language, the language it is written in. It runs on x86-64 PCs and on
+the Raspberry Pi 400 (aarch64), and each builds the images of both
+byte for byte as the seed compiler does.
 
 It ships as a Docker container that boots the kernel in QEMU, and it
-installs on a PC from a USB stick, alone or next to Linux or Windows.
+installs on a PC from a USB stick, alone or next to Linux or Windows,
+and on a Raspberry Pi 400 from an SD card ([docs/guide/pi.md](docs/guide/pi.md)).
 Remote access is the kernel's own job: an SSH-compatible server and a
 browser desktop over HTTP and WebSocket run on the kernel's own network
 stack.
 
 ## What TamXOs can do
 
-TamXOs runs in a Docker container and on PCs, alone or next to Linux
-and Windows. In short:
+TamXOs runs in a Docker container, on PCs, alone or next to Linux and
+Windows, and on the Raspberry Pi 400 with its keyboard, USB, Ethernet
+and a USB sound card. In short:
 
 - **Kernel in TamXL** with interrupts, paging over all RAM, a frame table
   sized from the machine with a reserve for the system (`mem`), memory
@@ -117,7 +121,7 @@ and Windows. In short:
   advanced, `docs/advanced/`, exist in English and German (`docs/de/`).
 
 The roadmaps, [docs/roadmap.md](docs/roadmap.md) to
-[docs/roadmap7.md](docs/roadmap7.md), record how TamXOs got there, one
+[docs/roadmap8.md](docs/roadmap8.md), record how TamXOs got there, one
 milestone at a time.
 
 TamXOs ships only what an operating system needs (ADR 0114). Games and

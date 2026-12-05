@@ -17,8 +17,10 @@ $ErrorActionPreference = "Stop"
 # The second instance tamxos-next listens on its own ports and runs in its own container.
 if ($Instance -eq "next") {
     if (-not $PSBoundParameters.ContainsKey("Port")) { $Port = 2223 }
+} elseif ($Instance -eq "arm") {
+    if (-not $PSBoundParameters.ContainsKey("Port")) { $Port = 2224 }
 } elseif ($Instance -ne "") {
-    throw "unknown instance $Instance; use next or leave it out"
+    throw "unknown instance $Instance; use next, arm or leave it out"
 }
 if ($ServerHost -eq "") { $ServerHost = Get-SiteHost $RemoteAlias }
 
@@ -81,8 +83,11 @@ if (-not $SkipUpload) {
 
 $tests = Get-ChildItem $kernelDir -Recurse -File -Filter *_test.tmxl | Where-Object { $_.FullName -match "[\\/]tests[\\/]" } | Sort-Object FullName
 if ($Only -ne "") { $tests = $tests | Where-Object { $_.Name -like $Only } }
+# The ARM kernel runs the portable host tests as arm-host-test picks them: the x86 layer and the hypervisor stay x86, and gen_test runs the x86 code it generates.
+if ($Instance -eq "arm") { $tests = $tests | Where-Object { $_.FullName.Replace([string][char]92, "/") -notmatch "/kernel/(arch/x86|virt)/" -and $_.Name -ne "gen_test.tmxl" } }
 $failed = 0
 $passed = 0
+$skipped = 0
 $started = Get-Date
 # The fuzz tests of M29 run as processes started with -t, so a core beside the kernel takes them; the others go through test on the first core.
 function Run-OnCore([string]$rel) {
@@ -106,10 +111,15 @@ foreach ($t in $tests) {
     $rel = "kernel/" + $t.FullName.Substring($kernelDir.Length + 1).Replace("\", "/")
     $t0 = Get-Date
     if ($t.Name -like "fuzz_*_test.tmxl") { $out = Run-OnCore $rel } else { $out = Remote "test $rel" }
+    # Under emulation a test may pass the 10 s of test; on tamxos-arm it runs again as a process on a core.
+    if ($Instance -eq "arm" -and $out -match "timeout after \d+ s") { $out = Run-OnCore $rel }
     $seconds = [Math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
     if ($out -match "result: 0\s") {
         Write-Output ("OK: {0} ({1} s)" -f $rel, $seconds)
         $passed++
+    } elseif ($Instance -eq "arm" -and $out -match "x86-64 only; this build targets aarch64") {
+        Write-Output ("SKIP: {0} reaches x86-only code" -f $rel)
+        $skipped++
     } else {
         $line = ($out -split "`n" | Where-Object { $_.Trim() -ne "" -and $_ -notmatch "^tamxos:|checked:|TamXOs shell|^bye" } | Select-Object -Last 1)
         Write-Output ("FAIL: {0}: {1}" -f $rel, $line)
@@ -117,6 +127,7 @@ foreach ($t in $tests) {
     }
 }
 $total = [Math]::Round(((Get-Date) - $started).TotalSeconds, 1)
-if ($failed -eq 0) { Write-Output "OK: $passed tests passed on TamXOs in $total s"; exit 0 }
+$x86Note = if ($skipped -gt 0) { " ($skipped reach x86-only code)" } else { "" }
+if ($failed -eq 0) { Write-Output "OK: $passed tests passed on TamXOs in $total s$x86Note"; exit 0 }
 Write-Output "FAIL: $failed of $($passed + $failed) tests failed on TamXOs"
 exit 1

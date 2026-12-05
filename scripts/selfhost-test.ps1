@@ -1,4 +1,4 @@
-﻿# Builds the image and the UEFI loader on TamXOs from the sources on its disk and compares both byte for byte with the seed's build of the same tree.
+﻿# Builds the image and the UEFI loader on TamXOs from the sources on its disk, the aarch64 image of tamxos-arm.toml and that of the Raspberry Pi of tamxos-pi.toml, and compares each byte for byte with the seed's build of the same tree.
 param(
     [string]$ServerHost = "",
     [string]$RemoteAlias = "",
@@ -16,8 +16,10 @@ $ErrorActionPreference = "Stop"
 # The second instance tamxos-next listens on its own ports and runs in its own container.
 if ($Instance -eq "next") {
     if (-not $PSBoundParameters.ContainsKey("Port")) { $Port = 2223 }
+} elseif ($Instance -eq "arm") {
+    if (-not $PSBoundParameters.ContainsKey("Port")) { $Port = 2224 }
 } elseif ($Instance -ne "") {
-    throw "unknown instance $Instance; use next or leave it out"
+    throw "unknown instance $Instance; use next, arm or leave it out"
 }
 if ($ServerHost -eq "") { $ServerHost = Get-SiteHost $RemoteAlias }
 
@@ -56,11 +58,17 @@ Push-Location (Join-Path $root "seed")
 try {
     & cargo run -q --release -- build ../tamxos.toml --out ../build 2>&1 | Out-Null
     Check ($LASTEXITCODE -eq 0) "seed built build/tamxos.img and build/tamxos.efi" "cargo exit code $LASTEXITCODE"
+    & cargo run -q --release -- build ../tamxos-arm.toml --out ../build 2>&1 | Out-Null
+    Check ($LASTEXITCODE -eq 0) "seed built build/tamxos-arm.img" "cargo exit code $LASTEXITCODE"
+    & cargo run -q --release -- build ../tamxos-pi.toml --out ../build 2>&1 | Out-Null
+    Check ($LASTEXITCODE -eq 0) "seed built build/tamxos-pi.img" "cargo exit code $LASTEXITCODE"
 } finally {
     Pop-Location
 }
 $localImage = Join-Path $root "build\tamxos.img"
 $localEfi = Join-Path $root "build\tamxos.efi"
+$localArm = Join-Path $root "build\tamxos-arm.img"
+$localPi = Join-Path $root "build\tamxos-pi.img"
 
 if (-not $SkipUpload) {
     # Only sources go up: the manifest, the boot files, the .tmxl tree and the embedded web page, staged without generated files.
@@ -68,6 +76,8 @@ if (-not $SkipUpload) {
     if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
     New-Item -ItemType Directory -Path (Join-Path $stageRoot "boot") -Force | Out-Null
     Copy-Item (Join-Path $root "tamxos.toml") (Join-Path $stageRoot "tamxos.toml")
+    Copy-Item (Join-Path $root "tamxos-arm.toml") (Join-Path $stageRoot "tamxos-arm.toml")
+    Copy-Item (Join-Path $root "tamxos-pi.toml") (Join-Path $stageRoot "tamxos-pi.toml")
     Get-ChildItem (Join-Path $root "boot") -File -Filter *.asm | ForEach-Object { Copy-Item $_.FullName (Join-Path $stageRoot "boot\$($_.Name)") }
     New-Item -ItemType Directory -Path (Join-Path $stageRoot "clients\web") -Force | Out-Null
     Copy-Item (Join-Path $root "clients\web\index.html") (Join-Path $stageRoot "clients\web\index.html")
@@ -87,8 +97,10 @@ if (-not $SkipUpload) {
         New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
         Copy-Item $_.FullName $dest
     }
-    & scp @scpOptions (Join-Path $stageRoot "tamxos.toml") "${target}:tamxos.toml" 2>&1 | Out-Null
-    Check ($LASTEXITCODE -eq 0) "uploaded tamxos.toml" "scp exit code $LASTEXITCODE"
+    foreach ($m in @("tamxos.toml", "tamxos-arm.toml", "tamxos-pi.toml")) {
+        & scp @scpOptions (Join-Path $stageRoot $m) "${target}:$m" 2>&1 | Out-Null
+        Check ($LASTEXITCODE -eq 0) "uploaded $m" "scp exit code $LASTEXITCODE"
+    }
     # scp runs in the staging folder with relative names, so no client sends a Windows path as a name.
     Push-Location $stageRoot
     & scp @scpOptions -r "boot" "kernel" "clients" "docs" "lib" "programs" "${target}:" 2>&1 | Out-Null
@@ -129,6 +141,19 @@ function Compare-Output([string]$name, [string]$local, [string]$what) {
 
 Compare-Output "tamxos.img" $localImage "image"
 Compare-Output "tamxos.efi" $localEfi "UEFI loader"
+
+$started = Get-Date
+$arm = Remote "build tamxos-arm.toml"
+$seconds = [Math]::Round(((Get-Date) - $started).TotalSeconds, 1)
+Check ($arm -match "wrote tamxos-arm\.img \(\d+ bytes: loader \d+ bytes, kernel \d+ bytes\)") "build tamxos-arm.toml on TamXOs wrote the aarch64 image in $seconds s" $arm
+Write-Output ($arm -split "`n" | Where-Object { $_ -match "^kernel:|^wrote" })
+Compare-Output "tamxos-arm.img" $localArm "aarch64 image"
+
+$started = Get-Date
+$pi = Remote "build tamxos-pi.toml"
+$seconds = [Math]::Round(((Get-Date) - $started).TotalSeconds, 1)
+Check ($pi -match "wrote tamxos-pi\.img \(\d+ bytes: loader \d+ bytes, kernel \d+ bytes\)") "build tamxos-pi.toml on TamXOs wrote the Pi's image in $seconds s" $pi
+Compare-Output "tamxos-pi.img" $localPi "image of the Raspberry Pi"
 
 if ($failures -eq 0) { Write-Output "OK: TamXOs builds itself"; exit 0 }
 Write-Output "FAIL: $failures check(s) failed"

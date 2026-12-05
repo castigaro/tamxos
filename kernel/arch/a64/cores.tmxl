@@ -1,0 +1,461 @@
+-- The aarch64 side of the cores (M89c, ADR 0137): the cores the device tree names start through PSCI's CPU_ON or, on the Raspberry Pi, through their spin table (M91a, ADR 0139) in a64_core_entry, which takes the first core's MMU, vectors and floating point; each core takes its exceptions to core_trap, ends slices with its own virtual timer, answers the first core and is woken through SGIs, and stops through CPU_OFF.
+
+use "kernel.tmxl"
+use "../../smp.tmxl"
+use "../../fdt.tmxl"
+use "../../pmm.tmxl"
+use "../../paging.tmxl"
+use "../../irq.tmxl"
+use "../../serial.tmxl"
+
+const PSCI_CPU_ON: u64 = 0xC4000003
+const PSCI_CPU_OFF: u64 = 0x84000002
+-- The SGIs a core sends the first core when a mailbox is answered, and the first core or another sends a core to wake it.
+const A64_SGI_ANSWER: u64 = 1
+const A64_SGI_WAKE: u64 = 2
+-- The distributor's register that sends an SGI, as a u32 index.
+const GICD_SGIR: u64 = 960
+const A64_CORE_STACK: u64 = 65536
+const A64_CORES_MAX: u64 = 64
+
+-- What a64_core_entry reads with the MMU off: the first core's SCTLR, MAIR, TCR, tables, vectors and CPACR, per core its stack's top and its mailbox, and for cores of a spin table, which enter without their index, that they look it up among the MPIDRs; the first core cleans it to the point of coherency before every start, and the asm uses the field offsets.
+record A64CoreBoot
+    sctlr  : u64
+    mair   : u64
+    tcr    : u64
+    ttbr   : u64
+    vbar   : u64
+    cpacr  : u64
+    stacks : [u64; 64]
+    slots  : [u64; 64]
+    spin   : u64
+    mpidrs : [u64; 64]
+end
+
+static a64_core_boot : A64CoreBoot
+-- The MPIDR of each core beyond the first, from the device tree.
+static a64_core_mpidr : [u64; 64]
+-- Where each core of a spin table waits for its entry, and whether the cores start that way.
+static a64_core_release : [u64; 64]
+static a64_core_spin : bool
+-- What each core needs of the GIC and its timer, and the interrupt each core acknowledged, for its end.
+static a64_core_gicd : u64 in core
+static a64_core_gicc : u64 in core
+static a64_core_timer_irq : u64 in core
+static a64_core_per_ms : u64 in core
+static a64_core_first : u64 in core
+static a64_core_iar : [u64; 64] in core
+
+asm proc a64_mpidr() -> u64
+    mrs x0, mpidr_el1
+    ret
+end
+
+asm proc a64_sysregs(out: u64)
+    ldr x0, [sp]
+    mrs x1, sctlr_el1
+    mrs x2, mair_el1
+    stp x1, x2, [x0]
+    mrs x1, tcr_el1
+    mrs x2, ttbr0_el1
+    stp x1, x2, [x0, #16]
+    mrs x1, vbar_el1
+    mrs x2, cpacr_el1
+    stp x1, x2, [x0, #32]
+    ret
+end
+
+-- PSCI with three arguments through hvc or smc; the firmware's answer.
+asm proc a64_hvc4(function: u64, a: u64, b: u64, c: u64) -> u64
+    ldr x0, [sp, #48]
+    ldr x1, [sp, #32]
+    ldr x2, [sp, #16]
+    ldr x3, [sp]
+    hvc #0
+    ret
+end
+
+asm proc a64_smc4(function: u64, a: u64, b: u64, c: u64) -> u64
+    ldr x0, [sp, #48]
+    ldr x1, [sp, #32]
+    ldr x2, [sp, #16]
+    ldr x3, [sp]
+    smc #0
+    ret
+end
+
+proc a64_psci4(function: u64, a: u64, b: u64, c: u64) -> u64 in any
+    if a64_psci == A64_PSCI_HVC then return a64_hvc4(function, a, b, c) end
+    if a64_psci == A64_PSCI_SMC then return a64_smc4(function, a, b, c) end
+    return 0xFFFFFFFFFFFFFFFF
+end
+
+-- Where CPU_ON enters a core, with its MMU off and its index in x0: at EL2, which QEMU's PSCI gives a core of a machine with EL2, it leaves for EL1 as the loader does; then the first core's translation, vectors and floating point, the MMU, the core's stack and its mailbox as the core word, then a64_core_start.
+asm proc a64_core_entry() in core
+    mrs x1, currentel
+    lsr x1, x1, #2
+    cmp x1, #2
+    b.ne .el1
+    mov x1, #0x80000000
+    msr hcr_el2, x1
+    mov x1, #3
+    msr cnthctl_el2, x1
+    msr cntvoff_el2, xzr
+    mov x1, #0x33FF
+    msr cptr_el2, x1
+    msr hstr_el2, xzr
+    mov x1, #0x3C5
+    msr spsr_el2, x1
+    adr x1, .el1
+    msr elr_el2, x1
+    eret
+.el1:
+    ldr x1, .boot
+    ldr x2, [x1, #8]
+    msr mair_el1, x2
+    ldr x2, [x1, #16]
+    msr tcr_el1, x2
+    ldr x2, [x1, #24]
+    msr ttbr0_el1, x2
+    msr ttbr1_el1, x2
+    ldr x2, [x1, #32]
+    msr vbar_el1, x2
+    ldr x2, [x1, #40]
+    msr cpacr_el1, x2
+    isb
+    tlbi vmalle1
+    dsb nsh
+    isb
+    ldr x2, [x1]
+    msr sctlr_el1, x2
+    isb
+    ldr x2, [x1, #1072]
+    cbz x2, .indexed
+    mrs x4, mpidr_el1
+    and x4, x4, #0xffffff
+    add x3, x1, #1080
+    mov x0, #0
+.find:
+    cmp x0, #64
+    b.hs .halt
+    ldr x5, [x3, x0, lsl #3]
+    cmp x5, x4
+    b.eq .indexed
+    add x0, x0, #1
+    b .find
+.indexed:
+    add x3, x1, #48
+    ldr x2, [x3, x0, lsl #3]
+    mov sp, x2
+    add x3, x1, #560
+    ldr x2, [x3, x0, lsl #3]
+    msr tpidr_el1, x2
+    str x0, [sp, #-16]!
+    bl a64_core_start
+.halt:
+    wfi
+    b .halt
+    align 8
+.boot:
+    dq a64_core_boot
+end
+
+-- The word of this procedure value is a64_core_entry's address, which CPU_ON takes.
+static a64_core_entry_word : proc() in core = a64_core_entry
+
+-- The first TamXL code on a core: the GIC's banked SGIs and PPIs for the wake and the timer, the core's CPU interface, its own mask as its id for wakes, its timer stopped, then core_begin of smp.tmxl.
+proc a64_core_start(index: u64) in core
+    c = &core_slots[index]
+    d = trust mmio@u32 a64_core_gicd
+    cc = trust mmio@u32 a64_core_gicc
+    for i in 0 .. 8 do d[GICD_IPRIORITYR + i] <- GIC_PRIORITY4 end
+    d[GICD_ISENABLER] <- (((1 as u64) << A64_SGI_WAKE) | ((1 as u64) << a64_core_timer_irq)) as u32
+    cc[GICC_PMR] <- GIC_MASK
+    cc[GICC_CTLR] <- 1
+    c.apic_id <- (d[GICD_ITARGETSR] & 0xFF) as u64
+    a64_cntv_stop()
+    core_begin(c)
+end
+
+-- Every exception and interrupt of a core beyond the first: an interrupt is acknowledged and kept for its end, one the cores do not take is ended at once, and the rest goes to core_trap.
+proc a64_core_exception(f: @IrqFrame) in core
+    c = core_self()
+    if f.kind & 3 == 1 then
+        cc = trust mmio@u32 a64_core_gicc
+        iar = cc[GICC_IAR] as u64
+        id = iar & 0x3FF
+        if id == a64_core_timer_irq then a64_cntv_stop() end
+        if id < GIC_SPURIOUS and id != a64_core_timer_irq and id != A64_SGI_WAKE then
+            cc[GICC_EOIR] <- iar as u32
+            return
+        end
+        a64_core_iar[c.index] <- iar
+    end
+    core_trap(f)
+end
+
+-- The kind of a core's interrupt or exception: a synchronous exception is a fault, an interrupt the spurious number, the timer, the wake or another.
+proc arch_core_trap_kind(f: @IrqFrame) -> u64 in core
+    if f.kind >= 8 then return ARCH_TRAP_OTHER end
+    t = f.kind & 3
+    if t == 0 then return ARCH_TRAP_FAULT end
+    if t == 1 then
+        c = core_self()
+        id = a64_core_iar[c.index] & 0x3FF
+        if id >= GIC_SPURIOUS then return ARCH_TRAP_SPURIOUS end
+        if id == a64_core_timer_irq then return ARCH_TRAP_TICK end
+        if id == A64_SGI_WAKE then return ARCH_TRAP_WAKE end
+    end
+    return ARCH_TRAP_OTHER
+end
+
+proc arch_core_eoi() in core
+    c = core_self()
+    cc = trust mmio@u32 a64_core_gicc
+    cc[GICC_EOIR] <- a64_core_iar[c.index] as u32
+end
+
+-- Sends SGI sgi to the CPU interfaces of mask.
+proc a64_sgi(mask: u64, sgi: u64) in any
+    d = trust mmio@u32 a64_core_gicd
+    d[GICD_SGIR] <- (((mask & 0xFF) << 16) | sgi) as u32
+end
+
+-- Tells the first core that a mailbox is answered.
+proc arch_core_answer() in core
+    a64_sgi(a64_core_first, A64_SGI_ANSWER)
+end
+
+-- Wakes the core whose CPU interface mask is id, from the first core or another.
+proc arch_core_wake(id: u64) in any
+    a64_sgi(id, A64_SGI_WAKE)
+end
+
+-- Starts a slice of the given steps of 1 ms each on the core's virtual timer.
+proc arch_core_timer(steps: u64) in core
+    a64_cntv_arm(a64_cntvct() + steps * a64_core_per_ms)
+end
+
+proc arch_core_timer_stop() in core
+    a64_cntv_stop()
+end
+
+-- Waits for an interrupt with interrupts masked and unmasks after, as arch_sleep does.
+asm proc arch_core_sleep() in core
+    wfi
+    msr daifclr, #3
+    ret
+end
+
+-- Turns the core off through PSCI's CPU_OFF, so that CPU_ON can start it again; without PSCI it waits for good.
+proc arch_core_halt() in core
+    cpu.cli()
+    a64_psci4(PSCI_CPU_OFF, 0, 0, 0)
+    loop cpu.hlt() end
+end
+
+-- Reads address 0, which is not mapped: a fault in the core's own code, which cores fault asks for.
+asm proc arch_fault_now() in core
+    mov x0, #0
+    ldr x0, [x0]
+    ret
+end
+
+-- Like arch_enter, with the kernel stack and the way back kept in the mailbox at c: enters the process whose registers are c.ctx, at EL1 on SP_EL0.
+asm proc arch_core_enter(c: u64) in core
+    ldr x0, [sp]
+    stp x29, x30, [sp, #-16]!
+    msr daifset, #3
+    mov x2, sp
+    adr x3, .back
+    stp x2, x3, [x0]
+    add x0, x0, #16
+    ldr x2, [x0, #248]
+    msr sp_el0, x2
+    ldp x2, x3, [x0, #256]
+    msr elr_el1, x2
+    msr spsr_el1, x3
+    ldp x2, x3, [x0, #16]
+    ldp x4, x5, [x0, #32]
+    ldp x6, x7, [x0, #48]
+    ldp x8, x9, [x0, #64]
+    ldp x10, x11, [x0, #80]
+    ldp x12, x13, [x0, #96]
+    ldp x14, x15, [x0, #112]
+    ldp x16, x17, [x0, #128]
+    ldp x18, x19, [x0, #144]
+    ldp x20, x21, [x0, #160]
+    ldp x22, x23, [x0, #176]
+    ldp x24, x25, [x0, #192]
+    ldp x26, x27, [x0, #208]
+    ldp x28, x29, [x0, #224]
+    ldr x30, [x0, #240]
+    ldp x0, x1, [x0]
+    eret
+.back:
+    ldp x29, x30, [sp], #16
+    ret
+end
+
+-- The probe of the selftest: its mailbox's index plus 0x5A00, returned through the return gate.
+asm proc cores_probe() -> u64
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #312]
+    mov x1, #0x5A00
+    add x0, x0, x1
+    ret
+end
+
+static cores_probe_entry : proc() -> u64 = cores_probe
+
+proc arch_core_probe() -> u64 in any
+    probe = trust @u64 &cores_probe_entry
+    return probe^
+end
+
+-- Sends an event that wakes the cores waiting in their spin table.
+asm proc a64_sev()
+    dsb sy
+    sev
+    ret
+end
+
+-- Fills core k's stack and mailbox into the boot block, cleans it and asks PSCI to start the core, or writes the entry where the core of a spin table waits, through a mapping of page 0 that is gone again after; false when PSCI refuses or the page cannot be mapped.
+proc a64_core_on(k: u64) -> bool in thread
+    b = &a64_core_boot
+    c = &core_slots[k]
+    b.stacks[k] <- c.stack + A64_CORE_STACK
+    b.slots[k] <- trust u64 c
+    a64_clean_poc(trust u64 b, sizeof(A64CoreBoot))
+    entry = trust @u64 &a64_core_entry_word
+    if not a64_core_spin then return a64_psci4(PSCI_CPU_ON, a64_core_mpidr[k], entry^, k) == 0 end
+    release = a64_core_release[k]
+    page = release & ~(FRAME_SIZE - 1)
+    low = page == 0
+    if low and not map_page(0, 0, PAGE_WRITE | PAGE_NO_EXEC) then return false end
+    (trust @u64 release)^ <- entry^
+    a64_clean_poc(release, 8)
+    if low then unmap_page(0) end
+    a64_sev()
+    return true
+end
+
+-- Starts the cores from index first to before last and waits up to 25 ticks for all; how many answered.
+proc a64_start_cores(first: u64, last: u64) -> u64 in thread
+    for k in first .. last do
+        c = &core_slots[k]
+        c.state <- CORE_OFF
+        c.held <- CORE_NONE
+        if c.stack != 0 then a64_core_on(k) end
+    end
+    var waited: u64 = 0
+    loop
+        var up: u64 = 0
+        for k in first .. last do
+            if core_slots[k].state == CORE_IDLE then up <- up + 1 end
+        end
+        if up == last - first or waited >= 25 then return up end
+        until = arch_ticks() + 1
+        while arch_ticks() < until do cpu.hlt() end
+        waited <- waited + 1
+    end
+    return 0
+end
+
+-- Starts core k again after a fault in its own code, which turned it off; true when it answered. A core of a spin table never waits there again, so it stays off.
+proc arch_core_restart(k: u64) -> bool in thread
+    if a64_core_spin then return false end
+    return a64_start_cores(k, k + 1) == 1
+end
+
+-- A core answered: the first core's loop runs again.
+proc a64_answer() in irq
+    irq_wake()
+end
+
+-- Starts every core of the device tree after the first one, all at once; logs smp: n cpus and keeps the single-core scheduler when none comes.
+proc a64_smp_init(gicd_base: u64, gicc_base: u64, timer_irq: u64) in boot
+    smp_count <- 0
+    smp_started <- 0
+    smp_on <- false
+    var n: u64 = 0
+    me = a64_mpidr() & 0xFFFFFF
+    cpus = fdt_find("/cpus")
+    var node = FDT_NONE
+    if cpus != FDT_NONE then node <- fdt_first_child(cpus) end
+    -- Without PSCI every other core needs a spin table with the address it waits at.
+    var spin = a64_psci == A64_PSCI_NONE
+    while node != FDT_NONE and n < A64_CORES_MAX do
+        var reg: u64 = 0
+        var size: u64 = 0
+        if fdt_has_string(node, "device_type", "cpu") and fdt_reg(node, 0, &reg, &size) and reg & 0xFFFFFF != me then
+            a64_core_mpidr[n] <- reg
+            var len: u64 = 0
+            at = fdt_prop(node, "cpu-release-addr", &len)
+            if fdt_has_string(node, "enable-method", "spin-table") and at != FDT_NONE and len == 8 then
+                a64_core_release[n] <- fdt_be64(at)
+            else
+                spin <- false
+            end
+            n <- n + 1
+        end
+        node <- fdt_next_sibling(node)
+    end
+    a64_core_spin <- spin and n > 0
+    if a64_psci == A64_PSCI_NONE and not a64_core_spin then
+        smp_why <- "no psci"
+    elif gicd_base == 0 then
+        smp_why <- "no gic"
+    elif n == 0 then
+        smp_why <- "one in the device tree"
+    end
+    if (a64_psci == A64_PSCI_NONE and not a64_core_spin) or gicd_base == 0 or n == 0 then
+        serial_puts("smp: 1 cpu (")
+        serial_puts(smp_why)
+        serial_line(")")
+        return
+    end
+    slots = smp_room(n * sizeof(Core))
+    if slots == 0 then
+        serial_line("smp: 1 cpu (no memory for the cores)")
+        return
+    end
+    core_slots <- trust @Core slots
+    a64_core_gicd <- gicd_base
+    a64_core_gicc <- gicc_base
+    a64_core_timer_irq <- timer_irq
+    a64_core_per_ms <- a64_timer_freq() / 1000
+    d = trust mmio@u32 gicd_base
+    a64_core_first <- (d[GICD_ITARGETSR] & 0xFF) as u64
+    a64_gic_attach(A64_SGI_ANSWER, a64_answer)
+    a64_gic_enable(A64_SGI_ANSWER, false)
+    a64_sysregs(trust u64 &a64_core_boot)
+    if a64_core_spin then
+        a64_core_boot.spin <- 1
+        for k in 0 .. n do a64_core_boot.mpidrs[k] <- a64_core_mpidr[k] & 0xFFFFFF end
+        serial_line("smp: the cores start through their spin table")
+    end
+    for k in 0 .. n do
+        c = &core_slots[k]
+        c.index <- k
+        c.held <- CORE_NONE
+        c.state <- CORE_OFF
+        c.stack <- pmm_alloc_contiguous(A64_CORE_STACK / FRAME_SIZE)
+    end
+    smp_count <- n
+    start = arch_ticks()
+    smp_started <- a64_start_cores(0, smp_count)
+    for k in 0 .. smp_count do
+        if core_slots[k].state != CORE_IDLE then
+            serial_puts("smp: cpu with mpidr ")
+            serial_put_hex(a64_core_mpidr[k])
+            serial_line(" did not answer")
+        end
+    end
+    smp_on <- smp_started > 0
+    serial_puts("smp: ")
+    serial_put_dec(smp_started + 1)
+    serial_puts(" cpus, started in ")
+    serial_put_dec((arch_ticks() - start) * 10)
+    serial_line(" ms")
+end

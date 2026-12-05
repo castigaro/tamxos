@@ -9,8 +9,8 @@ Einzelheiten. Version 0.14.0.
 
 | Datei | Was |
 | --- | --- |
-| `kernel/acpi.tmxl` | die APIC-Ids der eingeschalteten lokalen APICs der MADT in `acpi_cpu_ids` |
-| `kernel/smp.tmxl` | das Trampolin, der Start der Kerne, die IDT der Kerne, die `Core`-Postfächer, `core_start`, `core_loop` und `core_trap` (`in core`), die IPIs |
+| `kernel/arch/x86/acpi.tmxl` | die APIC-Ids der eingeschalteten lokalen APICs der MADT in `acpi_cpu_ids` |
+| `kernel/smp.tmxl` (die x86-Teile seit M85c in `kernel/arch/x86/cores.tmxl`) | das Trampolin, der Start der Kerne, die IDT der Kerne, die `Core`-Postfächer, `core_start`, `core_loop` und `core_trap` (`in core`), die IPIs |
 | `kernel/proc.tmxl` | die Tore, `proc_cores`, das Prozesse an Kerne gibt und zurücknimmt, `kill` eines Prozesses auf einem Kern, `selftest: smp` |
 | `kernel/shell.tmxl` | `start -t`, der Kern in `ps`, die Last jedes Kerns in `top` |
 | `kernel/main.tmxl` | `smp_note_page` nach `pmm_init`, `smp_init` vor dem Selbsttest |
@@ -57,7 +57,7 @@ findet sein Postfach über `rdmsr 0xC0000101`; auf dem ersten Kern ist die
 (Spurious-Vektor 255, LINT0 und Fehler maskiert), den Timer periodisch mit
 dem kalibrierten `timer_counts` des ersten Kerns startet, `alive` setzt,
 Interrupts einschaltet und in `core_loop` geht: mit `hlt` warten, bis `go
-!= done`, den Prozess mit `core_enter` ausführen, `done` hochzählen, Vektor
+!= done`, den Prozess mit `core_enter` (seit M85c `arch_core_enter` in `kernel/arch/x86/cores.tmxl`) ausführen, `done` hochzählen, Vektor
 51 an den ersten Kern senden.
 
 Der erste Kern startet die Kerne einzeln: der Block, INIT (ICR `0x4500`),
@@ -107,7 +107,7 @@ Programmen während der letzten Sekunde hinzu, `cpu0` gezählt vom Timer des
 ersten Kerns, während dort ein Prozess läuft.
 
 `selftest: smp` (`proc_smp_selftest`) gibt jedem Kern die Asm-Prozedur
-`proc_core_probe` auf einer Seite Stack, mit dem Rückkehr-Tor als
+`proc_core_probe` (seit M85c `cores_probe` in `kernel/arch/x86/cores.tmxl`) auf einer Seite Stack, mit dem Rückkehr-Tor als
 Rücksprungadresse; die Probe antwortet mit dem Index ihres Postfachs plus
 `0x5A00`.
 
@@ -158,7 +158,8 @@ zurück. `core_trap`:
 - Ein Aufruf aus `core` an eine `any`-Prozedur, die nicht kernsicher ist,
   ist `cannot call 'touch' (context any) from context core: it uses the
   static 'procs'`, oder `: it calls through a procedure value`, `: it uses
-  sys.write`, `: it is an asm procedure`, `: it calls 'x', which is not
+  sys.write`, `: it is an asm procedure` (seit M89a nur eins, dessen
+  Rumpf ein Static oder eine Prozedur nennt, ADR 0135), `: it calls 'x', which is not
   core-safe`; ein Aufruf in einen anderen Kontext ist `(context thread)
   from context core` wie bei jedem Kontext.
 - Die Kernsicherheit wird berechnet, nachdem alle Rümpfe geprüft sind:

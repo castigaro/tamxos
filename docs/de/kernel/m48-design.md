@@ -8,12 +8,12 @@ ADR 0063 legt die Form fest; diese Seite enthält die Einzelheiten. Version 0.24
 
 | Datei | Was |
 | --- | --- |
-| `kernel/acpi.tmxl` | `acpi_madt_cpu`, `acpi_add_cpu`, `acpi_cpu_ids` (`@u32`), `acpi_ids_alloc`, 128 I/O-APICs |
-| `kernel/lapic.tmxl` | `lapic_x2`, `lapic_x2_read`, `lapic_x2_write`, `lapic_cpu_has_x2`, `lapic_id` (32 Bit), `lapic_ipi` |
-| `kernel/smp.tmxl` | `core_slots` (`@Core`), `smp_ids`, `smp_stacks`, `smp_started`, `smp_online`, `smp_start_cores`, `smp_block_fill`, `smp_room`, `core_x2`, `core_sleep`, die Suche des Trampolins |
+| `kernel/arch/x86/acpi.tmxl` | `acpi_madt_cpu`, `acpi_add_cpu`, `acpi_cpu_ids` (`@u32`), `acpi_ids_alloc`, 128 I/O-APICs |
+| `kernel/arch/x86/lapic.tmxl` | `lapic_x2`, `lapic_x2_read`, `lapic_x2_write`, `lapic_cpu_has_x2`, `lapic_id` (32 Bit), `lapic_ipi` |
+| `kernel/smp.tmxl` (die x86-Teile seit M85c in `kernel/arch/x86/cores.tmxl`) | `core_slots` (`@Core`), `smp_ids`, `smp_stacks`, `smp_started`, `smp_online`, `smp_start_cores`, `smp_block_fill`, `smp_room`, `core_x2`, `core_sleep` (seit M85c `arch_core_sleep`), die Suche des Trampolins |
 | `kernel/irq.tmxl` | `irq_wakes`, gezählt von den Handlern der Vektoren 33, 43, 44, 48, 49, 50 und 51 |
-| `kernel/main.tmxl` | `kernel_sleep`, der Schlaf der Hauptschleife bei gesperrten Interrupts |
-| `kernel/ioapic.tmxl` | 128 I/O-APICs |
+| `kernel/main.tmxl` | `kernel_sleep` (seit M85c `arch_sleep` in `kernel/arch/x86/boot.tmxl`), der Schlaf der Hauptschleife bei gesperrten Interrupts |
+| `kernel/arch/x86/ioapic.tmxl` | 128 I/O-APICs |
 | `seed/src/x86`, `seed/src/asm`, `kernel/tamxl/x86.tmxl`, `kernel/tamxl/asm.tmxl` | `cmpxchg`, `xadd`, `xchg` mit Speicher, `mfence`, `lock` |
 | `docker/run-qemu.sh` | `/data/machine` mit einem dritten Wort, einem CPU-Flag wie `x2apic=off` |
 

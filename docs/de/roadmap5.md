@@ -40,7 +40,7 @@ GSP-Firmware, die der Linux-Treiber lädt.
 
 ## M57 – Was die Maschinen können, Version 0.42.0 (erreicht)
 
-- `kernel/virt.tmxl`: VT-x, EPT, unrestricted guest und die
+- `kernel/virt/virt.tmxl`: VT-x, EPT, unrestricted guest und die
   VMX-Fähigkeits-MSRs beim Start gelesen und geloggt (`virt: vmx …
   ept …`).
 - Die ACPI-Tabelle DMAR gelesen: die IOMMU-Einheiten, ihre Register, die

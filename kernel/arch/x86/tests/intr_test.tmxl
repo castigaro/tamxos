@@ -1,0 +1,190 @@
+-- Host test of intr.tmxl, ioapic.tmxl, lapic.tmxl and the timer calibration: register files in memory behind stubbed accessors, so no port or MMIO is touched.
+
+use "../intr.tmxl"
+use "../pit.tmxl"
+use "../arch.tmxl"
+
+const IOA_BASE: u64 = 0xFEC00000
+const IOB_BASE: u64 = 0xFEC10000
+const REDIR_LOW: u32 = 0x10
+
+-- Two I/O APICs with 256 registers each, and the register each one has selected.
+static ioa_regs : [u32; 256]
+static iob_regs : [u32; 256]
+static ioa_sel : u32
+static iob_sel : u32
+static io_bad : u64
+static maps : u64
+
+-- Local APIC registers by offset / 4, and the number of EOI writes.
+static lapic_file : [u32; 256]
+static eoi_writes : u64
+
+-- Fake clock in nanoseconds, advanced by each read, and the APIC timer counting down 6.25 counts per microsecond.
+static fake_ns : u64
+static fake_step : u64
+-- Fake time at which the APIC timer was started, taken as the next clock reading.
+static fake_start : u64
+
+proc stub_map(phys: u64) -> bool in any
+    maps <- maps + 1
+    return true
+end
+
+proc stub_io_write(addr: u64, value: u32) in any
+    if addr == IOA_BASE + IOAPIC_REGSEL then ioa_sel <- value & 0xFF
+    elif addr == IOB_BASE + IOAPIC_REGSEL then iob_sel <- value & 0xFF
+    elif addr == IOA_BASE + IOAPIC_WINDOW then ioa_regs[ioa_sel] <- value
+    elif addr == IOB_BASE + IOAPIC_WINDOW then iob_regs[iob_sel] <- value
+    else io_bad <- io_bad + 1
+    end
+end
+
+proc stub_io_read(addr: u64) -> u32 in any
+    if addr == IOA_BASE + IOAPIC_WINDOW then return ioa_regs[ioa_sel] end
+    if addr == IOB_BASE + IOAPIC_WINDOW then return iob_regs[iob_sel] end
+    io_bad <- io_bad + 1
+    return 0
+end
+
+proc stub_lapic_read(offset: u64) -> u32 in any
+    if offset == LAPIC_TIMER_CURRENT then
+        return LAPIC_COUNT_MAX - ((fake_ns - fake_start) * 625 / 100000) as u32
+    end
+    return lapic_file[offset >> 2]
+end
+
+proc stub_lapic_write(offset: u64, value: u32) in any
+    if offset == LAPIC_EOI then eoi_writes <- eoi_writes + 1 end
+    if offset == LAPIC_TIMER_INITIAL and value == LAPIC_COUNT_MAX then fake_start <- fake_ns + fake_step end
+    lapic_file[offset >> 2] <- value
+end
+
+proc fake_clock() -> u64 in any
+    fake_ns <- fake_ns + fake_step
+    return fake_ns
+end
+
+proc redir(regs: @u32, pin: u32) -> u32 in any
+    return regs[REDIR_LOW + pin * 2]
+end
+
+proc redir_high(regs: @u32, pin: u32) -> u32 in any
+    return regs[REDIR_LOW + pin * 2 + 1]
+end
+
+proc kmain(u: u64) -> u64 in boot
+    ioapic_mmio_read <- stub_io_read
+    ioapic_mmio_write <- stub_io_write
+    ioapic_map <- stub_map
+    lapic_read <- stub_lapic_read
+    lapic_write <- stub_lapic_write
+    timer_clock_ns <- fake_clock
+
+    -- 1: the low word of a redirection entry follows the MADT polarity and trigger bits, 0 being ISA's high and edge.
+    if ioapic_entry_low(33, 0) != 33 then return 1 end
+    if ioapic_entry_low(33, 0x5) != 33 then return 1 end
+    if ioapic_entry_low(41, 0xD) != 41 | IOAPIC_LEVEL then return 1 end
+    if ioapic_entry_low(43, 0xF) != 43 | IOAPIC_LEVEL | IOAPIC_ACTIVE_LOW then return 1 end
+    if ioapic_entry_low(44, 0x7) != 44 | IOAPIC_ACTIVE_LOW then return 1 end
+
+    -- 2: init maps both I/O APICs, takes their pin counts from the version register and masks every pin.
+    ioa_regs[1] <- 0x00170020
+    iob_regs[1] <- 0x00070020
+    for i in 0 .. 256 do
+        if i > 1 then
+            ioa_regs[i] <- 0x55
+            iob_regs[i] <- 0x55
+        end
+    end
+    acpi_ioapic_count <- 2
+    acpi_ioapics[0].addr <- IOA_BASE
+    acpi_ioapics[0].gsi_base <- 0
+    acpi_ioapics[1].addr <- IOB_BASE
+    acpi_ioapics[1].gsi_base <- 24
+    ioapic_init()
+    if ioapic_count != 2 or maps != 2 or ioapic_total_pins() != 32 then return 2 end
+    for p in 0 .. 24 do
+        if redir(&ioa_regs[0], p as u32) != IOAPIC_MASKED or redir_high(&ioa_regs[0], p as u32) != 0 then return 2 end
+    end
+    for p in 0 .. 8 do
+        if redir(&iob_regs[0], p as u32) != IOAPIC_MASKED then return 2 end
+    end
+    if ioa_regs[REDIR_LOW + 48] != 0x55 or iob_regs[REDIR_LOW + 16] != 0x55 or io_bad != 0 then return 2 end
+
+    -- 3: in APIC mode ISA IRQ 0 goes to its override GSI 2 and the others to their own number, at vector 32 + irq, aimed at the local APIC's ID.
+    lapic_file[LAPIC_ID >> 2] <- 3 << 24
+    if lapic_id() != 3 then return 3 end
+    for i in 0 .. 16 do
+        acpi_isa_gsi[i] <- i as u32
+        acpi_isa_flags[i] <- 0
+    end
+    acpi_isa_gsi[0] <- 2
+    acpi_isa_flags[9] <- 0xD
+    intr_mode <- INTR_APIC
+    intr_enable_isa(0)
+    if redir(&ioa_regs[0], 2) != 32 or redir_high(&ioa_regs[0], 2) != 3 << 24 then return 3 end
+    if redir(&ioa_regs[0], 0) != IOAPIC_MASKED then return 3 end
+    intr_enable_isa(1)
+    if redir(&ioa_regs[0], 1) != 33 then return 3 end
+    intr_enable_isa(9)
+    if redir(&ioa_regs[0], 9) != 41 | IOAPIC_LEVEL then return 3 end
+    intr_enable_isa(16)
+    if io_bad != 0 then return 3 end
+
+    -- 4: a GSI of the second I/O APIC lands on its own pin, an unknown one changes nothing, and masking sets only the mask bit.
+    ioapic_route(30, 48, 0xF)
+    if redir(&iob_regs[0], 6) != 48 | IOAPIC_LEVEL | IOAPIC_ACTIVE_LOW or redir_high(&iob_regs[0], 6) != 3 << 24 then return 4 end
+    ioapic_route(40, 49, 0)
+    ioapic_mask(40)
+    if redir(&iob_regs[0], 7) != IOAPIC_MASKED or io_bad != 0 then return 4 end
+    ioapic_mask(2)
+    if redir(&ioa_regs[0], 2) != 32 | IOAPIC_MASKED then return 4 end
+
+    -- 5: in APIC mode the EOIs go to the local APIC.
+    intr_eoi(1)
+    intr_eoi_vector()
+    if eoi_writes != 2 then return 5 end
+
+    -- 6: MSI address and data name the local APIC and the vector, edge triggered with fixed delivery.
+    if arch_msi_address() != 0xFEE03000 then return 6 end
+    if arch_msi_data(48) != 48 then return 6 end
+    lapic_file[LAPIC_ID >> 2] <- 0
+    if arch_msi_address() != 0xFEE00000 then return 6 end
+
+    -- 7: the setup enables the local APIC through the spurious vector register with vector 0xFF.
+    lapic_setup()
+    if lapic_file[LAPIC_SPURIOUS >> 2] != 0x1FF or not lapic_enabled() then return 7 end
+    if lapic_file[LAPIC_LVT_TIMER >> 2] & LAPIC_LVT_MASKED == 0 then return 7 end
+
+    -- 8: the calibration arithmetic, also with the largest count and with unusable measurements.
+    if timer_counts_per_tick(62500, 10000000, 100) != 62500 then return 8 end
+    if timer_counts_per_tick(625000, 10000150, 100) != 624990 then return 8 end
+    if timer_counts_per_tick(0xFFFFFFFF, 10000000, 100) != 0xFFFFFFFF then return 8 end
+    if timer_counts_per_tick(0xFFFFFFFF, 1000000, 100) != 0 then return 8 end
+    if timer_counts_per_tick(100, 0, 100) != 0 or timer_counts_per_tick(100, 1000, 0) != 0 then return 8 end
+    if timer_counts_per_tick(0, 1000, 100) != 0 then return 8 end
+    if timer_pit_ns(TIMER_CALIBRATE_PIT) != 10000150 then return 8 end
+
+    -- 9: counting down over 10 ms of a fake clock gives 62500 counts per tick at 100 Hz, and the timer is stopped afterwards.
+    fake_ns <- 0
+    fake_step <- 1000
+    var counts: u64 = 0
+    var ns: u64 = 0
+    if not timer_measure_clock(&counts, &ns) then return 9 end
+    if ns != 10000000 or counts != 62500 then return 9 end
+    if lapic_file[LAPIC_TIMER_INITIAL >> 2] != 0 or lapic_file[LAPIC_TIMER_DIVIDE >> 2] != LAPIC_DIVIDE_16 then return 9 end
+    if timer_counts_per_tick(counts, ns, 100) != 62500 then return 9 end
+
+    -- 10: a clock that stands still ends the measurement with false instead of hanging.
+    fake_step <- 0
+    if timer_measure_clock(&counts, &ns) then return 10 end
+
+    -- 11: periodic mode at vector 32 with divider 16 and the computed count.
+    lapic_timer_periodic(62500)
+    if lapic_file[LAPIC_LVT_TIMER >> 2] != 0x20020 or lapic_file[LAPIC_TIMER_INITIAL >> 2] != 62500 then return 11 end
+    if lapic_file[LAPIC_TIMER_DIVIDE >> 2] != 3 then return 11 end
+
+    intr_mode <- INTR_PIC
+    return 0
+end

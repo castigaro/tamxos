@@ -1,0 +1,162 @@
+-- The kernel's shell on the serial port where that port is the console, as on aarch64 (M89a, ADR 0135): received bytes go to a Shell and its output goes back out; while tam has a password a session opens only after a login (M89b, ADR 0136).
+
+use "shell.tmxl"
+use "users.tmxl"
+
+-- The states: no serial console, a session not yet opened, a session open, the login asking for the name, then for the password.
+const SERTERM_OFF: u64 = 0
+const SERTERM_IDLE: u64 = 1
+const SERTERM_OPEN: u64 = 2
+const SERTERM_NAME: u64 = 3
+const SERTERM_PASSWORD: u64 = 4
+const SERTERM_LOGIN: str = "login: "
+const SERTERM_ASK_PASSWORD: str = "password: "
+const SERTERM_INCORRECT: str = "login incorrect"
+const SERTERM_NAME_MAX: u64 = 32
+const SERTERM_PASSWORD_MAX: u64 = 128
+
+-- Reads one received byte into out, false when none waits; serterm_listen sets it.
+static serterm_read : proc(@u8) -> bool = serterm_read_none
+-- Sends one byte to the serial port, past the boot log.
+static serterm_send : proc(u8) = serterm_send_port
+static serterm_state : u64
+static serterm_shell : Shell
+static serterm_name : [u8; 32]
+static serterm_name_len : u64
+static serterm_password : [u8; 128]
+static serterm_password_len : u64
+-- True after a CR of the login, so a LF right after it ends no second line.
+static serterm_after_cr : bool
+
+proc serterm_read_none(out: @u8) -> bool in any
+    return false
+end
+
+proc serterm_send_port(c: u8) in any
+    arch_serial_out(c)
+end
+
+proc serterm_write(data: @u8, len: u64) in any
+    for i in 0 .. len do serterm_send(data[i]) end
+end
+
+proc serterm_puts(s: str) in any
+    serterm_write(&s.bytes[0], s.len)
+end
+
+-- Makes the serial port the shell's terminal, with read taking its received bytes; the boot of a machine whose console is the serial port calls it.
+proc serterm_listen(read: proc(@u8) -> bool) in boot
+    serterm_read <- read
+    serterm_state <- SERTERM_IDLE
+end
+
+proc serterm_on() -> bool in any
+    return serterm_state != SERTERM_OFF
+end
+
+-- Opens a session for the user uid with the banner and a prompt.
+proc serterm_start(uid: u32) in thread
+    shell_new(&serterm_shell, serterm_write)
+    shell_set_pumped(&serterm_shell, true)
+    shell_set_user(&serterm_shell, uid)
+    shell_start(&serterm_shell)
+    serterm_state <- SERTERM_OPEN
+end
+
+-- Forgets what the login read and asks for the name.
+proc serterm_ask_name() in any
+    serterm_name_len <- 0
+    mem.set(&serterm_password[0], 0, SERTERM_PASSWORD_MAX)
+    serterm_password_len <- 0
+    serterm_puts(SERTERM_LOGIN)
+    serterm_state <- SERTERM_NAME
+end
+
+-- Opens a session as tam while tam has no password, or asks for a login.
+proc serterm_open() in thread
+    var locked = false
+    enter fs do
+        locked <- users_has_password(USERS_TAM)
+    end
+    if locked then serterm_ask_name() else serterm_start(USERS_TAM) end
+end
+
+-- Checks the name and the password; an unknown name goes to the check as USERS_NONE, which costs the same PBKDF2 run and fails.
+proc serterm_check() in thread
+    var name: [u8; 32]
+    var password: [u8; 128]
+    name_len = serterm_name_len
+    password_len = serterm_password_len
+    mem.copy(&name[0], &serterm_name[0], name_len)
+    mem.copy(&password[0], &serterm_password[0], password_len)
+    mem.set(&serterm_password[0], 0, SERTERM_PASSWORD_MAX)
+    serterm_password_len <- 0
+    var uid = USERS_NONE
+    var ok = false
+    enter fs do
+        uid <- users_find(&name[0], name_len)
+        ok <- users_check_password(uid, &password[0], password_len)
+    end
+    mem.set(&password[0], 0, SERTERM_PASSWORD_MAX)
+    if ok then
+        serterm_start(uid)
+    else
+        serterm_puts(SERTERM_INCORRECT)
+        serterm_puts("\r\n")
+        serterm_ask_name()
+    end
+end
+
+-- A byte of the login: the name echoes, the password does not, delete erases, Ctrl+C starts over, CR or LF ends the line.
+proc serterm_login_byte(c: u8) in thread
+    if c == 10 and serterm_after_cr then
+        serterm_after_cr <- false
+        return
+    end
+    serterm_after_cr <- c == 13
+    naming = serterm_state == SERTERM_NAME
+    if c == 13 or c == 10 then
+        serterm_puts("\r\n")
+        if naming then
+            serterm_puts(SERTERM_ASK_PASSWORD)
+            serterm_state <- SERTERM_PASSWORD
+        else
+            serterm_check()
+        end
+    elif c == 3 then
+        serterm_puts("^C\r\n")
+        serterm_ask_name()
+    elif c == 8 or c == 127 then
+        if naming and serterm_name_len > 0 then
+            serterm_name_len <- serterm_name_len - 1
+            serterm_puts("\x08 \x08")
+        elif not naming and serterm_password_len > 0 then
+            serterm_password_len <- serterm_password_len - 1
+        end
+    elif c >= 32 and c < 127 then
+        if naming and serterm_name_len < SERTERM_NAME_MAX then
+            serterm_name[serterm_name_len] <- c
+            serterm_name_len <- serterm_name_len + 1
+            serterm_send(c)
+        elif not naming and serterm_password_len < SERTERM_PASSWORD_MAX then
+            serterm_password[serterm_password_len] <- c
+            serterm_password_len <- serterm_password_len + 1
+        end
+    end
+end
+
+-- Opens a session or the login on the first call, feeds the login or the session what was received, steps the session's job and starts over after exit or logout; the main loop calls it every round.
+proc serterm_poll() in thread
+    if serterm_state == SERTERM_OFF then return end
+    if serterm_state == SERTERM_IDLE then serterm_open() end
+    var c: u8 = 0
+    while (serterm_state == SERTERM_NAME or serterm_state == SERTERM_PASSWORD) and serterm_read(&c) do
+        serterm_login_byte(c)
+    end
+    if serterm_state != SERTERM_OPEN then return end
+    while not shell_exited(&serterm_shell) and serterm_read(&c) do
+        shell_feed(&serterm_shell, c)
+    end
+    if serterm_shell.input != SHELL_INPUT_LINE then shell_pump(&serterm_shell) end
+    if shell_exited(&serterm_shell) then serterm_open() end
+end

@@ -42,6 +42,10 @@ record CompileStats
     diag_file       : [u8; 256]
     diag_msg_len    : u64
     diag_msg        : [u8; 256]
+    -- The hash of the AArch64 image of the last compile_check_a64 (ADR 0130).
+    image_hash      : u64
+    -- The loader's bytes before the kernel in an aarch64 image, 0 for x86 (ADR 0132).
+    loader_len      : u64
 end
 
 static compile_last : CompileStats
@@ -75,6 +79,7 @@ proc compile_note(st: @CompileStats) in compile
     st.secret_stores <- check_secret_stores()
     st.secret_escapes <- check_secret_escapes()
     st.image_len <- build_image_len()
+    st.loader_len <- build_loader_room()
     st.stage2_sectors <- build_stage2_sector_count()
     st.kernel_sectors <- build_kernel_sectors()
     st.efi_len <- build_efi_len()
@@ -221,6 +226,61 @@ proc compile_check(path: @u8, n: u64, restricted: bool, entry: bool, uid: u32, a
             check_restricted <- false
         end
         compile_note(st)
+    end
+    return ok
+end
+
+-- The largest buffer compile_check_a64 takes from the frame allocator for an image that outgrows the build's.
+const COMPILE_A64_MAX: u64 = 67108864
+
+-- Generates the checked program's AArch64 code into [out, out + cap) and notes its figures and image hash in st.
+proc compile_gen_a64(st: @CompileStats, out: @u8, cap: u64) -> bool in compile
+    gen_target <- TARGET_AARCH64
+    ok = gen_program(GEN_A64_RUN_BASE, 0, ENTRY_HOST, out, cap)
+    gen_target <- TARGET_X86_64
+    compile_note(st)
+    st.image_hash <- 0
+    if ok then st.image_hash <- gen_image_hash() end
+    return ok
+end
+
+-- Checks a program for aarch64 and generates its AArch64 code at the address tamxlc run --target aarch64 uses, into the build's kernel buffer or, when the image outgrows it, into frames twice as large; the image's hash goes to compile_last for cross-selfhost-test (ADR 0130).
+proc compile_check_a64(path: @u8, n: u64, uid: u32, admin: bool) -> bool in thread
+    if compile_busy() then return false end
+    st = &compile_last
+    var ok = false
+    var full = false
+    enter compile do
+        arena.reset(compile)
+        compile_setup(uid, admin, &"".bytes[0], 0)
+        ok <- drv_load(path, n)
+        if ok then
+            check_target <- TARGET_AARCH64
+            ok <- check_program(true)
+            check_target <- TARGET_X86_64
+        end
+        if ok then
+            ok <- compile_gen_a64(st, &build_kernel[0], BUILD_KERNEL_CAP)
+            full <- not ok and gen_out_full
+        else
+            compile_note(st)
+            st.image_hash <- 0
+        end
+    end
+    var cap = BUILD_KERNEL_CAP * 2
+    while full and cap <= COMPILE_A64_MAX do
+        at = pmm_alloc_contiguous_as(cap / FRAME_SIZE, PMM_OWN_COMPILE)
+        if at == 0 then break end
+        out = trust @u8 at
+        enter compile do
+            diag_reset()
+            ok <- compile_gen_a64(st, out, cap)
+            full <- not ok and gen_out_full
+        end
+        for k in 0 .. cap / FRAME_SIZE do
+            pmm_free_as(at + k * FRAME_SIZE, PMM_OWN_COMPILE)
+        end
+        cap <- cap * 2
     end
     return ok
 end

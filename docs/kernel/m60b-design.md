@@ -12,8 +12,8 @@ again after a restart.
 
 | File | What |
 | --- | --- |
-| `kernel/guest.tmxl` | the record `VmNet` (`mac`, `tap`, `rx_frames`, `tx_frames`, `rx_dropped`, `tx_dropped`) as `Guest.net` |
-| `kernel/vmnet.tmxl` | virtio-net: the features and the configuration (`vmnet_config`), the transmit path (`vmnet_kick`, `vmnet_send`, `vmnet_gather`), the receive path (`vmnet_poll`, `vmnet_room`, `vmnet_scatter`), `vmnet_dev` |
+| `kernel/virt/guest.tmxl` | the record `VmNet` (`mac`, `tap`, `rx_frames`, `tx_frames`, `rx_dropped`, `tx_dropped`) as `Guest.net` |
+| `kernel/virt/vmnet.tmxl` | virtio-net: the features and the configuration (`vmnet_config`), the transmit path (`vmnet_kick`, `vmnet_send`, `vmnet_gather`), the receive path (`vmnet_poll`, `vmnet_room`, `vmnet_scatter`), `vmnet_dev` |
 | `kernel/net/vmtap.tmxl` | the taps: the shared rings (`VmTap`, `vmtap_slots`), `vmtap_open`, `vmtap_close`, `vmtap_input`, `vmtap_recv`, `vmtap_pending`, `vmtap_send`, `vmtap_stats`, `vmtap_open_count`, `vmtap_is_open`, `vmtap_test_push` |
 | `kernel/net/nic.tmxl` | the ninth operation of `nic_use`, `promisc: proc(bool) in net`; `nic_promisc`, `nic_promisc_state` |
 | `kernel/net/virtio_net.tmxl` | the control queue (`virtio_net_ctrl_setup`, `virtio_net_ctrl`), `virtio_net_promisc`; every port access through the hooks `virtio_io_read`, `virtio_io_write`, the log through `virtio_log` |
@@ -21,14 +21,14 @@ again after a restart.
 | `kernel/net/rtl8169.tmxl` | `rtl_promisc`, `rtl_rx_accept`: RxConfig's AcceptAllPhys, kept through the second setup |
 | `kernel/net/net.tmxl` | `vmtap_input` before `net_rx_hook` in `net_poll`; the line `taps N promisc on\|off` in `net_status_text` |
 | `kernel/net/config.tmxl` | `net_mac_copy`: TamXOs' MAC for code outside `net` |
-| `kernel/vmpci.tmxl` | the net device after the console in `vmpci_setup`; `vmpci_features` |
-| `kernel/vmvirtio.tmxl` | the configuration and the notify of the net kind go to `vmnet_config` and `vmnet_kick` |
-| `kernel/vmint.tmxl` | `vmint_poll` calls `vmnet_poll` first |
-| `kernel/vm.tmxl` | `vm_net_mac`, the tap opened in `vm_start_linux` and closed in `vm_end`, `VM_START_NO_TAP` |
-| `kernel/shellvm.tmxl` | `net <MAC> rx N tx N` in the listing, `shell_vm_put_mac`, `vm: no free tap` |
+| `kernel/virt/vmpci.tmxl` | the net device after the console in `vmpci_setup`; `vmpci_features` |
+| `kernel/virt/vmvirtio.tmxl` | the configuration and the notify of the net kind go to `vmnet_config` and `vmnet_kick` |
+| `kernel/virt/vmint.tmxl` | `vmint_poll` calls `vmnet_poll` first |
+| `kernel/virt/vm.tmxl` | `vm_net_mac`, the tap opened in `vm_start_linux` and closed in `vm_end`, `VM_START_NO_TAP` |
+| `kernel/virt/shellvm.tmxl` | `net <MAC> rx N tx N` in the listing, `shell_vm_put_mac`, `vm: no free tap` |
 | `docker/guest/make-guest.sh` | the modules of the card, the network applets, the udhcpc script, Debian's loader and C library |
-| `kernel/tests/vmnet_test.tmxl`, `kernel/net/tests/vmtap_test.tmxl`, `kernel/tests/virtio_net_test.tmxl` | host tests of the new parts |
-| `kernel/tests/vmpci_test.tmxl`, `vmvirtio_test.tmxl`, `vmint_test.tmxl`, `e1000_test.tmxl`, `igb_test.tmxl`, `rtl_test.tmxl`, `shell_test.tmxl` | the additions to the existing tests |
+| `kernel/virt/tests/vmnet_test.tmxl`, `kernel/net/tests/vmtap_test.tmxl`, `kernel/tests/virtio_net_test.tmxl` | host tests of the new parts |
+| `kernel/virt/tests/vmpci_test.tmxl`, `vmvirtio_test.tmxl`, `vmint_test.tmxl`, `e1000_test.tmxl`, `igb_test.tmxl`, `rtl_test.tmxl`, `shell_test.tmxl` | the additions to the existing tests |
 | `scripts/vm-linux-test.ps1` | the network section on `tamxos-next` |
 
 ## The device
@@ -263,7 +263,7 @@ Debian's packages is linked against glibc. The initrd grows to about
 
 ## Tests
 
-- `kernel/tests/vmnet_test.tmxl`: the configuration and the features;
+- `kernel/virt/tests/vmnet_test.tmxl`: the configuration and the features;
   transmit with the header in a descriptor of its own and with header
   and frame in one, the gathered bytes compared; dropped without a tap,
   used with length 0, INTx raised; a frame too long dropped; receive:
@@ -298,13 +298,13 @@ Debian's packages is linked against glibc. The initrd grows to about
   `0x04008012` to `0x0400801A` and back. `kernel/tests/rtl_test.tmxl`:
   RxConfig from `0xCF0E` to `0xCF0F` and back, and a whole setup while
   promiscuous keeping `0xCF0F`.
-- `kernel/tests/vmpci_test.tmxl`: the third device's header (ids,
+- `kernel/virt/tests/vmpci_test.tmxl`: the third device's header (ids,
   class `0x020000`, subsystem 1, BARs `0xC0C1` and `0xFEB03000`, line
   12), its queues, features and counts, and the layout without a disk
-  (console in 1, net in 2). `kernel/tests/vmvirtio_test.tmxl` (11): the
+  (console in 1, net in 2). `kernel/virt/tests/vmvirtio_test.tmxl` (11): the
   net device's features and the guest's feature mask, the MAC and the
   status in the configuration at `0x14`, a transmit notify reaching
-  `vmnet_kick`. `kernel/tests/vmint_test.tmxl` (15): a guest with MSI-X
+  `vmnet_kick`. `kernel/virt/tests/vmint_test.tmxl` (15): a guest with MSI-X
   on the card; a frame pushed through `vmtap_test_push` makes
   `vmint_pending` true and is taken as the queue's vector `0x47`.
   `kernel/tests/shell_test.tmxl` (16, 243, 244): `taps 0 promisc off`

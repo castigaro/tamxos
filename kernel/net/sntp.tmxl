@@ -1,0 +1,129 @@
+-- The time over the network for a machine without a hardware clock, as the Raspberry Pi (M94, ADR 0144): an SNTP request (RFC 4330) to the NTP server of the DHCP lease or else the gateway, and the answer's transmit time as the clock's time.
+
+use "config.tmxl"
+use "udp.tmxl"
+use "dhcp.tmxl"
+use "../clock.tmxl"
+
+const SNTP_SERVER_PORT: u16 = 123
+const SNTP_LEN: u64 = 48
+-- Version 4, mode 3 (client) in the first byte of a request; mode 4 is a server's answer.
+const SNTP_REQUEST: u8 = 0x23
+const SNTP_MODE_SERVER: u8 = 4
+-- The seconds from 1900, NTP's era, to 1970.
+const SNTP_UNIX_OFFSET: u64 = 2208988800
+-- A time before 2020 is no answer to believe.
+const SNTP_EARLIEST: u64 = 1577836800
+-- Ticks between requests: four seconds for the first five, then a minute.
+const SNTP_RETRY: u64 = 400
+const SNTP_RETRY_LATE: u64 = 6000
+const SNTP_QUICK_TRIES: u64 = 5
+
+static sntp_next : u64 in net
+static sntp_tries : u64 in net
+static sntp_done : bool in net
+static sntp_server : u32 in net
+static sntp_buf : [u8; 48] in net
+static sntp_line : [u8; 96] in net
+static sntp_log : proc(@u8, u64) in net in net = sntp_log_none
+-- Whether the machine needs the network's time; net_init points it at the clock with trust, since the hardware clock is the first core's, and host tests answer themselves.
+static sntp_wanted : proc() -> bool in net in net = sntp_no
+-- Takes the time for the clock, which runs it on by arch_us; also pointed at the clock by net_start.
+static sntp_set : proc(u64) in net in net = sntp_set_none
+
+proc sntp_log_none(p: @u8, n: u64) in net
+end
+
+proc sntp_no() -> bool in net
+    return false
+end
+
+proc sntp_set_none(t: u64) in net
+end
+
+proc sntp_init() in net
+    sntp_next <- 0
+    sntp_tries <- 0
+    sntp_done <- false
+    sntp_server <- 0
+    udp_sntp_input <- sntp_input
+end
+
+-- The server asked: the lease's NTP server, else the gateway.
+proc sntp_pick() -> u32 in net
+    if dhcp_ntp != 0 then return dhcp_ntp end
+    return net_gateway
+end
+
+-- Sends a request once the lease is bound and the time is still missing, again after SNTP_RETRY ticks while no answer came.
+proc sntp_poll(now: u64) in net
+    if sntp_done or not dhcp_bound() or now < sntp_next or not sntp_wanted() then return end
+    server = sntp_pick()
+    if server == 0 then return end
+    sntp_server <- server
+    mem.set(&sntp_buf[0], 0, SNTP_LEN)
+    sntp_buf[0] <- SNTP_REQUEST
+    udp_send(server, UDP_SNTP_CLIENT_PORT, SNTP_SERVER_PORT, &sntp_buf[0], SNTP_LEN)
+    sntp_tries <- sntp_tries + 1
+    if sntp_tries < SNTP_QUICK_TRIES then sntp_next <- now + SNTP_RETRY else sntp_next <- now + SNTP_RETRY_LATE end
+end
+
+-- The seconds since 1970 of an SNTP answer of n bytes, 0 when it is no server's answer with a time after 2020.
+proc sntp_parse(p: @u8, n: u64) -> u64 in any
+    if n < SNTP_LEN or p[0] & 7 != SNTP_MODE_SERVER or p[1] == 0 then return 0 end
+    secs = (p[40] as u64) << 24 | (p[41] as u64) << 16 | (p[42] as u64) << 8 | p[43] as u64
+    if secs < SNTP_UNIX_OFFSET + SNTP_EARLIEST then return 0 end
+    return secs - SNTP_UNIX_OFFSET
+end
+
+-- An answer to the client port: from the server asked, its time becomes the clock's.
+proc sntp_input(src: u32, p: @u8, n: u64) in net
+    if sntp_done or src != sntp_server then return end
+    t = sntp_parse(p, n)
+    if t == 0 then return end
+    sntp_set(t)
+    sntp_done <- true
+    var at = sntp_put(0, "clock: ")
+    at <- at + clock_format_date(t, &sntp_line[at])
+    at <- sntp_put(at, " utc from ntp at ")
+    for k in 0 .. 4 do
+        if k > 0 then at <- sntp_put(at, ".") end
+        at <- sntp_put_dec(at, ((src >> ((3 - k) * 8) as u32) & 0xFF) as u64)
+    end
+    sntp_log(&sntp_line[0], at)
+end
+
+proc sntp_put(at: u64, s: str) -> u64 in net
+    var i = at
+    for k in 0 .. s.len do
+        if i < 96 then
+            sntp_line[i] <- s.bytes[k]
+            i <- i + 1
+        end
+    end
+    return i
+end
+
+proc sntp_put_dec(at: u64, v: u64) -> u64 in net
+    var digits: [u8; 20]
+    var n: u64 = 0
+    var x = v
+    loop
+        digits[n] <- ('0' as u64 + x % 10) as u8
+        n <- n + 1
+        x <- x / 10
+        if x == 0 then break end
+    end
+    var i = at
+    while n > 0 and i < 96 do
+        n <- n - 1
+        sntp_line[i] <- digits[n]
+        i <- i + 1
+    end
+    return i
+end
+
+-- Whether the time came over the network, for the shell.
+proc sntp_synced() -> bool in net
+    return sntp_done
+end

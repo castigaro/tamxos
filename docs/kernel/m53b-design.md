@@ -26,7 +26,7 @@ core's code (`boot`, `thread`, unmarked statics) enters any of them.
 | --- | --- | --- |
 | `mem` | 21 | `kernel/pmm.tmxl`: `pmm_alloc_as` and the others enter around `_in` procedures |
 | `rand` | 4 | `kernel/ssh/random.tmxl` |
-| `efi` | 15 | `kernel/efirt.tmxl`: the variables, `efirt_call` |
+| `efi` | 15 | `kernel/arch/x86/efirt.tmxl`: the variables, `efirt_call` |
 | `usb` | 70 | `kernel/usb/xhci.tmxl`, `usb.tmxl`, `hid.tmxl`; `kernel/input.tmxl` takes key and mouse events out |
 | `fs` | 1096 | `blk`, `blkdev`, `ahci`, `nvme`, `virtio_blk`, `usb/msc`, `gpt`, `mbr`, `fs*`, `crypt`, `vfs`, `mounts`, `mnt`, `ext4*`, `fat`, `exfat`, `ntfs*`, `shrink*`, `live`, `path`, `users`, `parts`, `install`, `setup`, `setupblock` |
 | `compile` | 252 | `kernel/tamxl/`, as in M53 |
@@ -43,7 +43,7 @@ core's code (`boot`, `thread`, unmarked statics) enters any of them.
 | `kernel/ssh/scp.tmxl`, `sftp.tmxl` | answers queued (`q`, `scp_flush`; `pending`, `sftp_flush`) |
 | `kernel/usb/usb.tmxl`, `kernel/usb/msc.tmxl` | `UsbStorage`, `usb_storage_take`, `usb_storage_done`, `usb_storage_gone`; `msc_poll`, `msc_usb_bulk`, `msc_usb_clear`, `msc_usb_control` |
 | `kernel/compiler.tmxl` | `compile_setup`, `compile_reader`, `compile_embedder`, `compile_writer`, `compile_fallback`, `compile_disk_read`, `compile_disk_embed`, `compile_disk_write` |
-| `kernel/proc.tmxl`, `kernel/smp.tmxl`, `kernel/sched.tmxl` | `proc_file_number`, `proc_file_service`, `proc_core_service`, `proc_away_now`, `proc_files_away`, `proc_at_gate`, `proc_core_may`; `Process.stacks`, `tstack`, `tmax`, `away`; `Core.files` |
+| `kernel/proc.tmxl`, `kernel/smp.tmxl`, `kernel/sched.tmxl` | `proc_file_number`, `proc_file_service`, `proc_core_service`, `proc_away_now` (since M85c `arch_away` in `kernel/arch/x86/switch.tmxl`), `proc_files_away`, `proc_at_gate`, `proc_core_may`; `Process.stacks`, `tstack`, `tmax`, `away`; `Core.files` |
 | `kernel/domain.tmxl` | the order; `domain_first_waits` |
 | `kernel/tests/fs_outside.tmxl` | RAM disk helpers for host tests outside `fs`: `ram_format`, `ram_write_file`, `ram_read_file`, `ram_stat`, `ram_delete`, … |
 | `programs/fsload.tmxl`, `scripts/fs-threads-test.ps1` | the roadmap's test |

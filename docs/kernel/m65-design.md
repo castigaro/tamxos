@@ -10,8 +10,8 @@ brings the phone's keyboard and the user's own shortcuts.
 
 | File | What |
 | --- | --- |
-| `kernel/vmargs.tmxl` | `VmStartArgs`, `vmargs_parse`, `vmargs_merge`, `vmargs_format`, `vmargs_text`, the codes `VMARGS_*` |
-| `kernel/shellvm.tmxl` | `shell_vm_defaults` reads `/vm/<name>/start`; `shell_vm_start` merges the line over it; `shell_vm_default`; the usage line |
+| `kernel/virt/vmargs.tmxl` | `VmStartArgs`, `vmargs_parse`, `vmargs_merge`, `vmargs_format`, `vmargs_text`, the codes `VMARGS_*` |
+| `kernel/virt/shellvm.tmxl` | `shell_vm_defaults` reads `/vm/<name>/start`; `shell_vm_start` merges the line over it; `shell_vm_default`; the usage line |
 | `kernel/shell.tmxl` | `SHELL_HIST_MAX` 200, `shell_hist_load`, `shell_hist_save`, `shell_hist_push`, `shell_hist_path`, `shell_cmd_history`, `shell_hist_persist`, `shell_hist_buf` |
 | `kernel/term.tmxl` | the selection: `sel_a`, `sel_b`, `sel_drawn_a`, `sel_drawn_b`; `term_select`, `term_select_none`, `term_cell_at`, `term_sel_text`; `term_flush` draws selected cells inverted |
 | `kernel/desktop.tmxl` | `DESKTOP_DRAG_SELECT`, `desk_select_begin`/`update`/`end`, `desk_sel_take`, `DESK_DO_COPY`, `desktop_paste` |
@@ -171,7 +171,7 @@ or the clipboard API and then hides.
 
 ## Tests
 
-- `kernel/tests/vmargs_test.tmxl`: the parser, its faults, the merge
+- `kernel/virt/tests/vmargs_test.tmxl`: the parser, its faults, the merge
   and the words written back.
 - `kernel/tests/shell_test.tmxl`: 260 and 261 (the defaults from the
   file, `vm default`), 262 (the history file: load, append, blanks and

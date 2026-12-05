@@ -143,7 +143,7 @@ superblock.
   1, zeroes it and sets kind, the default mode (`64` for a file, `75` for
   a directory, octal), the caller's user number as owner, the stamp and
   the parent.
-- `fs_clock` is `pit_ticks` in the kernel: timer ticks since boot at 100 Hz,
+- `fs_clock` is `arch_ticks` in the kernel: timer ticks since boot at 100 Hz,
   not a wall-clock time.
 - `parent` is kept on create and move; path resolution handles `..`
   textually and does not read it. The table inode has owner 0, mode 0 and

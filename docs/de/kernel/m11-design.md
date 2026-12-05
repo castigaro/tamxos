@@ -60,11 +60,11 @@ Run-Modul, zwei Hooks und die Shell.
 
 ### Hooks
 
-- `kernel/exceptions.tmxl`: `static exception_recover : proc(@IrqFrame) -> bool in
+- `kernel/arch/x86/exceptions.tmxl`: `static exception_recover : proc(@IrqFrame) -> bool in
   irq = exception_recover_unset`; `exception_report` ruft ihn zuerst auf und kehrt
   zurück, wenn er mit true antwortet (der Handler kehrt dann zurück, und das
   `iretq` des Stubs setzt im angepassten Frame fort). Alles andere bleibt.
-- `kernel/pit.tmxl`: `static pit_watchdog : proc(@IrqFrame) in irq =
+- `kernel/arch/x86/pit.tmxl`: `static pit_watchdog : proc(@IrqFrame) in irq =
   pit_watchdog_unset`, vom Tick-Handler nach dem Zählen und vor dem EOI
   aufgerufen.
 
@@ -118,8 +118,8 @@ Run-Modul, zwei Hooks und die Shell.
   `run_ctx.stack_top` auf das auf 16 Bytes ausgerichtete obere Ende des Puffers,
   füllt `sys_services` (gefunden über `gen_symbol_name`/`gen_symbol_value`: Der
   Slot enthält die Adresse von `run_write`), setzt `run_active <- true`,
-  `run_deadline <- pit_ticks() + RUN_TIME_LIMIT` (1000 Ticks = 10 s), ruft
-  `run_call(base)` auf, löscht `run_active` und meldet: Ergebnis, Fault
+  `run_deadline <- arch_ticks() + RUN_TIME_LIMIT` (1000 Ticks = 10 s), ruft
+  `run_call(base)` (seit M85c `arch_run_call` in `kernel/arch/x86/switch.tmxl`) auf, löscht `run_active` und meldet: Ergebnis, Fault
   (`run_fault_vector`, `run_fault_error`, `run_fault_rip`, `run_fault_addr` bei
   Seitenfehlern) oder Timeout (`run_outcome`: `RUN_OK`, `RUN_FAULT`,
   `RUN_TIMEOUT`).
@@ -130,7 +130,7 @@ Run-Modul, zwei Hooks und die Shell.
   `f.rflags <- f.rflags | 0x200`) und true zurückgeben; sonst false. Die
   Callee-saved-Register kommen über die Pops bei `.recover` zurück, sodass die
   Registerfelder des Frames keine Änderung brauchen.
-- `run_watchdog(f)`: Wenn `run_active` gilt, `pit_ticks() >= run_deadline` ist und
+- `run_watchdog(f)`: Wenn `run_active` gilt, `arch_ticks() >= run_deadline` ist und
   `f.rip` im Laufpuffer liegt: `run_outcome <- RUN_TIMEOUT`, `run_active`
   löschen, den Frame ebenso anpassen. Ein Programm, das in einem
   Kernel-Dienstaufruf steckt, wird beim nächsten Tick abgebrochen, der es in

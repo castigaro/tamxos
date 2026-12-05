@@ -7,6 +7,11 @@ const { parse } = require('./parser');
 
 const VALUE_KINDS = new Set(['proc', 'asm proc', 'handler', 'static', 'const', 'arena']);
 const TYPE_KINDS = new Set(['record', 'union', 'type']);
+// The files that define the arch_* names, for x86 and for host tests; a program uses one of them (M85).
+const PROVIDERS = ['arch/x86/arch.tmxl', 'arch/test/arch.tmxl'];
+const ROOT = 'arch/x86/root.tmxl';
+const KERNEL = 'arch/x86/kernel.tmxl';
+const NEEDS_KERNEL = ['smp.tmxl', 'proc.tmxl', 'tamxl/run.tmxl'];
 
 class Index {
   constructor(options = {}) {
@@ -132,13 +137,41 @@ class Index {
     return out;
   }
 
-  // Declarations visible from a file: its reachable files plus the other open documents.
+  // The x86 provider of the arch_* names for a file whose uses reach no provider: arch/x86/arch.tmxl in the nearest folder above that has one, its kernel.tmxl when the file reaches smp.tmxl, proc.tmxl or tamxl/run.tmxl there, or its root.tmxl when that uses the file itself, as it does main.tmxl (M85).
+  provider(root, files = this.reachable(root)) {
+    const slash = (f) => f.split(path.sep).join('/');
+    if (files.some((f) => PROVIDERS.some((p) => slash(f.file).endsWith('/' + p)))) return null;
+    const self = this.key(path.resolve(root));
+    let dir = path.dirname(path.resolve(root));
+    for (;;) {
+      const cand = path.join(dir, ...PROVIDERS[0].split('/'));
+      if (this.info(cand)) {
+        const top = path.join(dir, ...ROOT.split('/'));
+        const info = this.info(top);
+        if (info && info.uses.some((u) => this.key(this.resolveUse(top, u.path)) === self)) return top;
+        const kernel = path.join(dir, ...KERNEL.split('/'));
+        const needs = new Set(NEEDS_KERNEL.map((n) => this.key(path.join(dir, n))));
+        if (this.info(kernel) && files.some((f) => needs.has(this.key(f.file)))) return kernel;
+        return cand;
+      }
+      const up = path.dirname(dir);
+      if (up === dir) return null;
+      dir = up;
+    }
+  }
+
+  // Declarations visible from a file: its reachable files, those of its provider and the other open documents.
   visible(root) {
     const rk = this.key(root);
     const m = this.memo.get(rk);
     const now = Date.now();
     if (m && m.epoch === this.epoch && now - m.time < this.statInterval) return m;
     const files = this.reachable(root);
+    const prov = this.provider(root, files);
+    if (prov) {
+      const have = new Set(files.map((f) => this.key(f.file)));
+      for (const f of this.reachable(prov)) if (!have.has(this.key(f.file))) files.push(f);
+    }
     const reached = new Set(files.map((f) => this.key(f.file)));
     for (const p of this.overlayPaths()) {
       if (reached.has(this.key(p))) continue;

@@ -27,7 +27,7 @@ Außerhalb der Domain: `kernel/deskcore.tmxl` (die Seite des ersten
 Kerns), `kernel/pterm.tmxl` (Shell-Bereiche von Programmen, die in
 `desk` zeichnen), `kernel/net/remote.tmxl` (die Betrachter),
 `kernel/unlock.tmxl` (die Passphrase-Abfrage, die in `desk` zeichnet),
-`kernel/ps2.tmxl` (die Ringe, jetzt geteilt). `kernel/term.tmxl` und
+`kernel/arch/x86/ps2.tmxl` (die Ringe, jetzt geteilt). `kernel/term.tmxl` und
 `kernel/dialog.tmxl` haben keine Statics: Was sie zeichnen, erreicht
 `desk`, also werden sie darin aufgerufen.
 
@@ -147,7 +147,7 @@ zwei von vier Läufen die Zeigerbewegung beim Ziehen eines Fensters.
 - Hooks: Die Fenster-Hooks von proc zeigen auf `desk_prog_*`,
   `proc_shell_open` auf `desk_open_shell_at`, dessen Verzeichnis in
   `desk_shell_cwd` auf die Shell wartet; die PS/2-Handler setzen
-  `ps2_kick` und rufen `ps2_irq_wake` (→ `desk_wake_idle`);
+  `ps2_kick` (seit M85c über `arch_input_kicked` gelesen) und rufen `ps2_irq_wake` (seit M85c über `arch_input_wake` gesetzt) (→ `desk_wake_idle`);
   `desk_core_poll` ruft `desk_input_poll`.
 - `desktop_pump` fragt `sock_ip`, den Hostnamen und `clock_local` nur
   einmal pro Sekunde, da `clock_local` die RTC liest.

@@ -82,7 +82,7 @@ test('shell.tmxl: record fields, constants, statics and procedures with their co
 
 test('desktop.tmxl: statics of record and procedure types', () => {
   const info = parseFile('kernel/desktop.tmxl');
-  assert.equal(info.uses.length, 11);
+  assert.equal(info.uses.length, 10);
   assert.equal(decl(info, 'desk_screen').typeText, 'Rect');
   const log = decl(info, 'desktop_log');
   assert.equal(log.type.k, 'proc');
@@ -93,8 +93,8 @@ test('desktop.tmxl: statics of record and procedure types', () => {
   assert.equal(decl(info, 'desk_wins').typeText, '[Window; 32]');
 });
 
-test('irq.tmxl: several fields on one line', () => {
-  const frame = decl(parseFile('kernel/irq.tmxl'), 'IrqFrame');
+test('ctx.tmxl: several fields on one line', () => {
+  const frame = decl(parseFile('kernel/arch/x86/ctx.tmxl'), 'IrqFrame');
   assert.equal(frame.fields.length, 22);
   assert.deepEqual(frame.fields.slice(0, 4).map((f) => f.name), ['r15', 'r14', 'r13', 'r12']);
   assert.equal(frame.fields[21].name, 'ss');
@@ -128,7 +128,7 @@ test('course examples: unions, case bindings, arenas, asm procs', () => {
 });
 
 test('exceptions.tmxl: handlers with vectors and an asm proc between them', () => {
-  const info = parseFile('kernel/exceptions.tmxl');
+  const info = parseFile('kernel/arch/x86/exceptions.tmxl');
   const handlers = info.decls.filter((d) => d.kind === 'handler');
   assert.equal(handlers.length, 32);
   assert.equal(handlers[0].vector, '0');

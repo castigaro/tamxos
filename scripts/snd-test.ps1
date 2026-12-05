@@ -1,4 +1,4 @@
-﻿# Checks TamXOs' own sound driver (M70) over SSH on the nested machine: one start with QEMU's HD Audio controller and its output codec, the boot line and snd naming the controller, the codec and its output path, programs/tone.tmxl playing its tone through the mixer to the speakers (the bytes played rising with little silence), and the plain start afterwards without a sound device.
+﻿# Checks TamXOs' own sound drivers (M70, M95) over SSH on the nested machine: one start with QEMU's HD Audio controller and its output codec, the boot line and snd naming the controller, the codec and its output path, programs/tone.tmxl playing its tone through the mixer to the speakers (the bytes played rising with little silence); one start with QEMU's USB sound card, the boot line and snd naming it and the tone played through it; and the plain start afterwards without a sound device.
 param(
     [string]$ServerHost = "",
     [string]$RemoteAlias = "",
@@ -81,9 +81,10 @@ function Wait-Log([string]$id, [string]$pattern, [int]$seconds) {
     return $log
 }
 
-# Restarts the container, with the one-shot HD Audio controller when asked, and returns the log of that boot once it booted.
-function Restart-Boot([bool]$hda) {
+# Restarts the container, with the one-shot HD Audio controller or USB sound card when asked, and returns the log of that boot once it booted.
+function Restart-Boot([bool]$hda, [bool]$usbAudio = $false) {
     if ($hda) { Server "docker exec $Container sh -c 'touch /data/hda'" | Out-Null }
+    if ($usbAudio) { Server "docker exec $Container sh -c 'touch /data/usbaudio'" | Out-Null }
     $since = (Server "date +%Y-%m-%dT%H:%M:%S").Trim()
     Server "docker restart $Container" | Out-Null
     $deadline = (Get-Date).AddSeconds($BootSeconds)
@@ -141,7 +142,23 @@ $ps = Remote "ps"
 Check ($ps -match "(?m)^\s*$toneId \S+\s+done 0\s") "tone.tmxl ended as done 0" $ps
 $toneId = "0"
 
-# 4: the plain start has no sound device.
+# 4: a start with QEMU's USB sound card: the boot log and snd name it, and the tone plays through it at 48 kHz stereo (M95).
+$log = Restart-Boot $false $true
+Check ($log -match "run-qemu: one-shot usb sound card") "QEMU started with the USB sound card" (Lines-Of $log "run-qemu:")
+Check ($log -match "usb: audio 46f4:0002 on xhci\d+ port \d+, 48000 Hz stereo") "the boot log names the USB sound card" (Lines-Of $log "usb:")
+$snd = Remote "snd"
+Check ($snd -match "snd: usb audio 46f4:0002 48000 Hz stereo, played 0 bytes") "snd names the card before any sound" $snd
+$toneId = Started (Remote "start /programs/tone.tmxl 5")
+Check ($toneId -ne "0") "tone.tmxl started for the card" ""
+$tlog = Wait-Log $toneId "tone: \d+ bytes" 30
+Check ($tlog -match "tone: sound to the speakers") "the tone goes to the speakers, the card" $tlog
+Start-Sleep -Seconds 2
+$snd = Remote "snd"
+Check ($snd -match "played (\d+) bytes" -and [int]$Matches[1] -ge 800000) "the card played at least 800000 bytes ($(if ($snd -match 'played (\d+) bytes') { $Matches[1] } else { '?' }))" $snd
+Check ($snd -match "ran dry (\d+), longest wait (\d+) ms") "snd names how often the queue ran dry and the longest wait ($(if ($snd -match 'ran dry \d+, longest wait \d+ ms') { $Matches[0] } else { '?' }))" $snd
+$toneId = "0"
+
+# 5: the plain start has no sound device.
 $log = Restart-Boot $false
 Check ($log -match "hda: none") "the plain start names no HD Audio controller" (Lines-Of $log "hda:")
 $snd = Remote "snd"

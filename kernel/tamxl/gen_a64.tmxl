@@ -1,0 +1,1603 @@
+-- The AArch64 emitter of the code generator, a port of seed/src/lang/codegen/a64.rs: x0 is the accumulator, x1 the second register, x2 to x7 and x16, x17 scratch, x29 the frame pointer, and every push takes a 16-byte slot (ADR 0130); between operations of straight-line code the top of the machine stays in registers, as ga_acc, ga_sec and ga_pend say, and every label, jump, call and operation that knows only the plain shape settles it into x0 and x1 (ADR 0145).
+
+use "a64.tmxl"
+
+-- Register codes of the emitter: 0 to 30 are x registers, then sp and xzr; w registers add GA_W, and GA_WZR is the 32-bit zero register.
+const GA_SP: u64 = 31
+const GA_XZR: u64 = 32
+const GA_W: u64 = 64
+const GA_WZR: u64 = 96
+-- Floating-point register codes: d registers by number, s registers add GA_S.
+const GA_S: u64 = 64
+-- The frame pointer and the link register.
+const GA_FP: u64 = 29
+const GA_LR: u64 = 30
+-- dmb ish, oshld and oshst.
+const GA_ISH: u64 = 11
+const GA_OSHLD: u64 = 1
+const GA_OSHST: u64 = 2
+-- FPSR and FPCR as op0:op1:CRn:CRm:op2.
+const GA_FPSR: u64 = 0xDA21
+const GA_FPCR: u64 = 0xDA20
+-- The brk immediate of a division by zero.
+const GA_BRK_DIVIDE: u64 = 0xD1
+
+static ga_ops : [A64Operand; 5] in compile
+static ga_enc : A64Encoded in compile
+-- The start of the instruction just emitted.
+static ga_at : u64 in compile
+-- The memory operand ga_frame chose: its base register code and offset.
+static ga_mbase : u64 in compile
+static ga_moff : i64 in compile
+
+-- Where a value of the stack machine lies between two operations (ADR 0145): nowhere, in x0 or x1 (GA_AT_X plus the number), as an f64 in d0 or d1 (GA_AT_D plus the number), or, for the accumulator, on top of the machine stack.
+const GA_AT_NONE: u64 = 0
+const GA_AT_X: u64 = 1
+const GA_AT_D: u64 = 3
+const GA_AT_TOP: u64 = 5
+-- The accumulator, the second value and a push held back.
+static ga_acc : u64 in compile
+static ga_sec : u64 in compile
+static ga_pend : u64 in compile
+-- The operand registers ga_operands chose.
+static ga_left : u64 in compile
+static ga_right : u64 in compile
+-- The register that holds the index of each index check of the procedure, beside gen.tmxl's g_index_label.
+static ga_index_reg : [u8; 4096] in compile
+
+-- Operands.
+
+proc ga_r(i: u64, r: u64) in compile
+    if r == GA_SP then
+        a64_op_reg(&ga_ops[i], 31, true, true)
+    elif r == GA_XZR then
+        a64_op_reg(&ga_ops[i], 31, true, false)
+    elif r == GA_WZR then
+        a64_op_reg(&ga_ops[i], 31, false, false)
+    elif r >= GA_W then
+        a64_op_reg(&ga_ops[i], r - GA_W, false, false)
+    else
+        a64_op_reg(&ga_ops[i], r, true, false)
+    end
+end
+
+proc ga_f(i: u64, f: u64) in compile
+    if f >= GA_S then
+        a64_op_freg(&ga_ops[i], f - GA_S, A64_FS_S)
+    else
+        a64_op_freg(&ga_ops[i], f, A64_FS_D)
+    end
+end
+
+proc ga_m(i: u64, base: u64, mode: u64, off: i64) in compile
+    if base == GA_SP then
+        a64_op_mem(&ga_ops[i], 31, true, true, mode, off)
+    else
+        a64_op_mem(&ga_ops[i], base, true, false, mode, off)
+    end
+end
+
+-- Encodes the instruction in ga_ops at the current position.
+proc ga_emit(mn: u64, count: u64) -> bool in compile
+    ga_at <- g_pos
+    if not a64_encode(mn, &ga_ops[0], count, &g_out[g_pos], g_cap - g_pos, &ga_enc) then
+        return false
+    end
+    g_pos <- g_pos + 4
+    return true
+end
+
+proc ga_op0(mn: u64) -> bool in compile
+    return ga_emit(mn, 0)
+end
+
+proc ga_r1(mn: u64, a: u64) -> bool in compile
+    ga_r(0, a)
+    return ga_emit(mn, 1)
+end
+
+proc ga_i1(mn: u64, v: u64) -> bool in compile
+    a64_op_imm(&ga_ops[0], v as i64)
+    return ga_emit(mn, 1)
+end
+
+proc ga_rr(mn: u64, a: u64, b: u64) -> bool in compile
+    ga_r(0, a)
+    ga_r(1, b)
+    return ga_emit(mn, 2)
+end
+
+proc ga_rrr(mn: u64, a: u64, b: u64, c: u64) -> bool in compile
+    ga_r(0, a)
+    ga_r(1, b)
+    ga_r(2, c)
+    return ga_emit(mn, 3)
+end
+
+proc ga_rrrr(mn: u64, a: u64, b: u64, c: u64, d: u64) -> bool in compile
+    ga_r(0, a)
+    ga_r(1, b)
+    ga_r(2, c)
+    ga_r(3, d)
+    return ga_emit(mn, 4)
+end
+
+proc ga_ri(mn: u64, a: u64, v: i64) -> bool in compile
+    ga_r(0, a)
+    a64_op_imm(&ga_ops[1], v)
+    return ga_emit(mn, 2)
+end
+
+-- A register, an immediate and an lsl, for movz, movn and movk above the lowest chunk.
+proc ga_ri_lsl(mn: u64, a: u64, v: i64, amount: u64) -> bool in compile
+    ga_r(0, a)
+    a64_op_imm(&ga_ops[1], v)
+    a64_op_shift(&ga_ops[2], A64_LSL, amount)
+    return ga_emit(mn, 3)
+end
+
+proc ga_rri(mn: u64, a: u64, b: u64, v: i64) -> bool in compile
+    ga_r(0, a)
+    ga_r(1, b)
+    a64_op_imm(&ga_ops[2], v)
+    return ga_emit(mn, 3)
+end
+
+proc ga_rri_lsl12(mn: u64, a: u64, b: u64, v: i64) -> bool in compile
+    ga_r(0, a)
+    ga_r(1, b)
+    a64_op_imm(&ga_ops[2], v)
+    a64_op_shift(&ga_ops[3], A64_LSL, 12)
+    return ga_emit(mn, 4)
+end
+
+proc ga_rrr_shift(mn: u64, a: u64, b: u64, c: u64, kind: u64, amount: u64) -> bool in compile
+    ga_r(0, a)
+    ga_r(1, b)
+    ga_r(2, c)
+    a64_op_shift(&ga_ops[3], kind, amount)
+    return ga_emit(mn, 4)
+end
+
+proc ga_rii(mn: u64, a: u64, b: u64, v: i64, w: i64) -> bool in compile
+    ga_r(0, a)
+    ga_r(1, b)
+    a64_op_imm(&ga_ops[2], v)
+    a64_op_imm(&ga_ops[3], w)
+    return ga_emit(mn, 4)
+end
+
+proc ga_rm(mn: u64, r: u64, base: u64, mode: u64, off: i64) -> bool in compile
+    ga_r(0, r)
+    ga_m(1, base, mode, off)
+    return ga_emit(mn, 2)
+end
+
+proc ga_rrm(mn: u64, a: u64, b: u64, base: u64, mode: u64, off: i64) -> bool in compile
+    ga_r(0, a)
+    ga_r(1, b)
+    ga_m(2, base, mode, off)
+    return ga_emit(mn, 3)
+end
+
+proc ga_rcond(mn: u64, r: u64, c: u64) -> bool in compile
+    ga_r(0, r)
+    a64_op_cond(&ga_ops[1], c)
+    return ga_emit(mn, 2)
+end
+
+proc ga_rrrcond(mn: u64, a: u64, b: u64, c: u64, cond: u64) -> bool in compile
+    ga_r(0, a)
+    ga_r(1, b)
+    ga_r(2, c)
+    a64_op_cond(&ga_ops[3], cond)
+    return ga_emit(mn, 4)
+end
+
+proc ga_ff(mn: u64, a: u64, b: u64) -> bool in compile
+    ga_f(0, a)
+    ga_f(1, b)
+    return ga_emit(mn, 2)
+end
+
+proc ga_fff(mn: u64, a: u64, b: u64, c: u64) -> bool in compile
+    ga_f(0, a)
+    ga_f(1, b)
+    ga_f(2, c)
+    return ga_emit(mn, 3)
+end
+
+proc ga_fr(mn: u64, f: u64, r: u64) -> bool in compile
+    ga_f(0, f)
+    ga_r(1, r)
+    return ga_emit(mn, 2)
+end
+
+proc ga_rf(mn: u64, r: u64, f: u64) -> bool in compile
+    ga_r(0, r)
+    ga_f(1, f)
+    return ga_emit(mn, 2)
+end
+
+-- A floating-point register and a memory operand, for ldr and str of d and s registers.
+proc ga_fm(mn: u64, f: u64, base: u64, mode: u64, off: i64) -> bool in compile
+    ga_f(0, f)
+    ga_m(1, base, mode, off)
+    return ga_emit(mn, 2)
+end
+
+proc ga_mrs(r: u64, code: u64) -> bool in compile
+    ga_r(0, r)
+    a64_op_sysreg(&ga_ops[1], code)
+    return ga_emit(A64_MN_MRS, 2)
+end
+
+proc ga_msr(code: u64, r: u64) -> bool in compile
+    a64_op_sysreg(&ga_ops[0], code)
+    ga_r(1, r)
+    return ga_emit(A64_MN_MSR, 2)
+end
+
+proc ga_dmb(b: u64) -> bool in compile
+    a64_op_barrier(&ga_ops[0], b)
+    return ga_emit(A64_MN_DMB, 1)
+end
+
+-- Records the PC-relative field of the instruction just emitted as a reference to a label; the kind takes g_lref_end's place.
+proc ga_label_ref(label: u64) -> bool in compile
+    if ga_enc.rel == A64_REL_NONE then
+        return diag_error(0, 0, "internal error: no branch field")
+    end
+    if g_lref_count >= GEN_LREF_CAP then
+        return diag_error(g_file, 0, "too many jumps in one procedure")
+    end
+    g_lref_pos[g_lref_count] <- ga_at as u32
+    g_lref_end[g_lref_count] <- ga_enc.rel as u32
+    g_lref_label[g_lref_count] <- label as u32
+    g_lref_count <- g_lref_count + 1
+    return true
+end
+
+proc ga_bcond(c: u64, label: u64) -> bool in compile
+    a64_op_rel(&ga_ops[0], 0)
+    if not ga_emit(A64_MN_BCOND_BASE + c, 1) then return false end
+    return ga_label_ref(label)
+end
+
+-- cbz or cbnz of a register to a label.
+proc ga_cb(mn: u64, r: u64, label: u64) -> bool in compile
+    ga_r(0, r)
+    a64_op_rel(&ga_ops[1], 0)
+    if not ga_emit(mn, 2) then return false end
+    return ga_label_ref(label)
+end
+
+-- adrp and add put a symbol's address into a register.
+proc ga_addr_into(r: u64, sym: u64, index: u64) -> bool in compile
+    ga_r(0, r)
+    a64_op_rel(&ga_ops[1], 0)
+    if not ga_emit(A64_MN_ADRP, 2) then return false end
+    if not gen_add_fixup(ga_at, FIX_A64_BASE + A64_REL_ADRP, 0, sym, index, 0) then return false end
+    if not ga_rri(A64_MN_ADD, r, r, 0) then return false end
+    return gen_add_fixup(ga_at, FIX_A64_LO12, 0, sym, index, 0)
+end
+
+-- Loads a static slot's word into a register.
+proc ga_load_slot(r: u64, slot: u64) -> bool in compile
+    if not ga_addr_into(r, GSYM_STATIC, slot) then return false end
+    return ga_rm(A64_MN_LDR, r, r, A64_IDX_OFF, 0)
+end
+
+-- Puts a 64-bit constant into an x register: mov alone when movz, movn or a bitmask fits, else movz or movn and movk for every other chunk.
+proc ga_mov_imm(r: u64, v: u64) -> bool in compile
+    var zeros: u64 = 0
+    var ones: u64 = 0
+    for i in 0 .. 4 do
+        c = (v >> (16 * i)) & 0xFFFF
+        if c == 0 then zeros <- zeros + 1 end
+        if c == 0xFFFF then ones <- ones + 1 end
+    end
+    var nn: u64 = 0
+    var immr: u64 = 0
+    var imms: u64 = 0
+    if zeros >= 3 or ones >= 3 or a64_bitmask(v, true, &nn, &immr, &imms) then
+        return ga_ri(A64_MN_MOV, r, v as i64)
+    end
+    negative = ones > zeros
+    var fill: u64 = 0
+    if negative then fill <- 0xFFFF end
+    var first = true
+    for i in 0 .. 4 do
+        c = (v >> (16 * i)) & 0xFFFF
+        if c != fill then
+            var val = c
+            if first and negative then val <- ~c & 0xFFFF end
+            var mn = A64_MN_MOVK
+            if first then
+                mn <- A64_MN_MOVZ
+                if negative then mn <- A64_MN_MOVN end
+            end
+            if i == 0 then
+                if not ga_ri(mn, r, val as i64) then return false end
+            elif not ga_ri_lsl(mn, r, val as i64, 16 * i) then
+                return false
+            end
+            first <- false
+        end
+    end
+    return true
+end
+
+-- rd = rn + v, with sub for negative values and x17 when the value needs more than two immediates.
+proc ga_add_const(rd: u64, rn: u64, v: i64) -> bool in compile
+    var mn = A64_MN_ADD
+    var a = v as u64
+    if v < 0 then
+        mn <- A64_MN_SUB
+        a <- (0 - v) as u64
+    end
+    if a < 4096 then
+        if a == 0 and rd == rn then return true end
+        return ga_rri(mn, rd, rn, a as i64)
+    end
+    if a < 0x1000000 then
+        if not ga_rri_lsl12(mn, rd, rn, (a >> 12) as i64) then return false end
+        if a & 0xFFF != 0 then
+            return ga_rri(mn, rd, rd, (a & 0xFFF) as i64)
+        end
+        return true
+    end
+    if not ga_mov_imm(17, a) then return false end
+    return ga_rrr(mn, rd, rn, 17)
+end
+
+-- A frame slot as a memory operand in ga_mbase and ga_moff: x29 with the offset when it fits the unscaled form, else x16 holding the address.
+proc ga_frame(disp: i64) -> bool in compile
+    if disp >= 0 - 256 and disp < 256 then
+        ga_mbase <- GA_FP
+        ga_moff <- disp
+        return true
+    end
+    if not ga_add_const(16, GA_FP, disp) then return false end
+    ga_mbase <- 16
+    ga_moff <- 0
+    return true
+end
+
+proc ga_cmp_imm(r: u64, v: u64) -> bool in compile
+    if v < 4096 then
+        return ga_ri(A64_MN_CMP, r, v as i64)
+    end
+    if not ga_mov_imm(17, v) then return false end
+    return ga_rr(A64_MN_CMP, r, 17)
+end
+
+proc ga_push_reg(r: u64) -> bool in compile
+    return ga_rm(A64_MN_STR, r, GA_SP, A64_IDX_PRE, 0 - 16)
+end
+
+proc ga_pop_reg(r: u64) -> bool in compile
+    return ga_rm(A64_MN_LDR, r, GA_SP, A64_IDX_POST, 16)
+end
+
+-- Loads the value of type ty from [base + off] into register r, extended to 64 bits.
+proc ga_load_mem(base: u64, off: i64, ty: TypeId, r: u64) -> bool in compile
+    width = ty_width(ty)
+    ik = gen_int_kind(ty)
+    wr = GA_W + r
+    if width == 1 then
+        return ga_rm(A64_MN_LDRB, wr, base, A64_IDX_OFF, off)
+    end
+    if width == 2 and ik == IK_U16BE then
+        if not ga_rm(A64_MN_LDRH, wr, base, A64_IDX_OFF, off) then return false end
+        return ga_rr(A64_MN_REV16, wr, wr)
+    end
+    if width == 4 and ik == IK_U32BE then
+        if not ga_rm(A64_MN_LDR, wr, base, A64_IDX_OFF, off) then return false end
+        return ga_rr(A64_MN_REV, wr, wr)
+    end
+    if width == 2 then
+        return ga_rm(A64_MN_LDRH, wr, base, A64_IDX_OFF, off)
+    end
+    if width == 4 and ik == IK_I32 then
+        return ga_rm(A64_MN_LDRSW, r, base, A64_IDX_OFF, off)
+    end
+    if width == 4 then
+        return ga_rm(A64_MN_LDR, wr, base, A64_IDX_OFF, off)
+    end
+    return ga_rm(A64_MN_LDR, r, base, A64_IDX_OFF, off)
+end
+
+-- Sandbox: jumps to the trap unless [xr, xr + width) lies in [sys_low, sys_high); with by_count the count is in x2.
+proc ga_check_bounds(width: u64, by_count: bool, r: u64) -> bool in compile
+    if not gen_sandbox then return true end
+    trap = gen_trap_label()
+    if trap == GEN_NONE then return false end
+    slots = check_sys_services() as u64
+    if not ga_load_slot(16, slots + GEN_SYS_LOW) then return false end
+    if not ga_rr(A64_MN_CMP, r, 16) then return false end
+    if not ga_bcond(A64_LO, trap) then return false end
+    if not ga_load_slot(16, slots + GEN_SYS_HIGH) then return false end
+    if by_count then
+        if not ga_rrr(A64_MN_SUBS, 16, 16, 2) then return false end
+        if not ga_bcond(A64_LO, trap) then return false end
+    elif not ga_add_const(16, 16, 0 - width as i64) then
+        return false
+    end
+    if not ga_rr(A64_MN_CMP, r, 16) then return false end
+    return ga_bcond(A64_HI, trap)
+end
+
+-- Sandbox: the word at x0 lies in the program and on an 8-byte boundary.
+proc ga_check_word() -> bool in compile
+    if not gen_sandbox then return true end
+    if not ga_check_bounds(8, false, 0) then return false end
+    trap = gen_trap_label()
+    if trap == GEN_NONE then return false end
+    if not ga_ri(A64_MN_TST, 0, 7) then return false end
+    return ga_bcond(A64_NE, trap)
+end
+
+-- Writes zero to the x2 bytes from x3, eight at a time and the rest by byte; clobbers x2 and x3.
+proc ga_zero_bytes() -> bool in compile
+    return ga_move_loop(false, true)
+end
+
+-- Copies x2 bytes from x1 to x3 forward, eight at a time and the rest by byte, or with fill stores x4; with zero it stores the zero register; clobbers x1 to x4.
+proc ga_move_loop(fill: bool, zero: bool) -> bool in compile
+    bytes = gen_new_label()
+    byte = gen_new_label()
+    done = gen_new_label()
+    words = gen_new_label()
+    if words == GEN_NONE then return false end
+    var xs: u64 = 4
+    var ws: u64 = GA_W + 4
+    if zero then
+        xs <- GA_XZR
+        ws <- GA_WZR
+    end
+    if not ga_ri(A64_MN_CMP, 2, 8) then return false end
+    if not ga_bcond(A64_LO, bytes) then return false end
+    gen_bind(words)
+    if not fill and not zero then
+        if not ga_rm(A64_MN_LDR, 4, 1, A64_IDX_POST, 8) then return false end
+    end
+    if not ga_rm(A64_MN_STR, xs, 3, A64_IDX_POST, 8) then return false end
+    if not ga_rri(A64_MN_SUB, 2, 2, 8) then return false end
+    if not ga_ri(A64_MN_CMP, 2, 8) then return false end
+    if not ga_bcond(A64_HS, words) then return false end
+    gen_bind(bytes)
+    if not ga_cb(A64_MN_CBZ, 2, done) then return false end
+    gen_bind(byte)
+    if not fill and not zero then
+        if not ga_rm(A64_MN_LDRB, GA_W + 4, 1, A64_IDX_POST, 1) then return false end
+    end
+    if not ga_rm(A64_MN_STRB, ws, 3, A64_IDX_POST, 1) then return false end
+    if not ga_rri(A64_MN_SUBS, 2, 2, 1) then return false end
+    if not ga_bcond(A64_NE, byte) then return false end
+    gen_bind(done)
+    return true
+end
+
+-- Exchanges the rounding modes 1 and 2 in x0, between the order of float.rounding and FPCR's.
+proc ga_swap_rounding() -> bool in compile
+    if not ga_rrr_shift(A64_MN_EOR, 16, 0, 0, A64_LSR, 1) then return false end
+    if not ga_rri(A64_MN_AND, 16, 16, 1) then return false end
+    if not ga_rrr_shift(A64_MN_ORR, 16, 16, 16, A64_LSL, 1) then return false end
+    return ga_rrr(A64_MN_EOR, 0, 0, 16)
+end
+
+proc ga_fp_out(fk: u64) -> bool in compile
+    if fk == FK_F64 then return ga_rf(A64_MN_FMOV, 0, 0) end
+    return ga_rf(A64_MN_FMOV, GA_W + 0, GA_S + 0)
+end
+
+-- Clamps register r to at most hi, and with has_lo to at least lo, with cmp and csel.
+proc ga_clamp(has_lo: bool, lo: u64, hi: u64, signed: bool, r: u64) -> bool in compile
+    if not ga_mov_imm(16, hi) then return false end
+    if not ga_rr(A64_MN_CMP, r, 16) then return false end
+    var c = A64_LS
+    if signed then c <- A64_LE end
+    if not ga_rrrcond(A64_MN_CSEL, r, r, 16, c) then return false end
+    if has_lo then
+        if not ga_mov_imm(16, lo) then return false end
+        if not ga_rr(A64_MN_CMP, r, 16) then return false end
+        return ga_rrrcond(A64_MN_CSEL, r, r, 16, A64_GE)
+    end
+    return true
+end
+
+-- Truncates register r to a narrow integer type and extends it again.
+proc ga_normalize_reg(ty: TypeId, r: u64) -> bool in compile
+    if ty_kind(ty_plain(ty)) != TY_INT then
+        return true
+    end
+    ik = ty_int_kind(ty)
+    wr = GA_W + r
+    if ik == IK_U8 then return ga_rr(A64_MN_UXTB, wr, wr) end
+    if ik == IK_U16 then return ga_rr(A64_MN_UXTH, wr, wr) end
+    if ik == IK_U32 then return ga_rr(A64_MN_MOV, wr, wr) end
+    if ik == IK_I32 then return ga_rr(A64_MN_SXTW, r, wr) end
+    return true
+end
+
+-- The register cache (ADR 0145).
+
+-- Forgets the registers at the start of a procedure.
+proc ga_reset() in compile
+    ga_acc <- GA_AT_NONE
+    ga_sec <- GA_AT_NONE
+    ga_pend <- GA_AT_NONE
+end
+
+proc ga_in_reg(a: u64) -> bool in compile
+    return a >= GA_AT_X and a < GA_AT_TOP
+end
+
+proc ga_is_x(a: u64) -> bool in compile
+    return a == GA_AT_X or a == GA_AT_X + 1
+end
+
+proc ga_is_d(a: u64) -> bool in compile
+    return a == GA_AT_D or a == GA_AT_D + 1
+end
+
+-- The register number of a value in x0, x1, d0 or d1.
+proc ga_num(a: u64) -> u64 in compile
+    return (a - 1) & 1
+end
+
+proc ga_is_f64(ty: TypeId) -> bool in compile
+    return ty_float_kind(ty) == FK_F64
+end
+
+-- Writes a held-back value as a push from its x or d register.
+proc ga_spill(a: u64) -> bool in compile
+    if ga_is_d(a) then
+        return ga_fm(A64_MN_STR, ga_num(a), GA_SP, A64_IDX_PRE, 0 - 16)
+    end
+    return ga_push_reg(ga_num(a))
+end
+
+-- Moves a live second value into x1.
+proc ga_sec_to_x1() -> bool in compile
+    if ga_sec == GA_AT_X then
+        if not ga_rr(A64_MN_MOV, 1, 0) then return false end
+    elif ga_is_d(ga_sec) then
+        if not ga_rf(A64_MN_FMOV, 1, ga_num(ga_sec)) then return false end
+    end
+    if ga_sec != GA_AT_NONE then
+        ga_sec <- GA_AT_X + 1
+    end
+    return true
+end
+
+-- Brings the machine into its plain shape: no push held back, the accumulator in x0 and a live second value in x1.
+proc ga_settle() -> bool in compile
+    if ga_pend != GA_AT_NONE then
+        if not ga_spill(ga_pend) then return false end
+        ga_pend <- GA_AT_NONE
+    end
+    if ga_acc == GA_AT_TOP then
+        if not ga_sec_to_x1() then return false end
+        if not ga_pop_reg(0) then return false end
+        ga_acc <- GA_AT_X
+    end
+    if ga_acc == GA_AT_X + 1 and ga_sec == GA_AT_X then
+        if not ga_rr(A64_MN_MOV, 16, 0) then return false end
+        if not ga_rr(A64_MN_MOV, 0, 1) then return false end
+        if not ga_rr(A64_MN_MOV, 1, 16) then return false end
+    elif ga_acc == GA_AT_X + 1 then
+        if not ga_rr(A64_MN_MOV, 0, 1) then return false end
+        if not ga_sec_to_x1() then return false end
+    else
+        if not ga_sec_to_x1() then return false end
+        if ga_is_d(ga_acc) then
+            if not ga_rf(A64_MN_FMOV, 0, ga_num(ga_acc)) then return false end
+        end
+    end
+    ga_acc <- GA_AT_X
+    if ga_sec != GA_AT_NONE then
+        ga_sec <- GA_AT_X + 1
+    end
+    return true
+end
+
+-- Settles for an operation that knows only the plain shape; afterwards the second value is dead.
+proc ga_plain() -> bool in compile
+    if not ga_settle() then return false end
+    ga_sec <- GA_AT_NONE
+    return true
+end
+
+-- The register a value that replaces the accumulator goes to: the one a held-back push leaves free, else x0; GEN_NONE after an error.
+proc ga_leaf() -> u64 in compile
+    if ga_sec != GA_AT_NONE or ga_acc == GA_AT_TOP then
+        if not ga_settle() then return GEN_NONE end
+    end
+    if ga_in_reg(ga_pend) then
+        return 1 - ga_num(ga_pend)
+    end
+    return 0
+end
+
+-- The accumulator in an x register, settled when it lies nowhere or on the stack and moved out of its d register; GEN_NONE after an error.
+proc ga_acc_x() -> u64 in compile
+    if not ga_in_reg(ga_acc) then
+        if not ga_settle() then return GEN_NONE end
+    end
+    r = ga_num(ga_acc)
+    if ga_is_d(ga_acc) then
+        if not ga_rf(A64_MN_FMOV, r, r) then return GEN_NONE end
+        ga_acc <- GA_AT_X + r
+    end
+    return r
+end
+
+-- The accumulator as an f64 in a d register; GEN_NONE after an error.
+proc ga_acc_d() -> u64 in compile
+    if not ga_in_reg(ga_acc) then
+        if not ga_settle() then return GEN_NONE end
+    end
+    r = ga_num(ga_acc)
+    if not ga_is_d(ga_acc) then
+        if not ga_fr(A64_MN_FMOV, r, r) then return GEN_NONE end
+        ga_acc <- GA_AT_D + r
+    end
+    return r
+end
+
+-- The registers of the left and the right operand of a binary operator in ga_left and ga_right, x registers or with fp d registers: the right one is the second value, the left one the accumulator, popped into the other register when it lies on the stack.
+proc ga_operands(fp: bool) -> bool in compile
+    if ga_pend != GA_AT_NONE or not (ga_in_reg(ga_acc) or ga_acc == GA_AT_TOP) or not ga_in_reg(ga_sec) then
+        if not ga_settle() then return false end
+        ga_sec <- GA_AT_X + 1
+    end
+    r = ga_num(ga_sec)
+    if fp and not ga_is_d(ga_sec) then
+        if not ga_fr(A64_MN_FMOV, r, r) then return false end
+    elif not fp and ga_is_d(ga_sec) then
+        if not ga_rf(A64_MN_FMOV, r, r) then return false end
+    end
+    var l: u64 = 0
+    if ga_acc == GA_AT_TOP then
+        l <- 1 - r
+        if fp then
+            if not ga_fm(A64_MN_LDR, l, GA_SP, A64_IDX_POST, 16) then return false end
+        elif not ga_pop_reg(l) then
+            return false
+        end
+    else
+        l <- ga_num(ga_acc)
+        if fp and not ga_is_d(ga_acc) then
+            if not ga_fr(A64_MN_FMOV, l, l) then return false end
+        elif not fp and ga_is_d(ga_acc) then
+            if not ga_rf(A64_MN_FMOV, l, l) then return false end
+        end
+    end
+    ga_sec <- GA_AT_NONE
+    ga_left <- l
+    ga_right <- r
+    return true
+end
+
+-- The emitter's operations, as gen_emit.tmxl's ge_ procedures call them for aarch64.
+
+-- Binds a label of the lowering after settling (ADR 0145).
+proc ga_join(label: u64) -> bool in compile
+    if not ga_settle() then return false end
+    gen_bind(label)
+    return true
+end
+
+proc ga_jump(label: u64) -> bool in compile
+    if not ga_settle() then return false end
+    a64_op_rel(&ga_ops[0], 0)
+    if not ga_emit(A64_MN_B, 1) then return false end
+    return ga_label_ref(label)
+end
+
+proc ga_branch_zero(label: u64) -> bool in compile
+    if not ga_settle() then return false end
+    return ga_cb(A64_MN_CBZ, GA_W + 0, label)
+end
+
+proc ga_branch_nonzero(label: u64) -> bool in compile
+    if not ga_settle() then return false end
+    return ga_cb(A64_MN_CBNZ, GA_W + 0, label)
+end
+
+proc ga_resolve_labels() -> bool in compile
+    for i in 0 .. g_lref_count do
+        label = g_lref_label[i] as u64
+        if label >= g_label_count or g_labels[label] as u64 == GEN_NONE then
+            return diag_error(0, 0, "internal error: unbound label")
+        end
+        pos = g_lref_pos[i] as u64
+        var word: u64 = 0
+        for k in 0 .. 4 do
+            word <- word | (g_out[pos + k] as u64 << (8 * k))
+        end
+        var patched: u64 = 0
+        if not a64_patch(word, g_lref_end[i] as u64, g_labels[label] as i64 - pos as i64, &patched) then return false end
+        gen_patch32(pos, patched)
+    end
+    g_lref_count <- 0
+    g_label_count <- 0
+    return true
+end
+
+-- Keeps the loader's x0, zeroes bss and stack by a qword count that ga_patch_entry fills in, takes the stack and calls kmain with x0 as its argument (ADR 0132).
+proc ga_entry_boot(kmain: ProcIndex) -> bool in compile
+    ga_reset()
+    if not ga_rr(A64_MN_MOV, 19, 0) then return false end
+    if not ga_addr_into(0, GSYM_BSS_START, 0) then return false end
+    if not ga_ri(A64_MN_MOVZ, 1, 0) then return false end
+    if not ga_ri_lsl(A64_MN_MOVK, 1, 0, 16) then return false end
+    again = gen_new_label()
+    done = gen_new_label()
+    if done == GEN_NONE then return false end
+    if not ga_cb(A64_MN_CBZ, 1, done) then return false end
+    gen_bind(again)
+    if not ga_rm(A64_MN_STR, GA_XZR, 0, A64_IDX_POST, 8) then return false end
+    if not ga_rri(A64_MN_SUBS, 1, 1, 1) then return false end
+    if not ga_bcond(A64_NE, again) then return false end
+    gen_bind(done)
+    if not ga_addr_into(2, GSYM_STACK_TOP, 0) then return false end
+    if not ga_rr(A64_MN_MOV, GA_SP, 2) then return false end
+    if not ga_push_reg(19) then return false end
+    if not ga_call(kmain) then return false end
+    halt = gen_new_label()
+    if halt == GEN_NONE then return false end
+    gen_bind(halt)
+    if not ga_op0(A64_MN_WFI) then return false end
+    if not ga_jump(halt) then return false end
+    return ga_resolve_labels()
+end
+
+-- Saves the frame pointer and the link register, calls kmain with 0 as its argument and returns its result; entry is kmain's index plus one, or 0 for none.
+proc ga_entry_host(entry: u64) -> bool in compile
+    ga_reset()
+    if not ga_rrm(A64_MN_STP, GA_FP, GA_LR, GA_SP, A64_IDX_PRE, 0 - 16) then return false end
+    if not ga_rr(A64_MN_MOV, GA_FP, GA_SP) then return false end
+    if entry != 0 then
+        if not ga_push_reg(GA_XZR) then return false end
+        if not ga_call((entry - 1) as ProcIndex) then return false end
+        if not ga_rri(A64_MN_ADD, GA_SP, GA_SP, 16) then return false end
+    elif not ga_mov_imm(0, 0) then
+        return false
+    end
+    if not ga_rrm(A64_MN_LDP, GA_FP, GA_LR, GA_SP, A64_IDX_POST, 16) then return false end
+    return ga_op0(A64_MN_RET)
+end
+
+-- Assembles an asm proc's body in the AArch64 dialect in place at its offset in the code, so that align counts from the code start; its procedure and static names become fixups.
+proc ga_asm_proc(idx: ProcIndex) -> bool in compile
+    ga_reset()
+    body = proc_asm_body(idx)
+    saved = asm_is_extern
+    asm_is_extern <- gen_is_extern
+    ok = asm_assemble_a64(str_ptr(body), str_len(body), g_file, g_pos as i64, &g_out[g_pos], g_cap - g_pos)
+    asm_is_extern <- saved
+    if not ok then
+        diag_locate(g_file, proc_line(idx) + diag_error_line())
+        return false
+    end
+    base = g_pos
+    g_pos <- g_pos + asm_out_len()
+    for i in 0 .. asm_fixup_count() do
+        name = asm_fixup_symbol(i)
+        target = gen_symbol_by_name(name)
+        if target == 0 then
+            diag_begin(g_file, proc_line(idx))
+            diag_text("unknown symbol '")
+            diag_name(name)
+            diag_text("' in asm proc")
+            return diag_end()
+        end
+        if not gen_add_fixup(base + asm_fixup_pos(i), asm_fixup_kind(i), asm_fixup_size(i), target >> 32, target & 0xFFFFFFFF, asm_fixup_addend(i)) then
+            return false
+        end
+    end
+    return true
+end
+
+-- No boot stub, so nothing to patch.
+-- The boot stub starts with mov x19, x0, adrp, add, then movz x1 and movk x1, lsl #16, whose immediates take the qword count of bss and stack.
+proc ga_patch_entry(bss_size: u64) -> bool in compile
+    if g_pos < 20 or ga_word(0) != 0xAA0003F3 or ga_word(12) != 0xD2800001 or ga_word(16) != 0xF2A00001 then
+        return diag_error(0, 0, "internal error: unexpected entry stub shape")
+    end
+    qwords = (bss_size + 7) / 8
+    if qwords > 0xFFFFFFFF then
+        return diag_error(0, 0, "bss too large")
+    end
+    gen_patch32(12, ga_word(12) | ((qwords & 0xFFFF) << 5))
+    gen_patch32(16, ga_word(16) | ((qwords >> 16) << 5))
+    return true
+end
+
+-- The little-endian word at pos of the blob.
+proc ga_word(pos: u64) -> u64 in compile
+    return (g_out[pos] as u64) | ((g_out[pos + 1] as u64) << 8) | ((g_out[pos + 2] as u64) << 16) | ((g_out[pos + 3] as u64) << 24)
+end
+
+proc ga_stub(idx: ProcIndex, vector: u64) -> bool in compile
+    return diag_error(0, 0, "internal error: interrupt handlers are x86-64 only")
+end
+
+proc ga_prologue(frame: u64) -> bool in compile
+    ga_reset()
+    if not ga_rrm(A64_MN_STP, GA_FP, GA_LR, GA_SP, A64_IDX_PRE, 0 - 16) then return false end
+    if not ga_rr(A64_MN_MOV, GA_FP, GA_SP) then return false end
+    if frame > 0 then
+        return ga_add_const(GA_SP, GA_SP, 0 - frame as i64)
+    end
+    return true
+end
+
+-- The return sequence, then the trap block and the index sites' blocks, each of which moves its index into x0 first.
+proc ga_epilogue() -> bool in compile
+    if not ga_settle() then return false end
+    ga_reset()
+    if not ga_rr(A64_MN_MOV, GA_SP, GA_FP) then return false end
+    if not ga_rrm(A64_MN_LDP, GA_FP, GA_LR, GA_SP, A64_IDX_POST, 16) then return false end
+    if not ga_op0(A64_MN_RET) then return false end
+    slots = check_sys_services() as u64
+    if g_trap != GEN_NONE and gen_sandbox then
+        gen_bind(g_trap)
+        if not ga_load_slot(16, slots + GEN_SYS_TRAP) then return false end
+        if not ga_r1(A64_MN_BLR, 16) then return false end
+    end
+    if g_index_n == 0 then
+        return true
+    end
+    tail = gen_new_label()
+    if tail == GEN_NONE then return false end
+    for i in 0 .. g_index_n do
+        gen_bind(g_index_label[i] as u64)
+        if ga_index_reg[i] != 0 then
+            if not ga_rr(A64_MN_MOV, 0, ga_index_reg[i] as u64) then return false end
+        end
+        if not ga_mov_imm(1, g_index_line[i] as u64) then return false end
+        if not ga_mov_imm(2, g_index_len[i]) then return false end
+        if not ga_jump(tail) then return false end
+    end
+    g_index_n <- 0
+    gen_bind(tail)
+    if not ga_push_reg(0) then return false end
+    if not ga_push_reg(2) then return false end
+    if not ga_push_reg(1) then return false end
+    if not ga_addr_into(0, GSYM_BLOB, g_index_blob) then return false end
+    if not ga_push_reg(0) then return false end
+    if not ga_load_slot(16, slots + GEN_SYS_INDEX) then return false end
+    return ga_r1(A64_MN_BLR, 16)
+end
+
+proc ga_param_disp(i: u64) -> i64 in compile
+    return (16 + 16 * (g_param_count - 1 - i)) as i64
+end
+
+proc ga_imm(v: u64) -> bool in compile
+    r = ga_leaf()
+    if r == GEN_NONE then return false end
+    if not ga_mov_imm(r, v) then return false end
+    ga_acc <- GA_AT_X + r
+    return true
+end
+
+proc ga_addr_sym(sym: u64, index: u64) -> bool in compile
+    r = ga_leaf()
+    if r == GEN_NONE then return false end
+    if not ga_addr_into(r, sym, index) then return false end
+    ga_acc <- GA_AT_X + r
+    return true
+end
+
+proc ga_addr_frame(disp: i64) -> bool in compile
+    r = ga_leaf()
+    if r == GEN_NONE then return false end
+    if not ga_add_const(r, GA_FP, disp) then return false end
+    ga_acc <- GA_AT_X + r
+    return true
+end
+
+-- An f64 goes into a d register.
+proc ga_load_frame(disp: i64, ty: TypeId) -> bool in compile
+    r = ga_leaf()
+    if r == GEN_NONE then return false end
+    if not ga_frame(disp) then return false end
+    if ga_is_f64(ty) then
+        if not ga_fm(A64_MN_LDR, r, ga_mbase, A64_IDX_OFF, ga_moff) then return false end
+        ga_acc <- GA_AT_D + r
+        return true
+    end
+    if not ga_load_mem(ga_mbase, ga_moff, ty, r) then return false end
+    ga_acc <- GA_AT_X + r
+    return true
+end
+
+-- The accumulator is dead afterwards, as the lowering never reads it after a store.
+proc ga_store_frame(disp: i64) -> bool in compile
+    if not ga_in_reg(ga_acc) then
+        if not ga_settle() then return false end
+    end
+    r = ga_num(ga_acc)
+    if not ga_frame(disp) then return false end
+    if ga_is_d(ga_acc) then
+        if not ga_fm(A64_MN_STR, r, ga_mbase, A64_IDX_OFF, ga_moff) then return false end
+    elif not ga_rm(A64_MN_STR, r, ga_mbase, A64_IDX_OFF, ga_moff) then
+        return false
+    end
+    ga_acc <- GA_AT_NONE
+    return true
+end
+
+proc ga_zero_frame(disp: i64, size: u64, word: bool) -> bool in compile
+    if not ga_plain() then return false end
+    if word then
+        if not ga_frame(disp) then return false end
+        return ga_rm(A64_MN_STR, GA_XZR, ga_mbase, A64_IDX_OFF, ga_moff)
+    end
+    if not ga_add_const(3, GA_FP, disp) then return false end
+    if not ga_mov_imm(2, size) then return false end
+    return ga_zero_bytes()
+end
+
+-- Holds the push back while the accumulator lies in a register; a live second value forces a real push, which leaves x1 alone.
+proc ga_push() -> bool in compile
+    if ga_sec == GA_AT_NONE and ga_pend == GA_AT_NONE and ga_acc == GA_AT_TOP then
+        ga_acc <- GA_AT_NONE
+        return true
+    end
+    if ga_sec == GA_AT_NONE and ga_pend == GA_AT_NONE and ga_in_reg(ga_acc) then
+        ga_pend <- ga_acc
+    elif ga_sec == GA_AT_NONE and ga_in_reg(ga_pend) and ga_in_reg(ga_acc) then
+        if not ga_spill(ga_pend) then return false end
+        ga_pend <- ga_acc
+    else
+        if not ga_settle() then return false end
+        if not ga_push_reg(0) then return false end
+    end
+    ga_acc <- GA_AT_NONE
+    return true
+end
+
+proc ga_pop_second() -> bool in compile
+    if ga_sec == GA_AT_NONE then
+        if ga_in_reg(ga_pend) and (ga_acc == GA_AT_NONE or ga_in_reg(ga_acc)) then
+            ga_sec <- ga_pend
+            ga_pend <- GA_AT_NONE
+            return true
+        end
+        if ga_pend == GA_AT_NONE and ga_in_reg(ga_acc) then
+            r = 1 - ga_num(ga_acc)
+            if not ga_pop_reg(r) then return false end
+            ga_sec <- GA_AT_X + r
+            return true
+        end
+    end
+    if not ga_settle() then return false end
+    if not ga_pop_reg(1) then return false end
+    ga_sec <- GA_AT_X + 1
+    return true
+end
+
+-- The left operand stays on the stack until the operator pops it into the register it needs.
+proc ga_pop_left() -> bool in compile
+    if ga_sec == GA_AT_NONE and ga_in_reg(ga_acc) then
+        if ga_in_reg(ga_pend) then
+            ga_sec <- ga_acc
+            ga_acc <- ga_pend
+            ga_pend <- GA_AT_NONE
+            return true
+        end
+        if ga_pend == GA_AT_NONE then
+            ga_sec <- ga_acc
+            ga_acc <- GA_AT_TOP
+            return true
+        end
+    end
+    if not ga_settle() then return false end
+    ga_sec <- GA_AT_X
+    ga_acc <- GA_AT_TOP
+    return true
+end
+
+-- Loads from the address in the accumulator's register, an f64 into the d register of the same number; an mmio@ load is followed by dmb oshld.
+proc ga_load(space: u64, ty: TypeId) -> bool in compile
+    if space == SP_PORT then
+        return diag_error(0, 0, "internal error: port@ on aarch64")
+    end
+    r = ga_acc_x()
+    if r == GEN_NONE then return false end
+    if ga_is_f64(ty) and space != SP_MMIO then
+        if not ga_fm(A64_MN_LDR, r, r, A64_IDX_OFF, 0) then return false end
+        ga_acc <- GA_AT_D + r
+        return true
+    end
+    if not ga_load_mem(r, 0, ty, r) then return false end
+    if space == SP_MMIO then
+        return ga_dmb(GA_OSHLD)
+    end
+    return true
+end
+
+-- Stores the accumulator to the address in the second value's register; an mmio@ store is preceded by dmb oshst. The accumulator is dead afterwards.
+proc ga_store(space: u64, ty: TypeId) -> bool in compile
+    if space == SP_PORT then
+        return diag_error(0, 0, "internal error: port@ on aarch64")
+    end
+    ik = gen_int_kind(ty)
+    be = ik == IK_U16BE or ik == IK_U32BE
+    width = ty_width(ty)
+    var fits = ga_is_x(ga_acc)
+    if ga_is_d(ga_acc) then
+        fits <- width == 8 and not be
+    end
+    if ga_pend != GA_AT_NONE or not fits or not ga_is_x(ga_sec) then
+        if not ga_settle() then return false end
+        ga_sec <- GA_AT_X + 1
+    end
+    a = ga_num(ga_acc)
+    b = ga_num(ga_sec)
+    if space == SP_MMIO then
+        if not ga_dmb(GA_OSHST) then return false end
+    end
+    if ik == IK_U16BE then
+        if not ga_rr(A64_MN_REV16, GA_W + a, GA_W + a) then return false end
+    elif ik == IK_U32BE then
+        if not ga_rr(A64_MN_REV, GA_W + a, GA_W + a) then return false end
+    end
+    var ok = false
+    if ga_is_d(ga_acc) then
+        ok <- ga_fm(A64_MN_STR, a, b, A64_IDX_OFF, 0)
+    elif width == 1 then
+        ok <- ga_rm(A64_MN_STRB, GA_W + a, b, A64_IDX_OFF, 0)
+    elif width == 2 then
+        ok <- ga_rm(A64_MN_STRH, GA_W + a, b, A64_IDX_OFF, 0)
+    elif width == 4 then
+        ok <- ga_rm(A64_MN_STR, GA_W + a, b, A64_IDX_OFF, 0)
+    else
+        ok <- ga_rm(A64_MN_STR, a, b, A64_IDX_OFF, 0)
+    end
+    ga_acc <- GA_AT_NONE
+    ga_sec <- GA_AT_NONE
+    return ok
+end
+
+proc ga_add_imm(v: i64) -> bool in compile
+    r = ga_acc_x()
+    if r == GEN_NONE then return false end
+    return ga_add_const(r, r, v)
+end
+
+proc ga_scale(size: u64) -> bool in compile
+    r = ga_acc_x()
+    if r == GEN_NONE then return false end
+    if size != 0 and size & (size - 1) == 0 then
+        var k: u64 = 0
+        while (1 << k) != size do
+            k <- k + 1
+        end
+        return ga_rri(A64_MN_LSL, r, r, k as i64)
+    end
+    if not ga_mov_imm(16, size) then return false end
+    return ga_rrr(A64_MN_MUL, r, r, 16)
+end
+
+proc ga_add_second() -> bool in compile
+    return ga_binary(BIN_ADD, false)
+end
+
+proc ga_unary(op: u64) -> bool in compile
+    r = ga_acc_x()
+    if r == GEN_NONE then return false end
+    if op == UN_NEG then return ga_rr(A64_MN_NEG, r, r) end
+    if op == UN_BITNOT then return ga_rr(A64_MN_MVN, r, r) end
+    return ga_rri(A64_MN_EOR, GA_W + r, GA_W + r, 1)
+end
+
+-- Emits nothing, and leaves the registers alone, for types that need no truncation.
+proc ga_normalize(ty: TypeId) -> bool in compile
+    if ty_kind(ty_plain(ty)) != TY_INT then
+        return true
+    end
+    ik = ty_int_kind(ty)
+    if ik != IK_U8 and ik != IK_U16 and ik != IK_U32 and ik != IK_I32 then
+        return true
+    end
+    r = ga_acc_x()
+    if r == GEN_NONE then return false end
+    return ga_normalize_reg(ty, r)
+end
+
+-- Integer operators into x0; a division by zero reaches brk #0xD1, as x86 raises its divide error.
+proc ga_binary(op: u64, signed: bool) -> bool in compile
+    if not ga_operands(false) then return false end
+    l = ga_left
+    r = ga_right
+    ga_acc <- GA_AT_X
+    if op == BIN_ADD then return ga_rrr(A64_MN_ADD, 0, l, r) end
+    if op == BIN_SUB then return ga_rrr(A64_MN_SUB, 0, l, r) end
+    if op == BIN_MUL then return ga_rrr(A64_MN_MUL, 0, l, r) end
+    if op == BIN_DIV or op == BIN_REM then
+        ok = gen_new_label()
+        if ok == GEN_NONE then return false end
+        if not ga_cb(A64_MN_CBNZ, r, ok) then return false end
+        if not ga_i1(A64_MN_BRK, GA_BRK_DIVIDE) then return false end
+        gen_bind(ok)
+        var div = A64_MN_UDIV
+        if signed then div <- A64_MN_SDIV end
+        if op == BIN_DIV then
+            return ga_rrr(div, 0, l, r)
+        end
+        if not ga_rrr(div, 2, l, r) then return false end
+        return ga_rrrr(A64_MN_MSUB, 0, 2, r, l)
+    end
+    if op == BIN_SHL then return ga_rrr(A64_MN_LSL, 0, l, r) end
+    if op == BIN_SHR then
+        if signed then return ga_rrr(A64_MN_ASR, 0, l, r) end
+        return ga_rrr(A64_MN_LSR, 0, l, r)
+    end
+    if op == BIN_BITAND then return ga_rrr(A64_MN_AND, 0, l, r) end
+    if op == BIN_BITOR then return ga_rrr(A64_MN_ORR, 0, l, r) end
+    if op == BIN_BITXOR then return ga_rrr(A64_MN_EOR, 0, l, r) end
+    if not ga_rr(A64_MN_CMP, l, r) then return false end
+    var c = A64_EQ
+    if op == BIN_NE then
+        c <- A64_NE
+    elif op == BIN_LT then
+        c <- A64_LO
+        if signed then c <- A64_LT end
+    elif op == BIN_LE then
+        c <- A64_LS
+        if signed then c <- A64_LE end
+    elif op == BIN_GT then
+        c <- A64_HI
+        if signed then c <- A64_GT end
+    elif op == BIN_GE then
+        c <- A64_HS
+        if signed then c <- A64_GE end
+    end
+    return ga_rcond(A64_MN_CSET, 0, c)
+end
+
+-- Unary minus of a floating-point value flips its sign bit (ADR 0111): fneg in a d register, eor in an x or w register.
+proc ga_float_neg(fk: u64) -> bool in compile
+    if fk == FK_F64 and ga_is_d(ga_acc) then
+        n = ga_num(ga_acc)
+        return ga_ff(A64_MN_FNEG, n, n)
+    end
+    r = ga_acc_x()
+    if r == GEN_NONE then return false end
+    if fk == FK_F64 then
+        return ga_rri(A64_MN_EOR, r, r, 0x8000000000000000 as i64)
+    end
+    return ga_rri(A64_MN_EOR, GA_W + r, GA_W + r, 0x80000000)
+end
+
+-- An arithmetic operator or a comparison of floating-point values, the left one the accumulator and the right one the second value; an f64 result stays in d0, an f32 one goes to x0.
+proc ga_float_binary(op: u64, fk: u64) -> bool in compile
+    var a: u64 = 0
+    var l: u64 = 0
+    var r: u64 = 0
+    if fk == FK_F64 then
+        if not ga_operands(true) then return false end
+        l <- ga_left
+        r <- ga_right
+    else
+        if not ga_operands(false) then return false end
+        if not ga_fr(A64_MN_FMOV, GA_S + ga_left, GA_W + ga_left) then return false end
+        if not ga_fr(A64_MN_FMOV, GA_S + ga_right, GA_W + ga_right) then return false end
+        a <- GA_S + 0
+        l <- GA_S + ga_left
+        r <- GA_S + ga_right
+    end
+    var arith: u64 = 0
+    if op == BIN_ADD then
+        arith <- A64_MN_FADD
+    elif op == BIN_SUB then
+        arith <- A64_MN_FSUB
+    elif op == BIN_MUL then
+        arith <- A64_MN_FMUL
+    elif op == BIN_DIV then
+        arith <- A64_MN_FDIV
+    end
+    if arith != 0 then
+        if not ga_fff(arith, a, l, r) then return false end
+        if fk == FK_F64 then
+            ga_acc <- GA_AT_D
+            return true
+        end
+        ga_acc <- GA_AT_X
+        return ga_fp_out(fk)
+    end
+    ga_acc <- GA_AT_X
+    if not ga_ff(A64_MN_FCMP, l, r) then return false end
+    var c = A64_GE
+    if op == BIN_EQ then
+        c <- A64_EQ
+    elif op == BIN_NE then
+        c <- A64_NE
+    elif op == BIN_LT then
+        c <- A64_MI
+    elif op == BIN_LE then
+        c <- A64_LS
+    elif op == BIN_GT then
+        c <- A64_GT
+    end
+    return ga_rcond(A64_MN_CSET, 0, c)
+end
+
+-- as from or to floating point in the accumulator's register, as the seed's float_convert: scvtf and ucvtf round once, fcvtzs and fcvtzu truncate and saturate with NaN as 0, narrower kinds are clamped, and an f64 result stays in its d register.
+proc ga_float_convert(from: TypeId, to: TypeId) -> bool in compile
+    a = ty_float_kind(from)
+    b = ty_float_kind(to)
+    if a != 0 and b != 0 then
+        if a == b then
+            return true
+        end
+        if a == FK_F32 then
+            r = ga_acc_x()
+            if r == GEN_NONE then return false end
+            if not ga_fr(A64_MN_FMOV, GA_S + r, GA_W + r) then return false end
+            if not ga_ff(A64_MN_FCVT, r, GA_S + r) then return false end
+            ga_acc <- GA_AT_D + r
+            return true
+        end
+        r = ga_acc_d()
+        if r == GEN_NONE then return false end
+        if not ga_ff(A64_MN_FCVT, GA_S + r, r) then return false end
+        if not ga_rf(A64_MN_FMOV, GA_W + r, GA_S + r) then return false end
+        ga_acc <- GA_AT_X + r
+        return true
+    end
+    if b != 0 then
+        r = ga_acc_x()
+        if r == GEN_NONE then return false end
+        var cvt = A64_MN_SCVTF
+        if ty_is_int(from) and ty_int_kind(from) == IK_U64 then cvt <- A64_MN_UCVTF end
+        if b == FK_F64 then
+            if not ga_fr(cvt, r, r) then return false end
+            ga_acc <- GA_AT_D + r
+            return true
+        end
+        if not ga_fr(cvt, GA_S + r, r) then return false end
+        return ga_rf(A64_MN_FMOV, GA_W + r, GA_S + r)
+    end
+    if a != 0 then
+        var k = IK_U64
+        if ty_is_int(to) then
+            k <- ik_view(ty_int_kind(to))
+        end
+        var r: u64 = 0
+        var src: u64 = 0
+        if a == FK_F64 then
+            r <- ga_acc_d()
+            if r == GEN_NONE then return false end
+            src <- r
+        else
+            r <- ga_acc_x()
+            if r == GEN_NONE then return false end
+            if not ga_fr(A64_MN_FMOV, GA_S + r, GA_W + r) then return false end
+            src <- GA_S + r
+        end
+        signed = k == IK_I32 or k == IK_I64
+        var mn = A64_MN_FCVTZU
+        if signed then mn <- A64_MN_FCVTZS end
+        if not ga_rf(mn, r, src) then return false end
+        ga_acc <- GA_AT_X + r
+        if k == IK_U8 then
+            if not ga_clamp(false, 0, 255, false, r) then return false end
+        elif k == IK_U16 then
+            if not ga_clamp(false, 0, 65535, false, r) then return false end
+        elif k == IK_U32 then
+            if not ga_clamp(false, 0, 0xFFFFFFFF, false, r) then return false end
+        elif k == IK_I32 then
+            if not ga_clamp(true, 0xFFFFFFFF80000000, 0x7FFFFFFF, true, r) then return false end
+        end
+        return ga_normalize_reg(to, r)
+    end
+    return ga_normalize(to)
+end
+
+proc ga_float_sqrt(fk: u64) -> bool in compile
+    if fk == FK_F64 then
+        n = ga_acc_d()
+        if n == GEN_NONE then return false end
+        return ga_ff(A64_MN_FSQRT, n, n)
+    end
+    r = ga_acc_x()
+    if r == GEN_NONE then return false end
+    if not ga_fr(A64_MN_FMOV, GA_S + r, GA_W + r) then return false end
+    if not ga_ff(A64_MN_FSQRT, GA_S + r, GA_S + r) then return false end
+    return ga_rf(A64_MN_FMOV, GA_W + r, GA_S + r)
+end
+
+-- The flags of FPSR in MXCSR's bit order and the rounding mode of FPCR in MXCSR's order.
+proc ga_float_env(intr: u64) -> bool in compile
+    if not ga_plain() then return false end
+    if intr == INTR_FFLAGS then
+        if not ga_mrs(0, GA_FPSR) then return false end
+        if not ga_rri(A64_MN_AND, 16, 0, 1) then return false end
+        if not ga_rri(A64_MN_LSR, 17, 0, 6) then return false end
+        if not ga_rri(A64_MN_AND, 17, 17, 2) then return false end
+        if not ga_rrr(A64_MN_ORR, 16, 16, 17) then return false end
+        if not ga_rri(A64_MN_LSL, 17, 0, 1) then return false end
+        if not ga_rri(A64_MN_AND, 17, 17, 0x3C) then return false end
+        return ga_rrr(A64_MN_ORR, 0, 16, 17)
+    end
+    if intr == INTR_FROUNDING then
+        if not ga_mrs(0, GA_FPCR) then return false end
+        if not ga_rii(A64_MN_UBFX, 0, 0, 22, 2) then return false end
+        return ga_swap_rounding()
+    end
+    if intr == INTR_FCLEAR_FLAGS then
+        if not ga_mrs(16, GA_FPSR) then return false end
+        if not ga_ri(A64_MN_MOV, 17, 0x9F) then return false end
+        if not ga_rrr(A64_MN_BIC, 16, 16, 17) then return false end
+        return ga_msr(GA_FPSR, 16)
+    end
+    if not ga_rri(A64_MN_AND, 0, 0, 3) then return false end
+    if not ga_swap_rounding() then return false end
+    if not ga_mrs(16, GA_FPCR) then return false end
+    if not ga_rri(A64_MN_AND, 16, 16, (~0xC00000) as i64) then return false end
+    if not ga_rrr_shift(A64_MN_ORR, 16, 16, 0, A64_LSL, 22) then return false end
+    return ga_msr(GA_FPCR, 16)
+end
+
+proc ga_call(idx: ProcIndex) -> bool in compile
+    if not ga_plain() then return false end
+    a64_op_rel(&ga_ops[0], 0)
+    if not ga_emit(A64_MN_BL, 1) then return false end
+    return gen_add_fixup(ga_at, FIX_A64_BASE + A64_REL_B26, 0, GSYM_PROC, idx as u64, 0)
+end
+
+proc ga_call_value() -> bool in compile
+    if not ga_plain() then return false end
+    return ga_r1(A64_MN_BLR, 0)
+end
+
+proc ga_drop_args(count: u64) -> bool in compile
+    if not ga_plain() then return false end
+    return ga_add_const(GA_SP, GA_SP, (16 * count) as i64)
+end
+
+proc ga_call_service(slot: u64, args: u64) -> bool in compile
+    if not ga_plain() then return false end
+    if not ga_load_slot(16, slot) then return false end
+    if not ga_r1(A64_MN_BLR, 16) then return false end
+    return ga_add_const(GA_SP, GA_SP, (16 * args) as i64)
+end
+
+proc ga_for_test(cdisp: i64, ldisp: i64, signed: bool, end_l: u64) -> bool in compile
+    if not ga_plain() then return false end
+    if not ga_frame(cdisp) then return false end
+    if not ga_rm(A64_MN_LDR, 0, ga_mbase, A64_IDX_OFF, ga_moff) then return false end
+    if not ga_frame(ldisp) then return false end
+    if not ga_rm(A64_MN_LDR, 1, ga_mbase, A64_IDX_OFF, ga_moff) then return false end
+    if not ga_rr(A64_MN_CMP, 0, 1) then return false end
+    if signed then return ga_bcond(A64_GE, end_l) end
+    return ga_bcond(A64_HS, end_l)
+end
+
+proc ga_for_step(cdisp: i64) -> bool in compile
+    if not ga_plain() then return false end
+    if not ga_frame(cdisp) then return false end
+    if not ga_rm(A64_MN_LDR, 0, ga_mbase, A64_IDX_OFF, ga_moff) then return false end
+    if not ga_rri(A64_MN_ADD, 0, 0, 1) then return false end
+    return ga_rm(A64_MN_STR, 0, ga_mbase, A64_IDX_OFF, ga_moff)
+end
+
+proc ga_branch_tag(tag: u64, equal: bool, label: u64) -> bool in compile
+    if not ga_plain() then return false end
+    if not ga_rm(A64_MN_LDR, 16, 0, A64_IDX_OFF, 0) then return false end
+    if not ga_cmp_imm(16, tag) then return false end
+    if equal then return ga_bcond(A64_EQ, label) end
+    return ga_bcond(A64_NE, label)
+end
+
+proc ga_is_tag(tag: u64) -> bool in compile
+    if not ga_plain() then return false end
+    if not ga_rm(A64_MN_LDR, 16, 0, A64_IDX_OFF, 0) then return false end
+    if not ga_cmp_imm(16, tag) then return false end
+    return ga_rcond(A64_MN_CSET, 0, A64_EQ)
+end
+
+proc ga_load_payload() -> bool in compile
+    if not ga_plain() then return false end
+    return ga_rm(A64_MN_LDR, 0, 0, A64_IDX_OFF, 8)
+end
+
+-- The accumulator to the payload word at the second value's address, which stays for the tag's store.
+proc ga_store_payload() -> bool in compile
+    if ga_pend != GA_AT_NONE or not ga_in_reg(ga_acc) or not ga_is_x(ga_sec) then
+        if not ga_settle() then return false end
+        ga_sec <- GA_AT_X + 1
+    end
+    a = ga_num(ga_acc)
+    b = ga_num(ga_sec)
+    var ok = false
+    if ga_is_d(ga_acc) then
+        ok <- ga_fm(A64_MN_STR, a, b, A64_IDX_OFF, 8)
+    else
+        ok <- ga_rm(A64_MN_STR, a, b, A64_IDX_OFF, 8)
+    end
+    ga_acc <- GA_AT_NONE
+    return ok
+end
+
+proc ga_store_tag(tag: u64) -> bool in compile
+    if ga_pend != GA_AT_NONE or not ga_is_x(ga_sec) then
+        if not ga_settle() then return false end
+        ga_sec <- GA_AT_X + 1
+    end
+    b = ga_num(ga_sec)
+    if not ga_mov_imm(16, tag) then return false end
+    ga_sec <- GA_AT_NONE
+    return ga_rm(A64_MN_STR, 16, b, A64_IDX_OFF, 0)
+end
+
+proc ga_check_addr(width: u64) -> bool in compile
+    if not gen_sandbox then return true end
+    r = ga_acc_x()
+    if r == GEN_NONE then return false end
+    return ga_check_bounds(width, false, r)
+end
+
+-- Index check, with the index in the accumulator's register: cmp with the length and b.hs to a block of its own after the epilogue, or b.hi when the index may equal the length.
+proc ga_check_index(n: u64, line: u64, blob: u64, end_ok: bool) -> bool in compile
+    r = ga_acc_x()
+    if r == GEN_NONE then return false end
+    if not ga_cmp_imm(r, n) then return false end
+    label = gen_index_site(n, line, blob)
+    if label == GEN_NONE then return false end
+    ga_index_reg[g_index_n - 1] <- r as u8
+    if end_ok then return ga_bcond(A64_HI, label) end
+    return ga_bcond(A64_HS, label)
+end
+
+proc ga_arena_used(counter: u64) -> bool in compile
+    if not ga_plain() then return false end
+    return ga_load_slot(0, counter)
+end
+
+-- x1 points at the counter, x2 holds the used count; the new elements are zeroed from x3 and their address returned.
+proc ga_arena_new(counter: u64, count: u64, size: u64) -> bool in compile
+    if not ga_plain() then return false end
+    full = gen_new_label()
+    done = gen_new_label()
+    if full == GEN_NONE or done == GEN_NONE then return false end
+    if not ga_addr_into(1, GSYM_STATIC, counter) then return false end
+    if not ga_rm(A64_MN_LDR, 2, 1, A64_IDX_OFF, 0) then return false end
+    if not ga_mov_imm(3, count) then return false end
+    if not ga_rrr(A64_MN_SUB, 3, 3, 2) then return false end
+    if not ga_rr(A64_MN_CMP, 0, 3) then return false end
+    if not ga_bcond(A64_HI, full) then return false end
+    if not ga_rrr(A64_MN_ADD, 4, 2, 0) then return false end
+    if not ga_rm(A64_MN_STR, 4, 1, A64_IDX_OFF, 0) then return false end
+    if not ga_mov_imm(5, size) then return false end
+    if not ga_rrr(A64_MN_MUL, 4, 2, 5) then return false end
+    if not ga_rrr(A64_MN_MUL, 2, 0, 5) then return false end
+    if not ga_addr_into(3, GSYM_STATIC, counter + 1) then return false end
+    if not ga_rrr(A64_MN_ADD, 3, 3, 4) then return false end
+    if not ga_rr(A64_MN_MOV, 0, 3) then return false end
+    if not ga_zero_bytes() then return false end
+    if not ga_jump(done) then return false end
+    gen_bind(full)
+    if not ga_mov_imm(0, 0) then return false end
+    gen_bind(done)
+    return true
+end
+
+proc ga_zero_static(slot: u64, size: u64) -> bool in compile
+    if not ga_plain() then return false end
+    if not ga_addr_into(3, GSYM_STATIC, slot) then return false end
+    if not ga_mov_imm(2, size) then return false end
+    return ga_zero_bytes()
+end
+
+proc ga_zero_static_word(slot: u64) -> bool in compile
+    if not ga_plain() then return false end
+    if not ga_addr_into(16, GSYM_STATIC, slot) then return false end
+    return ga_rm(A64_MN_STR, GA_XZR, 16, A64_IDX_OFF, 0)
+end
+
+proc ga_atomic_load() -> bool in compile
+    if not ga_plain() then return false end
+    if not ga_check_word() then return false end
+    return ga_rm(A64_MN_LDAR, 0, 0, A64_IDX_OFF, 0)
+end
+
+-- An exclusive loop with the pointer and the expected value pushed and the new value in x0; dmb ish orders it like x86's locked instruction.
+proc ga_atomic_cas() -> bool in compile
+    if not ga_plain() then return false end
+    again = gen_new_label()
+    fail = gen_new_label()
+    done = gen_new_label()
+    if done == GEN_NONE then return false end
+    if not ga_rr(A64_MN_MOV, 2, 0) then return false end
+    if not ga_pop_reg(1) then return false end
+    if not ga_pop_reg(0) then return false end
+    if not ga_check_word() then return false end
+    gen_bind(again)
+    if not ga_rm(A64_MN_LDXR, 3, 0, A64_IDX_OFF, 0) then return false end
+    if not ga_rr(A64_MN_CMP, 3, 1) then return false end
+    if not ga_bcond(A64_NE, fail) then return false end
+    if not ga_rrm(A64_MN_STLXR, GA_W + 4, 2, 0, A64_IDX_OFF, 0) then return false end
+    if not ga_cb(A64_MN_CBNZ, GA_W + 4, again) then return false end
+    if not ga_dmb(GA_ISH) then return false end
+    if not ga_mov_imm(0, 1) then return false end
+    if not ga_jump(done) then return false end
+    gen_bind(fail)
+    if not ga_op0(A64_MN_CLREX) then return false end
+    if not ga_dmb(GA_ISH) then return false end
+    if not ga_mov_imm(0, 0) then return false end
+    gen_bind(done)
+    return true
+end
+
+-- stlr and dmb ish for store, an exclusive loop for swap and add, with the pointer pushed and the value in x0.
+proc ga_atomic_rmw(intr: u64) -> bool in compile
+    if not ga_plain() then return false end
+    if not ga_rr(A64_MN_MOV, 1, 0) then return false end
+    if not ga_pop_reg(0) then return false end
+    if not ga_check_word() then return false end
+    if intr == INTR_ATOMIC_STORE then
+        if not ga_rm(A64_MN_STLR, 1, 0, A64_IDX_OFF, 0) then return false end
+        return ga_dmb(GA_ISH)
+    end
+    again = gen_new_label()
+    if again == GEN_NONE then return false end
+    gen_bind(again)
+    if not ga_rm(A64_MN_LDXR, 2, 0, A64_IDX_OFF, 0) then return false end
+    var value: u64 = 1
+    if intr == INTR_ATOMIC_ADD then
+        if not ga_rrr(A64_MN_ADD, 3, 2, 1) then return false end
+        value <- 3
+    end
+    if not ga_rrm(A64_MN_STLXR, GA_W + 4, value, 0, A64_IDX_OFF, 0) then return false end
+    if not ga_cb(A64_MN_CBNZ, GA_W + 4, again) then return false end
+    if not ga_dmb(GA_ISH) then return false end
+    return ga_rr(A64_MN_MOV, 0, 2)
+end
+
+-- cpu.hlt waits with wfi, cpu.cli and cpu.sti mask and unmask IRQ and FIQ, cpu.pause is yield.
+proc ga_cpu(intr: u64) -> bool in compile
+    if not ga_plain() then return false end
+    if intr == INTR_HLT then return ga_op0(A64_MN_WFI) end
+    if intr == INTR_PAUSE then return ga_op0(A64_MN_YIELD) end
+    if intr == INTR_CLI or intr == INTR_STI then
+        var p = A64_PS_DAIFSET
+        if intr == INTR_STI then p <- A64_PS_DAIFCLR end
+        a64_op_pstate(&ga_ops[0], p)
+        a64_op_imm(&ga_ops[1], 3)
+        return ga_emit(A64_MN_MSR, 2)
+    end
+    return diag_error(g_file, 0, "internal error: a cpu intrinsic on aarch64 that only x86-64 has")
+end
+
+-- Loops eight bytes at a time, with the destination and the source or byte pushed and the count in x0; in sandbox mode both ranges are checked first.
+proc ga_copy_set(copy: bool) -> bool in compile
+    if not ga_plain() then return false end
+    if gen_sandbox then
+        if not ga_rr(A64_MN_MOV, 2, 0) then return false end
+        if copy then
+            if not ga_rm(A64_MN_LDR, 0, GA_SP, A64_IDX_OFF, 0) then return false end
+            if not ga_check_bounds(0, true, 0) then return false end
+        end
+        if not ga_rm(A64_MN_LDR, 0, GA_SP, A64_IDX_OFF, 16) then return false end
+        if not ga_check_bounds(0, true, 0) then return false end
+        if not ga_rr(A64_MN_MOV, 0, 2) then return false end
+    end
+    if not ga_rr(A64_MN_MOV, 2, 0) then return false end
+    if not ga_pop_reg(1) then return false end
+    if not ga_pop_reg(3) then return false end
+    if not copy then
+        if not ga_rri(A64_MN_AND, 4, 1, 0xFF) then return false end
+        if not ga_mov_imm(5, 0x0101010101010101) then return false end
+        if not ga_rrr(A64_MN_MUL, 4, 4, 5) then return false end
+    end
+    return ga_move_loop(not copy, false)
+end

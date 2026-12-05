@@ -1,0 +1,149 @@
+-- The PCIe root complex of the Raspberry Pi 4 and 400 (BCM2711): its registers, the configuration access and the link's start (M93, ADR 0142); learned from Linux's drivers/pci/controller/pcie-brcmstb.c, not copied (ADR 0119). boot.tmxl brings it up from the device tree.
+
+use "../../serial.tmxl"
+
+-- The registers' byte offsets from the bridge's base: a function beyond the root port through an index and a data window, the resets, the PHY, the bus's settings, the inbound windows (BAR1 to BAR3, low and high word each), the state, the outbound window, the class the root port shows and the inbound byte order.
+const BRCM_CFG_INDEX: u64 = 0x9000
+const BRCM_CFG_DATA: u64 = 0x8000
+const BRCM_SW_INIT: u64 = 0x9210
+const BRCM_HARD_DEBUG: u64 = 0x4204
+const BRCM_MISC_CTRL: u64 = 0x4008
+const BRCM_RC_BAR1: u64 = 0x402C
+const BRCM_STATUS: u64 = 0x4068
+const BRCM_WIN_LO: u64 = 0x400C
+const BRCM_WIN_HI: u64 = 0x4010
+const BRCM_WIN_BASE_LIMIT: u64 = 0x4070
+const BRCM_WIN_BASE_HI: u64 = 0x4080
+const BRCM_WIN_LIMIT_HI: u64 = 0x4084
+const BRCM_ID_VAL3: u64 = 0x043C
+const BRCM_VENDOR_REG1: u64 = 0x0188
+-- The root port's link status, in its PCIe capability at 0xAC.
+const BRCM_LINK_STATUS: u64 = 0x00BC
+const BRCM_REGS: u64 = 0x9310
+
+-- Bits of those registers.
+const BRCM_SW_PERST: u32 = 0x1
+const BRCM_SW_BRIDGE: u32 = 0x2
+const BRCM_SERDES_IDDQ: u32 = 0x08000000
+const BRCM_SCB_ACCESS: u32 = 0x1000
+const BRCM_READ_UR: u32 = 0x2000
+const BRCM_BURST: u32 = 0x300000
+const BRCM_RCB_MPS: u32 = 0x400
+const BRCM_RCB_64B: u32 = 0x80
+const BRCM_SCB0_SIZE: u32 = 0xF8000000
+const BRCM_STATUS_RC: u32 = 0x80
+const BRCM_STATUS_DL: u32 = 0x20
+const BRCM_STATUS_PHY: u32 = 0x10
+const BRCM_ENDIAN_BAR2: u32 = 0xC
+const BRCM_CLASS_BRIDGE: u32 = 0x060400
+
+-- The bridge's registers once it is up, 0 before, and whether its link came up.
+static a64_pcie_base : u64
+static a64_pcie_link : bool
+-- The microseconds the waits count, behind a hook so the host test runs on a clock of its own.
+static a64_pcie_clock : proc() -> u64 = arch_us
+
+-- Waits us microseconds by the clock.
+proc a64_pcie_delay(us: u64) in any
+    start = a64_pcie_clock()
+    while a64_pcie_clock() - start < us do end
+end
+
+-- The register at byte offset off of the bridge at base.
+proc a64_pcie_reg(base: u64, off: u64) -> mmio@u32 in any
+    return trust mmio@u32 (base + off)
+end
+
+-- The address of a dword of configuration space: the root port's own lies at the bridge's base, a function beyond it, only device 0 of a bus as behind a PCIe port, in the data window after its bus and function went to the index, with the link up, since an access without it aborts; 0 for none.
+proc a64_pcie_cfg_at(bus: u8, dev: u8, func: u8, offset: u64) -> u64 in any
+    base = a64_pcie_base
+    if base == 0 or offset >= 4096 or func > 7 then return 0 end
+    if bus == 0 then
+        if dev != 0 or func != 0 then return 0 end
+        return base + (offset & 0xFFC)
+    end
+    if dev != 0 or not a64_pcie_link then return 0 end
+    a64_pcie_reg(base, BRCM_CFG_INDEX)[0] <- (bus as u32) << 20 | (func as u32) << 12
+    return base + BRCM_CFG_DATA + (offset & 0xFFC)
+end
+
+proc a64_pcie_cfg_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
+    at = a64_pcie_cfg_at(bus, dev, func, offset)
+    if at == 0 then return 0xFFFFFFFF end
+    return (trust mmio@u32 at)[0]
+end
+
+proc a64_pcie_cfg_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
+    at = a64_pcie_cfg_at(bus, dev, func, offset)
+    if at != 0 then (trust mmio@u32 at)[0] <- value end
+end
+
+-- The field of an inbound window's size: 4 KiB to 32 KiB as 0x1C to 0x1F, 64 KiB to 64 GiB as 1 to 21, 0 (off) for any other.
+proc a64_pcie_bar_size(size: u64) -> u32 in any
+    var log: u64 = 0
+    while log < 63 and (1 as u64) << (log + 1) <= size do log <- log + 1 end
+    if log >= 12 and log <= 15 then return (log - 12 + 0x1C) as u32 end
+    if log >= 16 and log <= 36 then return (log - 15) as u32 end
+    return 0
+end
+
+-- The smallest power of two at or above v, 1 for 0.
+proc a64_pcie_pow2(v: u64) -> u64 in any
+    var p: u64 = 1
+    while p < v and p < (1 as u64) << 62 do p <- p << 1 end
+    return p
+end
+
+-- Brings up the root complex at base: the bridge out of reset, the PHY on, the inbound window BAR2 at bus address 0 over the first dma bytes of RAM, the class of a bridge, the outbound window [cpu, cpu + size) onto bus address bus, then PERST# off and the link awaited for up to 200 ms; false and a log line when the controller is not in root mode or the link stays down.
+proc a64_pcie_start(base: u64, cpu: u64, bus: u64, size: u64, dma: u64) -> bool in boot
+    sw = a64_pcie_reg(base, BRCM_SW_INIT)
+    sw[0] <- sw[0] | BRCM_SW_BRIDGE | BRCM_SW_PERST
+    a64_pcie_delay(200)
+    sw[0] <- sw[0] & ~BRCM_SW_BRIDGE
+    debug = a64_pcie_reg(base, BRCM_HARD_DEBUG)
+    debug[0] <- debug[0] & ~BRCM_SERDES_IDDQ
+    a64_pcie_delay(200)
+    ctrl = a64_pcie_reg(base, BRCM_MISC_CTRL)
+    ctrl[0] <- (ctrl[0] & ~BRCM_BURST) | BRCM_SCB_ACCESS | BRCM_READ_UR | BRCM_RCB_MPS | BRCM_RCB_64B
+    window = a64_pcie_pow2(dma)
+    for k in 0 .. 3 do
+        var low: u32 = 0
+        if k == 1 then low <- a64_pcie_bar_size(window) end
+        a64_pcie_reg(base, BRCM_RC_BAR1 + k * 8)[0] <- low
+        a64_pcie_reg(base, BRCM_RC_BAR1 + k * 8 + 4)[0] <- 0
+    end
+    if a64_pcie_reg(base, BRCM_STATUS)[0] & BRCM_STATUS_RC == 0 then
+        serial_line("pcie: the controller is not in root mode")
+        return false
+    end
+    var log: u64 = 0
+    while (1 as u64) << (log + 1) <= window do log <- log + 1 end
+    ctrl[0] <- (ctrl[0] & ~BRCM_SCB0_SIZE) | ((log - 15) as u32) << 27
+    id = a64_pcie_reg(base, BRCM_ID_VAL3)
+    id[0] <- (id[0] & 0xFF000000) | BRCM_CLASS_BRIDGE
+    a64_pcie_reg(base, BRCM_WIN_LO)[0] <- bus as u32
+    a64_pcie_reg(base, BRCM_WIN_HI)[0] <- (bus >> 32) as u32
+    first_mb = cpu >> 20
+    last_mb = (cpu + size - 1) >> 20
+    limits = a64_pcie_reg(base, BRCM_WIN_BASE_LIMIT)
+    limits[0] <- (limits[0] & 0x000F000F) | ((last_mb & 0xFFF) as u32) << 20 | ((first_mb & 0xFFF) as u32) << 4
+    high = a64_pcie_reg(base, BRCM_WIN_BASE_HI)
+    high[0] <- (high[0] & 0xFFFFFF00) | ((first_mb >> 12) & 0xFF) as u32
+    top = a64_pcie_reg(base, BRCM_WIN_LIMIT_HI)
+    top[0] <- (top[0] & 0xFFFFFF00) | ((last_mb >> 12) & 0xFF) as u32
+    order = a64_pcie_reg(base, BRCM_VENDOR_REG1)
+    order[0] <- order[0] & ~BRCM_ENDIAN_BAR2
+    sw[0] <- sw[0] & ~BRCM_SW_PERST
+    a64_pcie_delay(100000)
+    var waited: u64 = 0
+    up = BRCM_STATUS_DL | BRCM_STATUS_PHY
+    while a64_pcie_reg(base, BRCM_STATUS)[0] & up != up and waited < 100 do
+        a64_pcie_delay(5000)
+        waited <- waited + 5
+    end
+    if a64_pcie_reg(base, BRCM_STATUS)[0] & up != up then
+        serial_line("pcie: the link stays down")
+        return false
+    end
+    return true
+end

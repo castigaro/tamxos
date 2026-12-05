@@ -6,7 +6,7 @@ Entscheidung ist ADR 0105; diese Seite beschreibt, wie es gebaut ist.
 ## Die Worte
 
 `forward <Port>` ist ein Wort von `vm start` und von `/vm/<name>/start`
-wie `pci` und `shm` (`kernel/vmargs.tmxl`): Mehrere davon nennen
+wie `pci` und `shm` (`kernel/virt/vmargs.tmxl`): Mehrere davon nennen
 mehrere Ports, höchstens `VM_FWD_MAX` (4), `forward none` nennt keinen
 und nimmt auf der Kommandozeile die Ports einer Datei weg
 (`VmStartArgs.fwd_set`, wie `pci_set`); ein Port außerhalb von 1 bis
@@ -19,7 +19,7 @@ needs an admin`), da sie einen Port von TamXOs öffnen.
 
 ## Die Brücke
 
-`kernel/vmfwd.tmxl` hat keine Domäne: Der erste Kern treibt es aus der
+`kernel/virt/vmfwd.tmxl` hat keine Domäne: Der erste Kern treibt es aus der
 Hauptschleife (`vmfwd_poll`, nach `screenshare_poll`). `vm_start_linux`
 verweigert vor jeder Änderung einen Start, dessen Port TamXOs' eigener
 ist (`vmfwd_reserved`: 22, 80, 443, 5900 und 7, deren Dienste ihre
@@ -108,7 +108,7 @@ ergänzt ` woken <n>`, sobald es geschah.
 
 ## Tests
 
-- `kernel/tests/vmfwd_test.tmxl`: Attrappen beider Seiten: ein Port
+- `kernel/virt/tests/vmfwd_test.tmxl`: Attrappen beider Seiten: ein Port
   geöffnet und abgewiesen, solange belegt, eine Verbindung in eine
   Brücke genommen, die Anfrage `tcp 11434` gerahmt an den Dienst, Bytes
   in beide Richtungen weitergereicht, auch in Stücken, kein Lesen vom
@@ -116,10 +116,10 @@ ergänzt ` woken <n>`, sobald es geschah.
   die andere nach ihren Bytes schließt, ein Gast ohne freie
   vsock-Verbindung oder verschwunden, das Ende des Gasts, das alles
   schließt, und der Port eines zweiten Gasts.
-- `kernel/tests/vmargs_test.tmxl` 8: die forward-Worte, ihre Fehler, das
+- `kernel/virt/tests/vmargs_test.tmxl` 8: die forward-Worte, ihre Fehler, das
   Zusammenlegen und die zurückgeschriebene Form; `shell_test` 261: `vm
   default` mit forward-Worten und dem Fehlertext.
-- `kernel/tests/vmx_test.tmxl` 15 (0.68.1): `vmx_stalled` gilt nur auf
+- `kernel/virt/tests/vmx_test.tmxl` 15 (0.68.1): `vmx_stalled` gilt nur auf
   einem Kern, mit unveränderten Exits, nach der Grenze.
 - `scripts/guest-test.ps1` 5c: Der linux-Satz leitet Port 6000 zum
   TCP-Testmodus des Dienstes weiter, der im Gast gestartet wird; QEMU

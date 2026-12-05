@@ -5,7 +5,6 @@ use "link.tmxl"
 use "../virtio.tmxl"
 use "../pci.tmxl"
 use "../irq.tmxl"
-use "../intr.tmxl"
 
 const VIRTIO_NET_DEVICE: u16 = 0x1000
 -- The legacy device configuration starts at 0x14, or at 0x18 while MSI-X is enabled.
@@ -39,9 +38,8 @@ const VIRTIO_TX_COUNT: u64 = 256
 const VIRTIO_BUF_LEN: u64 = 2048
 const VIRTIO_IRQ_VECTOR: u64 = 43
 
-static vio8 : port@u8 in net
-static vio16 : port@u16 in net
-static vio32 : port@u32 in net
+-- The first port of the legacy I/O window.
+static vio_base : u64 in net
 
 static virtio_present : bool in net
 static virtio_irq_line : u8 in net
@@ -66,8 +64,8 @@ static virtio_rx_size_seen : u64 in net
 static virtio_tx_size_seen : u64 in net
 static virtio_msix_on : bool in net
 static virtio_cfg_offset : u64 in net = 0x14
--- The status port and its use for the INTx handler on the first core, which reads it to lower the line.
-static virtio_isr_port : port@u8
+-- The window's first port and its use for the INTx handler on the first core, which reads the status to lower the line.
+static virtio_isr_port : u64
 static virtio_isr_on : bool
 -- The control queue: its ring, the command's header, data and ack bytes, whether it works, and what it did.
 static virtio_ctrl_arena : [u8; 36864] in net
@@ -82,19 +80,19 @@ static virtio_log : proc(@u8, u64) in net in net = net_klog
 
 -- Reads width bytes (1, 2 or 4) at offset of the legacy I/O window.
 proc virtio_port_read(off: u64, width: u64) -> u32 in net
-    if width == 1 then return vio8[off] as u32 end
-    if width == 2 then return vio16[off / 2] as u32 end
-    return vio32[off / 4]
+    if width == 1 then return arch_io_read8(vio_base + off) as u32 end
+    if width == 2 then return arch_io_read16(vio_base + off) as u32 end
+    return arch_io_read32(vio_base + off)
 end
 
 -- Writes width bytes (1, 2 or 4) at offset of the legacy I/O window.
 proc virtio_port_write(off: u64, width: u64, v: u32) in net
     if width == 1 then
-        vio8[off] <- v as u8
+        arch_io_write8(vio_base + off, v as u8)
     elif width == 2 then
-        vio16[off / 2] <- v as u16
+        arch_io_write16(vio_base + off, v as u16)
     else
-        vio32[off / 4] <- v
+        arch_io_write32(vio_base + off, v)
     end
 end
 
@@ -162,18 +160,17 @@ proc virtio_net_init() -> bool in boot
     end
     if not ok then return false end
     pci_claim(dev)
-    msix = intr_mode == INTR_APIC and pci_msix_enable(dev, 0, VIRTIO_MSIX_VECTOR as u8)
+    arch_irq_attach(VIRTIO_IRQ_VECTOR, virtio_irq_intx)
+    msix = arch_msi_ok() and arch_irq_attach(VIRTIO_MSIX_VECTOR, virtio_irq_msix) and pci_msix_enable(dev, 0, VIRTIO_MSIX_VECTOR as u8)
     -- The configuration moves with the enable bit, whether or not the attempt above succeeded.
     enabled = pci_msix_enabled(dev)
     enter net do
         virtio_net_finish(msix, enabled)
     end
-    virtio_isr_port <- trust port@u8 ((dev.bar[0] & 0xFFFFFFFC) as u64)
+    virtio_isr_port <- (dev.bar[0] & 0xFFFFFFFC) as u64
     virtio_isr_on <- true
     -- INTx serves only the PIC; in APIC mode without MSI-X the timer tick wakes the main loop instead.
-    if intr_mode == INTR_PIC and dev.irq_line as u64 + IRQ_BASE as u64 == VIRTIO_IRQ_VECTOR then
-        intr_enable_isa(dev.irq_line)
-    end
+    arch_irq_line_on(dev.irq_line, VIRTIO_IRQ_VECTOR)
     return true
 end
 
@@ -186,9 +183,7 @@ proc virtio_net_start(dev: @PciDevice, reason: u64) -> bool in net
     bar0 = dev.bar[0]
     virtio_bar0 <- bar0
     base = (bar0 & 0xFFFFFFFC) as u64
-    vio8 <- trust port@u8 base
-    vio16 <- trust port@u16 base
-    vio32 <- trust port@u32 base
+    vio_base <- base
     virtio_irq_line <- dev.irq_line
 
     vio_w8(VIO8_STATUS, 0)
@@ -325,19 +320,19 @@ proc virtio_net_finish(msix: bool, enabled: bool) in net
     link_send <- virtio_send
 end
 
-handler virtio_irq at 43 (f: @IrqFrame)
+-- The INTx on vector 43; reading the ISR lowers the line.
+proc virtio_irq_intx() in irq
     net_irq()
     atomic.add(&virtio_irq_count, 1)
     if virtio_isr_on then
-        isr = virtio_isr_port[VIO8_ISR]
+        isr = arch_io_read8(virtio_isr_port + VIO8_ISR)
     end
-    intr_eoi(11)
 end
 
-handler virtio_msix at 48 (f: @IrqFrame)
+-- The MSI-X on vector 48.
+proc virtio_irq_msix() in irq
     net_irq()
     atomic.add(&virtio_irq_count, 1)
-    intr_eoi_vector()
 end
 
 -- Returns the start of the legacy device configuration for the state of the MSI-X enable bit.

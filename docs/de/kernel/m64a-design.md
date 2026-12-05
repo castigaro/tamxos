@@ -19,14 +19,14 @@ das Programm parst.
 
 | Datei | Was |
 | --- | --- |
-| `kernel/vm.tmxl` | `VmStream`, `vm_streams` (`VM_STREAMS` 8), `VM_STREAM_FIRST_MS`, `VM_STREAM_IDLE_MS`, `VM_ASK_NO_STREAM` 7, `VM_STREAM_WAIT`, `VM_STREAM_SHELL`; `vm_stream_open`, `vm_stream_step`, `vm_stream_sent`, `vm_stream_read`, `vm_stream_fail`, `vm_stream_close`, `vm_stream_close_pid`, `vm_stream_owned`, `vm_stream_at`, `vm_guest_find`; `VM_LINUX_MIB_MAX` 16384; der Name des Gasts, in `vm_start_linux` vermerkt |
-| `kernel/guest.tmxl` | `VM_RAM_LOW_TOP` `0xC0000000`, `VM_RAM_HIGH_BASE` `0x100000000`; die angehängten `Guest`-Felder `name` und `name_len` |
-| `kernel/ept.tmxl` | `EPT_MAX_BYTES` 16 GiB, `ept_ram_gpa`, `ept_build_split`; `ept_build` bildet den RAM unter 3 GiB und ab 4 GiB ab |
-| `kernel/vmboot.tmxl` | `vmboot_low`; `vmboot_layout` hält die initrd im unteren RAM, `vmboot_e820` schreibt einen fünften Eintrag für RAM über 4 GiB |
-| `kernel/proc.tmxl` | die Dienste 54 bis 57 (`PROC_SYS_GUEST_OPEN`, `_READ`, `_CLOSE`, `_FIND`), die Records `ProcGuestOpenReq`, `ProcGuestReadReq`, `ProcGuestFindReq`, `proc_guest_wait`, `proc_sys_guest_open`, `proc_sys_guest_read`, `proc_sys_guest_find`; `proc_end` schließt die Streams eines Programms |
+| `kernel/virt/vm.tmxl` | `VmStream`, `vm_streams` (`VM_STREAMS` 8), `VM_STREAM_FIRST_MS`, `VM_STREAM_IDLE_MS`, `VM_ASK_NO_STREAM` 7, `VM_STREAM_WAIT`, `VM_STREAM_SHELL`; `vm_stream_open`, `vm_stream_step`, `vm_stream_sent`, `vm_stream_read`, `vm_stream_fail`, `vm_stream_close`, `vm_stream_close_pid`, `vm_stream_owned`, `vm_stream_at`, `vm_guest_find`; `VM_LINUX_MIB_MAX` 16384; der Name des Gasts, in `vm_start_linux` vermerkt |
+| `kernel/virt/guest.tmxl` | `VM_RAM_LOW_TOP` `0xC0000000`, `VM_RAM_HIGH_BASE` `0x100000000`; die angehängten `Guest`-Felder `name` und `name_len` |
+| `kernel/virt/ept.tmxl` | `EPT_MAX_BYTES` 16 GiB, `ept_ram_gpa`, `ept_build_split`; `ept_build` bildet den RAM unter 3 GiB und ab 4 GiB ab |
+| `kernel/virt/vmboot.tmxl` | `vmboot_low`; `vmboot_layout` hält die initrd im unteren RAM, `vmboot_e820` schreibt einen fünften Eintrag für RAM über 4 GiB |
+| `kernel/proc.tmxl` | die Dienste 54 bis 57 (`PROC_SYS_GUEST_OPEN`, `_READ`, `_CLOSE`, `_FIND`), die Records `ProcGuestOpenReq`, `ProcGuestReadReq`, `ProcGuestFindReq`, `proc_guest_wait` (seit M85d `vmsys_wait` in `kernel/virt/vmsys.tmxl`), `proc_sys_guest_open` (seit M85d `virt_sys_guest_open`), `proc_sys_guest_read` (seit M85d `virt_sys_guest_read`), `proc_sys_guest_find` (seit M85d `virt_sys_guest_find`); `proc_end` schließt die Streams eines Programms |
 | `lib/sys.tmxl` | `SYS_GUEST_OPEN` 54, `SYS_GUEST_READ` 55, `SYS_GUEST_CLOSE` 56, `SYS_GUEST_FIND` 57 |
 | `lib/guest.tmxl` | `GUEST_E_NO_STREAM` 7, `GuestOpenReq`, `GuestReadReq`, `GuestFindReq`, `guest_open`, `guest_open_str`, `guest_read`, `guest_close`, `guest_find`, `guest_http` |
-| `kernel/shellvm.tmxl`, `kernel/shell.tmxl` | `vm stream <id> <request>` (`SHELL_JOB_STREAM` 6, `Shell.vm_stream`, `shell_vm_stream`, `shell_vm_stream_step`, `shell_vm_stream_text`), `vm: no free stream`, `SHELL_VM_DISK_MAX` 65536, die Usage- und Hilfezeilen |
+| `kernel/virt/shellvm.tmxl`, `kernel/shell.tmxl` | `vm stream <id> <request>` (`SHELL_JOB_STREAM` 6, `Shell.vm_stream`, `shell_vm_stream`, `shell_vm_stream_step`, `shell_vm_stream_text`), `vm: no free stream`, `SHELL_VM_DISK_MAX` 65536, die Usage- und Hilfezeilen |
 | `docker/guest/tamxd.c` | die Befehle `stream <n> <ms>` und `http <METHOD> <port> <path>`, der Testmodus `tamxd -t <port>` |
 | `docker/guest/Dockerfile`, `docker/guest/make-guest.sh` | `libcuda1` und `libnvidia-ptxjitcompiler1` in der gpu-initramfs; Ollama und `qwen2.5:0.5b`, im Image geholt, das Platten-Image `/out/gpu/disk` mit `/ollama/start.sh`; `/init` des gpu-Satzes hängt es ein und startet Ollama |
 | `programs/stream.tmxl` | liest für `guest-test` einen Stream des Testbefehls des Dienstes |
@@ -48,7 +48,7 @@ die Verbindung. Da das Ende ein Rahmen der Länge 0 ist, ist ein Rahmen
 der Länge 0 nie Daten, und der Dienst schickt nie eine leere Zeile als
 Rahmen.
 
-`kernel/vm.tmxl` hält `VM_STREAMS` 8 Streams in `vm_streams`, für alle
+`kernel/virt/vm.tmxl` hält `VM_STREAMS` 8 Streams in `vm_streams`, für alle
 Programme und Shells zusammen. Ein `VmStream` hält, ob er vergeben ist,
 seinen Besitzer (die Prozess-Id des Programms oder `VM_STREAM_SHELL` 0
 für eine Shell), einen `VmAsk` mit Platz, Gast, Verbindung, Phase,
@@ -514,10 +514,10 @@ Fallenlassen und die Grenzen.
   zurückgesetzten Anführungszeichen. Die Erwartungen an die Usage- und
   Hilfezeile, an die Größengrenzen (32768 und 65537 abgelehnt) und die
   Versionszeichenketten von 0.51.0 änderten sich.
-- `kernel/tests/ept_test.tmxl` (20, 21): der obere Bereich mit einer
+- `kernel/virt/tests/ept_test.tmxl` (20, 21): der obere Bereich mit einer
   unteren Grenze von 64 KiB, 26 Rahmen, PDPT-Eintrag 4, nichts im Loch,
   die Ablehnungen, die Grenze von 16 GiB.
-- `kernel/tests/vmboot_test.tmxl` (18, 19): 3136 MiB ergeben fünf
+- `kernel/virt/tests/vmboot_test.tmxl` (18, 19): 3136 MiB ergeben fünf
   e820-Einträge, genau 3 GiB vier; die initrd bleibt in einem Gast von
   16 GiB mit `initrd_max` `0xFFFFFFFF` unter 3 GiB.
 - `kernel/tests/apps_test.tmxl` (7): die JSON-Helfer – ein einfacher

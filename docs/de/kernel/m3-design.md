@@ -114,7 +114,7 @@ proc shell_reset(s: @Shell) in any
 
 Zeilenorientiert, spiegelt getippte Zeichen zurück, behandelt Backspace (8 und
 127) und CR (13) als Zeilenende und schreibt Zeilenenden als `\r\n`. Befehle:
-`help`, `version`, `uptime` (Ticks und Sekunden aus `pit_ticks()`), `mem`
+`help`, `version`, `uptime` (Ticks und Sekunden aus `arch_ticks()`), `mem`
 (`pmm_free_frames`, `pmm_total_frames`, `heap_used`, `heap_free`), `net` (die
 Zähler der Schichten von `net.tmxl`), `pci` (`pci_count` und die Gerätetabelle
 über `pci_device`), `echo <text>`, `ticks`, `clear` (ANSI `\x1b[2J\x1b[H`),

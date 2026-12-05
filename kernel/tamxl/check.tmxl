@@ -3,6 +3,7 @@
 use "types.tmxl"
 use "source.tmxl"
 use "float.tmxl"
+use "asm.tmxl"
 
 -- An index into the blob table: a string literal or an embedded file, 0-based in first-seen order.
 type BlobIndex = u64
@@ -246,6 +247,10 @@ static ck_sys_services : StaticIndex in compile
 static check_restricted : bool in compile
 -- A kernel build from a manifest refuses floating point (ADR 0111); set by the caller like check_restricted.
 static check_no_float : bool in compile
+-- The machine the program is built for (ADR 0119); x86-64 only features are refused for another, set by the caller like check_restricted.
+const TARGET_X86_64: u64 = 0
+const TARGET_AARCH64: u64 = 1
+static check_target : u64 in compile
 const CK_NO_FLOAT: str = "floating point is only for programs"
 
 -- Core-safety (ADR 0052): per procedure why it is not core-safe (CK_CORE_*) and the static's name, the intrinsic's name or the callee's index; the calls between procedures by name; the calls from core to any, checked once every body is known.
@@ -319,6 +324,21 @@ end
 proc ck_fail(line: u64, s: str) -> bool in any
     diag_begin(ck_file, line)
     diag_text(s)
+    return diag_end()
+end
+
+-- The name of a target as the manifest and --target write it.
+proc target_name(t: u64) -> str in any
+    if t == TARGET_AARCH64 then return "aarch64" end
+    return "x86_64"
+end
+
+-- A feature only x86-64 has, what naming it with its verb, refused for the build's target.
+proc ck_x86_only(line: u64, what: str) -> bool in compile
+    diag_begin(ck_file, line)
+    diag_text(what)
+    diag_text(" x86-64 only; this build targets ")
+    diag_text(target_name(check_target))
     return diag_end()
 end
 
@@ -1026,6 +1046,14 @@ proc ck_resolve_type(t: u64, line: u64) -> TypeId in compile
             ck_fail(line, "guest@ is not allowed in a run program")
             return 0
         end
+        if check_target != TARGET_X86_64 and sp == SP_PORT then
+            ck_x86_only(line, "port@ is")
+            return 0
+        end
+        if check_target != TARGET_X86_64 and sp == SP_GUEST then
+            ck_x86_only(line, "guest@ is")
+            return 0
+        end
         if sp == SP_NAMED then
             a1 = ck_names[n.val].arena_idx as u64
             if a1 == 0 then
@@ -1274,6 +1302,26 @@ proc ck_note_asm_words(text: u64) in compile
     end
 end
 
+-- True when an asm text names a static or a procedure of the program; a body that names neither reaches no state of the program, so like an intrinsic it is core-safe, worker-safe and callable from every domain (ADR 0135).
+proc ck_asm_names(text: u64) -> bool in compile
+    p = str_ptr(text)
+    len = str_len(text)
+    var i: u64 = 0
+    while i < len do
+        if ck_word_byte(p[i]) then
+            start = i
+            while i < len and ck_word_byte(p[i]) do
+                i <- i + 1
+            end
+            id = name_find(&p[start], i - start)
+            if id != 0 and (ck_names[id].static_idx != 0 or ck_names[id].proc_idx != 0) then return true end
+        else
+            i <- i + 1
+        end
+    end
+    return false
+end
+
 proc ck_word_byte(c: u8) -> bool in any
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
 end
@@ -1505,6 +1553,11 @@ proc ck_collect_proc(p: u64) -> bool in compile
             return ck_fail(line, "handlers are not allowed in a run program")
         end
     end
+    if check_target != TARGET_X86_64 then
+        if n.e != 0 then
+            return ck_x86_only(line, "handlers are")
+        end
+    end
     pstart = arena.used(ck_param_names)
     var prm = n.a as u64
     while prm != 0 do
@@ -1644,11 +1697,13 @@ proc ck_check_proc(idx: u64, p: u64) -> bool in compile
     n = ast_node(p)
     ck_cur_proc <- idx
     if n.flags as u64 & FLAG_ASM != 0 then
-        ck_worker_why[idx] <- CK_CORE_ASM
-        if ty_ctx(ck_procs[idx].sig as TypeId) != CTX_CORE then ck_core_why[idx] <- CK_CORE_ASM end
-        if ty_ctx(ck_procs[idx].sig as TypeId) == CTX_ANY then
-            ck_reach_own[idx % 8192] <- 1 << CK_REACH_FIRST
-            ck_rk_why[idx % 8192] <- CK_CORE_ASM
+        if ck_asm_names(ast_nodes[n.c].val) then
+            ck_worker_why[idx] <- CK_CORE_ASM
+            if ty_ctx(ck_procs[idx].sig as TypeId) != CTX_CORE then ck_core_why[idx] <- CK_CORE_ASM end
+            if ty_ctx(ck_procs[idx].sig as TypeId) == CTX_ANY then
+                ck_reach_own[idx % 8192] <- 1 << CK_REACH_FIRST
+                ck_rk_why[idx % 8192] <- CK_CORE_ASM
+            end
         end
         if check_restricted and ty_ctx(ck_procs[idx].sig as TypeId) == CTX_CORE then
             ck_file <- n.file as u64
@@ -3770,6 +3825,16 @@ proc ck_check_intrinsic(e: u64, ns: u64, name: u64) -> TypeId in compile
         diag_end()
         return 0
     end
+    -- hlt, cli, sti and pause have a counterpart on every target; the other cpu intrinsics exist only on x86-64.
+    if check_target != TARGET_X86_64 and intr >= INTR_LGDT and intr <= INTR_WRMSR then
+        diag_begin(ck_file, line)
+        diag_text("cpu.")
+        diag_name(name)
+        diag_text(" is x86-64 only; this build targets ")
+        diag_text(target_name(check_target))
+        diag_end()
+        return 0
+    end
     if name_is(ns, "sys") then
         if ck_ctx == CTX_CORE then
             diag_begin(ck_file, line)
@@ -4033,6 +4098,20 @@ proc ck_check_atomic(e: u64, name: u64) -> TypeId in compile
         diag_end()
         return 0
     end
+    -- AArch64's exclusive and ordered loads fault on a word off its 8-byte boundary; records have no padding (ADR 0130).
+    if check_target == TARGET_AARCH64 and ast_kind(args) == N_ADDR then
+        off = ck_word_offset(ast_nodes[args].a as u64)
+        if off != CK_WORD_UNKNOWN and off % 8 != 0 then
+            diag_begin(ck_file, line)
+            diag_text("atomic.")
+            diag_name(name)
+            diag_text(" needs an 8-byte aligned word on aarch64; this one lies at byte ")
+            diag_dec(off)
+            diag_text(" of its record")
+            diag_end()
+            return 0
+        end
+    end
     var a = ast_next(args)
     while a != 0 do
         at = ck_check_value(a, el)
@@ -4044,6 +4123,48 @@ proc ck_check_atomic(e: u64, name: u64) -> TypeId in compile
     if intr == INTR_ATOMIC_STORE then return TY_ID_UNIT end
     if intr == INTR_ATOMIC_CAS then return TY_ID_BOOL end
     return el
+end
+
+-- ck_word_offset's answer when an index decides the offset.
+const CK_WORD_UNKNOWN: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- The byte offset of a place from the 8-byte boundary that statics, locals and pointer targets start on, as the seed's word_offset.
+proc ck_word_offset(e: u64) -> u64 in compile
+    k = ast_kind(e)
+    if k == N_NAME or k == N_DEREF then return 0 end
+    if k != N_FIELD and k != N_INDEX then return CK_WORD_UNKNOWN end
+    base = ast_nodes[e].a as u64
+    bt = ast_nodes[base].ty as TypeId
+    bk = ty_kind(bt)
+    var start: u64 = 0
+    if k == N_FIELD then
+        var rec: u64 = 0
+        if bk == TY_RECORD then
+            rec <- ty_rec(bt)
+            start <- ck_word_offset(base)
+            if start == CK_WORD_UNKNOWN then return start end
+        elif bk == TY_PTR and ty_kind(ty_elem(bt)) == TY_RECORD then
+            rec <- ty_rec(ty_elem(bt))
+        elif bk != TY_STR then
+            return CK_WORD_UNKNOWN
+        end
+        f = rec_find_field(rec, ast_nodes[e].val)
+        if f == 0 then return CK_WORD_UNKNOWN end
+        return start + fld_offset(f)
+    end
+    if bk == TY_ARRAY then
+        start <- ck_word_offset(base)
+        if start == CK_WORD_UNKNOWN then return start end
+    elif bk != TY_PTR then
+        return CK_WORD_UNKNOWN
+    end
+    size = ty_size(ty_elem(bt))
+    index = ast_nodes[e].b as u64
+    if ast_nodes[index].flags as u64 & FLAG_CONST != 0 then
+        return start + ast_nodes[index].cval * size
+    end
+    if size % 8 == 0 then return start end
+    return CK_WORD_UNKNOWN
 end
 
 -- True inside an enter, whose code is the domain's and safe on every core and thread.
@@ -4810,6 +4931,38 @@ proc ck_guest_addr(inner: u64, root: u64) -> bool in compile
 end
 
 -- Checks the whole program in the node arena; kmain is required unless require_entry is false, and check_restricted selects the rules for run programs.
+-- Bytes of an asm proc assembled for AArch64 at check time; nothing keeps them (ADR 0128).
+const CK_ASM_CAP: u64 = 16384
+static ck_asm_out : [u8; 16384] in compile
+
+-- The assembler's extern hook while the checker assembles: every procedure and static of the program.
+proc ck_is_extern(p: @u8, n: u64) -> bool in compile
+    id = name_find(p, n)
+    if id == 0 then
+        return false
+    end
+    return ck_names[id].proc_idx != 0 or ck_names[id].static_idx != 0
+end
+
+-- Assembles every asm proc body for AArch64, since no code generator does yet (ADR 0128); an error carries the line in the file as gen_asm_proc's does.
+proc ck_assemble_a64() -> bool in compile
+    saved = asm_is_extern
+    asm_is_extern <- ck_is_extern
+    var ok = true
+    for i in 0 .. proc_count() do
+        idx = i as ProcIndex
+        if ok and proc_is_asm(idx) then
+            body = proc_asm_body(idx)
+            if not asm_assemble_a64(str_ptr(body), str_len(body), proc_file(idx), 0, &ck_asm_out[0], CK_ASM_CAP) then
+                diag_locate(proc_file(idx), proc_line(idx) + diag_error_line())
+                ok <- false
+            end
+        end
+    end
+    asm_is_extern <- saved
+    return ok
+end
+
 proc check_program(require_entry: bool) -> bool in compile
     if not diag_ok() then
         return false
@@ -4829,6 +4982,9 @@ proc check_program(require_entry: bool) -> bool in compile
     if not ck_type_lifetimes() then return false end
     if not ck_collect_procs() then return false end
     if not ck_collect_statics() then return false end
+    if check_target == TARGET_AARCH64 then
+        if not ck_assemble_a64() then return false end
+    end
     mem.set(&ck_core_why[0], 0, 8192)
     mem.set(&ck_worker_why[0], 0, 8192)
     mem.set(trust @u8 &ck_reach_own[0], 0, 8192 * 8)

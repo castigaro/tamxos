@@ -37,7 +37,7 @@ firmware, which the Linux driver loads.
 
 ## M57 – What the machines can, version 0.42.0 (reached)
 
-- `kernel/virt.tmxl`: VT-x, EPT, unrestricted guest and the VMX
+- `kernel/virt/virt.tmxl`: VT-x, EPT, unrestricted guest and the VMX
   capability MSRs read and logged at boot (`virt: vmx … ept …`).
 - ACPI's DMAR table parsed: the IOMMU units, their registers, the
   devices each covers, reserved memory regions (`virt: iommu …`).

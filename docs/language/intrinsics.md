@@ -34,6 +34,13 @@ fixed instruction sequence (`intrinsic` and `check_arena_call` in
   line of the call. The rule comes before the name is looked up, so an
   unknown `cpu.frob` reports the restriction too. `mem.copy`, `mem.set`,
   `sys.write` and the `arena` intrinsics stay allowed.
+- For a build that targets aarch64 (ADR 0119,
+  [checker.md](checker.md#targets)) `cpu.lgdt`, `cpu.lidt`, `cpu.invlpg`,
+  `cpu.cr2`, `cpu.cr3`, `cpu.set_cr3`, `cpu.rdtsc`, `cpu.rdmsr` and
+  `cpu.wrmsr` are "cpu.rdmsr is x86-64 only; this build targets aarch64"
+  with their name; `cpu.hlt`, `cpu.cli`, `cpu.sti` and `cpu.pause` exist
+  on every target and are `wfi`, `msr daifset, #3`, `msr daifclr, #3`
+  and `yield` there (ADR 0130).
 
 ## cpu
 
@@ -75,8 +82,8 @@ while com1[5] & LSR_THR_EMPTY == 0 do cpu.pause() end           -- spin politely
 if f.vector == EXCEPTION_PAGE_FAULT then
     exception_field("cr2", cpu.cr2())
 end
-if not paging_dry_run then cpu.set_cr3(pml4) end               -- paging.tmxl
-t = cpu.rdtsc()                                                -- ssh/random.tmxl
+cpu.set_cr3(root)                                              -- arch/x86/mmu.tmxl
+return cpu.rdtsc()                                             -- arch/x86/entropy.tmxl
 ```
 
 ## mem
@@ -88,7 +95,9 @@ t = cpu.rdtsc()                                                -- ssh/random.tmx
 
 - Both copy forward byte by byte (the entry stubs clear the direction flag),
   so `mem.copy` is not safe when the ranges overlap and `dst` lies above
-  `src`.
+  `src`. On aarch64 both move eight bytes at a time and the rest by
+  byte, forward; only overlapping ranges with `dst` less than eight
+  bytes above `src` end differently (ADR 0130).
 - The pointers are `@u8`. Arrays are passed as `&a[0]`, other pointer types
   are converted with `trust @u8`, and `str` data as `&s.bytes[0]`.
 
@@ -179,6 +188,13 @@ threads use the statics they share
 - In a run program each one checks that the word lies in the program
   and on an 8-byte boundary; either failure is the bounds fault
   ([codegen.md](codegen.md#atomics)).
+- On aarch64 a load is `ldar`, a store `stlr` with `dmb ish`, and swap,
+  add and cas are `ldxr`/`stlxr` loops with `dmb ish`; they need the
+  word on an 8-byte boundary. A check for aarch64 refuses `&place` off
+  its boundary by the record offsets it sees ("atomic.add needs an
+  8-byte aligned word on aarch64; this one lies at byte 13 of its
+  record"), and a word behind a misaligned pointer faults at run time
+  (ADR 0130).
 
 ```
 static hits : u64 shared

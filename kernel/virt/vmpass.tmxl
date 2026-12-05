@@ -1,0 +1,825 @@
+-- Devices handed over to a guest (M62, ADR 0089): a PCI function of the machine on the guest's bus, its configuration proxied from a copy of the real header, its memory BARs mapped into the EPT uncached at guest addresses of the model's choosing, its I/O BAR forwarded port by port, and an MSI capability whose interrupts arrive at a host vector and reach the guest's virtual APIC.
+
+use "guest.tmxl"
+use "vmpci.tmxl"
+use "vmpic.tmxl"
+use "vmapic.tmxl"
+use "ept.tmxl"
+use "../pci.tmxl"
+use "../irq.tmxl"
+use "../smp.tmxl"
+
+-- Where the MSI capability lies in the guest's view of the header, and its control word: 64-bit addresses, one message, the enable bit the only writable one.
+const VM_PASS_CAP_MSI: u64 = 0x50
+const VMPASS_MSI_64: u64 = 0x80
+const VMPASS_MSI_ENABLE: u64 = 0x1
+-- The status register's capabilities bit, the only one the guest sees.
+const VMPASS_STATUS_CAPS: u64 = 0x10
+-- The command register's bits the guest may write: I/O, memory, bus master and INTx disable.
+const VMPASS_CMD_WRITABLE: u64 = 0x407
+-- The real command register while the guest holds the device: memory, I/O, bus master on and INTx disabled.
+const VMPASS_CMD_ON: u32 = 0x407
+-- A BAR register the guest filled with ones to learn its size.
+const VMPASS_PROBE: u64 = 0xFFFFFFFF
+-- The PCI Express capability's device capabilities (function-level reset in bit 28) and device control (start a reset with bit 15), and how long a reset takes.
+const VMPASS_PCIE_DEVCAP: u64 = 4
+const VMPASS_PCIE_DEVCTL: u64 = 8
+const VMPASS_FLR_CAP: u64 = 0x10000000
+const VMPASS_FLR_START: u64 = 0x8000
+const VMPASS_FLR_MS: u64 = 100
+-- The expansion ROM register, its enable bit and its address bits.
+const VMPASS_ROM_REG: u64 = 0x30
+const VMPASS_ROM_ENABLE: u64 = 0x1
+const VMPASS_ROM_MASK: u64 = 0xFFFFF800
+
+-- Why the last vmpass_attach refused, for the shell's message.
+static vmpass_why : str = ""
+-- The wait after a function-level reset, which host tests replace.
+static vmpass_wait : proc(u64) = vmpass_wait_ms
+-- The ECAM address of a function's configuration space, taken at attach on the first core, since the guest's exits run on a core; host tests point it at a model.
+static vmpass_ecam : proc(@PciDevice) -> u64 = pci_ecam_of
+-- Maps a device's expansion ROM uncached and gives the address to read it at, 0 when it cannot; host tests point it at a buffer.
+static vmpass_rom_map : proc(u64, u64) -> u64 = vmpass_rom_map_real
+-- Host tests turn the real ports off: an IN then answers vmpass_port_answer and every access is recorded as port, size and value.
+static vmpass_ports_fake : bool in core
+static vmpass_port_answer : u64 in core
+static vmpass_port_seen : [u64; 3] in core
+static vmpass_port_count : u64 in core
+
+-- Waits ms milliseconds on the time stamp counter.
+proc vmpass_wait_ms(ms: u64) in any
+    t0 = arch_us()
+    while arch_us() - t0 < ms * 1000 do cpu.pause() end
+end
+
+-- Maps size bytes of ROM at phys uncached through the identity map.
+proc vmpass_rom_map_real(phys: u64, size: u64) -> u64 in any
+    if not pci_map_mmio(phys, size) then return 0 end
+    return phys
+end
+
+-- A dword of the real function's configuration space.
+proc vmpass_rd(d: @PciDevice, off: u64) -> u64 in any
+    return pci_read32(d.bus, d.dev, d.func, off as u8) as u64
+end
+
+-- Writes a dword of the real function's configuration space.
+proc vmpass_wr(d: @PciDevice, off: u64, v: u64) in any
+    pci_write32(d.bus, d.dev, d.func, off as u8, (v & 0xFFFFFFFF) as u32)
+end
+-- A byte of the real function's configuration space, on the first core.
+proc vmpass_rd8(d: @PciDevice, off: u64) -> u64 in any
+    return (vmpass_rd(d, off & ~0x3) >> ((off & 3) * 8)) & 0xFF
+end
+-- Marks the bytes off to off + len - 1 (within 256) as the model's own.
+proc vmpass_own_mark(dv: @VmPciDev, off: u64, len: u64) in any
+    for i in 0 .. len do
+        b = off + i
+        if b < 256 then dv.pass_own[(b / 64) & 3] <- dv.pass_own[(b / 64) & 3] | (1 << (b & 63)) end
+    end
+end
+-- True when the model answers byte off itself.
+proc vmpass_owned(dv: @VmPciDev, off: u64) -> bool in any
+    return off >= 256 or dv.pass_own[(off / 64) & 3] & (1 << (off & 63)) != 0
+end
+-- The length of a capability by its id: power management 8, MSI by its control word, MSI-X 12, PCI Express by its version, vendor-specific by its length byte, advanced features 6, VPD and subsystem id 8, anything else its first dword.
+proc vmpass_cap_len(d: @PciDevice, ptr: u64, id: u64) -> u64 in any
+    if id == 0x01 then return 8 end
+    if id == PCI_CAP_MSI as u64 then
+        control = vmpass_rd(d, ptr) >> 16
+        var len: u64 = 10
+        if control & 0x80 != 0 then len <- 14 end
+        if control & 0x100 != 0 then len <- len + 10 end
+        return len
+    end
+    if id == PCI_CAP_MSIX as u64 then return 12 end
+    if id == PCI_CAP_PCIE as u64 then
+        if (vmpass_rd(d, ptr) >> 16) & 0xF >= 2 then return 0x3C end
+        return 0x14
+    end
+    if id == 0x09 then
+        len = (vmpass_rd(d, ptr) >> 16) & 0xFF
+        if len < 3 then return 3 end
+        return len
+    end
+    if id == 0x13 then return 6 end
+    if id == 0x03 or id == 0x0D then return 8 end
+    return 4
+end
+-- Builds the mask of the bytes the model answers itself: the header, its own MSI capability and every capability in the real function's list; the rest belongs to the guest, which reads and writes it on the real function through its ECAM address (a driver sets device-specific bits there, such as the no-snoop bit of an HD audio controller).
+proc vmpass_own_build(dv: @VmPciDev, d: @PciDevice) in any
+    for i in 0 .. 4 do dv.pass_own[i] <- 0 end
+    dv.pass_ecam <- vmpass_ecam(d)
+    vmpass_own_mark(dv, 0, 0x40)
+    vmpass_own_mark(dv, VM_PASS_CAP_MSI, 14)
+    var ptr = dv.pass_hdr[13] as u64 & 0xFC
+    for step in 0 .. PCI_CAP_STEPS do
+        if ptr < PCI_CAP_FIRST as u64 then return end
+        id = vmpass_rd8(d, ptr)
+        vmpass_own_mark(dv, ptr, vmpass_cap_len(d, ptr, id))
+        ptr <- vmpass_rd8(d, ptr + 1) & 0xFC
+    end
+end
+
+-- The guest's slot whose record g is, VM_SLOTS when none.
+proc vmpass_slot(g: @Guest) -> u64 in any
+    for k in 0 .. VM_SLOTS do
+        if trust u64 &vm_guests[k] == trust u64 g then return k end
+    end
+    return VM_SLOTS
+end
+
+-- The index of the function in pci_devices plus one, 0 when it is not in the table.
+proc vmpass_index(d: @PciDevice) -> u64 in any
+    for i in 0 .. pci_count() do
+        if trust u64 pci_device(i) == trust u64 d then return i + 1 end
+    end
+    return 0
+end
+
+-- The real function behind a handed-over device of the guest's bus.
+proc vmpass_host(dv: @VmPciDev) -> @PciDevice in any
+    return pci_device(dv.host - 1)
+end
+
+-- True when BAR i of the device is the lower half of a 64-bit memory BAR.
+proc vmpass_is64(dv: @VmPciDev, i: u64) -> bool in any
+    return i < 5 and dv.pass_hdr[(4 + i) % 16] as u64 & 7 == 4
+end
+
+-- True when BAR i of the device is an I/O BAR with a size.
+proc vmpass_is_io(dv: @VmPciDev, i: u64) -> bool in any
+    return dv.pass_size[i % 6] != 0 and dv.pass_hdr[(4 + i) % 16] as u64 & 1 != 0
+end
+
+-- True when BAR i of the device is a memory BAR with a size.
+proc vmpass_is_mem(dv: @VmPciDev, i: u64) -> bool in any
+    return dv.pass_size[i % 6] != 0 and dv.pass_hdr[(4 + i) % 16] as u64 & 1 == 0
+end
+
+-- The bytes a memory BAR takes in the guest: its size, at least a page.
+proc vmpass_span(size: u64) -> u64 in any
+    if size < VM_PAGE then return VM_PAGE end
+    return size
+end
+
+-- Sizes every BAR of the real function with its decoding off: all ones written, the mask read, the value written back; a 64-bit BAR takes two registers; the sizes and host addresses go to the device.
+proc vmpass_size_bars(dv: @VmPciDev, d: @PciDevice) in any
+    var i: u64 = 0
+    while i < 6 do
+        reg = 0x10 + i * 4
+        low = vmpass_rd(d, reg)
+        if low & 1 != 0 then
+            vmpass_wr(d, reg, VMPASS_PROBE)
+            var mask = vmpass_rd(d, reg) & 0xFFFFFFFC
+            vmpass_wr(d, reg, low)
+            if mask != 0 and mask & 0xFFFF0000 == 0 then mask <- mask | 0xFFFF0000 end
+            if mask != 0 then
+                dv.pass_size[i] <- (~mask + 1) & 0xFFFFFFFF
+                dv.pass_host_bar[i] <- low & 0xFFFC
+            end
+            i <- i + 1
+        else
+            is64 = vmpass_is64(dv, i)
+            vmpass_wr(d, reg, VMPASS_PROBE)
+            mlo = vmpass_rd(d, reg) & 0xFFFFFFF0
+            vmpass_wr(d, reg, low)
+            var high: u64 = 0
+            var mhi: u64 = 0xFFFFFFFF
+            if is64 then
+                high <- vmpass_rd(d, reg + 4)
+                vmpass_wr(d, reg + 4, VMPASS_PROBE)
+                mhi <- vmpass_rd(d, reg + 4)
+                vmpass_wr(d, reg + 4, high)
+            end
+            if mlo != 0 or (is64 and mhi != 0) then
+                mask = (mhi << 32) | mlo
+                dv.pass_size[i] <- ~mask + 1
+                dv.pass_host_bar[i] <- (low & 0xFFFFFFF0) | (high << 32)
+            end
+            if is64 then
+                i <- i + 2
+            else
+                i <- i + 1
+            end
+        end
+    end
+end
+
+-- The host pages of the MSI-X table, which the guest must not reach: [lo, hi) in host physical addresses, both 0 without MSI-X.
+proc vmpass_msix_hole(dv: @VmPciDev, d: @PciDevice) in any
+    dv.pass_hole_lo <- 0
+    dv.pass_hole_hi <- 0
+    cap = dv.pass_cap_msix
+    if cap == 0 then return end
+    entries = ((vmpass_rd(d, cap) >> 16) & 0x7FF) + 1
+    table = vmpass_rd(d, cap + 4)
+    bir = table & 7
+    if bir >= 6 or dv.pass_size[bir] == 0 or vmpass_is_io(dv, bir) then return end
+    start = dv.pass_host_bar[bir] + (table & 0xFFFFFFF8)
+    dv.pass_hole_lo <- start & ~(VM_PAGE - 1)
+    dv.pass_hole_hi <- (start + entries * 16 + VM_PAGE - 1) & ~(VM_PAGE - 1)
+end
+
+-- The guest address for span bytes aligned to the span at or above next, 0 when it would pass the window's end at VM_SHM_BASE.
+proc vmpass_place(next: u64, span: u64) -> u64 in any
+    if span > VM_SHM_BASE - VM_PASS_MMIO_BASE then return 0 end
+    base = (next + span - 1) & ~(span - 1)
+    if base + span > VM_SHM_BASE then return 0 end
+    return base
+end
+
+-- Lays the memory BARs out from the guest's next free address, largest first (a 64-bit BAR as one) and each aligned to its span, then the expansion ROM's shadow aligned to its span, and the I/O BARs inside the device's ports aligned to their size; false with vmpass_why when they do not fit.
+proc vmpass_layout(g: @Guest, dv: @VmPciDev) -> bool in any
+    var next = g.pass_mmio_next
+    if next < VM_PASS_MMIO_BASE then next <- VM_PASS_MMIO_BASE end
+    var io: u64 = 0
+    for i in 0 .. 6 do
+        size = dv.pass_size[i]
+        if vmpass_is_io(dv, i) then
+            io <- (io + size - 1) & ~(size - 1)
+            if io + size > VM_PASS_IO_STEP then
+                vmpass_why <- "i/o bar too large"
+                return false
+            end
+            dv.pass_bar[i] <- dv.pass_io_base + io
+            io <- io + size
+        end
+    end
+    var placed: u64 = 0
+    for step in 0 .. 6 do
+        var best: u64 = 6
+        for i in 0 .. 6 do
+            if vmpass_is_mem(dv, i) and placed & (1 << i) == 0 then
+                if best == 6 or vmpass_span(dv.pass_size[i]) > vmpass_span(dv.pass_size[best % 6]) then best <- i end
+            end
+        end
+        if best < 6 then
+            span = vmpass_span(dv.pass_size[best])
+            base = vmpass_place(next, span)
+            if base == 0 then
+                vmpass_why <- "memory bars too large"
+                return false
+            end
+            dv.pass_bar[best] <- base + (dv.pass_host_bar[best] & (VM_PAGE - 1))
+            next <- base + span
+            placed <- placed | (1 << best)
+        end
+    end
+    if dv.pass_rom_size != 0 then
+        span = vmpass_span(dv.pass_rom_size)
+        base = vmpass_place(next, span)
+        if base == 0 then
+            vmpass_why <- "memory bars too large"
+            return false
+        end
+        dv.pass_rom_bar <- base
+        next <- base + span
+    end
+    g.pass_mmio_next <- next
+    return true
+end
+
+-- Sizes the real function's expansion ROM with its decoding off (all ones written to register 0x30, the mask read, the value written back) and keeps size and host address when the firmware assigned one (an address equal to the size mask is a probe the firmware left behind, as OVMF does) and it holds at most VM_PASS_ROM_MAX bytes.
+proc vmpass_rom_probe(dv: @VmPciDev, d: @PciDevice) in any
+    dv.pass_rom_size <- 0
+    dv.pass_rom_host <- 0
+    old = vmpass_rd(d, VMPASS_ROM_REG)
+    vmpass_wr(d, VMPASS_ROM_REG, VMPASS_ROM_MASK)
+    mask = vmpass_rd(d, VMPASS_ROM_REG) & VMPASS_ROM_MASK
+    vmpass_wr(d, VMPASS_ROM_REG, old)
+    if mask == 0 then return end
+    size = (~mask + 1) & 0xFFFFFFFF
+    host = old & VMPASS_ROM_MASK
+    if host == 0 or host == mask or size > VM_PASS_ROM_MAX then return end
+    dv.pass_rom_size <- size
+    dv.pass_rom_host <- host
+end
+
+-- Copies the real function's expansion ROM into frames of the guest, its decoding switched on for the copy and the register and command written back afterwards, and maps them at the ROM's fixed guest address; a copy without the signature 0x55 0xAA is dropped and the device shows no ROM; false with vmpass_why when it cannot be mapped or a frame runs out, with the pages mapped so far counted for vmpass_rom_drop.
+proc vmpass_rom_shadow(g: @Guest, dv: @VmPciDev, d: @PciDevice) -> bool in any
+    dv.pass_rom_pages <- 0
+    size = dv.pass_rom_size
+    if size == 0 then return true end
+    command = vmpass_rd(d, PCI_REG_COMMAND as u64) & 0xFFFF
+    old = vmpass_rd(d, VMPASS_ROM_REG)
+    vmpass_wr(d, PCI_REG_COMMAND as u64, command | PCI_COMMAND_MEMORY as u64)
+    vmpass_wr(d, VMPASS_ROM_REG, dv.pass_rom_host | VMPASS_ROM_ENABLE)
+    src = vmpass_rom_map(dv.pass_rom_host, size)
+    var ok = src != 0
+    if not ok then vmpass_why <- "the expansion rom cannot be mapped" end
+    pages = vmpass_span(size) / VM_PAGE
+    var p: u64 = 0
+    while ok and p < pages do
+        frame = ept_frame()
+        if frame == 0 then
+            vmpass_why <- "no frame for the expansion rom"
+            ok <- false
+        else
+            var count = size - p * VM_PAGE
+            if count > VM_PAGE then count <- VM_PAGE end
+            from = trust mmio@u32 (src + p * VM_PAGE)
+            to = trust @u32 frame
+            for w in 0 .. count / 4 do to[w] <- from[w] end
+            var taken: u64 = 0
+            mapped = ept_map(g.ept, dv.pass_rom_bar + p * VM_PAGE, frame, &taken)
+            g.frames <- g.frames + taken
+            if mapped then
+                g.frames <- g.frames + 1
+                dv.pass_rom_pages <- dv.pass_rom_pages + 1
+            else
+                pmm_free_as(frame, PMM_OWN_GUEST)
+                vmpass_why <- "no frame for the expansion rom"
+                ok <- false
+            end
+        end
+        p <- p + 1
+    end
+    vmpass_wr(d, VMPASS_ROM_REG, old)
+    vmpass_wr(d, PCI_REG_COMMAND as u64, command)
+    if ok then
+        first = trust @u8 ept_host_frame(g.ept, dv.pass_rom_bar)
+        if first[0] != 0x55 or first[1] != 0xAA then
+            vmpass_rom_drop(g, dv)
+            dv.pass_rom_size <- 0
+        end
+    end
+    return ok
+end
+
+-- Unmaps the expansion ROM's shadow and frees its frames.
+proc vmpass_rom_drop(g: @Guest, dv: @VmPciDev) in any
+    for p in 0 .. dv.pass_rom_pages do
+        f = ept_unmap(g.ept, dv.pass_rom_bar + p * VM_PAGE)
+        if f != 0 then
+            pmm_free_as(f, PMM_OWN_GUEST)
+            if g.frames > 0 then g.frames <- g.frames - 1 end
+        end
+    end
+    dv.pass_rom_pages <- 0
+end
+
+-- Clears the EPT leaves of every memory BAR of the device; the frames are the device's registers, so nothing is freed.
+proc vmpass_unmap(g: @Guest, dv: @VmPciDev) in any
+    for i in 0 .. 6 do
+        if vmpass_is_mem(dv, i) and dv.pass_bar[i] != 0 then
+            base = dv.pass_bar[i] & ~(VM_PAGE - 1)
+            pages = vmpass_span(dv.pass_size[i]) / VM_PAGE
+            for p in 0 .. pages do ept_unmap(g.ept, base + p * VM_PAGE) end
+        end
+    end
+    dv.pass_pages <- 0
+end
+
+-- Maps every page of every memory BAR into the EPT uncached (no memory type bits) and marked shared, so ept_free never frees the device's registers, except the pages of the MSI-X table; false with vmpass_why when a frame for a table runs out.
+proc vmpass_map(g: @Guest, dv: @VmPciDev) -> bool in any
+    for i in 0 .. 6 do
+        if vmpass_is_mem(dv, i) then
+            base = dv.pass_bar[i] & ~(VM_PAGE - 1)
+            host = dv.pass_host_bar[i] & ~(VM_PAGE - 1)
+            pages = vmpass_span(dv.pass_size[i]) / VM_PAGE
+            for p in 0 .. pages do
+                h = host + p * VM_PAGE
+                if h < dv.pass_hole_lo or h >= dv.pass_hole_hi then
+                    var taken: u64 = 0
+                    ok = ept_map_bits(g.ept, base + p * VM_PAGE, h, EPT_RWX | EPT_SHARED, &taken)
+                    g.frames <- g.frames + taken
+                    if not ok then
+                        vmpass_why <- "no frame for the device's pages"
+                        return false
+                    end
+                    dv.pass_pages <- dv.pass_pages + 1
+                end
+            end
+        end
+    end
+    return true
+end
+
+-- Points the real function's interrupt at the host vector of the guest's slot: its MSI capability when it has one (MSI-X off), else entry 0 of its MSI-X table; false when neither works.
+proc vmpass_host_msi(dv: @VmPciDev, d: @PciDevice, vector: u64) -> bool in any
+    if dv.pass_cap_msi != 0 then
+        if dv.pass_cap_msix != 0 then pci_msix_set_control(d, dv.pass_cap_msix as u8, 0) end
+        return pci_msi_enable(d, vector as u8)
+    end
+    if dv.pass_cap_msix != 0 then return pci_msix_enable(d, 0, vector as u8) end
+    return false
+end
+
+-- The 8259 line a handed-over device shows the guest: 5, 7 or 3, the first none of its handed-over devices has, all free of the guest's other devices; the host's message pulses it while the guest leaves MSI off.
+proc vmpass_free_line(g: @Guest) -> u64 in any
+    var first = false
+    var second = false
+    for n in 1 .. VM_PCI_DEVS do
+        d = vmpci_dev(g, n)
+        if d.present and d.kind == VM_PCI_PASS then
+            if d.line == VM_PASS_LINE_FIRST then first <- true end
+            if d.line == VM_PASS_LINE_SECOND then second <- true end
+        end
+    end
+    if not first then return VM_PASS_LINE_FIRST end
+    if not second then return VM_PASS_LINE_SECOND end
+    return VM_PASS_LINE_THIRD
+end
+
+-- The first free slot of the guest's bus beyond the host bridge, VM_PCI_DEVS when every one is taken.
+proc vmpass_free_slot(g: @Guest) -> u64 in any
+    for n in 1 .. VM_PCI_DEVS do
+        if not vmpci_dev(g, n).present then return n end
+    end
+    return VM_PCI_DEVS
+end
+
+-- How many devices are handed over to the guest.
+proc vmpass_count(g: @Guest) -> u64 in any
+    var c: u64 = 0
+    for n in 1 .. VM_PCI_DEVS do
+        d = vmpci_dev(g, n)
+        if d.present and d.kind == VM_PCI_PASS then c <- c + 1 end
+    end
+    return c
+end
+
+-- The first host vector of the guest in slot k (as an offset from VM_PASS_VECTOR_FIRST) that none of its handed-over devices uses, VM_PASS_VECTORS when all are taken.
+proc vmpass_free_vec(g: @Guest, k: u64) -> u64 in any
+    for j in 0 .. VM_PASS_MAX do
+        v = k * VM_PASS_MAX + j
+        var used = false
+        for n in 1 .. VM_PCI_DEVS do
+            d = vmpci_dev(g, n)
+            if d.present and d.kind == VM_PCI_PASS and d.pass_vec == v then used <- true end
+        end
+        if not used then return v end
+    end
+    return VM_PASS_VECTORS
+end
+
+-- A block of VM_PASS_IO_STEP ports that no handed-over device of the guest uses, 0 when all are taken.
+proc vmpass_free_io(g: @Guest) -> u64 in any
+    for p in 0 .. VM_PASS_MAX do
+        base = VM_PASS_IO_BASE + p * VM_PASS_IO_STEP
+        var used = false
+        for n in 1 .. VM_PCI_DEVS do
+            d = vmpci_dev(g, n)
+            if d.present and d.kind == VM_PCI_PASS and d.pass_io_base == base then used <- true end
+        end
+        if not used then return base end
+    end
+    return 0
+end
+
+-- Hands the real function d to the guest as device n of its bus (first core, after vmpci_setup): its header copied, its BARs and expansion ROM sized and laid out, its memory BARs mapped without the MSI-X table, its ROM copied into a shadow, its decoding and bus mastering on with INTx off, and its interrupt pointed at a host vector of its own; false with vmpass_why and nothing left changed when the slot is taken, the guest holds VM_PASS_MAX devices, the device has neither MSI nor MSI-X but an interrupt pin (a device without any of them goes over without interrupts), a BAR is unassigned or too large, or a frame runs out; the owner is the caller's to set.
+proc vmpass_attach(g: @Guest, n: u64, d: @PciDevice) -> bool in any
+    vmpass_why <- ""
+    k = vmpass_slot(g)
+    host = vmpass_index(d)
+    if k >= VM_SLOTS or g.ept == 0 or host == 0 then
+        vmpass_why <- "no such guest or device"
+        return false
+    end
+    if n == 0 or n >= VM_PCI_DEVS or vmpci_dev(g, n).present or vmpass_count(g) >= VM_PASS_MAX then
+        vmpass_why <- "no free slot on the guest's bus"
+        return false
+    end
+    io_base = vmpass_free_io(g)
+    vec = vmpass_free_vec(g, k)
+    if io_base == 0 or vec >= VM_PASS_VECTORS then
+        vmpass_why <- "no free slot on the guest's bus"
+        return false
+    end
+    if d.header & 0x7F != 0 then
+        vmpass_why <- "not a plain device"
+        return false
+    end
+    dv = vmpci_dev(g, n)
+    mem.set(trust @u8 dv, 0, sizeof(VmPciDev))
+    for i in 0 .. 16 do dv.pass_hdr[i] <- vmpass_rd(d, i * 4) as u32 end
+    dv.pass_cap_msi <- pci_cap_find(d, PCI_CAP_MSI) as u64
+    dv.pass_cap_msix <- pci_cap_find(d, PCI_CAP_MSIX) as u64
+    if dv.pass_cap_msi == 0 and dv.pass_cap_msix == 0 and vmpass_rd8(d, 0x3D) != 0 then
+        vmpass_why <- "device has no msi"
+        return false
+    end
+    vmpass_own_build(dv, d)
+    command = vmpass_rd(d, PCI_REG_COMMAND as u64) & 0xFFFF
+    vmpass_wr(d, PCI_REG_COMMAND as u64, command & ~0x3)
+    vmpass_size_bars(dv, d)
+    vmpass_rom_probe(dv, d)
+    vmpass_wr(d, PCI_REG_COMMAND as u64, command)
+    for i in 0 .. 6 do
+        if vmpass_is_mem(dv, i) and dv.pass_host_bar[i] == 0 then
+            vmpass_why <- "a bar is unassigned"
+            mem.set(trust @u8 dv, 0, sizeof(VmPciDev))
+            return false
+        end
+    end
+    dv.pass_io_base <- io_base
+    old_next = g.pass_mmio_next
+    vmpass_msix_hole(dv, d)
+    if not vmpass_layout(g, dv) or not vmpass_map(g, dv) or not vmpass_rom_shadow(g, dv, d) then
+        vmpass_rom_drop(g, dv)
+        vmpass_unmap(g, dv)
+        g.pass_mmio_next <- old_next
+        mem.set(trust @u8 dv, 0, sizeof(VmPciDev))
+        return false
+    end
+    if (dv.pass_cap_msi != 0 or dv.pass_cap_msix != 0) and not vmpass_host_msi(dv, d, VM_PASS_VECTOR_FIRST + vec) then
+        vmpass_why <- "device has no msi"
+        vmpass_rom_drop(g, dv)
+        vmpass_unmap(g, dv)
+        g.pass_mmio_next <- old_next
+        mem.set(trust @u8 dv, 0, sizeof(VmPciDev))
+        vmpass_wr(d, PCI_REG_COMMAND as u64, command)
+        return false
+    end
+    vmpass_wr(d, PCI_REG_COMMAND as u64, (vmpass_rd(d, PCI_REG_COMMAND as u64) & 0xFFFF) | VMPASS_CMD_ON as u64)
+    vmpci_add_pass(g, n)
+    dv.pass_vec <- vec
+    dv.host <- host
+    dv.line <- vmpass_free_line(g)
+    dv.irq_reg <- dv.line
+    return true
+end
+
+-- Gives device n of the guest's bus back (first core): bus mastering, MSI and MSI-X off on the real function, a function-level reset when it offers one with its header written back afterwards, the command register as it was before the hand-over, the EPT leaves of its BARs cleared, the ROM's shadow freed and the slot emptied; the window starts afresh once the guest holds none.
+proc vmpass_detach(g: @Guest, n: u64) in any
+    if n == 0 or n >= VM_PCI_DEVS then return end
+    dv = vmpci_dev(g, n)
+    if not dv.present or dv.kind != VM_PCI_PASS or dv.host == 0 then return end
+    d = vmpass_host(dv)
+    if trust u64 d != 0 then
+        command = vmpass_rd(d, PCI_REG_COMMAND as u64) & 0xFFFF
+        vmpass_wr(d, PCI_REG_COMMAND as u64, command & ~(PCI_COMMAND_MASTER as u64))
+        if dv.pass_cap_msi != 0 then
+            vmpass_wr(d, dv.pass_cap_msi, vmpass_rd(d, dv.pass_cap_msi) & ~((PCI_MSI_ENABLE as u64) << 16))
+        end
+        if dv.pass_cap_msix != 0 then pci_msix_set_control(d, dv.pass_cap_msix as u8, 0) end
+        pcie = pci_cap_find(d, PCI_CAP_PCIE) as u64
+        if pcie != 0 and vmpass_rd(d, pcie + VMPASS_PCIE_DEVCAP) & VMPASS_FLR_CAP != 0 then
+            ctl = vmpass_rd(d, pcie + VMPASS_PCIE_DEVCTL) & 0xFFFF
+            vmpass_wr(d, pcie + VMPASS_PCIE_DEVCTL, ctl | VMPASS_FLR_START)
+            vmpass_wait(VMPASS_FLR_MS)
+            for i in 4 .. 10 do vmpass_wr(d, i * 4, dv.pass_hdr[i] as u64) end
+            vmpass_wr(d, VMPASS_ROM_REG, dv.pass_hdr[12] as u64)
+            vmpass_wr(d, 0x0C, dv.pass_hdr[3] as u64)
+            vmpass_wr(d, 0x3C, dv.pass_hdr[15] as u64)
+        end
+        vmpass_wr(d, PCI_REG_COMMAND as u64, dv.pass_hdr[1] as u64 & 0xFFFF)
+    end
+    vmpass_rom_drop(g, dv)
+    vmpass_unmap(g, dv)
+    mem.set(trust @u8 dv, 0, sizeof(VmPciDev))
+    if vmpass_count(g) == 0 then g.pass_mmio_next <- 0 end
+end
+
+-- Byte b of the 32-bit value v.
+proc vmpass_byte(v: u64, b: u64) -> u64 in any
+    return (v >> ((b & 3) * 8)) & 0xFF
+end
+
+-- The dword BAR register i reads: the size mask after a write of all ones, else the guest address with the real BAR's type bits; the upper half of a 64-bit BAR reads the upper halves.
+proc vmpass_bar_dword(dv: @VmPciDev, i: u64) -> u64 in any
+    probe = dv.pass_written[i % 6] == VMPASS_PROBE
+    if i > 0 and vmpass_is64(dv, i - 1) and dv.pass_size[(i - 1) % 6] != 0 then
+        if probe then return (~(dv.pass_size[(i - 1) % 6] - 1) >> 32) & 0xFFFFFFFF end
+        return (dv.pass_bar[(i - 1) % 6] >> 32) & 0xFFFFFFFF
+    end
+    size = dv.pass_size[i % 6]
+    if size == 0 then return 0 end
+    flags = dv.pass_hdr[(4 + i) % 16] as u64 & 0xF
+    if flags & 1 != 0 then
+        if probe then return (~(size - 1) | 1) & 0xFFFFFFFF end
+        return (dv.pass_bar[i % 6] & 0xFFFFFFFC) | 1
+    end
+    if probe then return (~(size - 1) & 0xFFFFFFF0) | flags end
+    return (dv.pass_bar[i % 6] & 0xFFFFFFF0) | flags
+end
+
+-- The dword register 0x30 reads: 0 without a ROM shadow, the size mask after a write of all ones, else the shadow's fixed guest address with the guest's enable bit.
+proc vmpass_rom_dword(dv: @VmPciDev) -> u64 in any
+    size = dv.pass_rom_size
+    if size == 0 then return 0 end
+    w = dv.pass_rom_written
+    if w & VMPASS_ROM_MASK == VMPASS_ROM_MASK then return ~(size - 1) & VMPASS_ROM_MASK end
+    return (dv.pass_rom_bar & VMPASS_ROM_MASK) | (w & VMPASS_ROM_ENABLE)
+end
+
+-- Byte off (0 to 255) of a handed-over device's header as the guest sees it: the real ids, class and subsystem, its own command, a status with only the capabilities bit, the BARs at the guest's addresses, the expansion ROM's shadow at its fixed address, pin A, and the MSI capability at 0x50 as the only capability.
+proc vmpass_cfg_byte(g: @Guest, dv: @VmPciDev, off: u64) -> u64 in any
+    if off < 4 then return vmpass_byte(dv.pass_hdr[0] as u64, off) end
+    if off == 4 or off == 5 then return vmpass_byte(dv.command, off) end
+    if off == 6 then return VMPASS_STATUS_CAPS end
+    if off == 7 then return 0 end
+    if off == 0x0E then return vmpass_byte(dv.pass_hdr[3] as u64, 2) & 0x7F end
+    if off >= 8 and off < 0x10 then return vmpass_byte(dv.pass_hdr[off / 4] as u64, off) end
+    if off >= 0x10 and off < 0x28 then return vmpass_byte(vmpass_bar_dword(dv, (off - 0x10) / 4), off) end
+    if off >= 0x28 and off < 0x30 then return vmpass_byte(dv.pass_hdr[off / 4] as u64, off) end
+    if off >= VMPASS_ROM_REG and off < VMPASS_ROM_REG + 4 then return vmpass_byte(vmpass_rom_dword(dv), off) end
+    if off == 0x34 then return VM_PASS_CAP_MSI end
+    if off == 0x3C then return dv.line end
+    if off == 0x3D then return 1 end
+    if off == VM_PASS_CAP_MSI then return PCI_CAP_MSI as u64 end
+    if off == VM_PASS_CAP_MSI + 2 then
+        if dv.pass_msi_on then return VMPASS_MSI_64 | VMPASS_MSI_ENABLE end
+        return VMPASS_MSI_64
+    end
+    if off >= VM_PASS_CAP_MSI + 4 and off < VM_PASS_CAP_MSI + 12 then
+        return (dv.pass_msi_addr >> ((off - VM_PASS_CAP_MSI - 4) * 8)) & 0xFF
+    end
+    if off == VM_PASS_CAP_MSI + 12 or off == VM_PASS_CAP_MSI + 13 then return vmpass_byte(dv.pass_msi_data, off) end
+    if not vmpass_owned(dv, off) and dv.pass_ecam != 0 then
+        p = trust mmio@u8 (dv.pass_ecam + off)
+        return p[0] as u64
+    end
+    return 0
+end
+
+-- A write of byte v at off of a handed-over device's header: the command register (kept for the guest; the real one stays on), the BAR registers and the expansion ROM register (all ones asks for the size mask, the addresses never move, the ROM keeps the enable bit), the interrupt line, and the MSI capability's enable, address and data; with MSI on the guest's vector is the data's low byte.
+proc vmpass_cfg_write(g: @Guest, dv: @VmPciDev, off: u64, v: u64) in any
+    b = v & 0xFF
+    if off == 4 then
+        dv.command <- ((dv.command & ~0xFF) | b) & VMPASS_CMD_WRITABLE
+    elif off == 5 then
+        dv.command <- ((dv.command & 0xFF) | (b << 8)) & VMPASS_CMD_WRITABLE
+    elif off >= 0x10 and off < 0x28 then
+        i = ((off - 0x10) / 4) % 6
+        shift = (off & 3) * 8
+        dv.pass_written[i] <- (dv.pass_written[i] & ~(0xFF << shift)) | (b << shift)
+    elif off >= VMPASS_ROM_REG and off < VMPASS_ROM_REG + 4 then
+        if dv.pass_rom_size != 0 then
+            shift = (off & 3) * 8
+            dv.pass_rom_written <- (dv.pass_rom_written & ~(0xFF << shift)) | (b << shift)
+        end
+    elif off == 0x3C then
+        dv.irq_reg <- b
+    elif off == VM_PASS_CAP_MSI + 2 then
+        dv.pass_msi_ctrl <- b & VMPASS_MSI_ENABLE
+        dv.pass_msi_on <- b & VMPASS_MSI_ENABLE != 0
+    elif off >= VM_PASS_CAP_MSI + 4 and off < VM_PASS_CAP_MSI + 12 then
+        shift = (off - VM_PASS_CAP_MSI - 4) * 8
+        dv.pass_msi_addr <- (dv.pass_msi_addr & ~(0xFF << shift)) | (b << shift)
+    elif off == VM_PASS_CAP_MSI + 12 or off == VM_PASS_CAP_MSI + 13 then
+        shift = (off & 1) * 8
+        dv.pass_msi_data <- (dv.pass_msi_data & ~(0xFF << shift)) | (b << shift)
+    elif not vmpass_owned(dv, off) and dv.pass_ecam != 0 then
+        p = trust mmio@u8 (dv.pass_ecam + off)
+        p[0] <- b as u8
+    end
+    if dv.pass_msi_on then g.pass_vector <- dv.pass_msi_data & 0xFF end
+end
+
+-- The device n of the guest's bus whose I/O block holds port, VM_PCI_DEVS for none.
+proc vmpass_io_dev(g: @Guest, port: u64) -> u64 in any
+    for n in 1 .. VM_PCI_DEVS do
+        d = vmpci_dev(g, n)
+        if d.present and d.kind == VM_PCI_PASS and port >= d.pass_io_base and port < d.pass_io_base + VM_PASS_IO_STEP then return n end
+    end
+    return VM_PCI_DEVS
+end
+
+-- The real port behind byte off of device n's I/O block when an access of size bytes lies inside one of its I/O BARs, 0 when it does not.
+proc vmpass_real_port(g: @Guest, n: u64, off: u64, size: u64) -> u64 in any
+    if n == 0 or n >= VM_PCI_DEVS then return 0 end
+    dv = vmpci_dev(g, n)
+    if not dv.present or dv.kind != VM_PCI_PASS then return 0 end
+    port = dv.pass_io_base + off
+    for i in 0 .. 6 do
+        if vmpass_is_io(dv, i) and port >= dv.pass_bar[i] and port + size <= dv.pass_bar[i] + dv.pass_size[i] then
+            return dv.pass_host_bar[i] + (port - dv.pass_bar[i])
+        end
+    end
+    return 0
+end
+
+-- Records a port access for host tests.
+proc vmpass_port_note(port: u64, size: u64, value: u64) in any
+    vmpass_port_seen[0] <- port
+    vmpass_port_seen[1] <- size
+    vmpass_port_seen[2] <- value
+    vmpass_port_count <- vmpass_port_count + 1
+end
+
+-- A guest's IN of size bytes (1, 2 or 4) at byte off of device n's I/O block, read from the real port; all ones outside its I/O BARs.
+proc vmpass_io_in(g: @Guest, n: u64, off: u64, size: u64) -> u64 in any
+    port = vmpass_real_port(g, n, off, size)
+    if port == 0 then return vmpci_ones(size) end
+    if vmpass_ports_fake then
+        vmpass_port_note(port, size, 0)
+        return vmpass_port_answer & vmpci_ones(size)
+    end
+    if size == 1 then
+        p = trust port@u8 port
+        return p[0] as u64
+    end
+    if size == 2 then
+        p = trust port@u16 port
+        return p[0] as u64
+    end
+    p = trust port@u32 port
+    return p[0] as u64
+end
+
+-- A guest's OUT of size bytes of value at byte off of device n's I/O block, written to the real port; nothing outside its I/O BARs.
+proc vmpass_io_out(g: @Guest, n: u64, off: u64, size: u64, value: u64) in any
+    port = vmpass_real_port(g, n, off, size)
+    if port == 0 then return end
+    v = value & vmpci_ones(size)
+    if vmpass_ports_fake then
+        vmpass_port_note(port, size, v)
+        return
+    end
+    if size == 1 then
+        p = trust port@u8 port
+        p[0] <- v as u8
+    elif size == 2 then
+        p = trust port@u16 port
+        p[0] <- v as u16
+    else
+        p = trust port@u32 port
+        p[0] <- v as u32
+    end
+end
+
+-- The handed-over device with host vector VM_PASS_VECTOR_FIRST + v interrupted: its flag and the guest's summary for vmpass_poll, the core that runs the guest woken so its slice ends and the next entry injects, the first core's loop woken for a halted guest.
+proc vmpass_irq(v: u64) in any
+    g = &vm_guests[(v / VM_PASS_MAX) % VM_SLOTS]
+    for n in 1 .. VM_PCI_DEVS do
+        d = vmpci_dev(g, n)
+        if d.present and d.kind == VM_PCI_PASS and d.pass_vec == v then atomic.store(&d.pass_pending, 1) end
+    end
+    atomic.store(&g.pass_pending, 1)
+    atomic.add(&g.pass_irqs, 1)
+    if smp_on and g.entry != VM_NONE then
+        for c in 0 .. smp_count do
+            if core_slots[c].held == g.entry then smp_wake(c) end
+        end
+    end
+    irq_wake()
+    intr_eoi_vector()
+end
+
+handler vmpass_irq0 at 53 (f: @IrqFrame)
+    vmpass_irq(0)
+end
+
+handler vmpass_irq1 at 54 (f: @IrqFrame)
+    vmpass_irq(1)
+end
+
+handler vmpass_irq2 at 55 (f: @IrqFrame)
+    vmpass_irq(2)
+end
+
+handler vmpass_irq3 at 56 (f: @IrqFrame)
+    vmpass_irq(3)
+end
+
+handler vmpass_irq4 at 57 (f: @IrqFrame)
+    vmpass_irq(4)
+end
+
+handler vmpass_irq5 at 58 (f: @IrqFrame)
+    vmpass_irq(5)
+end
+
+handler vmpass_irq6 at 59 (f: @IrqFrame)
+    vmpass_irq(6)
+end
+
+handler vmpass_irq7 at 60 (f: @IrqFrame)
+    vmpass_irq(7)
+end
+
+handler vmpass_irq8 at 61 (f: @IrqFrame)
+    vmpass_irq(8)
+end
+
+handler vmpass_irq9 at 62 (f: @IrqFrame)
+    vmpass_irq(9)
+end
+
+handler vmpass_irq10 at 63 (f: @IrqFrame)
+    vmpass_irq(10)
+end
+
+handler vmpass_irq11 at 64 (f: @IrqFrame)
+    vmpass_irq(11)
+end
+
+-- Before an entry: each handed-over device whose interrupt is pending requests its own MSI vector in the guest's APIC while the guest has its MSI on, and pulses its own 8259 line while it has not.
+proc vmpass_poll(g: @Guest) in any
+    if atomic.load(&g.pass_pending) == 0 then return end
+    if atomic.swap(&g.pass_pending, 0) == 0 then return end
+    for n in 1 .. VM_PCI_DEVS do
+        d = vmpci_dev(g, n)
+        if d.present and d.kind == VM_PCI_PASS and atomic.swap(&d.pass_pending, 0) != 0 then
+            if d.pass_msi_on then
+                vmapic_request(g, d.pass_msi_data & 0xFF)
+            else
+                vmpic_set_line(g, d.line, true)
+                vmpic_set_line(g, d.line, false)
+            end
+            g.pass_injected <- g.pass_injected + 1
+        end
+    end
+end

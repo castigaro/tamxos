@@ -58,9 +58,9 @@ function Desk-On-Cores([string]$list) {
 }
 
 # Runs one of the desktop's test scripts and shows the end of its output when it fails.
-function Run-Test([string]$name) {
+function Run-Test([string]$name, [hashtable]$more = @{}) {
     $log = Join-Path $work "$name.log"
-    & (Join-Path $PSScriptRoot "$name.ps1") -Instance $Instance -ServerHost $ServerHost *> $log
+    & (Join-Path $PSScriptRoot "$name.ps1") -Instance $Instance -ServerHost $ServerHost @more *> $log
     $ok = $LASTEXITCODE -eq 0
     $tail = (Select-String -Path $log -Pattern "^FAIL" -Context 0,1 | ForEach-Object { $_.ToString() }) -join "`n"
     Check $ok "$name passes while builds and transfers run" $tail
@@ -114,7 +114,8 @@ try {
     } -ArgumentList (,$scpOptions), $target, $stop, $data, $work
     Start-Sleep -Seconds 5
 
-    Run-Test "desktop-test"
+    # desktop-test starts no program here, since a build refuses every start of the first core (M53); its program step runs on its own.
+    Run-Test "desktop-test" @{ NoStart = $true }
     Run-Test "console-test"
 
     # A build refuses every other compile of the first core (M53), so the programs of apps-test start only once the builds stopped; the transfers go on.

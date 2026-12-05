@@ -1,40 +1,12 @@
--- Several cores (ADR 0052, M48, M52): the trampoline that brings every core from real mode into long mode at once, the start with INIT and SIPI, the cores' IDT, and each core's mailbox and loop, which takes processes from the run queues of sched.tmxl itself; code on the cores is in core.
+-- Several cores (ADR 0052, M48, M52): each core's mailbox and loop, which takes processes from the run queues of sched.tmxl itself; code on the cores is in core. The start of the cores, their interrupts and timers are the architecture's (kernel/arch/x86/cores.tmxl, ADR 0123).
 
-use "acpi.tmxl"
-use "lapic.tmxl"
 use "pmm.tmxl"
 use "paging.tmxl"
-use "pit.tmxl"
 use "irq.tmxl"
-use "gdt.tmxl"
-use "idt.tmxl"
-use "tss.tmxl"
 use "serial.tmxl"
-use "vmx.tmxl"
-use "fpu.tmxl"
 
--- The page the trampoline runs in; SIPI vector 0x08 starts a core at 0x0800:0000.
-const SMP_PAGE: u64 = 0x8000
-const SMP_SIPI_VECTOR: u64 = 0x08
--- The parameter block in the trampoline's page, and the small GDT the trampoline loads from it; the offsets are the trampoline's.
-const SMP_BLOCK: u64 = 0x8F00
-const SMP_GDTR: u64 = 0x8F70
-const SMP_GDT: u64 = 0x8F80
-const SMP_STACK_SIZE: u64 = 65536
--- Interprocessor interrupts: a core tells the first core that a mailbox is answered, the first core wakes a core.
-const SMP_VECTOR_ANSWER: u64 = 51
-const SMP_VECTOR_WAKE: u64 = 52
-const SMP_SPURIOUS: u64 = 255
-const SMP_TIMER: u64 = 32
 -- A core is started again after its first and second fault in its own code, not after the third.
 const SMP_RESTARTS: u64 = 2
-
-const LAPIC_ICR_INIT: u32 = 0x4500
-const LAPIC_ICR_STARTUP: u32 = 0x4600
-const LAPIC_ICR_FIXED: u32 = 0x4000
-
-const IA32_GS_BASE: u32 = 0xC0000101
-const IA32_EFER: u32 = 0xC0000080
 
 -- What a core is: never started, waiting or running for the first core, stopped after a fault in its own code.
 const CORE_OFF: u64 = 0
@@ -61,22 +33,6 @@ record CoreJob
     state : u64
 end
 
--- The parameter block the first core fills once for every core it starts, at SMP_BLOCK: each core finds its index by its APIC id in ids and its stack top in stacks.
-record SmpBoot
-    cr3      : u64
-    cr4      : u64
-    efer     : u64
-    cr0      : u64
-    gdtr     : u64
-    idtr     : u64
-    entry    : u64
-    x2       : u64
-    ids      : u64
-    count    : u64
-    stacks   : u64
-    cr3_full : u64
-end
-
 -- One core's mailbox; the asm procedures use the offsets of kernel_rsp, recover_rip, ctx, why, ret and trap_rip, so the order stays.
 record Core
     kernel_rsp   : u64
@@ -88,7 +44,6 @@ record Core
     index        : u64
     apic_id      : u64
     state        : u64
-    running      : bool
     base         : u64
     cap          : u64
     stop         : u64
@@ -109,11 +64,8 @@ record Core
     load         : u64
     -- The selftest's probe, CORE_PROBE_ASK or CORE_PROBE_DONE.
     probe        : u64
-    -- Whether the first core already logged that the core stopped.
-    told_dead    : bool
     -- A kernel job the first core handed over, taken by the core; the one it runs.
     job          : u64
-    jobbing      : bool
     job_at       : u64
     -- The file services the core ran itself (ADR 0070).
     files        : u64
@@ -123,81 +75,28 @@ record Core
     desk         : u64
     -- The pages it filled on first use (ADR 0074).
     pages        : u64
-end
-
--- The cores' interrupt table and its pointer.
-record CoreIdtEntry
-    offset_low  : u16
-    selector    : u16
-    ist         : u8
-    type_attr   : u8
-    offset_mid  : u16
-    offset_high : u32
-    reserved    : u32
-end
-
-record CoreIdtr
-    limit : u16
-    base  : u64
+    -- The flags follow the words, since records have no padding and AArch64's atomics need every word on its 8-byte boundary (ADR 0130): whether the core runs, whether the first core already logged that it stopped, and whether it runs a job.
+    running      : bool
+    told_dead    : bool
+    jobbing      : bool
+    -- Pads the record to a multiple of 8 bytes, so every entry of core_slots keeps its words on their boundaries (M89b, ADR 0136).
+    pad          : [u8; 5]
 end
 
 -- One mailbox per core beyond the first, smp_count of them, from the frame allocator at smp_init.
 static core_slots : @Core in core
-static core_idt : [CoreIdtEntry; 256] in core
-static core_idtr : CoreIdtr in core
--- The local APIC's registers, at the same address on every core, and the first core's APIC id.
-static core_apic : mmio@u32 in core
+-- The first core's id in the interrupt controller, which the shell shows.
 static core_bsp_apic : u64 in core
--- True when the cores run their local APICs in x2APIC mode, through MSRs, like the first core.
-static core_x2 : bool in core
--- True when every core has a TSS with interrupt stacks for page faults and double faults.
-static core_tss : bool in core
--- The APIC timer's count per tick, calibrated on the first core.
-static core_timer_count : u64 in core
 
 -- Mailboxes for the cores beyond the first, how many of them answered, and whether the gates hand processes to them.
 static smp_count : u64
 static smp_started : u64
 static smp_on : bool
 static smp_why : str = "not started"
-static smp_page_ok : bool
--- The APIC id and the stack top of every core beyond the first, by index, for the trampoline.
-static smp_ids : @u32
-static smp_stacks : @u64
 
--- Register access and the IPIs on a core.
-
-proc core_apic_write(offset: u64, value: u32) in core
-    if core_x2 then
-        cpu.wrmsr((0x800 + (offset >> 4)) as u32, value as u64)
-        return
-    end
-    core_apic[offset >> 2] <- value
-end
-
-proc core_apic_read(offset: u64) -> u32 in core
-    if core_x2 then return cpu.rdmsr((0x800 + (offset >> 4)) as u32) as u32 end
-    return core_apic[offset >> 2]
-end
-
-proc core_eoi() in core
-    core_apic_write(0xB0, 0)
-end
-
--- Sends a fixed interrupt with the vector to the APIC id.
-proc core_ipi(apic: u64, vector: u64) in core
-    if core_x2 then
-        cpu.wrmsr(0x830, (apic << 32) | (LAPIC_ICR_FIXED | vector as u32) as u64)
-        return
-    end
-    while core_apic_read(0x300) & 0x1000 != 0 do cpu.pause() end
-    core_apic_write(0x310, (apic << 24) as u32)
-    core_apic_write(0x300, LAPIC_ICR_FIXED | vector as u32)
-end
-
--- The mailbox of the core this code runs on, from the GS base core_start set.
+-- The mailbox of the core this code runs on, from the core's word, which its start set.
 proc core_self() -> @Core in core
-    return trust @Core cpu.rdmsr(IA32_GS_BASE)
+    return trust @Core arch_core_word()
 end
 
 proc core_in_region(c: @Core, rip: u64) -> bool in core
@@ -206,82 +105,61 @@ end
 
 -- Saves an interrupted frame as the process's registers.
 proc core_save(c: @Core, f: @IrqFrame) in core
-    x = &c.ctx
-    x.rax <- f.rax
-    x.rbx <- f.rbx
-    x.rcx <- f.rcx
-    x.rdx <- f.rdx
-    x.rsi <- f.rsi
-    x.rdi <- f.rdi
-    x.rbp <- f.rbp
-    x.r8 <- f.r8
-    x.r9 <- f.r9
-    x.r10 <- f.r10
-    x.r11 <- f.r11
-    x.r12 <- f.r12
-    x.r13 <- f.r13
-    x.r14 <- f.r14
-    x.r15 <- f.r15
-    x.rip <- f.rip
-    x.rflags <- f.rflags
-    x.rsp <- f.rsp
-    x.cs <- f.cs
-    x.ss <- f.ss
+    arch_ctx_save(&c.ctx, f)
 end
 
--- Points the interrupted frame at core_enter's return, on the core's kernel stack with interrupts enabled.
+-- Points the interrupted frame at arch_core_enter's return, on the core's kernel stack with interrupts enabled.
 proc core_unwind(c: @Core, f: @IrqFrame, why: u64) in core
     c.why <- why
-    f.rip <- c.recover_rip
-    f.rsp <- c.kernel_rsp
-    f.rflags <- f.rflags | 0x200
+    arch_frame_resume(f, c.kernel_rsp, c.recover_rip)
 end
 
 -- Every interrupt and exception of a core: the timer ends a slice, a wake ends it when another entry waits, the first core asked to stop or the domain net wants a pump, a fault in the process ends it, a fault elsewhere stops the core.
 proc core_trap(f: @IrqFrame) in core
     c = core_self()
-    v = f.vector
-    if v == SMP_SPURIOUS then return end
-    if v == SMP_TIMER or v == SMP_VECTOR_WAKE then
-        core_eoi()
-        if not c.running or not core_in_region(c, f.rip) then return end
+    kind = arch_core_trap_kind(f)
+    v = arch_frame_vector(f)
+    pc = arch_frame_pc(f)
+    if kind == ARCH_TRAP_SPURIOUS then return end
+    if kind == ARCH_TRAP_TICK or kind == ARCH_TRAP_WAKE then
+        arch_core_eoi()
+        if not c.running or not core_in_region(c, pc) then return end
         if c.stop != 0 or sched_procs[c.held].kill_pending then
             core_save(c, f)
             core_unwind(c, f, PROC_WHY_KILLED)
-        elif v == SMP_TIMER or sched_waiting(c.index + 1) or net_kicked() then
+        elif kind == ARCH_TRAP_TICK or sched_waiting(c.index + 1) or net_kicked() then
             core_save(c, f)
             core_unwind(c, f, PROC_WHY_PREEMPTED)
         end
         return
     end
     -- A page that is not there goes back with the registers, so that the page can be filled and the instruction run again (ADR 0074).
-    if v == 14 and f.error & 1 == 0 and c.running and core_in_region(c, f.rip) then
+    if arch_frame_missing(f) and c.running and core_in_region(c, pc) then
         core_save(c, f)
         c.fault_vector <- v
-        c.fault_rip <- f.rip
-        c.fault_addr <- cpu.cr2()
+        c.fault_rip <- pc
+        c.fault_addr <- arch_frame_fault_addr(f)
         core_unwind(c, f, PROC_WHY_PAGE)
         return
     end
-    if v < 32 and c.running and core_in_region(c, f.rip) then
+    if kind == ARCH_TRAP_FAULT and c.running and core_in_region(c, pc) then
         c.fault_vector <- v
-        c.fault_rip <- f.rip
-        c.fault_addr <- 0
-        if v == 14 then c.fault_addr <- cpu.cr2() end
+        c.fault_rip <- pc
+        c.fault_addr <- arch_frame_fault_addr(f)
         core_unwind(c, f, PROC_WHY_FAULT)
         return
     end
     -- A fault in the core's own code: the core halts for good, and the first core takes the entry it held.
     c.dead_vector <- v
-    c.dead_rip <- f.rip
+    c.dead_rip <- pc
     c.fault_vector <- v
-    c.fault_rip <- f.rip
+    c.fault_rip <- pc
     c.why <- PROC_WHY_FAULT
     c.state <- CORE_DEAD
     -- An INIT cannot start the core again while it is in VMX operation (M58), so it leaves before the first core hears of the fault.
-    vmx_core_off(c)
-    core_ipi(core_bsp_apic, SMP_VECTOR_ANSWER)
-    core_halt()
+    virt_core_off(c)
+    arch_core_answer()
+    arch_core_halt()
 end
 
 -- Starts a slice of SCHED_CORE_SLICE steps when another entry waits, else one of SCHED_CORE_ALONE steps that only charges the time: a core that runs alone takes 20 interrupts a second instead of a tick.
@@ -297,16 +175,13 @@ end
 
 -- Starts a slice of the given steps of 1 ms each.
 proc core_arm_steps(c: @Core, steps: u64) in core
-    -- The timer's entry is set again each time, one-shot and unmasked, so code that changed it cannot leave the core without slices.
-    core_apic_write(0x3E0, 0x3)
-    core_apic_write(0x320, SMP_TIMER as u32)
-    core_apic_write(0x380, (core_timer_count * steps) as u32)
+    arch_core_timer(steps)
 end
 
 -- Runs entry i, taken from a queue, in slices for as long as nothing else waits or until it leaves its code; a preempted entry goes back into the core's queue, any other way back to the first core.
 proc core_run(c: @Core, i: u64) in core
     if sched_procs[i].guest != 0 then
-        core_run_guest(c, i)
+        virt_core_run(c, i)
         return
     end
     me = c.index + 1
@@ -317,8 +192,8 @@ proc core_run(c: @Core, i: u64) in core
     c.stop <- 0
     c.held <- i
     p.away <- false
-    -- Windows of ended programs may have been mapped anew since this core last ran one; a load of cr3 drops what it kept of them.
-    core_flush()
+    -- Windows of ended programs may have been mapped anew since this core last ran one; a flush drops what the core kept of them.
+    arch_tlb_flush()
     loop
         c.why <- 0
         if p.kill_pending then
@@ -327,13 +202,13 @@ proc core_run(c: @Core, i: u64) in core
         end
         c.running <- true
         core_arm(c)
-        t0 = timer_us()
-        if p.fpu != 0 then core_fpu_load(p.fpu) end
-        core_enter(trust u64 c)
-        if p.fpu != 0 then core_fpu_save(p.fpu) end
-        used = timer_since(t0)
+        t0 = arch_us()
+        if p.fpu != 0 then arch_core_fpu_load(p.fpu) end
+        arch_core_enter(trust u64 c)
+        if p.fpu != 0 then arch_core_fpu_save(p.fpu) end
+        used = arch_since(t0)
         c.running <- false
-        core_apic_write(0x380, 0)
+        arch_core_timer_stop()
         atomic.add(&c.busy_us, used)
         sched_charge(i, used)
         -- A file service runs here and the slice goes on; every other way back leaves the loop.
@@ -363,52 +238,7 @@ proc core_run(c: @Core, i: u64) in core
     end
     c.held <- CORE_NONE
     sched_push(sched_nq, i, SCHED_OWN_BACK)
-    core_ipi(core_bsp_apic, SMP_VECTOR_ANSWER)
-end
-
--- Runs the guest of entry i (M58) in slices of vmx_slice, each armed with interrupts off so that its timer cannot fire before the guest is entered, with running clear, since the timer and the wakes end a slice through a VM exit and the handler only acknowledges them; a slice ends no later than the guest's next timer event (M59b); a preempted guest goes back into the core's queue when something else waits, any other way back to the first core, a halted one too.
-proc core_run_guest(c: @Core, i: u64) in core
-    me = c.index + 1
-    p = &sched_procs[i]
-    g = &vm_guests[(p.guest - 1) % VM_SLOTS]
-    c.base <- 0
-    c.cap <- 0
-    c.stop <- 0
-    c.held <- i
-    p.away <- false
-    core_flush()
-    var why: u64 = PROC_WHY_KILLED
-    loop
-        if p.kill_pending then
-            why <- PROC_WHY_KILLED
-            break
-        end
-        cpu.cli()
-        g.halted <- false
-        now = cpu.rdtsc()
-        core_arm_steps(c, vmx_slice_steps(vmint_due_tsc(g, now), now, timer_tsc_ms, core_slice_steps(c)))
-        t0 = timer_us()
-        why <- vmx_slice(c, g, p)
-        used = timer_since(t0)
-        core_apic_write(0x380, 0)
-        atomic.add(&c.busy_us, used)
-        sched_charge(i, used)
-        if why != PROC_WHY_PREEMPTED or c.stop != 0 or p.kill_pending then break end
-        core_net_pump(c)
-        core_desk_pump(c)
-        if sched_waiting(me) then
-            c.held <- CORE_NONE
-            sched_push(me, i, SCHED_OWN_QUEUED)
-            return
-        end
-    end
-    if c.stop != 0 then why <- PROC_WHY_KILLED end
-    p.back_why <- why
-    p.back_ret <- 0
-    p.back_trap <- 0
-    c.held <- CORE_NONE
-    sched_push(sched_nq, i, SCHED_OWN_BACK)
-    core_ipi(core_bsp_apic, SMP_VECTOR_ANSWER)
+    arch_core_answer()
 end
 
 -- Fills the page the entry p faulted on when it lies in its charged heap, or brings it back from the swap; false when it does not or no frame is left, and the first core then lets it wait or ends the program.
@@ -423,10 +253,10 @@ end
 proc core_probe(c: @Core) in core
     c.why <- 0
     c.running <- true
-    core_enter(trust u64 c)
+    arch_core_enter(trust u64 c)
     c.running <- false
     atomic.store(&c.probe, CORE_PROBE_DONE)
-    core_ipi(core_bsp_apic, SMP_VECTOR_ANSWER)
+    arch_core_answer()
 end
 
 -- Runs a kernel job to its end; the queue's entries meanwhile go to cores that steal them, and the time counts as the core's load.
@@ -434,13 +264,13 @@ proc core_job(c: @Core, jb: @CoreJob) in core
     c.job_at <- trust u64 jb
     c.jobbing <- true
     atomic.store(&jb.state, CORE_JOB_RUNNING)
-    t0 = timer_us()
+    t0 = arch_us()
     jb.run(jb)
-    atomic.add(&c.busy_us, timer_since(t0))
+    atomic.add(&c.busy_us, arch_since(t0))
     c.jobbing <- false
     c.job_at <- 0
     atomic.store(&jb.state, CORE_JOB_DONE)
-    core_ipi(core_bsp_apic, SMP_VECTOR_ANSWER)
+    arch_core_answer()
 end
 
 -- The core's own loop: take the best entry of its queue or another's and run it, and sleep when there is none; the check and the sleep happen with interrupts off, so a wake between them is not lost.
@@ -449,7 +279,7 @@ proc core_loop(c: @Core) in core
     loop
         if c.crash != 0 then
             c.crash <- 0
-            core_fault_now()
+            arch_fault_now()
         end
         if atomic.load(&c.probe) == CORE_PROBE_ASK then core_probe(c) end
         jb = atomic.swap(&c.job, 0)
@@ -462,526 +292,26 @@ proc core_loop(c: @Core) in core
                 p = &sched_procs[i]
                 p.back_why <- PROC_WHY_KILLED
                 sched_push(sched_nq, i, SCHED_OWN_BACK)
-                core_ipi(core_bsp_apic, SMP_VECTOR_ANSWER)
+                arch_core_answer()
             else
                 core_run(c, i)
             end
         else
             cpu.cli()
-            if sched_waiting(me) or c.crash != 0 or atomic.load(&c.probe) == CORE_PROBE_ASK or atomic.load(&c.job) != 0 or net_kicked() or desk_kicked() then cpu.sti() else core_sleep() end
+            if sched_waiting(me) or c.crash != 0 or atomic.load(&c.probe) == CORE_PROBE_ASK or atomic.load(&c.job) != 0 or net_kicked() or desk_kicked() then cpu.sti() else arch_core_sleep() end
         end
     end
 end
 
--- The first TamXL code on a core: its mailbox in the GS base, the cores' IDT, the local APIC in the first core's mode with the timer one-shot and stopped, and the loop.
-proc core_start(index: u64) in core
-    c = &core_slots[index]
-    cpu.wrmsr(IA32_GS_BASE, trust u64 c)
-    cpu.lidt(trust u64 &core_idtr)
-    if core_x2 then cpu.wrmsr(0x1B, cpu.rdmsr(0x1B) | 0xC00) end
-    if core_tss then core_ltr(0x18 + 16 * (index + 1)) end
-    core_apic_write(0x80, 0)
-    core_apic_write(0x350, 0x10000)
-    core_apic_write(0x370, 0x10000)
-    core_apic_write(0xF0, 0x100 | SMP_SPURIOUS as u32)
-    core_apic_write(0x3E0, 0x3)
-    core_apic_write(0x320, SMP_TIMER as u32)
-    core_apic_write(0x380, 0)
-    core_eoi()
+-- The first portable code on a core, after the architecture's start: the core waits for work, with interrupts on.
+proc core_begin(c: @Core) in core
     c.held <- CORE_NONE
     c.state <- CORE_IDLE
     cpu.sti()
     core_loop(c)
 end
 
--- Entered from the trampoline with the core's stack and its index in rax.
-asm proc core_entry() in core
-    push rax
-    call core_start
-.halt:
-    cli
-    hlt
-    jmp .halt
-end
-
--- Reads page 0, which is not mapped: a fault in the core's own code, which cores fault asks for.
-asm proc core_fault_now() in core
-    xor eax, eax
-    mov rax, [rax]
-    ret
-end
-
-asm proc core_halt() in core
-.halt:
-    cli
-    hlt
-    jmp .halt
-end
-
--- Loads the task register with sel; ltr ax is written out, since the assemblers do not know it.
-asm proc core_ltr(sel: u64) in core
-    mov rax, [rsp + 8]
-    db 0x0F, 0x00, 0xD8
-    ret
-end
-
--- Reloads cr3, which drops the TLB's entries for windows and keeps the kernel's global pages.
-asm proc core_flush() in core
-    mov rax, cr3
-    mov cr3, rax
-    ret
-end
-
--- Enables interrupts and halts in one step, since an interrupt is only taken after the instruction that follows sti.
-asm proc core_sleep() in core
-    sti
-    hlt
-    ret
-end
-
--- Like proc_enter, with the kernel stack and the way back kept in the mailbox at c: enters the process whose registers are c.ctx.
-asm proc core_enter(c: u64) in core
-    push rbx
-    push rbp
-    push r12
-    push r13
-    push r14
-    push r15
-    mov rcx, [rsp + 56]
-    mov [rcx], rsp
-    lea rax, [rip + .back]
-    mov [rcx + 8], rax
-    add rcx, 16
-    mov rax, [rcx + 152]
-    push rax
-    mov rax, [rcx + 136]
-    push rax
-    mov rax, [rcx + 128]
-    push rax
-    mov rax, [rcx + 144]
-    push rax
-    mov rax, [rcx + 120]
-    push rax
-    mov rax, [rcx]
-    mov rbx, [rcx + 8]
-    mov rdx, [rcx + 24]
-    mov rsi, [rcx + 32]
-    mov rdi, [rcx + 40]
-    mov rbp, [rcx + 48]
-    mov r8, [rcx + 56]
-    mov r9, [rcx + 64]
-    mov r10, [rcx + 72]
-    mov r11, [rcx + 80]
-    mov r12, [rcx + 88]
-    mov r13, [rcx + 96]
-    mov r14, [rcx + 104]
-    mov r15, [rcx + 112]
-    mov rcx, [rcx + 16]
-    iretq
-.back:
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbp
-    pop rbx
-    ret
-end
-
--- The interrupt entries of the cores: index i is vector i for 0 to 31, then 32, 52 and 255; each builds an IrqFrame and calls core_trap.
-asm proc core_vector(i: u64) -> u64
-    mov rcx, [rsp + 8]
-    lea rax, [rip + .table]
-    mov ecx, [rax + rcx * 4]
-    lea rax, [rip + .base]
-    add rax, rcx
-    ret
-.table:
-    dd .v0 - .base
-    dd .v1 - .base
-    dd .v2 - .base
-    dd .v3 - .base
-    dd .v4 - .base
-    dd .v5 - .base
-    dd .v6 - .base
-    dd .v7 - .base
-    dd .v8 - .base
-    dd .v9 - .base
-    dd .v10 - .base
-    dd .v11 - .base
-    dd .v12 - .base
-    dd .v13 - .base
-    dd .v14 - .base
-    dd .v15 - .base
-    dd .v16 - .base
-    dd .v17 - .base
-    dd .v18 - .base
-    dd .v19 - .base
-    dd .v20 - .base
-    dd .v21 - .base
-    dd .v22 - .base
-    dd .v23 - .base
-    dd .v24 - .base
-    dd .v25 - .base
-    dd .v26 - .base
-    dd .v27 - .base
-    dd .v28 - .base
-    dd .v29 - .base
-    dd .v30 - .base
-    dd .v31 - .base
-    dd .v32 - .base
-    dd .v52 - .base
-    dd .v255 - .base
-.base:
-.v0:
-    push 0
-    push 0
-    jmp .common
-.v1:
-    push 0
-    push 1
-    jmp .common
-.v2:
-    push 0
-    push 2
-    jmp .common
-.v3:
-    push 0
-    push 3
-    jmp .common
-.v4:
-    push 0
-    push 4
-    jmp .common
-.v5:
-    push 0
-    push 5
-    jmp .common
-.v6:
-    push 0
-    push 6
-    jmp .common
-.v7:
-    push 0
-    push 7
-    jmp .common
-.v8:
-    push 8
-    jmp .common
-.v9:
-    push 0
-    push 9
-    jmp .common
-.v10:
-    push 10
-    jmp .common
-.v11:
-    push 11
-    jmp .common
-.v12:
-    push 12
-    jmp .common
-.v13:
-    push 13
-    jmp .common
-.v14:
-    push 14
-    jmp .common
-.v15:
-    push 0
-    push 15
-    jmp .common
-.v16:
-    push 0
-    push 16
-    jmp .common
-.v17:
-    push 17
-    jmp .common
-.v18:
-    push 0
-    push 18
-    jmp .common
-.v19:
-    push 0
-    push 19
-    jmp .common
-.v20:
-    push 0
-    push 20
-    jmp .common
-.v21:
-    push 21
-    jmp .common
-.v22:
-    push 0
-    push 22
-    jmp .common
-.v23:
-    push 0
-    push 23
-    jmp .common
-.v24:
-    push 0
-    push 24
-    jmp .common
-.v25:
-    push 0
-    push 25
-    jmp .common
-.v26:
-    push 0
-    push 26
-    jmp .common
-.v27:
-    push 0
-    push 27
-    jmp .common
-.v28:
-    push 0
-    push 28
-    jmp .common
-.v29:
-    push 29
-    jmp .common
-.v30:
-    push 30
-    jmp .common
-.v31:
-    push 0
-    push 31
-    jmp .common
-.v32:
-    push 0
-    push 32
-    jmp .common
-.v52:
-    push 0
-    push 52
-    jmp .common
-.v255:
-    push 0
-    push 255
-    jmp .common
-.common:
-    push rax
-    push rcx
-    push rdx
-    push rbx
-    push rbp
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-    push r12
-    push r13
-    push r14
-    push r15
-    mov rax, rsp
-    push rax
-    cld
-    call core_trap
-    add rsp, 8
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rbp
-    pop rbx
-    pop rdx
-    pop rcx
-    pop rax
-    add rsp, 16
-    iretq
-end
-
--- The trampoline: the 64-bit prologue answers the address of .start; the bytes from there are copied to SMP_PAGE and run there in real mode.
-asm proc smp_trampoline() -> u64
-    lea rax, [rip + .start]
-    ret
-.start:
-bits 16
-    cli
-    mov ax, cs
-    mov ds, ax
-    lgdt [0x0F70]
-    mov eax, cr0
-    or eax, 1
-    mov cr0, eax
-    jmp dword 0x18:(0x8000 + .pm - .start)
-bits 32
-.pm:
-    mov ax, 0x20
-    mov ds, ax
-    mov es, ax
-    mov ss, ax
-    mov eax, [0x8F08]
-    mov cr4, eax
-    mov eax, [0x8F00]
-    mov cr3, eax
-    mov ecx, 0xC0000080
-    rdmsr
-    or eax, [0x8F10]
-    wrmsr
-    mov eax, [0x8F18]
-    mov cr0, eax
-    jmp 0x08:(0x8000 + .lm - .start)
-bits 64
-.lm:
-    mov ax, 0x10
-    mov ds, ax
-    mov es, ax
-    mov ss, ax
-    mov fs, ax
-    mov gs, ax
-    mov rcx, 0x8F00
-    mov rax, [rcx + 0x58]
-    mov cr3, rax
-    mov rax, [rcx + 0x20]
-    lgdt [rax]
-    mov rax, [rcx + 0x28]
-    lidt [rax]
-    mov eax, 1
-    cpuid
-    shr ebx, 24
-    mov edi, ebx
-    mov rcx, 0x8F00
-    cmp qword [rcx + 0x38], 0
-    je .find
-    mov eax, 0x0B
-    xor ecx, ecx
-    cpuid
-    mov edi, edx
-    mov rcx, 0x8F00
-.find:
-    mov rsi, [rcx + 0x40]
-    mov r8, [rcx + 0x48]
-    xor eax, eax
-.next:
-    cmp rax, r8
-    jae .lost
-    cmp [rsi + rax*4], edi
-    je .found
-    inc rax
-    jmp .next
-.found:
-    mov rsi, [rcx + 0x50]
-    mov rsp, [rsi + rax*8]
-    jmp [rcx + 0x30]
-.lost:
-    cli
-    hlt
-    jmp .lost
-end
-
-asm proc smp_cr0() -> u64
-    mov rax, cr0
-    ret
-end
-
-asm proc smp_cr4() -> u64
-    mov rax, cr4
-    ret
-end
-
 -- The first core's side.
-
-proc smp_idt_set(vector: u64, stub: u64) in any
-    e = &core_idt[vector]
-    e.offset_low <- (stub & 0xFFFF) as u16
-    e.selector <- GDT_CODE
-    e.ist <- 0
-    e.type_attr <- IDT_INTERRUPT_GATE
-    e.offset_mid <- ((stub >> 16) & 0xFFFF) as u16
-    e.offset_high <- ((stub >> 32) & 0xFFFFFFFF) as u32
-    e.reserved <- 0
-end
-
-proc smp_idt_init() in boot
-    for i in 0 .. 32 do smp_idt_set(i, core_vector(i)) end
-    smp_idt_set(SMP_TIMER, core_vector(32))
-    smp_idt_set(SMP_VECTOR_WAKE, core_vector(33))
-    smp_idt_set(SMP_SPURIOUS, core_vector(34))
-    -- A page fault or a double fault takes a stack of its own, so a program's stack that overflows into its guard page cannot take the core down.
-    if core_tss then
-        core_idt[14].ist <- TSS_IST_PF
-        core_idt[8].ist <- TSS_IST_DF
-    end
-    core_idtr.limit <- (sizeof(CoreIdtEntry) * 256 - 1) as u16
-    core_idtr.base <- trust u64 &core_idt[0]
-end
-
--- Sends INIT, a SIPI or a fixed interrupt from the first core.
-proc smp_icr(apic: u64, low: u32) in any
-    lapic_ipi(apic, low)
-end
-
--- Waits n ticks of the first core's timer.
-proc smp_wait(n: u64) in thread
-    until = pit_ticks() + n
-    while pit_ticks() < until do cpu.hlt() end
-end
-
--- Starts the cores from index first to before last at once: INIT to each, then SIPI, a second SIPI to those still silent, and a wait of up to 25 ticks for all; returns how many answered.
-proc smp_start_cores(first: u64, last: u64) -> u64 in thread
-    smp_block_fill()
-    for k in first .. last do
-        c = &core_slots[k]
-        c.state <- CORE_OFF
-        c.held <- CORE_NONE
-        if smp_stacks[k] != 0 then smp_icr(smp_ids[k] as u64, LAPIC_ICR_INIT) end
-    end
-    smp_wait(2)
-    for k in first .. last do
-        if smp_stacks[k] != 0 then smp_icr(smp_ids[k] as u64, LAPIC_ICR_STARTUP | SMP_SIPI_VECTOR as u32) end
-    end
-    smp_wait(1)
-    for k in first .. last do
-        if smp_stacks[k] != 0 and core_slots[k].state != CORE_IDLE then smp_icr(smp_ids[k] as u64, LAPIC_ICR_STARTUP | SMP_SIPI_VECTOR as u32) end
-    end
-    var waited: u64 = 0
-    loop
-        var up: u64 = 0
-        for k in first .. last do
-            if core_slots[k].state == CORE_IDLE then up <- up + 1 end
-        end
-        if up == last - first or waited >= 25 then return up end
-        smp_wait(1)
-        waited <- waited + 1
-    end
-    return 0
-end
-
--- The parts of the block every start shares: the tables, the entry and the page tables, with a copy of the PML4 below 4 GiB for the 32-bit cr3 of the trampoline.
-proc smp_block_fill() in thread
-    block = trust @SmpBoot SMP_BLOCK
-    full = cpu.cr3()
-    block.cr3_full <- full
-    block.cr3 <- full
-    if full >= 0x100000000 then
-        if smp_low_root == 0 then smp_low_root <- pmm_alloc_table() end
-        if smp_low_root != 0 and smp_low_root < 0x100000000 then
-            mem.copy(trust @u8 smp_low_root, trust @u8 (full & PAGE_ADDR_MASK), FRAME_SIZE)
-            block.cr3 <- smp_low_root
-        end
-    end
-    block.ids <- trust u64 smp_ids
-    block.count <- smp_count
-    block.stacks <- trust u64 smp_stacks
-    block.x2 <- 0
-    if core_x2 then block.x2 <- 1 end
-end
-
--- A page below 4 GiB with the kernel's PML4 for the trampoline when the kernel's own lies above.
-static smp_low_root : u64
 
 -- Zeroed frames for n bytes, for the MADT's APIC ids and the tables of smp_init.
 proc smp_room(n: u64) -> u64 in any
@@ -991,129 +321,10 @@ proc smp_room(n: u64) -> u64 in any
     return a
 end
 
--- Notes whether the page at SMP_PAGE is usable RAM in the memory map, while the BootInfo is still there.
-proc smp_note_page(info: @BootInfo) in boot
-    smp_page_ok <- false
-    for i in 0 .. boot_map_count(info) do
-        e = boot_map_at(info, i)
-        if e.kind == E820_USABLE and e.base <= SMP_PAGE and pmm_entry_end(e) >= SMP_PAGE + FRAME_SIZE then smp_page_ok <- true end
-    end
-end
-
--- Starts every enabled core of the MADT after the first one, all at once; logs smp: n cpus and keeps the single-core scheduler when none comes.
-proc smp_init() in boot
-    smp_count <- 0
-    smp_started <- 0
-    smp_on <- false
-    if not smp_possible() then
-        serial_puts("smp: 1 cpu (")
-        serial_puts(smp_why)
-        serial_line(")")
-        return
-    end
-    me = lapic_id() as u64
-    n = acpi_cpu_ids_count - 1
-    slots = smp_room(n * sizeof(Core))
-    ids = smp_room(n * 4)
-    stacks = smp_room(n * 8)
-    if slots == 0 or ids == 0 or stacks == 0 then
-        serial_line("smp: 1 cpu (no memory for the cores)")
-        return
-    end
-    core_slots <- trust @Core slots
-    smp_ids <- trust @u32 ids
-    smp_stacks <- trust @u64 stacks
-    core_apic <- lapic_regs
-    core_x2 <- lapic_x2
-    core_tss <- tss_count >= acpi_cpu_ids_count
-    core_bsp_apic <- me
-    core_timer_count <- timer_counts as u64
-    smp_idt_init()
-    -- The page holds the code, the block and the small GDT; the code must be executable.
-    paging_allow_exec(SMP_PAGE, SMP_PAGE + FRAME_SIZE)
-    mem.copy(trust @u8 SMP_PAGE, trust @u8 smp_trampoline(), 0xF00)
-    gdt = trust @u64 SMP_GDT
-    gdt[0] <- 0
-    gdt[1] <- 0x00209A0000000000
-    gdt[2] <- 0x0000920000000000
-    gdt[3] <- 0x00CF9A000000FFFF
-    gdt[4] <- 0x00CF92000000FFFF
-    gdtr_limit = trust @u16 SMP_GDTR
-    gdtr_limit^ <- 39
-    gdtr_base = trust @u32 (SMP_GDTR + 2)
-    gdtr_base^ <- SMP_GDT as u32
-    block = trust @SmpBoot SMP_BLOCK
-    -- PSE, PAE, PGE, OSFXSR and OSXMMEXCPT only; a bit such as PCIDE cannot be set before long mode.
-    block.cr4 <- smp_cr4() & 0x6B0
-    block.efer <- cpu.rdmsr(IA32_EFER) & 0x900
-    block.cr0 <- smp_cr0()
-    block.gdtr <- trust u64 &gdtr
-    block.idtr <- trust u64 &core_idtr
-    entry = trust @u64 &smp_core_entry
-    block.entry <- entry^
-    var index: u64 = 0
-    for k in 0 .. acpi_cpu_ids_count do
-        apic = acpi_cpu_ids[k] as u64
-        if apic != me and index < n then
-            c = &core_slots[index]
-            c.index <- index
-            c.apic_id <- apic
-            c.held <- CORE_NONE
-            c.state <- CORE_OFF
-            smp_ids[index] <- apic as u32
-            c.stack <- pmm_alloc_contiguous(SMP_STACK_SIZE / FRAME_SIZE)
-            if c.stack != 0 then smp_stacks[index] <- c.stack + SMP_STACK_SIZE end
-            index <- index + 1
-        end
-    end
-    smp_count <- index
-    start = pit_ticks()
-    smp_started <- smp_start_cores(0, smp_count)
-    for k in 0 .. smp_count do
-        if core_slots[k].state != CORE_IDLE then
-            serial_puts("smp: cpu with apic id ")
-            serial_put_dec(core_slots[k].apic_id)
-            serial_line(" did not answer")
-        end
-    end
-    smp_on <- smp_started > 0
-    serial_puts("smp: ")
-    serial_put_dec(smp_started + 1)
-    serial_puts(" cpus")
-    if core_x2 then serial_puts(", x2apic") end
-    serial_puts(", started in ")
-    serial_put_dec((pit_ticks() - start) * 10)
-    serial_line(" ms")
-end
-
 -- The cores that run: the first and those beyond it that answered.
 proc smp_online() -> u64 in any
     return smp_started + 1
 end
-
--- Whether cores can be started; smp_why says why not.
-proc smp_possible() -> bool in boot
-    if not lapic_ready then
-        smp_why <- "no local apic"
-        return false
-    end
-    if acpi_cpu_ids_count < 2 then
-        smp_why <- "one in the madt"
-        return false
-    end
-    if not smp_page_ok then
-        smp_why <- "page 0x8000 not free"
-        return false
-    end
-    if timer_counts == 0 then
-        smp_why <- "no apic timer"
-        return false
-    end
-    return true
-end
-
--- The word of this procedure value is core_entry's address, for the block.
-static smp_core_entry : proc() in core = core_entry
 
 -- Starts a core that stopped after a fault again, its mailbox empty; after the third fault it stays off.
 proc smp_restart(k: u64) -> bool in thread
@@ -1123,11 +334,9 @@ proc smp_restart(k: u64) -> bool in thread
     c.held <- CORE_NONE
     c.stop <- 0
     c.running <- false
-    tss_unbusy(k + 1)
-    return smp_start_cores(k, k + 1) == 1
+    return arch_core_restart(k)
 end
 
--- Wakes the core with index k.
 -- Hands jb to a running core without a job, one without a process first; false when there is none.
 proc smp_job_start(jb: @CoreJob) -> bool in thread
     if not smp_on then return false end
@@ -1149,12 +358,8 @@ proc smp_job_start(jb: @CoreJob) -> bool in thread
     return true
 end
 
+-- Wakes the core with index k.
 proc smp_wake(k: u64) in any
-    smp_icr(core_slots[k].apic_id, LAPIC_ICR_FIXED | SMP_VECTOR_WAKE as u32)
+    arch_core_wake(core_slots[k].apic_id)
 end
 
--- A core answered: the first core's loop runs again; nothing else to do here.
-handler smp_answer at 51 (f: @IrqFrame)
-    irq_wake()
-    lapic_eoi()
-end

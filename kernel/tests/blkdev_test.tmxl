@@ -1,24 +1,27 @@
--- Host test of blkdev.tmxl over RAM-backed fake devices of each kind: naming, dispatch, the disk states and the choice of the root disk.
+-- Host test of blkdev.tmxl over RAM-backed fake devices of each kind: naming, dispatch, the disk states, the choice of the root disk and a Pi's SD card as the root, also beside a TamXOs stick.
 
 use "../blkdev.tmxl"
+use "../arch/test/arch.tmxl"
 
--- Fake devices: 0 is the virtio disk, 1 and 2 NVMe namespaces, 3 to 5 AHCI disks, 6 the USB stick of msc index 1, each a slice of one pool.
-const DEVS: u64 = 7
+-- Fake devices: 0 is the virtio disk, 1 and 2 NVMe namespaces, 3 to 5 AHCI disks, 6 the USB stick of msc index 1, 7 the SD card, each a slice of one pool.
+const DEVS: u64 = 8
 const VD_SECTORS: u64 = 6144
 const NV_SECTORS: u64 = 8192
 const SD_SECTORS: u64 = 8192
 const SD1_SECTORS: u64 = 4096
 const UB_SECTORS: u64 = 4096
-const POOL_SECTORS: u64 = 43008
+const MMC_SECTORS: u64 = 12288
+const POOL_SECTORS: u64 = 55296
 const LOG_CAP: u64 = 1024
 const STAGE1_MSG: str = "TamXOs: stage 2 read failed"
 
-static pool : [u8; 22020096] in fs
-static dev_first : [u64; 7] in fs
-static dev_size : [u64; 7] in fs
-static dev_reads : [u64; 7] in fs
-static dev_writes : [u64; 7] in fs
-static dev_flushes : [u64; 7] in fs
+static pool : [u8; 28311552] in fs
+static dev_first : [u64; 8] in fs
+static dev_size : [u64; 8] in fs
+static dev_reads : [u64; 8] in fs
+static dev_writes : [u64; 8] in fs
+static dev_flushes : [u64; 8] in fs
+static mmc_on : bool in fs
 static virtio_on : bool in fs
 static nvme_n : u64 in fs
 static ahci_n : u64 in fs
@@ -239,6 +242,88 @@ proc put_gpt(d: u64, lba: u64, entries: u64, kind: @u8) in fs
     mem.copy(&pool[(dev_first[d] + lba) * BLK_SECTOR], &hdr[0], BLK_SECTOR)
 end
 
+proc fm_ready() -> bool in fs
+    return mmc_on
+end
+
+proc fm_sectors() -> u64 in fs
+    return dev_size[7]
+end
+
+proc fm_read(sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_read(7, sector, count, b)
+end
+
+proc fm_write(sector: u64, count: u64, b: @u8) -> bool in fs
+    return dev_write(7, sector, count, b)
+end
+
+proc fm_flush() -> bool in fs
+    dev_flushes[7] <- dev_flushes[7] + 1
+    return true
+end
+
+-- Puts MBR entry slot of the type at first with sectors onto device d, and the table's signature.
+proc put_mbr(d: u64, slot: u64, kind: u8, first: u64, sectors: u64) in fs
+    e = 0x1BE + slot * 16
+    poke(d, 0, e + 4, kind)
+    for k in 0 .. 4 do
+        poke(d, 0, e + 8 + k, (first >> (8 * k) as u32) as u8)
+        poke(d, 0, e + 12 + k, (sectors >> (8 * k) as u32) as u8)
+    end
+    poke(d, 0, 510, 0x55)
+    poke(d, 0, 511, 0xAA)
+end
+
+-- 21: a card is the whole disk with TamFS from its marked partition's sector 8192 and the FAT partition as /boot; without the mark it is no root.
+proc test_card() -> u64 in fs
+    virtio_on <- false
+    nvme_n <- 0
+    ahci_n <- 0
+    usb_n <- 0
+    mmc_on <- true
+    wipe(7)
+    put_mbr(7, 0, 0x0C, 64, 1984)
+    put_mbr(7, 1, 0x7F, 2048, 10240)
+    blkdev_scan()
+    m = find("mmc0")
+    if blkdev_count() != 1 or m != 0 or blkdev_kind(m) != BLKDEV_MMC or blkdev_sectors(m) != MMC_SECTORS then return 21 end
+    blkdev_choose_root()
+    if blkdev_root() != BLKDEV_NONE or not log_is("kernel: no root disk") then return 21 end
+    mark = "TAMXOS-CARD"
+    for k in 0 .. mark.len do poke(7, 2048, k, mark.bytes[k]) end
+    blkdev_choose_root()
+    if blkdev_root() != BLKDEV_NONE then return 21 end
+    poke(7, 2048, 510, 0x55)
+    poke(7, 2048, 511, 0xAA)
+    blkdev_choose_root()
+    if blkdev_root() != m or not blkdev_root_is_card() or blkdev_root_partition() then return 21 end
+    if not log_is("kernel: root disk mmc0 (mmc card, TamFS 10240-12287, boot partition 64+1984)") then return 21 end
+    if blkdev_card_fs_first() != 10240 or blkdev_card_fs_last() != 12288 or blkdev_card_boot_first() != 64 or blkdev_card_boot_count() != 1984 then return 21 end
+    if blk_device_sectors != MMC_SECTORS or not blk_read_raw(64, 1, &buf2[0]) or dev_reads[7] == 0 then return 21 end
+    if not blkdev_write(m, 100, 1, &buf[0]) or dev_writes[7] != 1 or not blkdev_flush(m) or dev_flushes[7] != 1 then return 21 end
+    -- 22: the card in the SD slot stays the root beside a TamXOs stick, which is the root without it (M93).
+    usb_n <- 2
+    wipe(6)
+    put_gpt(6, 1, 2, &TAMXOS_GUID_TAMFS[0])
+    blkdev_scan()
+    blkdev_choose_root()
+    if blkdev_root() != find("mmc0") or not blkdev_root_is_card() or state("ub1") != BLKDEV_STATE_TAMXOS then return 22 end
+    mmc_on <- false
+    blkdev_scan()
+    blkdev_choose_root()
+    if blkdev_root() != find("ub1") or blkdev_root_is_card() then return 22 end
+    mmc_on <- true
+    usb_n <- 0
+    blkdev_scan()
+    -- A partition too small for the boot area and TamFS is no card.
+    put_mbr(7, 1, 0x7F, 2048, 8192)
+    blkdev_choose_root()
+    if blkdev_root() != BLKDEV_NONE then return 21 end
+    mmc_on <- false
+    return 0
+end
+
 proc state(name: str) -> u64 in fs
     return blkdev_state(find(name))
 end
@@ -251,6 +336,7 @@ proc run() -> u64 in fs
     dev_size[4] <- SD1_SECTORS
     dev_size[5] <- SD1_SECTORS
     dev_size[6] <- UB_SECTORS
+    dev_size[7] <- MMC_SECTORS
     var first: u64 = 0
     for d in 0 .. DEVS do
         dev_first[d] <- first
@@ -280,6 +366,11 @@ proc run() -> u64 in fs
     blkdev_usb_write <- fu_write
     blkdev_usb_flush <- fu_flush
     blkdev_usb_model <- fu_model
+    blkdev_mmc_ready <- fm_ready
+    blkdev_mmc_sectors <- fm_sectors
+    blkdev_mmc_read <- fm_read
+    blkdev_mmc_write <- fm_write
+    blkdev_mmc_flush <- fm_flush
 
     -- 2: before the scan there is no device and no root.
     if blkdev_count() != 0 or blkdev_root() != BLKDEV_NONE then return 2 end
@@ -514,7 +605,7 @@ proc run() -> u64 in fs
     mem.set(&bootg[0], 0, 16)
     blkdev_set_boot(BLKDEV_BOOT_DISK, &bootg[0])
     usb_n <- 0
-    return 0
+    return test_card()
 end
 
 proc t_main(u: u64) -> u64 in fs
@@ -550,6 +641,11 @@ proc t_main(u: u64) -> u64 in fs
     blkdev_usb_write <- msc_write
     blkdev_usb_flush <- msc_flush
     blkdev_usb_model <- msc_model
+    blkdev_mmc_ready <- sdhci_present
+    blkdev_mmc_sectors <- sdhci_sectors
+    blkdev_mmc_read <- sdhci_read
+    blkdev_mmc_write <- sdhci_write
+    blkdev_mmc_flush <- sdhci_flush
     blkdev_log <- fs_klog
     blkdev_entries <- 0
     blkdev_root_index <- BLKDEV_NONE

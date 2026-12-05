@@ -1,0 +1,661 @@
+-- The IOMMU's DMA remapping in legacy mode (M62, ADR 0089): root and context tables per unit with every function of TamXOs in pass-through, a handed-over function translated through its guest's EPT tables, the invalidations after each change and the fault records.
+
+use "virt.tmxl"
+use "../pmm.tmxl"
+
+-- The domain of every function in pass-through, and the first guest's domain (IOMMU_DID_GUEST plus the slot).
+const IOMMU_DID_HOST: u64 = 1
+const IOMMU_DID_GUEST: u64 = 2
+
+-- Register offsets of a unit (VT-d 10.4).
+const IOMMU_REG_CAP: u64 = 0x08
+const IOMMU_REG_ECAP: u64 = 0x10
+const IOMMU_REG_GCMD: u64 = 0x18
+const IOMMU_REG_GSTS: u64 = 0x1C
+const IOMMU_REG_RTADDR: u64 = 0x20
+const IOMMU_REG_CCMD: u64 = 0x28
+const IOMMU_REG_FSTS: u64 = 0x34
+const IOMMU_REG_FECTL: u64 = 0x38
+
+-- Bits of GCMD and GSTS: translation enable, set root table pointer, write buffer flush; the one-shot bits are left out of every write.
+const IOMMU_GCMD_TE: u64 = 0x80000000
+const IOMMU_GCMD_SRTP: u64 = 0x40000000
+const IOMMU_GCMD_WBF: u64 = 0x08000000
+const IOMMU_GCMD_KEEP: u64 = 0x96FFFFFF
+
+-- A global context-cache invalidation and a global IOTLB invalidation that drains reads and writes.
+const IOMMU_CCMD_GLOBAL: u64 = 0xA000000000000000
+const IOMMU_CCMD_ICC: u64 = 0x8000000000000000
+const IOMMU_IOTLB_GLOBAL: u64 = 0x9003000000000000
+const IOMMU_IOTLB_IVT: u64 = 0x8000000000000000
+
+-- Fault status bits: overflow and primary pending; the write-one-to-clear bits; the fault event mask.
+const IOMMU_FSTS_PFO: u64 = 0x1
+const IOMMU_FSTS_PPF: u64 = 0x2
+const IOMMU_FSTS_CLEAR: u64 = 0x71
+const IOMMU_FECTL_IM: u64 = 0x80000000
+
+-- Context entry bits: present, pass-through translation (TT 10b) and the address width of a four-level walk.
+const IOMMU_CE_PRESENT: u64 = 0x1
+const IOMMU_CE_PASS: u64 = 0x8
+const IOMMU_AW_4LEVEL: u64 = 2
+
+-- A second-level entry keeps only read, write and the address bits 51:12 of an EPT entry; the memory type bits of the EPT are reserved there without ECAP.MTS.
+const IOMMU_SL_RW: u64 = 0x3
+const IOMMU_SL_ADDR: u64 = 0x000FFFFFFFFFF000
+const IOMMU_COPIES: u64 = 8
+
+const IOMMU_POLLS: u64 = 10000000
+const IOMMU_FAULTS_KEPT: u64 = 8
+const IOMMU_MSG: u64 = 128
+
+-- One unit as this driver keeps it: whether its tables are built, whether translation is on, its root table and the context table of every bus.
+record IommuUnit
+    built : bool
+    on    : bool
+    root  : u64
+    ctx   : [u64; 256]
+end
+
+-- One fault record as read: its reason, source id, read or write and the page address.
+record IommuFault
+    reason : u64
+    sid    : u64
+    read   : bool
+    addr   : u64
+end
+
+-- The second-level tables copied for a handed-over function: its index in pci_devices plus one (0 for a free entry), the root and the frames taken.
+record IommuCopy
+    host   : u64
+    root   : u64
+    frames : u64
+end
+
+static iommu_units : [IommuUnit; 8]
+static iommu_copies : [IommuCopy; 8]
+static iommu_ready_n : u64
+static iommu_seen : [IommuFault; 8]
+static iommu_seen_n : u64
+static iommu_fault_total : u64
+static iommu_overflow : bool
+static iommu_msg : [u8; 128]
+static iommu_msg_n : u64
+
+-- Register access, frames, the cache flush and the log sit behind hooks, so host tests run on a register block in RAM.
+static iommu_reg_read : proc(u64, u64, u64) -> u64 = iommu_mmio_read
+static iommu_reg_write : proc(u64, u64, u64, u64) = iommu_mmio_write
+static iommu_frame : proc() -> u64 = iommu_frame_pmm
+static iommu_frame_free : proc(u64) = iommu_frame_give
+static iommu_cache_flush : proc() = iommu_wbinvd
+static iommu_log : proc(@u8, u64) = serial_line_bytes
+
+-- Writes back and invalidates the processor's caches, for units whose table walks do not snoop.
+asm proc iommu_wbinvd()
+    db 0x0F, 0x09
+    ret
+end
+
+-- Reads a register of bytes 4 or 8 at base + off.
+proc iommu_mmio_read(base: u64, off: u64, bytes: u64) -> u64 in any
+    if bytes == 8 then
+        r64 = trust mmio@u64 (base + off)
+        return r64[0]
+    end
+    r32 = trust mmio@u32 (base + off)
+    return r32[0] as u64
+end
+
+proc iommu_mmio_write(base: u64, off: u64, bytes: u64, v: u64) in any
+    if bytes == 8 then
+        r64 = trust mmio@u64 (base + off)
+        r64[0] <- v
+        return
+    end
+    r32 = trust mmio@u32 (base + off)
+    r32[0] <- v as u32
+end
+
+-- A zeroed kernel frame for a table, 0 when none is left.
+proc iommu_frame_pmm() -> u64 in any
+    f = pmm_alloc_as(PMM_OWN_KERNEL)
+    if f != 0 then mem.set(trust @u8 f, 0, 4096) end
+    return f
+end
+
+proc iommu_frame_give(f: u64) in any
+    pmm_free_as(f, PMM_OWN_KERNEL)
+end
+
+-- Frees a second-level table at level (4 the root, 1 a page table) and every table below it, never the pages a leaf names; the frames freed.
+proc iommu_sl_free(table: u64, level: u64) -> u64 in any
+    if table == 0 then return 0 end
+    var freed: u64 = 1
+    if level > 1 then
+        t = iommu_table(table)
+        for i in 0 .. 512 do
+            if t[i] & IOMMU_SL_RW != 0 then freed <- freed + iommu_sl_free(t[i] & IOMMU_SL_ADDR, level - 1) end
+        end
+    end
+    iommu_frame_free(table)
+    return freed
+end
+
+-- Copies the EPT table src at level into the fresh second-level table dst, adding a table for every present directory entry and counting it in taken; false when a frame runs out.
+proc iommu_copy_level(src: u64, dst: u64, level: u64, taken: @u64) -> bool in any
+    s = iommu_table(src)
+    d = iommu_table(dst)
+    for i in 0 .. 512 do
+        e = s[i]
+        if e & 0x7 != 0 then
+            if level == 1 then
+                d[i] <- (e & IOMMU_SL_ADDR) | IOMMU_SL_RW
+            else
+                next = iommu_frame()
+                if next == 0 then return false end
+                taken^ <- taken^ + 1
+                d[i] <- next | IOMMU_SL_RW
+                if not iommu_copy_level(e & IOMMU_SL_ADDR, next, level - 1, taken) then return false end
+            end
+        end
+    end
+    return true
+end
+
+-- Builds the IOMMU's own four-level second-level tables from the EPT at ept_root, with only read, write and the address in every entry; the new root, 0 with everything freed when a frame runs out; taken^ receives the frames.
+proc iommu_copy_ept(ept_root: u64, taken: @u64) -> u64 in any
+    taken^ <- 0
+    if ept_root == 0 then return 0 end
+    root = iommu_frame()
+    if root == 0 then return 0 end
+    var n: u64 = 1
+    if not iommu_copy_level(ept_root & IOMMU_SL_ADDR, root, 4, &n) then
+        iommu_sl_free(root, 4)
+        return 0
+    end
+    taken^ <- n
+    return root
+end
+
+-- The index plus one of a function in pci_devices, 0 when it is not there.
+proc iommu_host_of(d: @PciDevice) -> u64 in any
+    for i in 0 .. pci_count() do
+        if pci_device(i) == d then return i + 1 end
+    end
+    return 0
+end
+
+-- Frees the copy kept for host and clears its entry.
+proc iommu_copy_drop(host: u64) in any
+    for i in 0 .. IOMMU_COPIES do
+        c = &iommu_copies[i]
+        if host != 0 and c.host == host then
+            iommu_sl_free(c.root, 4)
+            c.host <- 0
+            c.root <- 0
+            c.frames <- 0
+        end
+    end
+end
+
+-- The frames of the copy kept for a function, 0 without one.
+proc iommu_copy_frames(d: @PciDevice) -> u64 in any
+    host = iommu_host_of(d)
+    for i in 0 .. IOMMU_COPIES do
+        if host != 0 and iommu_copies[i].host == host then return iommu_copies[i].frames end
+    end
+    return 0
+end
+
+proc iommu_table(phys: u64) -> @u64 in any
+    return trust @u64 phys
+end
+
+-- Starts a log line with text.
+proc iommu_msg_start(t: str) in any
+    iommu_msg_n <- 0
+    iommu_msg_str(t)
+end
+
+proc iommu_msg_str(t: str) in any
+    for i in 0 .. t.len do
+        if iommu_msg_n < IOMMU_MSG then
+            iommu_msg[iommu_msg_n] <- t.bytes[i]
+            iommu_msg_n <- iommu_msg_n + 1
+        end
+    end
+end
+
+proc iommu_msg_dec(v: u64) in any
+    var digits: [u8; 20]
+    var n = v
+    var i: u64 = 20
+    loop
+        i <- i - 1
+        digits[i] <- (n % 10) as u8 + '0'
+        n <- n / 10
+        if n == 0 then break end
+    end
+    while i < 20 do
+        if iommu_msg_n < IOMMU_MSG then
+            iommu_msg[iommu_msg_n] <- digits[i]
+            iommu_msg_n <- iommu_msg_n + 1
+        end
+        i <- i + 1
+    end
+end
+
+proc iommu_msg_end() in any
+    iommu_log(&iommu_msg[0], iommu_msg_n)
+end
+
+-- Whether the unit can do what this driver needs: pass-through entries and four-level tables.
+proc iommu_unit_fits(u: @VirtUnit) -> bool in any
+    return u.base != 0 and virt_unit_pt(u) and virt_unit_4level(u)
+end
+
+-- The largest address width the unit supports, for pass-through entries.
+proc iommu_aw_max(u: @VirtUnit) -> u64 in any
+    sagaw = (u.cap >> 8) & 0x1F
+    var aw: u64 = 0
+    for b in 0 .. 5 do
+        if sagaw & (1 << b) != 0 then aw <- b end
+    end
+    return aw
+end
+
+-- The offset of fault record i, from CAP.FRO.
+proc iommu_fault_reg(u: @VirtUnit, i: u64) -> u64 in any
+    return ((u.cap >> 24) & 0x3FF) * 16 + i * 16
+end
+
+proc iommu_fault_regs(u: @VirtUnit) -> u64 in any
+    return ((u.cap >> 40) & 0xFF) + 1
+end
+
+-- The offset of the IOTLB invalidate register, from ECAP.IRO.
+proc iommu_iotlb_reg(u: @VirtUnit) -> u64 in any
+    return ((u.ecap >> 8) & 0x3FF) * 16 + 8
+end
+
+-- Sets or clears one GCMD bit with the persistent bits of GSTS kept, and waits until GSTS shows it; false when it never does.
+proc iommu_command(u: @VirtUnit, bit: u64, on: bool) -> bool in any
+    gsts = iommu_reg_read(u.base, IOMMU_REG_GSTS, 4)
+    var v = gsts & IOMMU_GCMD_KEEP
+    if on then v <- v | bit else v <- v & ~bit end
+    iommu_reg_write(u.base, IOMMU_REG_GCMD, 4, v)
+    for i in 0 .. IOMMU_POLLS do
+        s = iommu_reg_read(u.base, IOMMU_REG_GSTS, 4) & bit
+        if on and s != 0 then return true end
+        if not on and s == 0 then return true end
+    end
+    return false
+end
+
+-- Flushes the write buffer when the unit asks for it (CAP.RWBF).
+proc iommu_write_buffer(u: @VirtUnit) -> bool in any
+    if u.cap & 0x10 == 0 then return true end
+    gsts = iommu_reg_read(u.base, IOMMU_REG_GSTS, 4)
+    iommu_reg_write(u.base, IOMMU_REG_GCMD, 4, (gsts & IOMMU_GCMD_KEEP) | IOMMU_GCMD_WBF)
+    for i in 0 .. IOMMU_POLLS do
+        if iommu_reg_read(u.base, IOMMU_REG_GSTS, 4) & IOMMU_GCMD_WBF == 0 then return true end
+    end
+    return false
+end
+
+-- Writes a 64-bit invalidation command and waits until the unit clears its busy bit.
+proc iommu_invalidate_at(u: @VirtUnit, off: u64, cmd: u64, busy: u64) -> bool in any
+    iommu_reg_write(u.base, off, 8, cmd)
+    for i in 0 .. IOMMU_POLLS do
+        if iommu_reg_read(u.base, off, 8) & busy == 0 then return true end
+    end
+    return false
+end
+
+-- Makes the unit forget every context entry and translation it cached: the write buffer, a global context-cache and a global IOTLB invalidation.
+proc iommu_invalidate(k: u64) -> bool in any
+    u = &virt_units[k]
+    if u.ecap & 1 == 0 then iommu_cache_flush() end
+    if not iommu_write_buffer(u) then return false end
+    if not iommu_invalidate_at(u, IOMMU_REG_CCMD, IOMMU_CCMD_GLOBAL, IOMMU_CCMD_ICC) then return false end
+    return iommu_invalidate_at(u, iommu_iotlb_reg(u), IOMMU_IOTLB_GLOBAL, IOMMU_IOTLB_IVT)
+end
+
+-- Writes the pass-through entry of a function into its unit's context table, adding the table when its bus has none; false when a frame runs out.
+proc iommu_entry_pass(k: u64, bus: u64, devfn: u64) -> bool in any
+    iu = &iommu_units[k]
+    if iu.ctx[bus & 0xFF] == 0 then
+        f = iommu_frame()
+        if f == 0 then return false end
+        iu.ctx[bus & 0xFF] <- f
+        root = iommu_table(iu.root)
+        root[(bus & 0xFF) * 2 + 1] <- 0
+        root[(bus & 0xFF) * 2] <- f | 1
+    end
+    ce = iommu_table(iu.ctx[bus & 0xFF])
+    ce[devfn * 2 + 1] <- iommu_aw_max(&virt_units[k]) | IOMMU_DID_HOST << 8
+    ce[devfn * 2] <- IOMMU_CE_PASS | IOMMU_CE_PRESENT
+    return true
+end
+
+-- Builds unit k's root table and a pass-through entry for every function of pci_devices it covers.
+proc iommu_build(k: u64) -> bool in any
+    iu = &iommu_units[k]
+    iu.built <- false
+    iu.on <- false
+    for b in 0 .. 256 do iu.ctx[b] <- 0 end
+    iu.root <- iommu_frame()
+    if iu.root == 0 then return false end
+    n = pci_count()
+    for i in 0 .. n do
+        d = pci_device(i)
+        if virt_unit_of(d.bus as u64, d.dev as u64, d.func as u64) == k then
+            if not iommu_entry_pass(k, d.bus as u64, (d.dev as u64 & 0x1F) * 8 + (d.func as u64 & 7)) then return false end
+        end
+    end
+    iu.built <- true
+    return true
+end
+
+-- Points unit k at its root table with translation off: SRTP, the invalidations, fault events masked.
+proc iommu_start(k: u64) -> bool in any
+    u = &virt_units[k]
+    if iommu_reg_read(u.base, IOMMU_REG_GSTS, 4) & IOMMU_GCMD_TE != 0 then
+        if not iommu_command(u, IOMMU_GCMD_TE, false) then return false end
+    end
+    iommu_reg_write(u.base, IOMMU_REG_FECTL, 4, IOMMU_FECTL_IM)
+    if u.ecap & 1 == 0 then iommu_cache_flush() end
+    iommu_reg_write(u.base, IOMMU_REG_RTADDR, 8, iommu_units[k].root)
+    if not iommu_command(u, IOMMU_GCMD_SRTP, true) then return false end
+    return iommu_invalidate(k)
+end
+
+-- Builds the tables of every unit that fits and points the unit at them, translation still off; logs how many are ready.
+proc iommu_init() in boot
+    iommu_ready_n <- 0
+    iommu_seen_n <- 0
+    iommu_fault_total <- 0
+    iommu_overflow <- false
+    for i in 0 .. IOMMU_COPIES do iommu_copies[i].host <- 0 end
+    for k in 0 .. virt_unit_n do
+        iommu_units[k].built <- false
+        iommu_units[k].on <- false
+        u = &virt_units[k]
+        if iommu_unit_fits(u) and pci_map_mmio(u.base, 4096) then
+            if iommu_build(k) and iommu_start(k) then
+                iommu_ready_n <- iommu_ready_n + 1
+            else
+                iommu_units[k].built <- false
+                iommu_msg_start("iommu: unit ")
+                iommu_msg_dec(k)
+                iommu_msg_str(" failed")
+                iommu_msg_end()
+            end
+        end
+    end
+    if iommu_ready_n == 0 then
+        iommu_msg_start("iommu: none")
+    else
+        iommu_msg_start("iommu: ")
+        iommu_msg_dec(iommu_ready_n)
+        iommu_msg_str(" units ready")
+    end
+    iommu_msg_end()
+end
+
+proc iommu_ready() -> bool in any
+    return iommu_ready_n != 0
+end
+
+-- Whether unit k has its tables and translation on.
+proc iommu_unit_ready(k: u64) -> bool in any
+    return k < virt_unit_n and iommu_units[k].built
+end
+
+proc iommu_unit_on(k: u64) -> bool in any
+    return k < virt_unit_n and iommu_units[k].on
+end
+
+-- Switches translation on in unit k; true when GSTS shows it.
+proc iommu_unit_enable(k: u64) -> bool in any
+    if not iommu_unit_ready(k) then return false end
+    if iommu_units[k].on then return true end
+    if not iommu_command(&virt_units[k], IOMMU_GCMD_TE, true) then
+        iommu_msg_start("iommu: unit ")
+        iommu_msg_dec(k)
+        iommu_msg_str(" refused translation")
+        iommu_msg_end()
+        return false
+    end
+    iommu_units[k].on <- true
+    iommu_msg_start("iommu: translation on, unit ")
+    iommu_msg_dec(k)
+    iommu_msg_end()
+    return true
+end
+
+-- Switches translation on in every unit whose tables are built.
+proc iommu_enable() -> bool in any
+    if iommu_ready_n == 0 then return false end
+    var ok = true
+    for k in 0 .. virt_unit_n do
+        if iommu_units[k].built and not iommu_unit_enable(k) then ok <- false end
+    end
+    return ok
+end
+
+-- Whether any unit translates.
+proc iommu_on() -> bool in any
+    for k in 0 .. virt_unit_n do
+        if iommu_units[k].on then return true end
+    end
+    return false
+end
+
+-- Switches translation off in every unit.
+proc iommu_disable() in any
+    for k in 0 .. virt_unit_n do
+        if iommu_units[k].on then
+            if iommu_command(&virt_units[k], IOMMU_GCMD_TE, false) then
+                iommu_units[k].on <- false
+            end
+        end
+    end
+    iommu_msg_start("iommu: translation off")
+    iommu_msg_end()
+end
+
+-- The unit of a function whose tables are built, VIRT_NONE otherwise.
+proc iommu_unit_for(d: @PciDevice) -> u64 in any
+    k = virt_unit_of(d.bus as u64, d.dev as u64, d.func as u64)
+    if k == VIRT_NONE or not iommu_unit_ready(k) then return VIRT_NONE end
+    if iommu_units[k].ctx[d.bus as u64] == 0 then return VIRT_NONE end
+    return k
+end
+
+-- Rewrites a function's context entry to low and high: not present first, invalidated, then the new entry, invalidated again.
+proc iommu_rewrite(k: u64, d: @PciDevice, low: u64, high: u64) -> bool in any
+    ce = iommu_table(iommu_units[k].ctx[d.bus as u64])
+    i = ((d.dev as u64 & 0x1F) * 8 + (d.func as u64 & 7)) * 2
+    ce[i] <- 0
+    if not iommu_invalidate(k) then return false end
+    ce[i + 1] <- high
+    ce[i] <- low
+    return iommu_invalidate(k)
+end
+
+-- Hands a function's DMA in domain did to a second-level copy of the guest's EPT tables at ept_root and switches its unit's translation on; a copy an earlier give left is freed; false and a log line when its unit cannot.
+proc iommu_give(d: @PciDevice, ept_root: u64, did: u64) -> bool in any
+    k = iommu_unit_for(d)
+    host = iommu_host_of(d)
+    if k == VIRT_NONE or host == 0 then
+        iommu_msg_start("iommu: no unit for the device")
+        iommu_msg_end()
+        return false
+    end
+    if ept_root == 0 or did == 0 or did == IOMMU_DID_HOST or did > 0xFFFF then return false end
+    var slot = IOMMU_COPIES
+    for i in 0 .. IOMMU_COPIES do
+        if slot == IOMMU_COPIES and iommu_copies[i].host == host then slot <- i end
+    end
+    for i in 0 .. IOMMU_COPIES do
+        if slot == IOMMU_COPIES and iommu_copies[i].host == 0 then slot <- i end
+    end
+    if slot == IOMMU_COPIES then
+        iommu_msg_start("iommu: no room for another device")
+        iommu_msg_end()
+        return false
+    end
+    var taken: u64 = 0
+    root = iommu_copy_ept(ept_root, &taken)
+    if root == 0 then
+        iommu_msg_start("iommu: no frames for the device's tables")
+        iommu_msg_end()
+        return false
+    end
+    if not iommu_rewrite(k, d, root | IOMMU_CE_PRESENT, IOMMU_AW_4LEVEL | did << 8) then
+        iommu_msg_start("iommu: invalidation timed out")
+        iommu_msg_end()
+        return false
+    end
+    c = &iommu_copies[slot]
+    if c.host == host then iommu_sl_free(c.root, 4) end
+    c.host <- host
+    c.root <- root
+    c.frames <- taken
+    return iommu_unit_enable(k)
+end
+
+-- Puts a function's context entry back into pass-through in the host's domain and then frees its second-level copy; the copy stays when the rewrite fails, since the unit may still walk it.
+proc iommu_take(d: @PciDevice) -> bool in any
+    k = iommu_unit_for(d)
+    if k == VIRT_NONE then return false end
+    if not iommu_rewrite(k, d, IOMMU_CE_PASS | IOMMU_CE_PRESENT, iommu_aw_max(&virt_units[k]) | IOMMU_DID_HOST << 8) then
+        iommu_msg_start("iommu: invalidation timed out")
+        iommu_msg_end()
+        return false
+    end
+    iommu_copy_drop(iommu_host_of(d))
+    return true
+end
+
+-- The domain of a function's context entry and whether it is translated: did | 1 << 16 for second-level, did for pass-through, 0 when absent.
+proc iommu_domain_of(d: @PciDevice) -> u64 in any
+    k = virt_unit_of(d.bus as u64, d.dev as u64, d.func as u64)
+    if k == VIRT_NONE or not iommu_unit_ready(k) then return 0 end
+    t = iommu_units[k].ctx[d.bus as u64]
+    if t == 0 then return 0 end
+    ce = iommu_table(t)
+    i = ((d.dev as u64 & 0x1F) * 8 + (d.func as u64 & 7)) * 2
+    if ce[i] & IOMMU_CE_PRESENT == 0 then return 0 end
+    did = (ce[i + 1] >> 8) & 0xFFFF
+    if ce[i] & 0xC == 0 then return did | 1 << 16 end
+    return did
+end
+
+-- Reads every fault record with F set into the kept list, clears it and the status bits of unit k.
+proc iommu_faults_read(k: u64) in any
+    u = &virt_units[k]
+    fsts = iommu_reg_read(u.base, IOMMU_REG_FSTS, 4)
+    if fsts & IOMMU_FSTS_PFO != 0 then iommu_overflow <- true end
+    for i in 0 .. iommu_fault_regs(u) do
+        off = iommu_fault_reg(u, i)
+        high = iommu_reg_read(u.base, off + 8, 8)
+        if high & 0x8000000000000000 != 0 then
+            low = iommu_reg_read(u.base, off, 8)
+            if iommu_seen_n < IOMMU_FAULTS_KEPT then
+                f = &iommu_seen[iommu_seen_n]
+                f.reason <- (high >> 32) & 0xFF
+                f.sid <- high & 0xFFFF
+                f.read <- high & 0x4000000000000000 != 0
+                f.addr <- low & ~0xFFF
+                iommu_seen_n <- iommu_seen_n + 1
+            end
+            iommu_fault_total <- iommu_fault_total + 1
+            iommu_reg_write(u.base, off + 12, 4, 0x80000000)
+        end
+    end
+    if fsts & (IOMMU_FSTS_CLEAR | IOMMU_FSTS_PPF) != 0 then
+        iommu_reg_write(u.base, IOMMU_REG_FSTS, 4, fsts & IOMMU_FSTS_CLEAR)
+    end
+end
+
+-- Appends a string to out at at, never past cap; the new position.
+proc iommu_out_str(out: @u8, cap: u64, at: u64, t: str) -> u64 in any
+    var n = at
+    for i in 0 .. t.len do
+        if n < cap then out[n] <- t.bytes[i] end
+        n <- n + 1
+    end
+    return n
+end
+
+-- Appends the low digits hex digits of v.
+proc iommu_out_hex(out: @u8, cap: u64, at: u64, v: u64, digits: u64) -> u64 in any
+    var n = at
+    for i in 0 .. digits do
+        nib = (v >> ((digits - 1 - i) * 4)) & 0xF
+        var c = ('0' as u64 + nib) as u8
+        if nib >= 10 then c <- ('a' as u64 + nib - 10) as u8 end
+        if n < cap then out[n] <- c end
+        n <- n + 1
+    end
+    return n
+end
+
+proc iommu_out_dec(out: @u8, cap: u64, at: u64, v: u64) -> u64 in any
+    var digits: [u8; 20]
+    var x = v
+    var i: u64 = 20
+    loop
+        i <- i - 1
+        digits[i] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    var n = at
+    while i < 20 do
+        if n < cap then out[n] <- digits[i] end
+        n <- n + 1
+        i <- i + 1
+    end
+    return n
+end
+
+-- Reads the fault registers of every unit and writes what was ever seen as text into out, at most cap bytes: faults: none, or the count and one line per kept record; the length.
+proc iommu_faults(out: @u8, cap: u64) -> u64 in any
+    for k in 0 .. virt_unit_n do
+        if iommu_units[k].built then iommu_faults_read(k) end
+    end
+    var n: u64 = 0
+    if iommu_fault_total == 0 then
+        n <- iommu_out_str(out, cap, n, "faults: none\n")
+        if n > cap then return cap end
+        return n
+    end
+    n <- iommu_out_str(out, cap, n, "faults: ")
+    n <- iommu_out_dec(out, cap, n, iommu_fault_total)
+    if iommu_overflow then n <- iommu_out_str(out, cap, n, ", overflow") end
+    n <- iommu_out_str(out, cap, n, "\n")
+    for i in 0 .. iommu_seen_n do
+        f = &iommu_seen[i]
+        n <- iommu_out_str(out, cap, n, "fault reason 0x")
+        n <- iommu_out_hex(out, cap, n, f.reason, 2)
+        if f.read then n <- iommu_out_str(out, cap, n, " read ") else n <- iommu_out_str(out, cap, n, " write ") end
+        n <- iommu_out_hex(out, cap, n, f.sid >> 8, 2)
+        n <- iommu_out_str(out, cap, n, ":")
+        n <- iommu_out_hex(out, cap, n, (f.sid >> 3) & 0x1F, 2)
+        n <- iommu_out_str(out, cap, n, ".")
+        n <- iommu_out_dec(out, cap, n, f.sid & 7)
+        n <- iommu_out_str(out, cap, n, " at 0x")
+        n <- iommu_out_hex(out, cap, n, f.addr, 12)
+        n <- iommu_out_str(out, cap, n, "\n")
+    end
+    if n > cap then return cap end
+    return n
+end
+
+-- How many fault records were ever seen.
+proc iommu_fault_count() -> u64 in any
+    return iommu_fault_total
+end

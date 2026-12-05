@@ -3,20 +3,10 @@
 use "boot_info.tmxl"
 use "serial.tmxl"
 use "fb.tmxl"
-use "gdt.tmxl"
-use "idt.tmxl"
-use "exceptions.tmxl"
-use "irq_defaults.tmxl"
-use "pic.tmxl"
-use "acpi.tmxl"
-use "intr.tmxl"
-use "pit.tmxl"
 use "pmm.tmxl"
 use "paging.tmxl"
 use "memory.tmxl"
 use "pci.tmxl"
-use "virt.tmxl"
-use "iommu.tmxl"
 use "virtio_blk.tmxl"
 use "fs.tmxl"
 use "install.tmxl"
@@ -28,8 +18,6 @@ use "net/net.tmxl"
 use "ssh/ssh.tmxl"
 use "net/remote.tmxl"
 use "snd/hda.tmxl"
-use "screenshare.tmxl"
-use "vmfwd.tmxl"
 use "console.tmxl"
 use "deskcore.tmxl"
 use "input.tmxl"
@@ -45,12 +33,13 @@ use "live.tmxl"
 use "setupblock.tmxl"
 use "setup.tmxl"
 use "progress.tmxl"
-use "efirt.tmxl"
 use "clock.tmxl"
 use "pterm.tmxl"
 use "access.tmxl"
+use "serterm.tmxl"
+use "ramdisk.tmxl"
 
-const VERSION: str = "1.4.2"
+const VERSION: str = "1.18.1"
 
 -- What the boot of the disk inside the domain leaves for the first core (ADR 0070).
 record KernelDisk
@@ -131,6 +120,35 @@ proc kernel_no_disk_console() in boot
     end
 end
 
+-- The most a RAM disk holds: an eighth of the memory, at most this.
+const KERNEL_RAMDISK_MAX: u64 = 268435456
+
+-- Without a disk the files live on a RAM disk of an eighth of the memory, at most 256 MiB, until the machine powers off, so programs can still be written and started (M89b, ADR 0136).
+proc kernel_ram_disk(usable: u64) in boot
+    var bytes = usable / 8
+    if bytes > KERNEL_RAMDISK_MAX then bytes <- KERNEL_RAMDISK_MAX end
+    blocks = bytes / (RAMDISK_BLOCK_SECTORS * BLK_SECTOR)
+    table = smp_room(blocks * 8)
+    if blocks == 0 or table == 0 then
+        serial_line("kernel: no memory for a RAM disk")
+        return
+    end
+    var ok = false
+    enter fs do
+        fs_clock <- fs_ticks
+        fs_log <- fs_klog
+        sectors = ramdisk_use(trust @u64 table, blocks)
+        ok <- fs_format(sectors)
+    end
+    if not ok then
+        serial_line("kernel: the RAM disk cannot be formatted")
+        return
+    end
+    serial_puts("kernel: files on a RAM disk of ")
+    serial_put_dec(bytes / 1048576)
+    serial_line(" MiB, gone at power off")
+end
+
 -- True while tam has no password, which without a disk only the .env can give.
 proc kernel_no_disk_free() -> bool in any
     var r = false
@@ -176,8 +194,12 @@ proc kernel_disk_boot(d: @KernelDisk) in fs
     fs_log <- fs_klog
     gpt_log <- fs_klog
     gpt_init()
-    -- A partition is never given a GPT of its own; it keeps the window from sector 8192 to its end.
-    if not gpt_present and not blkdev_root_partition() then gpt_setup() end
+    -- A partition is never given a GPT of its own; it keeps the window from sector 8192 to its end; a card keeps its MBR (M92).
+    if blkdev_root_is_card() then
+        gpt_card(blkdev_card_fs_first(), blkdev_card_fs_last(), blkdev_card_boot_first(), blkdev_card_boot_count())
+    elif not gpt_present and not blkdev_root_partition() then
+        gpt_setup()
+    end
     d.partition <- blkdev_root_partition()
     if d.partition then
         install_part_base <- blkdev_root_first()
@@ -251,11 +273,13 @@ const KFS_WIPING: u64 = 4
 proc kernel_audio_hook(op: u64, p: @u8, a: u64, b: u64) in any
     remote_audio_hook(op, p, a, b)
     hda_audio_hook(op, p, a, b)
+    usb_audio_hook(op, p, a, b)
 end
 
+-- The speakers are the HD Audio controller's or a USB sound card's (M95).
 proc kernel_audio_can() -> u64 in any
     var can = PROC_AUDIO_VIEWERS
-    if hda_present() then can <- can | PROC_AUDIO_SPEAKERS end
+    if hda_present() or usb_audio_present() then can <- can | PROC_AUDIO_SPEAKERS end
     return can
 end
 
@@ -327,11 +351,11 @@ proc kernel_tls_to_net() in boot
     if tls_keys_ready() then sock_tls_keys(&tls_keys_cert[0], tls_keys_cert_len, &tls_keys_key[0]) end
 end
 
-proc kmain(info: @BootInfo) in boot
+proc kmain(handed: @BootInfo) in boot
     -- The index checks of the whole kernel call through sys_index, so it is set before anything else.
     index_slot = trust @u64 &kernel_index_entry
     sys_index <- index_slot^
-    domain_boot()
+    info = arch_boot_start(handed)
     -- Every byte of the serial console also goes into the boot log, whether the machine has a serial port or not.
     serial_tap <- bootlog_put
     serial_init()
@@ -341,8 +365,11 @@ proc kmain(info: @BootInfo) in boot
         loop cpu.hlt() end
     end
     machine_uefi <- info.firmware == BOOT_FIRMWARE_UEFI
+    machine_tree <- info.firmware == BOOT_FIRMWARE_DT
     if info.firmware == BOOT_FIRMWARE_UEFI then
         serial_line("kernel: firmware uefi")
+    elif info.firmware == BOOT_FIRMWARE_DT then
+        serial_line("kernel: firmware device tree")
     else
         serial_line("kernel: firmware bios")
     end
@@ -352,16 +379,8 @@ proc kmain(info: @BootInfo) in boot
     enter fs do
         blkdev_set_boot(boot_match, guid)
     end
-    efirt_set(info)
-
-    gdt_init()
-    serial_line("kernel: gdt loaded")
-    idt_init()
-    serial_puts("kernel: idt loaded with ")
-    serial_put_dec(idt_count())
-    serial_line(" handlers")
+    arch_boot_tables(info)
     if not pmm_init(info, kernel_end) then serial_line("kernel: no room for the frame table") end
-    smp_note_page(info)
     serial_puts("kernel: pmm has ")
     serial_put_dec(pmm_free_frames())
     serial_puts(" of ")
@@ -380,10 +399,7 @@ proc kmain(info: @BootInfo) in boot
         serial_line(" MiB unused")
     end
     paging_init(info)
-    -- ACPI reads the EBDA pointer in page 0, so it runs before that page is unmapped; a MADT with many processors takes frames for their ids.
-    acpi_rsdp_hint <- info.rsdp
-    acpi_ids_alloc <- smp_room
-    acpi_init()
+    arch_boot_firmware(info)
     -- Without a mapping at page 0 a null pointer access faults, which run reports instead of reading low memory.
     unmap_page(0)
     -- Code runs only from the kernel's code and constants, which lie before every string, and later from the run area.
@@ -394,28 +410,13 @@ proc kmain(info: @BootInfo) in boot
         serial_line("kernel: no NX on this cpu")
     end
     serial_line("kernel: paging uses kernel-owned tables")
-    if info.firmware == BOOT_FIRMWARE_UEFI then
-        if efirt_init() then
-            serial_puts("kernel: uefi runtime services at ")
-            serial_put_hex(efirt_runtime_at())
-            serial_line("")
-        else
-            serial_line("kernel: no uefi runtime services")
-        end
-    end
+    arch_boot_runtime(info)
     if pmm_high_frames() > 0 then
         serial_puts("kernel: memory above 4 GiB: ")
         serial_put_dec(pmm_high_frames() * FRAME_SIZE / 1048576)
         serial_line(" MiB")
     end
-    -- The APICs, the HPET and ECAM are mapped through the kernel tables, so they come after paging and before interrupts.
-    acpi_print()
-    intr_init()
-    intr_print()
-    timer_init(100)
-    timer_print()
-    cpu.sti()
-    serial_line("kernel: interrupts enabled")
+    arch_boot_interrupts()
     -- One slot per 32 MiB of RAM, 16 to 4096, and windows as large as the RAM rounded up to a power of two, 1 to 512 GiB, in the upper half.
     usable = pmm_total_frames() * FRAME_SIZE
     var slots = usable / 33554432
@@ -428,8 +429,7 @@ proc kmain(info: @BootInfo) in boot
     wins = smp_room((slots + 1) * sizeof(WinUse))
     if table != 0 and wins != 0 then
         proc_init(trust @Process table, trust @WinUse wins, slots, PROC_WIN_ROOT, win, true)
-        exception_recover <- proc_recover
-        pit_watchdog <- proc_watchdog
+        arch_boot_procs()
         proc_pshell_open <- pterm_open
         proc_pshell_input <- pterm_input
         proc_pshell_draw <- pterm_draw
@@ -444,7 +444,7 @@ proc kmain(info: @BootInfo) in boot
         else
             serial_line("kernel: heaps mapped at once")
         end
-        fpus = smp_room(slots * FPU_BYTES)
+        fpus = smp_room(slots * ARCH_FPU_BYTES)
         if fpus != 0 then
             proc_fpu_setup(fpus)
             serial_line("kernel: floating point for programs, a state per process slot")
@@ -461,12 +461,11 @@ proc kmain(info: @BootInfo) in boot
     else
         serial_line("kernel: no memory for the process table")
     end
-    pci_use_ecam(acpi_mcfg_base, acpi_mcfg_bus_start, acpi_mcfg_bus_end)
+    arch_boot_pci()
     pci_scan()
     pci_print()
     if pci_claim_framebuffer(info.fb_addr) then serial_line("kernel: display claimed by its framebuffer") end
-    virt_init()
-    iommu_init()
+    virt_boot()
     random_init()
     if random_source() == 1 then
         serial_line("kernel: random pool seeded from rdrand")
@@ -492,11 +491,13 @@ proc kmain(info: @BootInfo) in boot
     enter desk do
         desk_set_windows(usable / 268435456)
     end
-    ps2_init()
-    -- Mapping and MSI of the controllers are the first core's page tables and PCI state, reached from the domain only at boot.
+    arch_input_init()
+    -- Mapping, MSI and the readying of DMA memory are the first core's page tables and PCI state, reached from the domain only at boot.
     enter usb do
         xhci_map <- trust proc(u64, u64) -> bool in usb pci_map_uncached
         xhci_msi <- trust proc(@PciDevice, u8) -> bool in usb xhci_msi_or_msix
+        xhci_dma_prep <- trust proc(u64, u64) -> bool in usb pci_dma_prepare
+        xhci_dma_sync <- trust proc(u64, u64) -> bool in usb pci_dma_sync
     end
     input_init()
     if usb_controllers() == 0 then serial_line("usb: no xhci controller") end
@@ -517,6 +518,7 @@ proc kmain(info: @BootInfo) in boot
     end
     ahci_init()
     nvme_init()
+    sdhci_init()
     hda_init()
     enter fs do
         blkdev_scan()
@@ -528,15 +530,15 @@ proc kmain(info: @BootInfo) in boot
     end
     if waiting and usb_controllers() > 0 then
         serial_line("kernel: waiting for the boot disk")
-        deadline = pit_ticks() + 1000
-        var next_scan = pit_ticks() + 50
-        while waiting and pit_ticks() < deadline do
+        deadline = arch_ticks() + 1000
+        var next_scan = arch_ticks() + 50
+        while waiting and arch_ticks() < deadline do
             input_poll()
-            if pit_ticks() >= next_scan then
+            if arch_ticks() >= next_scan then
                 enter fs do
                     blkdev_scan()
                 end
-                next_scan <- pit_ticks() + 50
+                next_scan <- arch_ticks() + 50
             end
             enter fs do
                 waiting <- not blkdev_boot_found()
@@ -575,6 +577,7 @@ proc kmain(info: @BootInfo) in boot
         kernel_guests_icon()
     else
         kernel_no_disk_console()
+        kernel_ram_disk(usable)
     end
     keys_load()
     kernel_users_init()
@@ -635,25 +638,14 @@ proc kmain(info: @BootInfo) in boot
     enter desk do
         console_init()
     end
-    var cpus = acpi_cpu_ids_count
-    if cpus == 0 then cpus <- 1 end
-    if tss_init(cpus) then
-        serial_puts("kernel: interrupt stacks for page and double faults on ")
-        serial_put_dec(cpus)
-        serial_line(" cpus")
-    end
-    -- SSE for programs; the cores take CR0 and CR4 over from the first core in smp_init.
-    fpu_enable()
-    fpu_init()
-    run_fpu_reset <- fpu_reset
-    smp_init()
+    arch_boot_cores()
     atomic.store(&mem_cores, smp_online())
     proc_sched_cores()
     -- A card's interrupt while the first core runs a program wakes a core to pump the domain net.
     net_irq_wake <- net_wake_core
     net_send_wake <- net_wake_idle
     -- A key or the mouse wakes a core to read it, so the PS/2 rings empty while the first core is busy.
-    ps2_irq_wake <- desk_wake_idle
+    arch_input_wake(desk_wake_idle)
 
     selftest_run()
 
@@ -663,13 +655,13 @@ proc kmain(info: @BootInfo) in boot
     bootlog_save()
     -- The domain fs is entered from the main loop every 100 ms, and every round while it has work of its own.
     var fs_flags: u64 = 0
-    var fs_next = pit_ticks()
+    var fs_next = arch_ticks()
     loop
-        if fs_flags & KFS_BUSY != 0 or pit_ticks() >= fs_next then
+        if fs_flags & KFS_BUSY != 0 or arch_ticks() >= fs_next then
             enter fs do
                 fs_flags <- kernel_fs_poll()
             end
-            fs_next <- pit_ticks() + 10
+            fs_next <- arch_ticks() + 10
             if fs_flags & KFS_UNLOCKED != 0 then kernel_after_unlock() end
         end
         -- Lines that code on the cores or inside a domain logged reach the serial port here.
@@ -679,11 +671,10 @@ proc kmain(info: @BootInfo) in boot
         wakes = irq_wakes
         delivered = net_pump_first()
         ssh_poll()
+        serterm_poll()
         remote_poll()
         hda_poll()
-        screenshare_poll()
-        vmfwd_poll()
-        vm_watch_poll()
+        virt_poll()
         input_poll()
         desktop_pump()
         proc_poll()
@@ -691,11 +682,11 @@ proc kmain(info: @BootInfo) in boot
         pterm_poll()
         power_poll()
         mem_poll()
-        bootlog_poll(pit_ticks())
+        bootlog_poll(arch_ticks())
         -- Sleep until the next interrupt only when this round neither received frames nor moved bytes to a service, no process could run and no device woke the loop since its polls; the check runs with interrupts off and sti with hlt takes none in between.
         if delivered == 0 and io_progress_now() == before then
             cpu.cli()
-            if irq_wakes == wakes and not proc_ready() and fs_flags & KFS_WIPING == 0 then kernel_sleep() else cpu.sti() end
+            if irq_wakes == wakes and not proc_ready() and fs_flags & KFS_WIPING == 0 then arch_sleep() else cpu.sti() end
         end
     end
 end
@@ -815,71 +806,35 @@ proc kernel_embed_fallback(name: @u8, len: u64, buf: @u8, cap: u64) -> u64 in fs
     return blob.len
 end
 
-
--- Calls the code at addr.
-asm proc nx_call(addr: u64)
-    mov rax, [rsp + 8]
-    call rax
-    ret
-end
-
--- The address of its own code.
-asm proc nx_here() -> u64
-    call .next
-.next:
-    pop rax
-    ret
-end
-
--- Enables interrupts and halts in one step, since an interrupt is only taken after the instruction that follows sti.
-asm proc kernel_sleep()
-    sti
-    hlt
-    ret
-end
-
-static nx_data : u64
-
--- A ret in a fresh frame must fault as data, the kernel's code must be executable and read-only, its data writable and not executable.
-proc nx_selftest() -> bool in boot
-    frame = pmm_alloc()
-    if frame == 0 then return false end
-    p = trust @u8 frame
-    p[0] <- 0xC3
-    exception_probe_hit <- false
-    exception_probe_at <- frame
-    nx_call(frame)
-    exception_probe_at <- 0
-    pmm_free(frame)
-    code = paging_flags_of(nx_here())
-    data = paging_flags_of(trust u64 &nx_data)
-    return exception_probe_hit and code & PAGE_NO_EXEC == 0 and code & PAGE_WRITE == 0 and data & PAGE_NO_EXEC != 0 and data & PAGE_WRITE != 0
-end
-
 proc selftest_run() in boot
-    selftest_check("idt", idt_count() >= 32)
-    selftest_check("acpi", acpi_selftest())
-    trigger_breakpoint()
-    selftest_check("breakpoint", breakpoint_count == 1)
-    selftest_check("pic", pic_selftest())
-    selftest_check("apic", lapic_selftest())
+    arch_selftest()
     if smp_on then
         selftest_check("smp", proc_smp_selftest())
     else
         selftest_skip("smp", smp_why)
     end
-    selftest_check("hpet", hpet_selftest())
-    selftest_check("pit", pit_selftest())
     selftest_check("pmm", pmm_selftest())
     selftest_check("pmm-high", pmm_high_selftest())
     selftest_check("paging", paging_selftest())
-    if paging_nx_on then selftest_check("nx", nx_selftest()) end
-    selftest_check("pci", pci_selftest())
+    -- A machine without a PCI function beyond its bridges, as QEMU's virt machine without devices, has no card and no disk to test.
+    no_pci = pci_endpoints() == 0
+    if no_pci then selftest_skip("pci", "no pci") else selftest_check("pci", pci_selftest()) end
     var nic_ok = false
+    var nic_on = false
     enter net do
         nic_ok <- nic_selftest()
+        nic_on <- nic_kind != NIC_NONE
     end
-    selftest_check("nic", nic_ok)
+    -- A card that came up is tested, as the Pi's Ethernet beside PCI (M94); without one, a network card on PCI that did not come up fails.
+    if nic_on then
+        selftest_check("nic", nic_ok)
+    elif no_pci then
+        selftest_skip("nic", "no pci")
+    elif pci_count_class(PCI_CLASS_NETWORK) == 0 then
+        selftest_skip("nic", "no network card on pci")
+    else
+        selftest_check("nic", false)
+    end
     var xhci_ok = false
     var usb_ok = false
     enter usb do
@@ -890,12 +845,20 @@ proc selftest_run() in boot
     selftest_check("usb", usb_ok)
     var disk_ok = false
     var fs_ok = false
+    var disks: u64 = 0
     enter fs do
         disk_ok <- blkdev_selftest()
         fs_ok <- fs_selftest()
+        disks <- blkdev_entries
     end
-    selftest_check("disk", disk_ok)
-    selftest_check("fs", fs_ok)
+    -- The Pi's SD card is a disk without PCI (M92).
+    if no_pci and disks == 0 then
+        selftest_skip("disk", "no pci")
+        selftest_skip("fs", "no pci")
+    else
+        selftest_check("disk", disk_ok)
+        selftest_check("fs", fs_ok)
+    end
     -- The gateway checks need a real one, so without an address from DHCP they are skipped instead of failed.
     var dhcp = false
     var link_ok = false

@@ -29,12 +29,12 @@ the new prompt.
 
 `kernel/clock.tmxl` builds on `rtc.tmxl` and the file system:
 
-- `clock_source` is a hook that defaults to `rtc_unix`; host tests put a
+- `clock_source` is a hook that defaults to `arch_clock_read`; host tests put a
   stand-in there, because port I/O faults on the host. `clock_local`
   adds the offset of `/etc/timezone` and answers 0 while the RTC shows
   no date or the offset would reach below 1970.
 - `clock_civil` turns seconds since 1970 into year, month, day, hour,
-  minute and second with the inverse of `rtc_days` (the civil-from-days
+  minute and second with the inverse of `civil_days` (the civil-from-days
   algorithm); `clock_format_hm` and `clock_format_date` print `HH:MM`
   and `YYYY-MM-DD HH:MM:SS`, `clock_format_tz` the offset.
 - `clock_format_uptime` prints `up 37 s`, `up 12 min`, `up 3 h 12 min`
@@ -94,7 +94,7 @@ before and a plain PageUp is swallowed by the shell as it was.
 
 The wheel is signed notches, positive towards the user:
 
-- `ps2_init` sends the IntelliMouse probe after the defaults: the
+- `ps2_init` (since M85c `arch_input_init`) sends the IntelliMouse probe after the defaults: the
   sample rates 200, 100 and 80, then the ID; 3 means four-byte packets.
   `ps2_mouse_wheel` tells `console_init`, which calls
   `mouse_set_wheel`, and `mouse_feed` reads the fourth byte as the
@@ -117,7 +117,7 @@ The wheel is signed notches, positive towards the user:
 
 ## Tests
 
-- `kernel/tests/clock_test.tmxl`: the calendar against `rtc_days` at
+- `kernel/tests/clock_test.tmxl`: the calendar against `civil_days` at
   the epoch, leap days and the century, the formats, the uptime words,
   the offsets the parser takes and refuses, the local time from a
   stand-in clock, and `/etc/timezone` on a RAM disk.

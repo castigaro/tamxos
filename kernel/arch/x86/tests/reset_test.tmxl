@@ -1,0 +1,112 @@
+-- Host test of reset.tmxl: the ACPI power off sequence through the PM1 control blocks, with the ports and the fallback reset stubbed so no port is touched.
+
+use "../reset.tmxl"
+use "../arch.tmxl"
+
+static resets : u64
+static out_port : [u64; 8]
+static out_val : [u16; 8]
+static out_count : u64
+static post_writes : u64
+static pm1a_state : u16
+static pm1b_state : u16
+-- SMI_CMD writes that turn SCI_EN on; 0 leaves it off, like firmware that ignores the command.
+static smi_sets_sci : bool
+
+proc stub_reset() in any
+    resets <- resets + 1
+end
+
+-- Records every write except those to the POST port, which only count.
+proc stub_out8(port: u64, v: u8) in any
+    if port == 0x80 then
+        post_writes <- post_writes + 1
+        return
+    end
+    if out_count < 8 then
+        out_port[out_count] <- port
+        out_val[out_count] <- v as u16
+        out_count <- out_count + 1
+    end
+    if port == acpi_smi_cmd and smi_sets_sci then pm1a_state <- pm1a_state | 1 end
+end
+
+proc stub_out16(port: u64, v: u16) in any
+    if out_count < 8 then
+        out_port[out_count] <- port
+        out_val[out_count] <- v
+        out_count <- out_count + 1
+    end
+end
+
+proc stub_in16(port: u64) -> u16 in any
+    if port == acpi_pm1a_cnt then return pm1a_state end
+    if port == acpi_pm1b_cnt then return pm1b_state end
+    return 0xFFFF
+end
+
+proc out_is(i: u64, port: u64, v: u16) -> bool in any
+    return i < out_count and out_port[i] == port and out_val[i] == v
+end
+
+proc off_setup(sci: u16) in any
+    out_count <- 0
+    post_writes <- 0
+    pm1a_state <- sci
+    pm1b_state <- 0
+    acpi_pm1a_cnt <- 0x604
+    acpi_pm1b_cnt <- 0
+    acpi_smi_cmd <- 0xB2
+    acpi_enable_value <- 0xF1
+    acpi_s5_found <- true
+    acpi_s5_typa <- 5
+    acpi_s5_typb <- 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    reset_fallback <- stub_reset
+    reset_out8 <- stub_out8
+    reset_out16 <- stub_out16
+    reset_in16 <- stub_in16
+
+    -- 1: with SCI_EN set, arch_power_off writes SLP_TYPa, then SLP_TYPa with SLP_EN to PM1a_CNT, keeps the other bits and resets when it comes back.
+    off_setup(0x0001)
+    arch_power_off()
+    if out_count != 2 or not out_is(0, 0x604, 0x1401) or not out_is(1, 0x604, 0x3401) or resets != 1 then return 1 end
+
+    -- 2: with SCI_EN clear, the enable value goes to SMI_CMD first and SCI_EN is polled until it is set.
+    off_setup(0)
+    smi_sets_sci <- true
+    acpi_s5_typa <- 0
+    arch_power_off()
+    if out_count != 3 or not out_is(0, 0xB2, 0xF1) or not out_is(2, 0x604, 0x2001) or resets != 2 then return 2 end
+
+    -- 3: firmware that ignores the enable command is waited for a bounded time, and the sleep values are written anyway.
+    off_setup(0)
+    smi_sets_sci <- false
+    arch_power_off()
+    if out_count != 3 or not out_is(2, 0x604, 0x3400) or post_writes < RESET_SCI_POLLS or resets != 3 then return 3 end
+
+    -- 4: a PM1b block gets SLP_TYPb, and SLP_EN goes to PM1b before PM1a.
+    off_setup(1)
+    acpi_pm1b_cnt <- 0x608
+    acpi_s5_typb <- 7
+    pm1b_state <- 0x0200
+    arch_power_off()
+    if out_count != 4 or not out_is(0, 0x608, 0x1E00) or not out_is(1, 0x604, 0x1401) then return 4 end
+    if not out_is(2, 0x608, 0x3E00) or not out_is(3, 0x604, 0x3401) or resets != 4 then return 4 end
+
+    -- 5: without _S5_ or without SMI_CMD the sequence differs: no _S5_ resets at once, no SMI_CMD skips the enable.
+    off_setup(1)
+    acpi_s5_found <- false
+    arch_power_off()
+    if out_count != 0 or resets != 5 then return 5 end
+    off_setup(0)
+    acpi_smi_cmd <- 0
+    arch_power_off()
+    if out_count != 2 or not out_is(1, 0x604, 0x3400) or resets != 6 then return 5 end
+
+    -- 6: the slp value clears old sleep bits and cuts the type to three bits.
+    if reset_slp_value(0xFFFF, 0) != 0xC3FF or reset_slp_value(0, 9) != 0x0400 then return 6 end
+    return 0
+end

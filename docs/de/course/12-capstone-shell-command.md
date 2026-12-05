@@ -17,16 +17,19 @@ ausgeben. Die Shell kann es, weil sie Teil des Kernels ist: Jeder
 `Shell`-Record hat einen Ausgabe-Hook, `write : proc(@u8, u64)`, und bei einer
 SSH-Sitzung übergibt dieser Hook die Bytes an die SSH-Verbindung, die sie
 verschlüsselt und an Ihr Terminal sendet. Ein Shell-Befehl ist eine Prozedur,
-die ihr Argument aus dem Zeilenpuffer der Shell liest und über diesen Hook
-schreibt.
+die ihr Argument aus dem Zeilenpuffer der Shell liest und in den
+Ausgabepuffer `obuf` der Shell schreibt; `shell_flush` übergibt diesen Puffer
+dem Hook, sobald der Befehl fertig ist.
 
 Die Teile von `kernel/shell.tmxl`, die ein Befehl braucht:
 
 | Name | Zweck |
 | --- | --- |
 | `record Shell` | `line` hält die getippte Zeile; `shell_parse` setzt `cmd_start`/`cmd_len` auf das Befehlswort und `arg_start`/`arg_end` auf den Rest ohne äußere Leerzeichen |
-| `shell_puts(s, text)`, `shell_putc(s, c)` | schreiben einen `str` oder ein Byte über `s.write` |
-| `shell_put_dec(s, v)`, `shell_newline(s)` | schreiben ein `u64` dezimal, schreiben `\r\n` |
+| `shell_puts(s, text)`, `shell_putc(s, c)` | hängen einen `str` oder ein Byte an `obuf` an |
+| `shell_emit(s, p, n)` | hängt `n` Bytes ab der Adresse `p` an `obuf` an |
+| `shell_put_dec(s, v)`, `shell_newline(s)` | hängen ein `u64` dezimal an, hängen `\r\n` an |
+| `shell_flush(s)` | schreibt `obuf` über `s.write` und leert ihn |
 | `shell_need_name(s, usage)` | gibt `usage: ...` aus und liefert `true`, wenn das Argument leer ist |
 | `shell_execute` | die Kette aus `elif shell_word_is(s, "...") then`, die den Befehl auswählt |
 | `shell_cmd_help` | je Befehl ein `shell_help_line` |
@@ -378,7 +381,7 @@ kryptografischem Code hinzu, dessen Laufzeit nicht von ihnen abhängen darf;
 siehe [types.md](../language/types.md#secret-werte).
 
 **Den Kernel lesen.** Gute Module, die man als Nächstes lesen kann:
-`kernel/serial.tmxl` (Ports), `kernel/pci.tmxl` (eine Tabelle mit einem Zähler),
+`kernel/arch/x86/uart.tmxl` (Ports), `kernel/pci.tmxl` (eine Tabelle mit einem Zähler),
 `kernel/net/checksum.tmxl` (Bytes und Big-Endian-Wörter) und
 `kernel/shell.tmxl` selbst.
 
@@ -388,10 +391,11 @@ siehe [types.md](../language/types.md#secret-werte).
 `hello, world` aus, mit einem Argument begrüßt er das Argument (`hello Ada`
 gibt `hello, Ada` aus). Schreiben Sie `shell_cmd_hello(s: @Shell)` zuerst in
 einem eigenen Host-Test: einer Datei unter `docs/course/solutions/`, die
-`"../../../kernel/shell.tmxl"` einbindet, einen `Shell` mit einem
+`"../../../kernel/shell.tmxl"` und den x86-Lieferanten
+`"../../../kernel/arch/x86/kernel.tmxl"` einbindet, einen `Shell` mit einem
 mitschneidenden Hook anlegt (wie es `shell_test.tmxl` tut), eine Zeile in
-`line` schreibt, `shell_parse` und dann Ihre Prozedur aufruft und die
-mitgeschnittenen Bytes vergleicht. Verschieben Sie die Prozedur dann nach
+`line` schreibt, `shell_parse`, Ihre Prozedur und `shell_flush` aufruft und
+die mitgeschnittenen Bytes vergleicht. Verschieben Sie die Prozedur dann nach
 `kernel/shell.tmxl`, verdrahten Sie sie wie in Schritt 2 und probieren Sie sie
 auf TamXOs aus. Erwartetes Ergebnis des Host-Tests: 0.
 

@@ -1,0 +1,226 @@
+-- Host test of vmpci.tmxl: configuration mechanism 1 as Linux's type-1 check and sanity check use it, the header of a virtio-blk, a virtio-console, (M60b) a virtio-net and (M61) a virtio-vsock and the shared memory read as bytes, words and dwords, BAR sizing and restore, the MSI-X capability, a fire through a table entry written into the mapped page, a masked entry through the PBA, the INTx level, and the frames the bus takes.
+
+use "../vmpci.tmxl"
+use "../../arch/x86/kernel.tmxl"
+
+const T_FRAMES: u64 = 64
+const T_ARENA_SIZE: u64 = 266240
+const T_TABLE_SIZE: u64 = 8192
+
+static t_arena: [u8; T_ARENA_SIZE]
+static t_table: [u8; T_TABLE_SIZE]
+static t_info: BootInfo
+static g : Guest
+static g2 : Guest
+
+-- Gives the pmm the arena's first frames as its usable RAM.
+proc t_setup(start: u64, frames: u64) -> bool in boot
+    t_info.magic <- BOOT_MAGIC
+    t_info.e820[0].base <- start
+    t_info.e820[0].length <- frames * FRAME_SIZE
+    t_info.e820[0].kind <- E820_USABLE
+    t_info.e820_count <- 1
+    return pmm_init(&t_info, KERNEL_LOAD) and pmm_free_frames() == frames
+end
+
+-- A guest of four pages with its EPT tables.
+proc t_guest(x: @Guest, sectors: u64) -> bool in any
+    mem.set(trust @u8 x, 0, sizeof(Guest))
+    x.used <- true
+    var n: u64 = 0
+    x.ept <- ept_build(4 * VM_PAGE, &n)
+    x.frames <- n
+    x.blk.sectors <- sectors
+    return x.ept != 0
+end
+
+-- Reads size bytes of register reg of device dev through the address register and the data window.
+proc rd(dev: u64, reg: u64, size: u64) -> u64 in any
+    vmpci_out(&g, 0xCF8, 4, 0x80000000 | (dev << 11) | (reg & 0xFC))
+    return vmpci_in(&g, 0xCFC + (reg & 3), size)
+end
+
+-- Writes size bytes of value to register reg of device dev.
+proc wr(dev: u64, reg: u64, size: u64, value: u64) in any
+    vmpci_out(&g, 0xCF8, 4, 0x80000000 | (dev << 11) | (reg & 0xFC))
+    vmpci_out(&g, 0xCFC + (reg & 3), size, value)
+end
+
+-- The 32-bit word at byte off of device dev's MSI-X page.
+proc page(dev: u64, off: u64) -> @u32 in any
+    return trust @u32 (g.pci.devs[dev % VM_PCI_DEVS].msix_frame + off)
+end
+
+-- True when vector v is requested in the guest's APIC.
+proc irr(v: u64) -> bool in any
+    return g.apic.irr[(v >> 6) & 3] & ((1 as u64) << (v & 63)) != 0
+end
+
+proc kmain(info: u64) -> u64 in boot
+    start = ((trust u64 &t_arena[0]) + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1)
+    table = trust u64 &t_table[0]
+    enter mem do
+        pmm_table_given <- table
+    end
+    enter mem do
+        pmm_table_given_size <- T_TABLE_SIZE
+    end
+    enter mem do
+        pmm_base <- start
+    end
+    if not t_setup(start, T_FRAMES) then return 1 end
+    -- 1: a bus that was never set up reads all ones and keeps no address.
+    if not t_guest(&g, 2048) then return 1 end
+    vmpci_out(&g, 0xCF8, 4, 0x80000000)
+    if vmpci_in(&g, 0xCF8, 4) != 0xFFFFFFFF or vmpci_in(&g, 0xCFC, 1) != 0xFF or vmpci_in(&g, 0xCFE, 2) != 0xFFFF or g.pci.addr != 0 then return 1 end
+    -- 2: the setup puts the bridge, the disk, the console, the network card, the vsock and the shared memory on the bus and maps four MSI-X pages: four pages and two tables more.
+    before = g.frames
+    if not vmpci_setup(&g) or g.frames != before + 6 then return 2 end
+    d1 = &g.pci.devs[1]
+    d2 = &g.pci.devs[2]
+    d3 = &g.pci.devs[3]
+    if not g.pci.devs[0].present or g.pci.devs[0].kind != VM_VIRTIO_NONE then return 2 end
+    if not d3.present or d3.kind != VM_VIRTIO_NET or ept_host_frame(g.ept, 0xFEB03000) != d3.msix_frame or d3.line != 12 then return 2 end
+    if d3.vq[0].size != 128 or d3.vq[1].size != 128 or d3.vq[2].size != 0 or d3.features != 0x10020 or d2.features != 0 then return 2 end
+    if not d1.present or d1.kind != VM_VIRTIO_BLK or not d2.present or d2.kind != VM_VIRTIO_CONSOLE then return 2 end
+    if ept_host_frame(g.ept, 0xFEB01000) != d1.msix_frame or ept_host_frame(g.ept, 0xFEB02000) != d2.msix_frame or d1.msix_frame == 0 then return 2 end
+    if d1.line != 10 or d2.line != 11 or d1.vq[0].size != 128 or d1.vq[1].size != 0 or d2.vq[1].size != 128 or d2.vq[2].size != 0 then return 2 end
+    if d1.vq[0].vector != VM_PCI_NONE or d2.config_vector != VM_PCI_NONE or d1.features != 0 then return 2 end
+    for e in 0 .. VM_PCI_MSIX_ENTRIES do
+        if page(1, e * 16 + 12)^ != 1 or page(2, e * 16 + 12)^ != 1 then return 2 end
+    end
+    -- 3: Linux's type-1 check: a byte to 0xCFB takes nothing, 0x80000000 reads back whole, narrower reads of 0xCF8 read all ones.
+    vmpci_out(&g, 0xCFB, 1, 0x01)
+    vmpci_out(&g, 0xCF8, 4, 0x80000000)
+    if vmpci_in(&g, 0xCF8, 4) != 0x80000000 or vmpci_in(&g, 0xCF8, 2) != 0xFFFF then return 3 end
+    vmpci_out(&g, 0xCF8, 2, 0x1234)
+    if vmpci_in(&g, 0xCF8, 4) != 0x80000000 then return 3 end
+    -- 4: the sanity check's host bridge: Intel 440FX, class host bridge, no BARs, no capabilities.
+    if rd(0, 0, 4) != 0x12378086 or rd(0, 0x0A, 2) != 0x0600 or rd(0, 8, 4) != 0x06000000 or rd(0, 0x10, 4) != 0 then return 4 end
+    if rd(0, 6, 2) != 0 or rd(0, 0x34, 1) != 0 or rd(0, 0x0E, 1) != 0 then return 4 end
+    -- 5: the disk's header as dwords, words and bytes.
+    if rd(1, 0, 4) != 0x10011AF4 or rd(1, 0, 2) != 0x1AF4 or rd(1, 2, 2) != 0x1001 then return 5 end
+    if rd(1, 0, 1) != 0xF4 or rd(1, 1, 1) != 0x1A or rd(1, 2, 1) != 0x01 or rd(1, 3, 1) != 0x10 then return 5 end
+    if rd(1, 6, 2) != 0x0010 or rd(1, 8, 4) != 0x01000000 or rd(1, 0x0E, 1) != 0 or rd(1, 0x0C, 4) != 0 then return 5 end
+    if rd(1, 0x10, 4) != 0xC041 or rd(1, 0x14, 4) != 0xFEB01000 or rd(1, 0x18, 4) != 0 or rd(1, 0x24, 4) != 0 then return 5 end
+    if rd(1, 0x2C, 4) != 0x00021AF4 or rd(1, 0x30, 4) != 0 or rd(1, 0x34, 1) != 0x40 or rd(1, 0x3C, 2) != 0x010A then return 5 end
+    -- 6: the console's ids and class, and nothing behind an empty slot, another function, another bus or a clear enable bit.
+    if rd(2, 0, 4) != 0x10031AF4 or rd(2, 8, 4) != 0x07800000 or rd(2, 0x2E, 2) != 3 or rd(2, 0x10, 4) != 0xC081 or rd(2, 0x3C, 1) != 11 then return 6 end
+    if rd(6, 0, 4) != 0xFFFFFFFF or rd(6, 0, 2) != 0xFFFF or rd(7, 0, 4) != 0xFFFFFFFF then return 6 end
+    -- 6b: the network card's ids, class, subsystem, BARs and line (M60b).
+    if rd(3, 0, 4) != 0x10001AF4 or rd(3, 8, 4) != 0x02000000 or rd(3, 0x2C, 4) != 0x00011AF4 then return 6 end
+    if rd(3, 0x10, 4) != 0xC0C1 or rd(3, 0x14, 4) != 0xFEB03000 or rd(3, 0x3C, 2) != 0x010C or rd(3, 0x34, 1) != 0x40 then return 6 end
+    vmpci_out(&g, 0xCF8, 4, 0x80000900)
+    if vmpci_in(&g, 0xCFC, 4) != 0xFFFFFFFF then return 6 end
+    vmpci_out(&g, 0xCF8, 4, 0x80010800)
+    if vmpci_in(&g, 0xCFC, 4) != 0xFFFFFFFF then return 6 end
+    vmpci_out(&g, 0xCF8, 4, 0x00000800)
+    if vmpci_in(&g, 0xCFC, 4) != 0xFFFFFFFF then return 6 end
+    -- 7: BAR sizing: all ones read the size masks, the old value written back reads the base, any other value too; BAR2 and the ROM stay 0.
+    wr(1, 0x10, 4, 0xFFFFFFFF)
+    if rd(1, 0x10, 4) != 0xFFFFFFC1 then return 7 end
+    wr(1, 0x10, 4, 0xC041)
+    if rd(1, 0x10, 4) != 0xC041 then return 7 end
+    wr(1, 0x14, 4, 0xFFFFFFFF)
+    if rd(1, 0x14, 4) != 0xFFFFF000 or rd(1, 0x10, 4) != 0xC041 then return 7 end
+    wr(1, 0x14, 4, 0x12345000)
+    if rd(1, 0x14, 4) != 0xFEB01000 then return 7 end
+    wr(1, 0x18, 4, 0xFFFFFFFF)
+    wr(1, 0x30, 4, 0xFFFFF800)
+    if rd(1, 0x18, 4) != 0 or rd(1, 0x30, 4) != 0 then return 7 end
+    -- 8: the command register keeps I/O, memory, bus master and INTx disable; the line register is writable, the pin is not.
+    wr(1, 4, 2, 0xFFFF)
+    if rd(1, 4, 2) != 0x0407 then return 8 end
+    wr(1, 4, 2, 0x0007)
+    wr(1, 0x3C, 2, 0x0205)
+    if rd(1, 4, 4) != 0x00100007 or rd(1, 0x3C, 2) != 0x0105 or d1.line != 10 then return 8 end
+    wr(1, 0x3C, 1, 10)
+    -- 9: the MSI-X capability: id, table size 4, the table at 0 and the PBA at 0x800 in BAR1; enable and function mask writable, the size not.
+    if rd(1, 0x40, 4) != 0x00030011 or rd(1, 0x44, 4) != 1 or rd(1, 0x48, 4) != 0x801 then return 9 end
+    wr(1, 0x42, 2, 0xC7FF)
+    if rd(1, 0x40, 4) != 0xC0030011 or d1.msix_ctrl != 0xC000 then return 9 end
+    wr(1, 0x42, 2, 0x8000)
+    if rd(1, 0x42, 2) != 0x8003 or not vmpci_msix_on(d1) then return 9 end
+    -- 10: a fire of an unmasked entry reaches the APIC as the low byte of its data; entries out of range take nothing.
+    page(1, 16)^ <- 0xFEE00000
+    page(1, 20)^ <- 0
+    page(1, 24)^ <- 0x4041
+    page(1, 28)^ <- 0
+    vmpci_msix_fire(&g, d1, 1)
+    if not irr(0x41) or d1.msix_pending != 0 or page(1, 0x800)^ != 0 then return 10 end
+    vmpci_msix_fire(&g, d1, 4)
+    vmpci_msix_fire(&g, d1, VM_PCI_NONE)
+    if d1.msix_pending != 0 then return 10 end
+    -- 11: a masked entry waits in the PBA, stays there while masked, and is delivered once its mask clears.
+    page(1, 40)^ <- 0x42
+    vmpci_msix_fire(&g, d1, 2)
+    if irr(0x42) or d1.msix_pending != 4 or page(1, 0x800)^ != 4 then return 11 end
+    vmpci_msix_poll(&g)
+    if irr(0x42) or d1.msix_pending != 4 then return 11 end
+    page(1, 44)^ <- 0
+    vmpci_msix_poll(&g)
+    if not irr(0x42) or d1.msix_pending != 0 or page(1, 0x800)^ != 0 then return 11 end
+    -- 12: the function mask holds every entry back until it clears.
+    wr(1, 0x42, 2, 0xC000)
+    page(1, 8)^ <- 0x43
+    page(1, 12)^ <- 0
+    vmpci_msix_fire(&g, d1, 0)
+    if irr(0x43) or d1.msix_pending != 1 then return 12 end
+    vmpci_msix_poll(&g)
+    if irr(0x43) then return 12 end
+    wr(1, 0x42, 2, 0x8000)
+    vmpci_msix_poll(&g)
+    if not irr(0x43) or d1.msix_pending != 0 then return 12 end
+    -- 13a: the vsock's header (M61): id 0x1012, class 0x078000, subsystem 19, BAR0 at 0xC100, BAR1 at 0xFEB04000, line 13, three queues of 128 and no features.
+    d4 = &g.pci.devs[4]
+    if not d4.present or d4.kind != VM_VIRTIO_VSOCK or d4.line != 13 or ept_host_frame(g.ept, 0xFEB04000) != d4.msix_frame or d4.msix_frame == 0 then return 21 end
+    if d4.vq[0].size != 128 or d4.vq[1].size != 128 or d4.vq[2].size != 128 or d4.features != 0 then return 21 end
+    if rd(4, 0, 4) != 0x10121AF4 or rd(4, 8, 4) != 0x07800000 or rd(4, 0x2C, 4) != 0x00131AF4 or rd(4, 6, 2) != 0x0010 then return 21 end
+    if rd(4, 0x10, 4) != 0xC101 or rd(4, 0x14, 4) != 0xFEB04000 or rd(4, 0x18, 4) != 0 or rd(4, 0x3C, 2) != 0x010D or rd(4, 0x34, 1) != 0x40 then return 21 end
+    -- 13b: the shared memory's header: the ids of ivshmem, revision 1, class RAM, no capabilities, no pin, BAR0 and BAR1 0, BAR2 at VM_SHM_BASE prefetchable; no line and no MSI-X page.
+    d5 = &g.pci.devs[5]
+    if not d5.present or d5.kind != VM_PCI_SHM or d5.line != VM_PCI_NONE or d5.msix_frame != 0 or d5.vq[0].size != 0 then return 22 end
+    if rd(5, 0, 4) != 0x11101AF4 or rd(5, 0, 2) != 0x1AF4 or rd(5, 2, 2) != 0x1110 or rd(5, 8, 4) != 0x05000001 or rd(5, 6, 2) != 0 then return 22 end
+    if rd(5, 0x10, 4) != 0 or rd(5, 0x14, 4) != 0 or rd(5, 0x18, 4) != 0xE0000008 or rd(5, 0x1C, 4) != 0 or rd(5, 0x2C, 4) != 0x11101AF4 then return 22 end
+    if rd(5, 0x34, 1) != 0 or rd(5, 0x3D, 1) != 0 or rd(5, 0x40, 4) != 0 or rd(5, 0x0E, 1) != 0 then return 22 end
+    -- 13c: BAR2's size mask: 1 MiB at least, the pages rounded up to a power of two; the base again after it is written back; BAR0 and BAR1 stay 0 under a probe, and the MSI-X control takes nothing.
+    wr(5, 0x18, 4, 0xFFFFFFFF)
+    if rd(5, 0x18, 4) != 0xFFF00008 then return 23 end
+    g.shm.pages <- 1024
+    if rd(5, 0x18, 4) != 0xFFC00008 then return 23 end
+    g.shm.pages <- 1025
+    if rd(5, 0x18, 4) != 0xFF800008 or rd(5, 0x10, 4) != 0 then return 23 end
+    g.shm.pages <- 16384
+    if rd(5, 0x18, 4) != 0xFC000008 then return 23 end
+    g.shm.pages <- 1025
+    wr(5, 0x18, 4, 0xE0000008)
+    if rd(5, 0x18, 4) != 0xE0000008 then return 23 end
+    wr(5, 0x10, 4, 0xFFFFFFFF)
+    wr(5, 0x14, 4, 0xFFFFFFFF)
+    wr(5, 0x42, 2, 0xC000)
+    if rd(5, 0x10, 4) != 0 or rd(5, 0x14, 4) != 0 or d5.msix_ctrl != 0 then return 23 end
+    wr(5, 4, 2, 0x0006)
+    if rd(5, 4, 2) != 0x0006 then return 23 end
+    vmpci_intx_sync(&g, d5)
+    if g.pic.lines[0] != 0 or g.pic.lines[1] != 0 then return 23 end
+    -- 13: the INTx level follows the device and the command register's disable bit.
+    if vmpci_intx(&g, d1) then return 13 end
+    d1.intx <- true
+    if not vmpci_intx(&g, d1) then return 13 end
+    wr(1, 4, 2, 0x0407)
+    if vmpci_intx(&g, d1) then return 13 end
+    wr(1, 4, 2, 0x0007)
+    if not vmpci_intx(&g, d1) then return 13 end
+    -- 14: a guest without a disk gets the console in slot 1, the network card in slot 2, the vsock in slot 3 and the shared memory in slot 4, three pages and two tables more.
+    if not t_guest(&g2, 0) then return 14 end
+    before2 = g2.frames
+    if not vmpci_setup(&g2) or g2.frames != before2 + 5 then return 14 end
+    if g2.pci.devs[1].kind != VM_VIRTIO_CONSOLE or g2.pci.devs[2].kind != VM_VIRTIO_NET or g2.pci.devs[3].kind != VM_VIRTIO_VSOCK or ept_host_frame(g2.ept, 0xFEB03000) == 0 then return 14 end
+    if g2.pci.devs[4].kind != VM_PCI_SHM or g2.pci.devs[4].msix_frame != 0 or g2.pci.devs[5].present or ept_host_frame(g2.ept, 0xFEB04000) != 0 then return 14 end
+    -- 15: ept_free gives back every frame the guests counted, the MSI-X pages with them.
+    if ept_free(g.ept) != g.frames or ept_free(g2.ept) != g2.frames or pmm_free_frames() != T_FRAMES then return 15 end
+    -- 16: a setup that runs out of frames says so and gives the page back.
+    if not t_setup(start, 9) or not t_guest(&g, 2048) then return 16 end
+    if vmpci_setup(&g) or pmm_free_frames() != 1 then return 16 end
+    return 0
+end

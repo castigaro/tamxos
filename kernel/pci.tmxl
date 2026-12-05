@@ -1,15 +1,12 @@
--- PCI configuration space through ECAM or ports 0xCF8/0xCFC, a bus scan into a fixed device table, capabilities and MSI-X.
+-- PCI configuration space through ECAM or ports 0xCF8/0xCFC, a bus scan into a fixed device table, capabilities and MSI-X, and BARs assigned where no firmware did.
 
 use "serial.tmxl"
 use "paging.tmxl"
-use "intr.tmxl"
-
-static pci_config_address : port@u32 = 0xCF8
-static pci_config_data : port@u32 = 0xCFC
 
 const PCI_MAX_DEVICES: u64 = 128
 const PCI_VENDOR_NONE: u16 = 0xFFFF
 const PCI_VENDOR_INTEL: u16 = 0x8086
+const PCI_CLASS_NETWORK: u8 = 0x02
 const PCI_CLASS_BRIDGE: u8 = 0x06
 const PCI_SUBCLASS_PCI_BRIDGE: u8 = 0x04
 const PCI_HEADER_MULTIFUNCTION: u8 = 0x80
@@ -21,9 +18,14 @@ const PCI_REG_HEADER: u8 = 0x0C
 const PCI_REG_BAR0: u8 = 0x10
 const PCI_REG_CARDBUS_CAPS: u8 = 0x14
 const PCI_REG_BUSES: u8 = 0x18
+-- A bridge's I/O, memory and prefetchable windows (M93).
+const PCI_REG_IO_WINDOW: u8 = 0x1C
+const PCI_REG_MEM_WINDOW: u8 = 0x20
+const PCI_REG_PREF_WINDOW: u8 = 0x24
 const PCI_REG_CAPS: u8 = 0x34
 const PCI_REG_IRQ: u8 = 0x3C
 
+const PCI_COMMAND_IO: u32 = 0x1
 const PCI_COMMAND_MEMORY: u32 = 0x2
 const PCI_COMMAND_MASTER: u32 = 0x4
 const PCI_COMMAND_INTX_DISABLE: u32 = 0x400
@@ -82,12 +84,14 @@ static pci_ecam_bus_end : u8
 static pci_cfg_read : proc(u8, u8, u8, u64) -> u32 = pci_raw_read
 static pci_cfg_write : proc(u8, u8, u8, u64, u32) = pci_raw_write
 static pci_map_mmio : proc(u64, u64) -> bool = pci_map_uncached
-static pci_msi_address : proc() -> u64 = intr_msi_address
-static pci_msi_data : proc(u8) -> u32 = intr_msi_data
+static pci_msi_address : proc() -> u64 = arch_msi_address
+static pci_msi_data : proc(u8) -> u32 = arch_msi_data
 
-proc pci_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 in any
-    return 0x80000000 | (bus as u32) << 16 | ((dev & 0x1F) as u32) << 11 | ((func & 0x07) as u32) << 8 | (offset & 0xFC) as u32
-end
+-- What a memory BAR's bus address is short of its CPU address, for a host bridge whose window moves addresses as the Pi's (M93, ADR 0142).
+static pci_cpu_offset : u64 shared
+-- The end of the RAM devices reach by DMA, 0 for all of it, and 1 when their DMA misses the caches, as on the Pi.
+static pci_dma_end : u64 shared
+static pci_dma_uncached : u64 shared
 
 proc pci_ecam_address(base: u64, bus: u8, dev: u8, func: u8, offset: u64) -> u64 in any
     return base + ((bus as u64) << 20 | ((dev & 0x1F) as u64) << 15 | ((func & 0x07) as u64) << 12 | (offset & 0xFFC))
@@ -98,7 +102,7 @@ proc pci_map_uncached(phys: u64, size: u64) -> bool in any
     return paging_map_range(phys, phys, size, PAGE_WRITE | PAGE_NO_CACHE)
 end
 
--- Switches configuration access to the ECAM window at base; port I/O stays when base is 0, the mapping fails or the first function reads differently.
+-- Switches configuration access to the ECAM window at base; port I/O stays when base is 0, the mapping fails or the first function reads differently, and on a machine without the ports when the window reads no function there.
 proc pci_use_ecam(base: u64, bus_start: u8, bus_end: u8) in any
     pci_ecam_base <- 0
     if base == 0 or bus_end < bus_start then return end
@@ -109,7 +113,10 @@ proc pci_use_ecam(base: u64, bus_start: u8, bus_end: u8) in any
     pci_ecam_bus_start <- bus_start
     pci_ecam_bus_end <- bus_end
     pci_ecam_base <- base
-    if pci_raw_read(bus_start, 0, 0, 0) != port_id then
+    ecam_id = pci_raw_read(bus_start, 0, 0, 0)
+    if port_id == 0xFFFFFFFF then
+        if ecam_id == 0xFFFFFFFF then pci_ecam_base <- 0 end
+    elif ecam_id != port_id then
         pci_ecam_base <- 0
     end
 end
@@ -124,6 +131,63 @@ proc pci_ecam_active() -> bool in any
     return pci_ecam_base != 0
 end
 
+-- Sets what memory BARs' bus addresses are short of their CPU addresses.
+proc pci_use_offset(offset: u64) in any
+    atomic.store(&pci_cpu_offset, offset)
+end
+
+-- Sets the end of the RAM devices reach, 0 for all, and whether their DMA misses the caches.
+proc pci_use_dma(end_at: u64, uncached: bool) in any
+    atomic.store(&pci_dma_end, end_at)
+    var u: u64 = 0
+    if uncached then u <- 1 end
+    atomic.store(&pci_dma_uncached, u)
+end
+
+-- Whether [addr, addr + size) lies within the RAM devices reach.
+proc pci_dma_reach(addr: u64, size: u64) -> bool in any
+    end_at = atomic.load(&pci_dma_end)
+    return end_at == 0 or (addr + size >= addr and addr + size <= end_at)
+end
+
+-- Readies [addr, addr + size), whole pages of RAM, for a device's DMA: false when it lies beyond what devices reach; on a host whose DMA misses the caches the pages are mapped as the architecture wants them for it and their lines written back and dropped.
+proc pci_dma_prepare(addr: u64, size: u64) -> bool in any
+    if not pci_dma_reach(addr, size) then return false end
+    if atomic.load(&pci_dma_uncached) == 0 then return true end
+    return pci_dma_uncache(addr, size)
+end
+
+-- Maps [addr, addr + size), whole pages of RAM, as the architecture wants memory a device reads and writes past the caches, and writes back and drops its lines; for a controller beside PCI whose DMA misses the caches, as the Pi's Ethernet (M94).
+proc pci_dma_uncache(addr: u64, size: u64) -> bool in any
+    flags = arch_dma_flags()
+    if flags != 0 and not paging_map_range(addr, addr, size, PAGE_WRITE | PAGE_NO_EXEC | PAGE_GLOBAL | flags) then return false end
+    arch_dma_clean(addr, size)
+    return true
+end
+
+-- Readies a buffer for one transfer and, after a transfer into it, for the CPU's reads: false when it lies beyond what devices reach; on a host whose DMA misses the caches its lines are written back and dropped.
+proc pci_dma_sync(addr: u64, size: u64) -> bool in any
+    if not pci_dma_reach(addr, size) then return false end
+    if atomic.load(&pci_dma_uncached) != 0 then arch_dma_clean(addr, size) end
+    return true
+end
+
+-- Opens the bridge at bus:dev.func onto buses secondary to subordinate with the memory window [mem_base, mem_end) on 1 MiB boundaries, its I/O and prefetchable windows closed, and turns on its memory decoding and bus mastering (M93).
+proc pci_bridge_open(bus: u8, dev: u8, func: u8, secondary: u8, subordinate: u8, mem_base: u64, mem_end: u64) in any
+    buses = pci_read32(bus, dev, func, PCI_REG_BUSES)
+    pci_write32(bus, dev, func, PCI_REG_BUSES, (buses & 0xFF000000) | (subordinate as u32) << 16 | (secondary as u32) << 8 | bus as u32)
+    io = pci_read32(bus, dev, func, PCI_REG_IO_WINDOW)
+    pci_write32(bus, dev, func, PCI_REG_IO_WINDOW, (io & 0xFFFF0000) | 0xF0)
+    var window: u32 = 0x0000FFF0
+    if mem_end > mem_base then
+        window <- (((mem_end - 1) >> 16) as u32 & 0xFFF0) << 16 | (mem_base >> 16) as u32 & 0xFFF0
+    end
+    pci_write32(bus, dev, func, PCI_REG_MEM_WINDOW, window)
+    pci_write32(bus, dev, func, PCI_REG_PREF_WINDOW, 0x0000FFF0)
+    command = pci_read32(bus, dev, func, PCI_REG_COMMAND) & 0xFFFF
+    pci_write32(bus, dev, func, PCI_REG_COMMAND, command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)
+end
+
 -- Reads a dword through ECAM or the ports; all ones for an unreachable bus or offset.
 proc pci_raw_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
     if pci_ecam_base != 0 then
@@ -134,8 +198,7 @@ proc pci_raw_read(bus: u8, dev: u8, func: u8, offset: u64) -> u32 in any
         return p[0]
     end
     if offset >= PCI_CFG_SIZE then return 0xFFFFFFFF end
-    pci_config_address[0] <- pci_address(bus, dev, func, offset as u8)
-    return pci_config_data[0]
+    return arch_pci_cfg_read(bus, dev, func, offset as u8)
 end
 
 proc pci_raw_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
@@ -148,8 +211,7 @@ proc pci_raw_write(bus: u8, dev: u8, func: u8, offset: u64, value: u32) in any
         return
     end
     if offset >= PCI_CFG_SIZE then return end
-    pci_config_address[0] <- pci_address(bus, dev, func, offset as u8)
-    pci_config_data[0] <- value
+    arch_pci_cfg_write(bus, dev, func, offset as u8, value)
 end
 
 proc pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 in any
@@ -267,6 +329,24 @@ proc pci_count() -> u64 in any
     return pci_device_count
 end
 
+-- The functions in the table of the class, as 2 for network cards (M93).
+proc pci_count_class(class: u8) -> u64 in any
+    var n: u64 = 0
+    for i in 0 .. pci_device_count do
+        if pci_devices[i].class == class then n <- n + 1 end
+    end
+    return n
+end
+
+-- The functions in the table that are no bridge.
+proc pci_endpoints() -> u64 in any
+    var n: u64 = 0
+    for i in 0 .. pci_device_count do
+        if pci_devices[i].class != PCI_CLASS_BRIDGE then n <- n + 1 end
+    end
+    return n
+end
+
 proc pci_device(i: u64) -> @PciDevice in any
     if i >= pci_device_count then
         return trust @PciDevice 0
@@ -323,6 +403,98 @@ proc pci_bar_size(d: @PciDevice, b: u64) -> u64 in any
     pci_write32(d.bus, d.dev, d.func, PCI_REG_COMMAND, command)
     if mlo == 0 and (not is64 or mhi == 0) then return 0 end
     return ~((mhi << 32) | mlo) + 1
+end
+
+-- The bus addresses pci_assign hands out from a host bridge's I/O and 32-bit memory windows, on a machine whose firmware assigns no BARs (aarch64, M90a).
+record PciWindows
+    io_next  : u64
+    io_end   : u64
+    mem_next : u64
+    mem_end  : u64
+end
+
+-- The next piece of size bytes from [next^, end_at) aligned to its size, the window then going past it; 0 when it does not fit.
+proc pci_window_take(next: @u64, end_at: u64, size: u64) -> u64 in any
+    if size == 0 or size & (size - 1) != 0 then return 0 end
+    start = (next^ + size - 1) & ~(size - 1)
+    if start < next^ or start + size < start or start + size > end_at then return 0 end
+    next^ <- start + size
+    return start
+end
+
+-- Probes BAR b of the function, its decoding off, and gives it the next piece of the matching window, a 64-bit BAR in both halves and every memory BAR at least a page; returns how many BAR registers it spans, counting one in count and setting io or memory when it got an address.
+proc pci_assign_bar(d: @PciDevice, b: u64, w: @PciWindows, count: @u64, io: @bool, memory: @bool) -> u64 in boot
+    reg = PCI_REG_BAR0 + (b * 4) as u8
+    low = pci_read32(d.bus, d.dev, d.func, reg)
+    pci_write32(d.bus, d.dev, d.func, reg, 0xFFFFFFFF)
+    mask = pci_read32(d.bus, d.dev, d.func, reg)
+    if low & 1 != 0 then
+        var m = (mask & 0xFFFFFFFC) as u64
+        if m != 0 and m & 0xFFFF0000 == 0 then m <- m | 0xFFFF0000 end
+        var at: u64 = 0
+        if m != 0 then at <- pci_window_take(&w.io_next, w.io_end, (~m + 1) & 0xFFFFFFFF) end
+        pci_write32(d.bus, d.dev, d.func, reg, at as u32)
+        if at != 0 then
+            count^ <- count^ + 1
+            io^ <- true
+        end
+        return 1
+    end
+    is64 = (low >> 1) & 3 == 2 and b < 5
+    var spans: u64 = 1
+    var mhi: u64 = 0xFFFFFFFF
+    if is64 then
+        spans <- 2
+        pci_write32(d.bus, d.dev, d.func, reg + 4, 0xFFFFFFFF)
+        mhi <- pci_read32(d.bus, d.dev, d.func, reg + 4) as u64
+    end
+    mlo = mask as u64 & 0xFFFFFFF0
+    var at: u64 = 0
+    if mlo != 0 or (is64 and mhi != 0) then
+        var size = ~((mhi << 32) | mlo) + 1
+        if size < 4096 then size <- 4096 end
+        at <- pci_window_take(&w.mem_next, w.mem_end, size)
+    end
+    pci_write32(d.bus, d.dev, d.func, reg, at as u32)
+    if is64 then pci_write32(d.bus, d.dev, d.func, reg + 4, (at >> 32) as u32) end
+    if at != 0 then
+        count^ <- count^ + 1
+        memory^ <- true
+    end
+    return spans
+end
+
+-- Assigns the BARs of every type-0 function in the table from the windows and its INTx line through line_of (for pin 1 to 4, a GIC number, 0xFF for none), turns on decoding where a BAR got an address and reads the BARs and lines back into the table; the number of BARs assigned.
+proc pci_assign(w: @PciWindows, line_of: proc(@PciDevice, u64) -> u64) -> u64 in boot
+    var count: u64 = 0
+    for i in 0 .. pci_device_count do
+        d = &pci_devices[i]
+        if d.header == 0 then
+            command = pci_read32(d.bus, d.dev, d.func, PCI_REG_COMMAND) & 0xFFFF & ~(PCI_COMMAND_IO | PCI_COMMAND_MEMORY)
+            pci_write32(d.bus, d.dev, d.func, PCI_REG_COMMAND, command)
+            var io = false
+            var memory = false
+            var b: u64 = 0
+            while b < 6 do
+                b <- b + pci_assign_bar(d, b, w, &count, &io, &memory)
+            end
+            irq = pci_read32(d.bus, d.dev, d.func, PCI_REG_IRQ)
+            pin = (irq >> 8) & 0xFF
+            if pin >= 1 and pin <= 4 then
+                line = line_of(d, pin as u64) & 0xFF
+                pci_write32(d.bus, d.dev, d.func, PCI_REG_IRQ, (irq & 0xFFFFFF00) | line as u32)
+            end
+            var on = command
+            if io then on <- on | PCI_COMMAND_IO end
+            if memory then on <- on | PCI_COMMAND_MEMORY end
+            pci_write32(d.bus, d.dev, d.func, PCI_REG_COMMAND, on)
+            for k in 0 .. 6 do
+                d.bar[k] <- pci_read32(d.bus, d.dev, d.func, PCI_REG_BAR0 + (k * 4) as u8)
+            end
+            d.irq_line <- pci_read32(d.bus, d.dev, d.func, PCI_REG_IRQ) as u8
+        end
+    end
+    return count
 end
 
 -- Claims the display function whose memory BAR holds the firmware's framebuffer at phys, sizing only the BARs that start at or below it, and notes it in pci_display_index; false when phys is 0 or no display function's BAR holds it, with nothing claimed then.
@@ -442,7 +614,7 @@ proc pci_cap_find(d: @PciDevice, id: u8) -> u8 in any
     return 0
 end
 
--- Returns the memory address of BAR bir, joined with the next BAR for a 64-bit one; 0 for an I/O, unassigned or invalid BAR.
+-- Returns the CPU address of memory BAR bir, joined with the next BAR for a 64-bit one; 0 for an I/O, unassigned or invalid BAR.
 proc pci_bar_address(d: @PciDevice, bir: u64) -> u64 in any
     if bir >= 6 then return 0 end
     low = d.bar[bir]
@@ -452,7 +624,8 @@ proc pci_bar_address(d: @PciDevice, bir: u64) -> u64 in any
         if bir >= 5 then return 0 end
         addr <- addr | (d.bar[bir + 1] as u64) << 32
     end
-    return addr
+    if addr == 0 then return 0 end
+    return addr + atomic.load(&pci_cpu_offset)
 end
 
 proc pci_msix_control(d: @PciDevice, cap: u8) -> u32 in any
@@ -481,7 +654,7 @@ end
 
 -- Points the MSI capability at vector on the local APIC with one message and enables it with INTx off; false outside APIC mode or without the capability.
 proc pci_msi_enable(d: @PciDevice, vector: u8) -> bool in any
-    if intr_mode != INTR_APIC then return false end
+    if not arch_msi_ok() then return false end
     cap = pci_cap_find(d, PCI_CAP_MSI)
     if cap == 0 then return false end
     control = pci_read32(d.bus, d.dev, d.func, cap) >> 16
@@ -514,7 +687,7 @@ end
 
 -- Points MSI-X table entry `entry` at vector on the local APIC and enables MSI-X with INTx off; false outside APIC mode or on any failure.
 proc pci_msix_enable(d: @PciDevice, entry: u64, vector: u8) -> bool in any
-    if intr_mode != INTR_APIC then return false end
+    if not arch_msi_ok() then return false end
     cap = pci_cap_find(d, PCI_CAP_MSIX)
     if cap == 0 then return false end
     control = pci_msix_control(d, cap)

@@ -149,7 +149,7 @@ gibt nur Blöcke des Datenbereichs heraus.
   Slot über 1, nullt ihn und setzt Art, den Standardmodus (`64` für eine
   Datei, `75` für ein Verzeichnis, oktal), die Nutzernummer des Aufrufers
   als Eigentümer, den Stamp und den Elternteil.
-- `fs_clock` ist im Kernel `pit_ticks`: Timer-Ticks seit dem Start bei
+- `fs_clock` ist im Kernel `arch_ticks`: Timer-Ticks seit dem Start bei
   100 Hz, keine Uhrzeit.
 - `parent` wird beim Anlegen und Verschieben gepflegt; die Pfadauflösung
   behandelt `..` textuell und liest es nicht. Der Tabellen-Inode hat

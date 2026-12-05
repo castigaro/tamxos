@@ -23,14 +23,23 @@ cargo run -q --release -- run ../kernel/tests/pci_test.tmxl
 | Command | Effect |
 | --- | --- |
 | `tamxlc build <manifest.toml> [--out <dir>] [--no-kernel]` | assembles stage 1 and stage 2, writes the `[generated]` files, compiles the kernel with the boot entry stub and writes the disk image, the map and the listing into `<dir>` (default `build`); with an `[efi]` section also the UEFI loader |
-| `tamxlc check [--restricted] <file.tmxl>...` | parses, checks and generates code with the host entry stub for the given root files and everything they use; does not run anything; `kmain` is optional |
-| `tamxlc run [--restricted] <file.tmxl>...` | like `check`, then loads the code into executable memory of the `tamxlc` process, fills the built-in slots, calls `kmain(0)` on a stack of its own and prints `result: N` |
+| `tamxlc check [--restricted] [--target <name>] <file.tmxl>...` | parses, checks and generates code with the host entry stub for the given root files and everything they use; does not run anything; `kmain` is optional |
+| `tamxlc run [--restricted] [--target <name>] <file.tmxl>...` | like `check`, then loads the code into executable memory of the `tamxlc` process, fills the built-in slots, calls `kmain(0)` on a stack of its own and prints `result: N`; for aarch64 it runs the code in QEMU |
 
 - `--no-kernel` builds an image with the boot code alone ("note: building
   without a kernel"). The Docker build passes extra flags through the
   `MYC_FLAGS` build argument.
 - `check` and `run` accept `--listing`, which prints the generated code to
   standard error.
+- `--target x86_64` (the default) or `--target aarch64` names the machine
+  the program is checked for ([checker.md](checker.md#targets), ADR 0119);
+  for aarch64 `check` generates AArch64 code and prints `checked for
+  aarch64: …, image H` with a hash of the image, as the shell's `check
+  --target aarch64` does on TamXOs (ADR 0131), and `run` runs it in QEMU's `virt` machine (ADR 0130):
+  `TAMXLC_QEMU` names `qemu-system-aarch64`, else the path or, on
+  Windows, `C:\Program Files\qemu` is searched. A failed index check, a
+  failed sandbox check, a division by zero and every other exception
+  end the run with a fault message.
 - `--restricted` checks in the restricted mode that `run` on TamXOs uses:
   no `trust`, no `port@`, `mmio@` or `phys@` types, no `asm proc`, no
   `handler`, no `cpu` intrinsic but `cpu.pause`, no use of the built-in
@@ -98,7 +107,7 @@ stage2_sectors = 8
 load_address = 0x100000
 entry = "kmain"
 stack_size = 65536
-sources = ["kernel/main.tmxl"]
+sources = ["kernel/arch/x86/root.tmxl"]
 
 [efi]
 out = "tamxos.efi"
@@ -112,6 +121,9 @@ loader = "boot/uefi.asm"
 | `image.stage2_sectors` | integer | 8 | sectors reserved for stage 2 |
 | `kernel.load_address` | integer | `0x100000` | address the kernel runs at; absolute data addresses are computed from it |
 | `kernel.stack_size` | integer | 65536 | size of the boot stack behind the bss |
+| `kernel.target` | string | `"x86_64"` | the machine, `x86_64` or `aarch64` (ADR 0119); a build for aarch64 reads `image.out`, `image.loader` and `image.base` instead of the stages and `[efi]` (ADR 0132) |
+| `image.loader` | string | required for aarch64 | the aarch64 loader, assembled at `image.base`; its label `kernel` must be `kernel.load_address`, its label `image_size` takes the image's size with the kernel's bss and stack |
+| `image.base` | integer | required for aarch64 | the address the image runs at, `0x40200000` in QEMU's `virt` machine |
 | `kernel.sources` | list of strings | required | root files; the compiler on TamXOs takes exactly one |
 | `kernel.entry` | string | – | not read; the entry is always `kmain` |
 | `[generated]` | `"path" = "VAR"` | – | before compiling, writes the hex-decoded value of `VAR` to `path` |
@@ -265,8 +277,8 @@ hardware and reports through its result.
   statics at capturing procedures (`shell_test.tmxl`).
 
 ```
--- Host test of the PCI configuration address encoding.
-use "../pci.tmxl"
+-- Host test of the address that pcicfg.tmxl writes to port 0xCF8.
+use "../pcicfg.tmxl"
 
 proc kmain(u: u64) -> u64 in boot
     if pci_address(0, 0, 0, 0) != 0x80000000 then return 1 end

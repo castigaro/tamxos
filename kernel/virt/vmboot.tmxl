@@ -1,0 +1,516 @@
+-- The Linux boot protocol for a guest (M59a): the header of a bzImage, the guest's low memory with the zero page, the command line and a GDT, the kernel at 1 MiB and the initrd high, entered through the 32-bit protocol (Documentation/arch/x86/boot.rst).
+
+use "guest.tmxl"
+use "ept.tmxl"
+use "../fs.tmxl"
+use "vmcpuid.tmxl"
+use "guestmem.tmxl"
+
+-- Where things lie in the guest's memory: the GDT, the zero page (boot_params), the command line, the stack top and the protected-mode kernel.
+const VMBOOT_GDT_AT: u64 = 0xF000
+const VMBOOT_ZERO_PAGE: u64 = 0x10000
+const VMBOOT_CMDLINE_AT: u64 = 0x20000
+const VMBOOT_STACK: u64 = 0x9F000
+const VMBOOT_KERNEL_AT: u64 = 0x100000
+-- The GDT's limit and the selectors of its flat code and data segments, the ones the 32-bit protocol asks for.
+const VMBOOT_GDT_LIMIT: u64 = 0x1F
+const VMBOOT_CS: u64 = 0x10
+const VMBOOT_DS: u64 = 0x18
+-- The low memory map: usable up to the EBDA, the EBDA, the BIOS area below 1 MiB.
+const VMBOOT_LOW_END: u64 = 0x9FC00
+const VMBOOT_EBDA_END: u64 = 0xA0000
+const VMBOOT_BIOS_AT: u64 = 0xF0000
+-- Bytes of the file's start that hold the real-mode header, read before anything else.
+const VMBOOT_HEAD: u64 = 4096
+-- The oldest protocol version the loader serves (2.12, with xloadflags and the 64-bit fields).
+const VMBOOT_MIN_VERSION: u64 = 0x020C
+-- The longest name of a guest under /vm.
+const VMBOOT_NAME_MAX: u64 = 32
+
+-- Offsets into the zero page and the real-mode header.
+const VMBOOT_E820_ENTRIES: u64 = 0x1E8
+const VMBOOT_SETUP_SECTS: u64 = 0x1F1
+const VMBOOT_VID_MODE: u64 = 0x1FA
+const VMBOOT_BOOT_FLAG: u64 = 0x1FE
+const VMBOOT_JUMP_END: u64 = 0x201
+const VMBOOT_HEADER: u64 = 0x202
+const VMBOOT_VERSION: u64 = 0x206
+const VMBOOT_LOADER_TYPE: u64 = 0x210
+const VMBOOT_LOADFLAGS: u64 = 0x211
+const VMBOOT_RAMDISK_IMAGE: u64 = 0x218
+const VMBOOT_RAMDISK_SIZE: u64 = 0x21C
+const VMBOOT_HEAP_END: u64 = 0x224
+const VMBOOT_CMD_LINE_PTR: u64 = 0x228
+const VMBOOT_INITRD_MAX: u64 = 0x22C
+const VMBOOT_ALIGNMENT: u64 = 0x230
+const VMBOOT_RELOCATABLE: u64 = 0x234
+const VMBOOT_XLOADFLAGS: u64 = 0x236
+const VMBOOT_CMDLINE_SIZE: u64 = 0x238
+const VMBOOT_PREF_ADDRESS: u64 = 0x258
+const VMBOOT_INIT_SIZE: u64 = 0x260
+const VMBOOT_E820_TABLE: u64 = 0x2D0
+-- The end of the header fields the loader reads.
+const VMBOOT_HEAD_MIN: u64 = 0x268
+-- The signature "HdrS" and the boot flag.
+const VMBOOT_MAGIC: u64 = 0x53726448
+const VMBOOT_FLAG: u64 = 0xAA55
+-- loadflags: the heap above the setup may be used, and quiet.
+const VMBOOT_CAN_USE_HEAP: u64 = 0x80
+const VMBOOT_QUIET: u64 = 0x20
+-- The memory types of the e820 table.
+const VMBOOT_E820_RAM: u64 = 1
+const VMBOOT_E820_RESERVED: u64 = 2
+
+-- How a load ends: loaded, no kernel file, a file that is no Linux kernel, a kernel or initrd that does not fit the memory.
+const VMBOOT_OK: u64 = 0
+const VMBOOT_NO_KERNEL: u64 = 1
+const VMBOOT_NOT_LINUX: u64 = 2
+const VMBOOT_TOO_BIG: u64 = 3
+
+-- The command line a guest gets without /vm/<name>/cmdline.
+const VMBOOT_CMDLINE: str = "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 noapic"
+
+-- The MP table (Intel MultiProcessor Specification 1.4) in the BIOS area: the floating pointer, the configuration table after it, its header's length and the length of the whole base table with its four entries.
+const VMBOOT_MP_AT: u64 = 0xF0000
+const VMBOOT_MP_CONFIG: u64 = 0xF0010
+const VMBOOT_MP_HEADER: u64 = 44
+const VMBOOT_MP_BASE: u64 = 88
+const VMBOOT_MP_BYTES: u64 = 104
+-- The local APIC's address the table names.
+const VMBOOT_LAPIC: u64 = 0xFEE00000
+
+-- The guest's ACPI tables (0.61.0) on one page below the MP table: the RSDP (revision 0), the RSDT with two entries, the FACS, a FADT of revision 1, an empty DSDT and a MADT with the one processor and no I/O APIC, at these offsets; Linux ignores the MP table once ACPI runs, so the MADT says what it said.
+const VMBOOT_ACPI_AT: u64 = 0xE0000
+const VMBOOT_ACPI_RSDT: u64 = 0x40
+const VMBOOT_ACPI_FACS: u64 = 0x80
+const VMBOOT_ACPI_FADT: u64 = 0x100
+const VMBOOT_ACPI_DSDT: u64 = 0x200
+const VMBOOT_ACPI_MADT: u64 = 0x280
+const VMBOOT_ACPI_MADT_LEN: u64 = 58
+const VMBOOT_ACPI_HEADER: u64 = 36
+const VMBOOT_ACPI_FADT_LEN: u64 = 116
+-- The zero page's field for the RSDP's address (boot protocol 2.14).
+const VMBOOT_ACPI_RSDP_ADDR: u64 = 0x070
+-- What the guest's ACPI asks for on the command line unless the line names acpi= itself: the tables without ACPI's interrupt routing, so PCI is scanned and routed as without ACPI.
+const VMBOOT_ACPI_WORD: str = " acpi=noirq"
+
+-- What the header of a bzImage says: setup sectors, protocol version, load flags, the bytes before the protected-mode kernel and its size, the highest initrd address, the longest command line, the preferred address and the memory the kernel needs to unpack, the alignment, whether it relocates, the extended load flags, and where the header ends.
+record VmBootInfo
+    setup_sects  : u64
+    version      : u64
+    loadflags    : u64
+    pm_offset    : u64
+    kernel_size  : u64
+    initrd_max   : u64
+    cmdline_size : u64
+    pref_address : u64
+    init_size    : u64
+    alignment    : u64
+    relocatable  : bool
+    xloadflags   : u64
+    hdr_end      : u64
+end
+
+-- Where the kernel and the initrd go in the guest's memory.
+record VmBootLayout
+    kernel_at   : u64
+    kernel_size : u64
+    initrd_at   : u64
+    initrd_size : u64
+end
+
+-- The little-endian 16-bit value at p + at.
+proc vmboot_u16(p: @u8, at: u64) -> u64 in any
+    return p[at] as u64 | (p[at + 1] as u64 << 8)
+end
+
+-- The little-endian 32-bit value at p + at.
+proc vmboot_u32(p: @u8, at: u64) -> u64 in any
+    return vmboot_u16(p, at) | (vmboot_u16(p, at + 2) << 16)
+end
+
+-- The little-endian 64-bit value at p + at.
+proc vmboot_u64(p: @u8, at: u64) -> u64 in any
+    return vmboot_u32(p, at) | (vmboot_u32(p, at + 4) << 32)
+end
+
+-- Writes the low n bytes of v little-endian at p + at.
+proc vmboot_put(p: @u8, at: u64, v: u64, n: u64) in any
+    for i in 0 .. n do p[at + i] <- ((v >> (i * 8)) & 0xFF) as u8 end
+end
+
+-- Reads the header of a bzImage from the first have bytes of a file of file_size bytes into out; VMBOOT_NOT_LINUX without the boot flag, the signature, protocol 2.12 or a kernel after the setup.
+proc vmboot_parse(head: @u8, have: u64, file_size: u64, out: @VmBootInfo) -> u64 in any
+    mem.set(trust @u8 out, 0, sizeof(VmBootInfo))
+    if have < VMBOOT_HEAD_MIN or file_size < have then return VMBOOT_NOT_LINUX end
+    if vmboot_u16(head, VMBOOT_BOOT_FLAG) != VMBOOT_FLAG or vmboot_u32(head, VMBOOT_HEADER) != VMBOOT_MAGIC then return VMBOOT_NOT_LINUX end
+    out.version <- vmboot_u16(head, VMBOOT_VERSION)
+    if out.version < VMBOOT_MIN_VERSION then return VMBOOT_NOT_LINUX end
+    out.hdr_end <- VMBOOT_HEADER + head[VMBOOT_JUMP_END] as u64
+    if out.hdr_end > have or out.hdr_end < VMBOOT_HEAD_MIN then return VMBOOT_NOT_LINUX end
+    out.setup_sects <- head[VMBOOT_SETUP_SECTS] as u64
+    if out.setup_sects == 0 then out.setup_sects <- 4 end
+    out.pm_offset <- (out.setup_sects + 1) * 512
+    if out.pm_offset >= file_size then return VMBOOT_NOT_LINUX end
+    out.kernel_size <- file_size - out.pm_offset
+    out.loadflags <- head[VMBOOT_LOADFLAGS] as u64
+    out.initrd_max <- vmboot_u32(head, VMBOOT_INITRD_MAX)
+    out.alignment <- vmboot_u32(head, VMBOOT_ALIGNMENT)
+    out.relocatable <- head[VMBOOT_RELOCATABLE] != 0
+    out.xloadflags <- vmboot_u16(head, VMBOOT_XLOADFLAGS)
+    out.cmdline_size <- vmboot_u32(head, VMBOOT_CMDLINE_SIZE)
+    out.pref_address <- vmboot_u64(head, VMBOOT_PREF_ADDRESS)
+    out.init_size <- vmboot_u32(head, VMBOOT_INIT_SIZE)
+    return VMBOOT_OK
+end
+
+-- The bytes of a guest's RAM of ram bytes that lie below VM_RAM_LOW_TOP (M64a); the rest lies from VM_RAM_HIGH_BASE on.
+proc vmboot_low(ram: u64) -> u64 in any
+    if ram > VM_RAM_LOW_TOP then return VM_RAM_LOW_TOP end
+    return ram
+end
+
+-- Places the kernel at 1 MiB and an initrd of initrd_size bytes at the highest page below the low RAM (below 3 GiB since M64a, so below 4 GiB as the 32-bit protocol wants) and the header's limit that keeps it whole and above what the kernel unpacks into; VMBOOT_TOO_BIG when either does not fit.
+proc vmboot_layout(info: @VmBootInfo, total: u64, initrd_size: u64, out: @VmBootLayout) -> u64 in any
+    ram = vmboot_low(total)
+    mem.set(trust @u8 out, 0, sizeof(VmBootLayout))
+    out.kernel_at <- VMBOOT_KERNEL_AT
+    out.kernel_size <- info.kernel_size
+    var used = VMBOOT_KERNEL_AT + info.kernel_size
+    if used > ram then return VMBOOT_TOO_BIG end
+    unpack = info.pref_address + info.init_size
+    if unpack > ram then return VMBOOT_TOO_BIG end
+    if unpack > used then used <- unpack end
+    if initrd_size == 0 then return VMBOOT_OK end
+    var top = ram
+    if info.initrd_max + 1 < top then top <- info.initrd_max + 1 end
+    top <- top & ~(VM_PAGE - 1)
+    low = (used + VM_PAGE - 1) & ~(VM_PAGE - 1)
+    if top < low or top - low < initrd_size then return VMBOOT_TOO_BIG end
+    out.initrd_at <- (top - initrd_size) & ~(VM_PAGE - 1)
+    out.initrd_size <- initrd_size
+    return VMBOOT_OK
+end
+
+-- Writes one e820 entry k of the zero page.
+proc vmboot_e820_put(zp: @u8, k: u64, addr: u64, size: u64, kind: u64) in any
+    at = VMBOOT_E820_TABLE + k * 20
+    vmboot_put(zp, at, addr, 8)
+    vmboot_put(zp, at + 8, size, 8)
+    vmboot_put(zp, at + 16, kind, 4)
+end
+
+-- Writes the memory map of a guest with ram bytes into the zero page: low RAM, the EBDA, the BIOS area with the ACPI tables, the RAM from 1 MiB up to at most 3 GiB and, for a larger guest (M64a), the rest from 4 GiB on; the entries written.
+proc vmboot_e820(zp: @u8, ram: u64) -> u64 in any
+    low = vmboot_low(ram)
+    vmboot_e820_put(zp, 0, 0, VMBOOT_LOW_END, VMBOOT_E820_RAM)
+    vmboot_e820_put(zp, 1, VMBOOT_LOW_END, VMBOOT_EBDA_END - VMBOOT_LOW_END, VMBOOT_E820_RESERVED)
+    vmboot_e820_put(zp, 2, VMBOOT_ACPI_AT, VMBOOT_KERNEL_AT - VMBOOT_ACPI_AT, VMBOOT_E820_RESERVED)
+    vmboot_e820_put(zp, 3, VMBOOT_KERNEL_AT, low - VMBOOT_KERNEL_AT, VMBOOT_E820_RAM)
+    if ram == low then
+        zp[VMBOOT_E820_ENTRIES] <- 4
+        return 4
+    end
+    vmboot_e820_put(zp, 4, VM_RAM_HIGH_BASE, ram - low, VMBOOT_E820_RAM)
+    zp[VMBOOT_E820_ENTRIES] <- 5
+    return 5
+end
+
+-- Fills the 4096-byte zero page: cleared, the file's setup header at its offsets, then the loader's fields, the initrd, the command line pointer, the RSDP's address and the memory map.
+proc vmboot_zero_page(zp: @u8, head: @u8, info: @VmBootInfo, lay: @VmBootLayout, ram: u64) in any
+    mem.set(zp, 0, VM_PAGE)
+    mem.copy(&zp[VMBOOT_SETUP_SECTS], &head[VMBOOT_SETUP_SECTS], info.hdr_end - VMBOOT_SETUP_SECTS)
+    vmboot_put(zp, VMBOOT_VID_MODE, 0xFFFF, 2)
+    zp[VMBOOT_LOADER_TYPE] <- 0xFF
+    flags = (zp[VMBOOT_LOADFLAGS] as u64 | VMBOOT_CAN_USE_HEAP) & ~VMBOOT_QUIET
+    zp[VMBOOT_LOADFLAGS] <- flags as u8
+    vmboot_put(zp, VMBOOT_HEAP_END, 0xFE00, 2)
+    vmboot_put(zp, VMBOOT_CMD_LINE_PTR, VMBOOT_CMDLINE_AT, 4)
+    vmboot_put(zp, VMBOOT_RAMDISK_IMAGE, lay.initrd_at, 4)
+    vmboot_put(zp, VMBOOT_RAMDISK_SIZE, lay.initrd_size, 4)
+    vmboot_put(zp, VMBOOT_ACPI_RSDP_ADDR, VMBOOT_ACPI_AT, 8)
+    vmboot_e820(zp, ram)
+end
+
+-- Writes the guest's GDT: two null entries, then the flat 32-bit code and data segments.
+proc vmboot_gdt(gdt: @u8) in any
+    mem.set(gdt, 0, VMBOOT_GDT_LIMIT + 1)
+    vmboot_put(gdt, VMBOOT_CS, 0x00CF9A000000FFFF, 8)
+    vmboot_put(gdt, VMBOOT_DS, 0x00CF92000000FFFF, 8)
+end
+
+-- Writes the bytes of text at p + at.
+proc vmboot_text(p: @u8, at: u64, text: str) in any
+    mem.copy(&p[at], &text.bytes[0], text.len)
+end
+
+-- The byte that makes the n bytes at p + at sum to 0 mod 256 when it is added.
+proc vmboot_checksum(p: @u8, at: u64, n: u64) -> u8 in any
+    var sum: u64 = 0
+    for i in 0 .. n do sum <- sum + p[at + i] as u64 end
+    return ((256 - (sum & 0xFF)) & 0xFF) as u8
+end
+
+-- Writes the MP floating pointer and the configuration table behind it at p (guest physical VMBOOT_MP_AT): one enabled bootstrap processor with the CPU signature and feature flags of the guest's CPUID leaf 1, the ISA bus, ExtINT on LINT0 and NMI on LINT1; the bytes written.
+proc vmboot_mptable(p: @u8, signature: u64, features: u64) -> u64 in any
+    mem.set(p, 0, VMBOOT_MP_BYTES)
+    vmboot_text(p, 0, "_MP_")
+    vmboot_put(p, 4, VMBOOT_MP_CONFIG, 4)
+    p[8] <- 1
+    p[9] <- 4
+    c = &p[16]
+    vmboot_text(c, 0, "PCMP")
+    vmboot_put(c, 4, VMBOOT_MP_BASE, 2)
+    c[6] <- 4
+    vmboot_text(c, 8, "TamXOs  ")
+    vmboot_text(c, 16, "guest       ")
+    vmboot_put(c, 34, 4, 2)
+    vmboot_put(c, 36, VMBOOT_LAPIC, 4)
+    e = VMBOOT_MP_HEADER
+    c[e + 2] <- 0x14
+    c[e + 3] <- 3
+    vmboot_put(c, e + 4, signature, 4)
+    vmboot_put(c, e + 8, features, 4)
+    b = e + 20
+    c[b] <- 1
+    vmboot_text(c, b + 2, "ISA   ")
+    for k in 0 .. 2 do
+        at = b + 8 + k * 8
+        c[at] <- 4
+        if k == 0 then c[at + 1] <- 3 else c[at + 1] <- 1 end
+        c[at + 6] <- 0xFF
+        c[at + 7] <- k as u8
+    end
+    c[7] <- vmboot_checksum(c, 0, VMBOOT_MP_BASE)
+    p[10] <- vmboot_checksum(p, 0, 16)
+    return VMBOOT_MP_BYTES
+end
+
+-- Writes the 36-byte header of an ACPI table at p + at: signature, length, revision, TamXOs as OEM and creator; the checksum is set by the caller once the table is whole.
+proc vmboot_acpi_header(p: @u8, at: u64, sig: str, len: u64, rev: u64) in any
+    vmboot_text(p, at, sig)
+    vmboot_put(p, at + 4, len, 4)
+    p[at + 8] <- rev as u8
+    vmboot_text(p, at + 10, "TAMXOS")
+    vmboot_text(p, at + 16, "TAMXOS  ")
+    vmboot_put(p, at + 24, 1, 4)
+    vmboot_text(p, at + 28, "JMXO")
+    vmboot_put(p, at + 32, 1, 4)
+end
+
+-- Writes the guest's ACPI tables on the page p (guest physical VMBOOT_ACPI_AT): the FADT names SCI 9, no SMI command port (ACPI mode is on), the PM1 event block at VM_PORT_PM1_EVT and the control block at VM_PORT_PM1_CNT, no PM timer, no GPEs, no C2 or C3, and the power and sleep buttons as control methods; the MADT the local APIC at VMBOOT_LAPIC with the 8259s present, processor 0 with APIC id 0, and NMI on LINT1; the bytes used.
+proc vmboot_acpi(p: @u8) -> u64 in any
+    mem.set(p, 0, VM_PAGE)
+    base = VMBOOT_ACPI_AT
+    vmboot_text(p, 0, "RSD PTR ")
+    vmboot_text(p, 9, "TAMXOS")
+    vmboot_put(p, 16, base + VMBOOT_ACPI_RSDT, 4)
+    p[8] <- vmboot_checksum(p, 0, 20)
+    r = VMBOOT_ACPI_RSDT
+    vmboot_acpi_header(p, r, "RSDT", VMBOOT_ACPI_HEADER + 8, 1)
+    vmboot_put(p, r + VMBOOT_ACPI_HEADER, base + VMBOOT_ACPI_FADT, 4)
+    vmboot_put(p, r + VMBOOT_ACPI_HEADER + 4, base + VMBOOT_ACPI_MADT, 4)
+    p[r + 9] <- vmboot_checksum(p, r, VMBOOT_ACPI_HEADER + 8)
+    s = VMBOOT_ACPI_FACS
+    vmboot_text(p, s, "FACS")
+    vmboot_put(p, s + 4, 64, 4)
+    f = VMBOOT_ACPI_FADT
+    vmboot_acpi_header(p, f, "FACP", VMBOOT_ACPI_FADT_LEN, 1)
+    vmboot_put(p, f + 36, base + VMBOOT_ACPI_FACS, 4)
+    vmboot_put(p, f + 40, base + VMBOOT_ACPI_DSDT, 4)
+    vmboot_put(p, f + 46, 9, 2)
+    vmboot_put(p, f + 56, VM_PORT_PM1_EVT, 4)
+    vmboot_put(p, f + 64, VM_PORT_PM1_CNT, 4)
+    p[f + 88] <- 4
+    p[f + 89] <- 2
+    vmboot_put(p, f + 96, 101, 2)
+    vmboot_put(p, f + 98, 1001, 2)
+    vmboot_put(p, f + 112, 0x31, 4)
+    p[f + 9] <- vmboot_checksum(p, f, VMBOOT_ACPI_FADT_LEN)
+    d = VMBOOT_ACPI_DSDT
+    vmboot_acpi_header(p, d, "DSDT", VMBOOT_ACPI_HEADER, 1)
+    p[d + 9] <- vmboot_checksum(p, d, VMBOOT_ACPI_HEADER)
+    m = VMBOOT_ACPI_MADT
+    vmboot_acpi_header(p, m, "APIC", VMBOOT_ACPI_MADT_LEN, 1)
+    vmboot_put(p, m + 36, VMBOOT_LAPIC, 4)
+    vmboot_put(p, m + 40, 1, 4)
+    e = m + 44
+    p[e] <- 0
+    p[e + 1] <- 8
+    vmboot_put(p, e + 4, 1, 4)
+    p[e + 8] <- 4
+    p[e + 9] <- 6
+    p[e + 10] <- 0xFF
+    p[e + 13] <- 1
+    p[m + 9] <- vmboot_checksum(p, m, VMBOOT_ACPI_MADT_LEN)
+    return m + VMBOOT_ACPI_MADT_LEN
+end
+
+-- Appends VMBOOT_ACPI_WORD to the NUL-ended command line of len bytes at p unless it names acpi= or the word does not fit below cap; the new length.
+proc vmboot_acpi_cmdline(p: @u8, len: u64, cap: u64) -> u64 in any
+    w = VMBOOT_ACPI_WORD
+    if len >= 5 then
+        for i in 0 .. len - 4 do
+            if p[i] == 'a' and p[i + 1] == 'c' and p[i + 2] == 'p' and p[i + 3] == 'i' and p[i + 4] == '=' then return len end
+        end
+    end
+    if len + w.len > cap then return len end
+    mem.copy(&p[len], &w.bytes[0], w.len)
+    p[len + w.len] <- 0
+    return len + w.len
+end
+
+-- CPUID leaf 1 of the processor: eax at out and edx at out + 8.
+asm proc vmboot_cpuid1(out: u64)
+    push rbx
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    mov rcx, [rsp + 16]
+    mov [rcx], rax
+    mov [rcx + 8], rdx
+    pop rbx
+    ret
+end
+
+-- Writes the MP table into the guest's BIOS area with the CPU signature and the feature flags the guest sees in CPUID leaf 1, and the ACPI tables below it; outside fs, since cpuid is an asm procedure; false when a page is not mapped.
+proc vmboot_mp(g: @Guest) -> bool in thread
+    mp = vmboot_host(g.ept, VMBOOT_MP_AT)
+    if trust u64 mp == 0 then return false end
+    acpi = vmboot_host(g.ept, VMBOOT_ACPI_AT)
+    if trust u64 acpi == 0 then return false end
+    vmboot_acpi(acpi)
+    var leaf1: [u64; 2]
+    vmboot_cpuid1(trust u64 &leaf1[0])
+    vmboot_mptable(mp, leaf1[0] & 0xFFFFFFFF, leaf1[1] & 0xFFFFFFFF & ~VMCPUID_1_EDX_HIDE)
+    return true
+end
+
+-- Cleans n bytes of a command line in place: line ends and tabs become spaces, a NUL ends it, trailing spaces go, at most cap bytes stay, and a NUL follows; the length.
+proc vmboot_cmdline(p: @u8, n: u64, cap: u64) -> u64 in any
+    var len = n
+    if len > cap then len <- cap end
+    for i in 0 .. len do
+        c = p[i]
+        if c == 0 then
+            len <- i
+            break
+        end
+        if c == 10 or c == 13 or c == 9 then p[i] <- ' ' end
+    end
+    while len > 0 and p[len - 1] == ' ' do len <- len - 1 end
+    p[len] <- 0
+    return len
+end
+
+-- Sets how the guest starts by the 32-bit protocol: protected mode at the kernel with the GDT and the stack, rsi at the zero page and every other register 0.
+proc vmboot_guest(g: @Guest) in any
+    g.boot.mode <- VM_MODE_PROT
+    g.boot.rip <- VMBOOT_KERNEL_AT
+    g.boot.rsp <- VMBOOT_STACK
+    g.boot.gdt_base <- VMBOOT_GDT_AT
+    g.boot.gdt_limit <- VMBOOT_GDT_LIMIT
+    g.boot.cs <- VMBOOT_CS
+    g.boot.ds <- VMBOOT_DS
+    mem.set(trust @u8 &g.regs, 0, sizeof(VmRegs))
+    g.regs.rsi <- VMBOOT_ZERO_PAGE
+end
+
+-- True for a guest name of 1 to VMBOOT_NAME_MAX letters, digits, dots, dashes and underscores that is not . or ..
+proc vmboot_name_ok(name: @u8, n: u64) -> bool in any
+    if n == 0 or n > VMBOOT_NAME_MAX then return false end
+    if name[0] == '.' and (n == 1 or (n == 2 and name[1] == '.')) then return false end
+    for i in 0 .. n do
+        c = name[i]
+        ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '.' or c == '-' or c == '_'
+        if not ok then return false end
+    end
+    return true
+end
+
+-- Writes the path vm/<name>/<file> into out, which holds at least 64 bytes; its length.
+proc vmboot_path(out: @u8, name: @u8, n: u64, file: str) -> u64 in any
+    out[0] <- 'v'
+    out[1] <- 'm'
+    out[2] <- '/'
+    mem.copy(&out[3], name, n)
+    out[3 + n] <- '/'
+    mem.copy(&out[4 + n], &file.bytes[0], file.len)
+    return 4 + n + file.len
+end
+
+-- The host address of guest physical gpa through the guest's tables, 0 when it is not mapped.
+proc vmboot_host(ept: u64, gpa: u64) -> @u8 in any
+    f = ept_host_frame(ept, gpa)
+    if f == 0 then return trust @u8 0 end
+    return trust @u8 (f + (gpa & (VM_PAGE - 1)))
+end
+
+-- The first bytes of the kernel file while it is loaded, the page a load passes through, and the paths of the guest's files.
+static vmboot_head : [u8; 4096] in fs
+static vmboot_page : [u8; 4096] in fs
+static vmboot_name : [u8; 64] in fs
+
+-- Copies size bytes of a file from offset at into the guest's memory from the page-aligned gpa, a page at a time through vmboot_page and one guest@ pointer per page; false when a read falls short or a page is not mapped.
+proc vmboot_copy(g: @Guest, gpa: u64, path: @u8, len: u64, at: u64, size: u64) -> bool in fs
+    page = &vmboot_page[0]
+    var done: u64 = 0
+    while done < size do
+        var want = size - done
+        if want > VM_PAGE then want <- VM_PAGE end
+        if fs_read(path, len, at + done, page, want) != want then return false end
+        p = trust guest@u8 (gpa + done)
+        if not gm_copy_out(g, p, page, want) then return false end
+        done <- done + want
+    end
+    return true
+end
+
+-- Loads /vm/<name>/kernel with its optional initrd and cmdline into the guest's memory of g.mem bytes, as the user of the caller's users_enter, and sets how it starts; a VMBOOT_ code.
+proc vmboot_load(g: @Guest, name: @u8, n: u64) -> u64 in fs
+    if not vmboot_name_ok(name, n) then return VMBOOT_NO_KERNEL end
+    path = &vmboot_name[0]
+    var len = vmboot_path(path, name, n, "kernel")
+    size = fs_size(path, len)
+    if size == FS_NONE or size == 0 then return VMBOOT_NO_KERNEL end
+    var have = size
+    if have > VMBOOT_HEAD then have <- VMBOOT_HEAD end
+    head = &vmboot_head[0]
+    mem.set(head, 0, VMBOOT_HEAD)
+    if fs_read(path, len, 0, head, have) != have then return VMBOOT_NO_KERNEL end
+    var info: VmBootInfo
+    if vmboot_parse(head, have, size, &info) != VMBOOT_OK then return VMBOOT_NOT_LINUX end
+    len <- vmboot_path(path, name, n, "initrd")
+    var initrd = fs_size(path, len)
+    if initrd == FS_NONE then initrd <- 0 end
+    var lay: VmBootLayout
+    if vmboot_layout(&info, g.mem, initrd, &lay) != VMBOOT_OK then return VMBOOT_TOO_BIG end
+    if initrd > 0 and not vmboot_copy(g, lay.initrd_at, path, len, 0, initrd) then return VMBOOT_NO_KERNEL end
+    len <- vmboot_path(path, name, n, "kernel")
+    if not vmboot_copy(g, VMBOOT_KERNEL_AT, path, len, info.pm_offset, info.kernel_size) then return VMBOOT_NO_KERNEL end
+    zp = vmboot_host(g.ept, VMBOOT_ZERO_PAGE)
+    gdt = vmboot_host(g.ept, VMBOOT_GDT_AT)
+    line = vmboot_host(g.ept, VMBOOT_CMDLINE_AT)
+    if trust u64 zp == 0 or trust u64 gdt == 0 or trust u64 line == 0 then return VMBOOT_TOO_BIG end
+    vmboot_zero_page(zp, head, &info, &lay, g.mem)
+    vmboot_gdt(gdt)
+    var cap = info.cmdline_size
+    if cap > VM_PAGE - 1 then cap <- VM_PAGE - 1 end
+    len <- vmboot_path(path, name, n, "cmdline")
+    var text = fs_size(path, len)
+    if text == FS_NONE then text <- 0 end
+    if text > cap then text <- cap end
+    var got: u64 = 0
+    if text > 0 then got <- fs_read(path, len, 0, line, text) end
+    if got > text then got <- 0 end
+    var k = vmboot_cmdline(line, got, cap)
+    if k == 0 then
+        k <- VMBOOT_CMDLINE.len
+        if k > cap then k <- cap end
+        mem.copy(line, &VMBOOT_CMDLINE.bytes[0], k)
+        line[k] <- 0
+    end
+    vmboot_acpi_cmdline(line, k, cap)
+    vmboot_guest(g)
+    return VMBOOT_OK
+end

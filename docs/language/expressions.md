@@ -94,7 +94,7 @@ or a procedure (its address, a value of procedure type). A static of type
   `b: u8`, `b << 8` is 0. The processor takes the shift count modulo 64.
 - Division by zero in a constant expression is "division by zero in
   constant"; at run time it raises the processor's divide error
-  (vector 0).
+  (vector 0), on aarch64 the code generator's `brk #0xD1` (ADR 0130).
 - A secret operand makes the result secret (see
   [Secret values](#secret-values)); `/` and `%` reject secret operands.
 - Floating point knows no `%` ("% needs integers; the remainder of
@@ -103,7 +103,7 @@ or a procedure (its address, a value of procedure type). A static of type
   zero gives an infinity or NaN, as IEEE 754 says, also in constants.
 
 ```
-proc pci_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 in any   -- pci.tmxl
+proc pci_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 in any   -- arch/x86/pcicfg.tmxl
     return 0x80000000 | (bus as u32) << 16 | ((dev & 0x1F) as u32) << 11 | ((func & 0x07) as u32) << 8 | (offset & 0xFC) as u32
 end
 ```

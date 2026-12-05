@@ -108,7 +108,7 @@ proc shell_reset(s: @Shell) in any
 
 Line-oriented, echoes typed characters, handles backspace (8 and 127) and
 CR (13) as end of line, writes `\r\n` line endings. Commands: `help`,
-`version`, `uptime` (ticks and seconds from `pit_ticks()`), `mem`
+`version`, `uptime` (ticks and seconds from `arch_ticks()`), `mem`
 (`pmm_free_frames`, `pmm_total_frames`, `heap_used`, `heap_free`), `net`
 (the counters of `net.tmxl`'s layers), `pci` (`pci_count` and the device
 table through `pci_device`), `echo <text>`, `ticks`, `clear` (ANSI

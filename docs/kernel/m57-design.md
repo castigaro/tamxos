@@ -8,11 +8,11 @@ the IOMMU offer; nothing is switched on.
 
 | File | What |
 | --- | --- |
-| `kernel/virt.tmxl` | `virt_read_cpu`, `virt_decode`, `virt_parse_dmar`, `virt_unit_of`, `virt_read_units`, `virt_init` and the boot lines |
-| `kernel/acpi.tmxl` | `acpi_dmar_addr`: the ACPI walk keeps where the DMAR table lies |
-| `kernel/shellvirt.tmxl` | the shell command `virt` |
+| `kernel/virt/virt.tmxl` | `virt_read_cpu`, `virt_decode`, `virt_parse_dmar`, `virt_unit_of`, `virt_read_units`, `virt_init` and the boot lines |
+| `kernel/arch/x86/acpi.tmxl` | `acpi_dmar_addr`: the ACPI walk keeps where the DMAR table lies |
+| `kernel/virt/shellvirt.tmxl` | the shell command `virt` |
 | `docker/run-qemu.sh` | a file `/data/iommu` adds `intel-iommu,intremap=on` with `kernel-irqchip=split` for one start |
-| `kernel/tests/virt_test.tmxl` | the decoding and a DMAR table built in memory |
+| `kernel/virt/tests/virt_test.tmxl` | the decoding and a DMAR table built in memory |
 | `scripts/virt-test.ps1` | the test on `tamxos-next` |
 
 ## The processor
@@ -78,7 +78,7 @@ The mini PC was switched off during this round.
 
 ## Tests
 
-- `kernel/tests/virt_test.tmxl`: a Haswell-like set of MSR values, VMX
+- `kernel/virt/tests/virt_test.tmxl`: a Haswell-like set of MSR values, VMX
   locked off, no secondary controls, no VMX; a DMAR table with an
   endpoint unit, a bridge unit, a unit for all devices and a reserved
   region; each device's unit; tables cut short or of another signature;

@@ -343,7 +343,7 @@ wiederverwenden darf; `efirt_init` bildet diese Bereiche ab, prüft die
 Signaturen der System- und der Laufzeittabelle und meldet `kernel: uefi
 runtime services at …`. Der Speicher der Laufzeitdienste (Typen 5 und
 6) bleibt wie bisher reserviert, und die 4 GiB darunter sind identisch
-abgebildet. `kernel/efirt.tmxl` ruft `GetVariable` und `SetVariable` im
+abgebildet. `kernel/arch/x86/efirt.tmxl` ruft `GetVariable` und `SetVariable` im
 physischen Modus auf – TamXOs ruft nie `SetVirtualAddressMap` – über die
 `asm proc` `efirt_call` mit der Microsoft-x64-Konvention: Interrupts
 aus, SSE in CR0 und CR4 für den Aufruf erlaubt und danach

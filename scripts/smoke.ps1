@@ -14,8 +14,10 @@ $ErrorActionPreference = "Stop"
 # The second instance tamxos-next listens on its own ports and runs in its own container.
 if ($Instance -eq "next") {
     if (-not $PSBoundParameters.ContainsKey("Container")) { $Container = "tamxos-next" }
+} elseif ($Instance -eq "arm") {
+    if (-not $PSBoundParameters.ContainsKey("Container")) { $Container = "tamxos-arm" }
 } elseif ($Instance -ne "") {
-    throw "unknown instance $Instance; use next or leave it out"
+    throw "unknown instance $Instance; use next, arm or leave it out"
 }
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
 $log = ""

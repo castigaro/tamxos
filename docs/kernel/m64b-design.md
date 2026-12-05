@@ -20,9 +20,9 @@ kernel never reads the ring.
 
 | File | What |
 | --- | --- |
-| `kernel/vmshm.tmxl` | `vmshm_mib_ok`: a power of two from 1 to `VM_SHM_MAX` (64 MiB) |
-| `kernel/vm.tmxl` | the appended `VmStartDevs` fields `shm_mib` (0 for `VM_SHM_MIB` 4) and `shm_bad`; `vm_linux_extra(mib, shm_mib)`; `vm_start_linux` checks the size and makes the share with it |
-| `kernel/shellvm.tmxl` | `vm start <name> [<MiB>] [pci <bdf>]... [shm <MiB>]` (`shell_vm_start_devs`), `SHELL_VM_SHM_SIZES`, the usage line |
+| `kernel/virt/vmshm.tmxl` | `vmshm_mib_ok`: a power of two from 1 to `VM_SHM_MAX` (64 MiB) |
+| `kernel/virt/vm.tmxl` | the appended `VmStartDevs` fields `shm_mib` (0 for `VM_SHM_MIB` 4) and `shm_bad`; `vm_linux_extra(mib, shm_mib)`; `vm_start_linux` checks the size and makes the share with it |
+| `kernel/virt/shellvm.tmxl` | `vm start <name> [<MiB>] [pci <bdf>]... [shm <MiB>]` (`shell_vm_start_devs`), `SHELL_VM_SHM_SIZES`, the usage line |
 | `kernel/main.tmxl`, `kernel/shell.tmxl`, `kernel/desktop.tmxl` | version 0.52.0 |
 | `docker/guest/tamxd.c` | the request `video <w> <h> <source>` (`do_video`, the `video_*` and `ring_*` functions), `resource2_wc`, the test mode `TAMXD_SHM=<file>` |
 | `docker/guest/Dockerfile`, `docker/guest/make-guest.sh` | `ffmpeg` and `libnvcuvid1` in the image; `libnvcuvid.so.1` in the gpu initramfs, `/ffmpeg/` on the gpu disk image |
@@ -37,7 +37,7 @@ kernel never reads the ring.
 word anywhere among the `pci` words, also right after the name. The
 size is 1, 2, 4, 8, 16, 32 or 64 MiB (`vmshm_mib_ok`), 4 when the word
 is missing. BAR2 of the share's device decodes a power of two at or
-above the share's pages (`kernel/vmpci.tmxl`); with a power of two the
+above the share's pages (`kernel/virt/vmpci.tmxl`); with a power of two the
 BAR and the share are the same size, so the guest never reaches a guest
 physical address in the BAR that no page backs. A missing number, a
 number that is not one of the seven, or a second `shm` answers `vm: shm
@@ -289,9 +289,9 @@ and logs the end line; the exit code is 0.
   parse and fail on the host as `vm start linux` does; `shm 16 x` gets
   the usage line; the usage line with `[shm <MiB>]` and the version
   strings of 0.52.0.
-- `kernel/tests/vmshm_test.tmxl` 8 (`vmshm_mib_ok`) and 9 (a 64 MiB
+- `kernel/virt/tests/vmshm_test.tmxl` 8 (`vmshm_mib_ok`) and 9 (a 64 MiB
   share: 16384 pages, 33 table frames, all given back).
-- `kernel/tests/vmpci_test.tmxl` 13c: BAR2 reads the size mask
+- `kernel/virt/tests/vmpci_test.tmxl` 13c: BAR2 reads the size mask
   `0xFC000008` for 16384 pages.
 - `kernel/tests/proc_test.tmxl` 451: `vm_linux_extra(256, 64)`.
 - `kernel/tests/apps_test.tmxl` 8: a ring laid out in a static buffer;

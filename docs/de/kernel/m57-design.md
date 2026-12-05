@@ -8,11 +8,11 @@ Prozessor und die IOMMU bieten; eingeschaltet wird nichts.
 
 | Datei | Was |
 | --- | --- |
-| `kernel/virt.tmxl` | `virt_read_cpu`, `virt_decode`, `virt_parse_dmar`, `virt_unit_of`, `virt_read_units`, `virt_init` und die Startzeilen |
-| `kernel/acpi.tmxl` | `acpi_dmar_addr`: der ACPI-Durchlauf merkt sich, wo die DMAR-Tabelle liegt |
-| `kernel/shellvirt.tmxl` | der Shell-Befehl `virt` |
+| `kernel/virt/virt.tmxl` | `virt_read_cpu`, `virt_decode`, `virt_parse_dmar`, `virt_unit_of`, `virt_read_units`, `virt_init` und die Startzeilen |
+| `kernel/arch/x86/acpi.tmxl` | `acpi_dmar_addr`: der ACPI-Durchlauf merkt sich, wo die DMAR-Tabelle liegt |
+| `kernel/virt/shellvirt.tmxl` | der Shell-Befehl `virt` |
 | `docker/run-qemu.sh` | eine Datei `/data/iommu` fügt für einen Start `intel-iommu,intremap=on` mit `kernel-irqchip=split` hinzu |
-| `kernel/tests/virt_test.tmxl` | die Auswertung und eine im Speicher gebaute DMAR-Tabelle |
+| `kernel/virt/tests/virt_test.tmxl` | die Auswertung und eine im Speicher gebaute DMAR-Tabelle |
 | `scripts/virt-test.ps1` | der Test auf `tamxos-next` |
 
 ## Der Prozessor
@@ -81,7 +81,7 @@ Der Mini-PC war in dieser Runde ausgeschaltet.
 
 ## Tests
 
-- `kernel/tests/virt_test.tmxl`: MSR-Werte wie bei Haswell, VMX
+- `kernel/virt/tests/virt_test.tmxl`: MSR-Werte wie bei Haswell, VMX
   gesperrt, keine zweite Steuerung, kein VMX; eine DMAR-Tabelle mit
   einer Einheit für ein Endgerät, einer für eine Bridge, einer für alle
   Geräte und einem reservierten Bereich; die Einheit jedes Geräts;

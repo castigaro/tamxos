@@ -22,9 +22,9 @@ den PS/2-Controller**; er ruft die Dekoder und Zustandsautomaten direkt auf.
 
 ## PS/2, Tastenbelegungen und die lokale Konsole (Agent A)
 
-### `kernel/ps2.tmxl` – der i8042-Controller
+### `kernel/arch/x86/ps2.tmxl` – der i8042-Controller
 
-- `ps2_init() -> bool in boot` richtet den Controller mit begrenzten
+- `ps2_init() -> bool in boot` (seit M85c `arch_input_init`) richtet den Controller mit begrenzten
   Wartezeiten ein (keine Schleife darf den Boot aufhalten, wenn der
   Controller oder ein Gerät fehlt):
   1. Beide Ports abschalten.
@@ -40,8 +40,8 @@ den PS/2-Controller**; er ruft die Dekoder und Zustandsautomaten direkt auf.
 - Die Handler auf Vektor 33 (IRQ 1) und 44 (IRQ 12) lesen Port 0x60 in einen
   Ring von 256 Bytes je Gerät und senden das Interrupt-Ende. IRQ 12 braucht
   die Kaskadenleitung (`pic_enable` kümmert sich darum). `irq_default_33`
-  und `irq_default_44` aus `kernel/irq_defaults.tmxl` entfernen.
-- `ps2_key_byte(out: @u8) -> bool` und `ps2_mouse_byte(out: @u8) -> bool`
+  und `irq_default_44` aus `kernel/arch/x86/irq_defaults.tmxl` entfernen.
+- `ps2_key_byte(out: @u8) -> bool` (seit M85c `arch_kbd_byte`) und `ps2_mouse_byte(out: @u8) -> bool` (seit M85c `arch_mouse_byte`)
   holen Bytes im Thread-Kontext aus den Ringen. Zähler für verworfene Bytes
   sind in Ordnung.
 
@@ -201,13 +201,13 @@ den PS/2-Controller**; er ruft die Dekoder und Zustandsautomaten direkt auf.
 
 ## Reboot, Shell-Befehle, Container und Skripte (Agent C)
 
-- `kernel/power.tmxl`:
+- `kernel/power.tmxl` (der Reset seit M85c in `kernel/arch/x86/reset.tmxl`):
   - `power_request_reboot(ticks: u64) in any` plant einen Neustart, der so
     viele Timer-Ticks später erfolgt.
   - `power_poll() in thread` (Hauptschleife) tut bis dahin nichts, führt
     dann `fs_sync()` aus, meldet `kernel: rebooting` und ruft
     `power_reset()` auf.
-  - `power_reset() in any` sperrt Interrupts und versucht der Reihe nach:
+  - `power_reset() in any` (seit M85c `arch_reset`) sperrt Interrupts und versucht der Reihe nach:
     1. das Reset-Steuerregister (Port 0xCF9: 0x02, dann 0x06);
     2. den 8042-Impuls (auf einen leeren Eingabepuffer warten, 0xFE an Port
        0x64 schreiben);

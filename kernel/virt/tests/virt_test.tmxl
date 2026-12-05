@@ -1,0 +1,115 @@
+-- Host test of virt.tmxl: the VMX features worked out from CPUID and MSR values, and a DMAR table built in memory with three units, a bridge scope and a reserved region.
+
+use "../virt.tmxl"
+use "../../arch/x86/arch.tmxl"
+
+static tb : [u8; 512]
+static c : VirtCpu
+
+proc put16(at: u64, v: u64) in any
+    tb[at] <- v as u8
+    tb[at + 1] <- (v >> 8) as u8
+end
+
+proc put32(at: u64, v: u64) in any
+    put16(at, v & 0xFFFF)
+    put16(at + 2, v >> 16)
+end
+
+proc put64(at: u64, v: u64) in any
+    put32(at, v & 0xFFFFFFFF)
+    put32(at + 4, v >> 32)
+end
+
+-- A device scope of one path element at at: kind, start bus, device and function.
+proc put_scope(at: u64, kind: u64, bus: u64, dev: u64, func: u64) in any
+    tb[at] <- kind as u8
+    tb[at + 1] <- 8
+    tb[at + 5] <- bus as u8
+    tb[at + 6] <- dev as u8
+    tb[at + 7] <- func as u8
+end
+
+-- The bridge at 00:1c.0 holds buses 2 and 3.
+proc fake_bridge(bus: u64, dev: u64, func: u64) -> u64 in any
+    if bus == 0 and dev == 0x1C and func == 0 then return 2 | 3 << 8 end
+    return 0
+end
+
+-- Builds the table: unit 0 with endpoint 00:02.0, unit 1 with the bridge 00:1c.0, unit 2 for all other devices, and a reserved region for 00:14.0; the length it has.
+proc build_dmar() -> u64 in any
+    for i in 0 .. 512 do tb[i] <- 0 end
+    tb[0] <- 'D'
+    tb[1] <- 'M'
+    tb[2] <- 'A'
+    tb[3] <- 'R'
+    tb[36] <- 38
+    tb[37] <- 1
+    var at: u64 = 48
+    put16(at, 0)
+    put16(at + 2, 24)
+    put64(at + 8, 0xFED90000)
+    put_scope(at + 16, VIRT_SCOPE_ENDPOINT, 0, 2, 0)
+    at <- at + 24
+    put16(at, 0)
+    put16(at + 2, 24)
+    put64(at + 8, 0xFED91000)
+    put_scope(at + 16, VIRT_SCOPE_BRIDGE, 0, 0x1C, 0)
+    at <- at + 24
+    put16(at, 0)
+    put16(at + 2, 16)
+    tb[at + 4] <- 1
+    put64(at + 8, 0xFED92000)
+    at <- at + 16
+    put16(at, 1)
+    put16(at + 2, 32)
+    put64(at + 8, 0x7A000000)
+    put64(at + 16, 0x7A1FFFFF)
+    put_scope(at + 24, VIRT_SCOPE_ENDPOINT, 0, 0x14, 0)
+    at <- at + 32
+    put32(4, at)
+    return at
+end
+
+proc kmain(info: u64) -> u64 in boot
+    -- 1: a Haswell-like processor: VMX on in the firmware, EPT with 4 levels, write-back, 2 MiB and 1 GiB pages, VPID and unrestricted guests.
+    virt_decode(&c, 0x20, 0x5, 0x12 | 0x1000 << 32 | 0x80000000000000, 0x8000000000000000, 0xA200000000, 0x34040)
+    if not c.vmx or not c.usable or not c.locked or c.revision != 0x12 or c.vmcs != 4096 or not c.true_ctls then return 1 end
+    if not c.secondary or not c.ept or not c.vpid or not c.unrestricted then return 1 end
+    if not c.ept_walk4 or not c.ept_wb or not c.ept_2m or not c.ept_1g then return 1 end
+    -- 2: the firmware locked VMX off; without secondary controls there is no EPT; without VMX nothing counts.
+    virt_decode(&c, 0x20, 0x1, 0, 0, 0, 0)
+    if not c.vmx or c.usable then return 2 end
+    virt_decode(&c, 0x20, 0x0, 0x12, 0, 0xA200000000, 0x34040)
+    if not c.usable or c.secondary or c.ept or c.ept_2m then return 2 end
+    virt_decode(&c, 0, 0x5, 0, 0x8000000000000000, 0xA200000000, 0x34040)
+    if c.vmx or c.usable or c.ept then return 2 end
+    -- 3: the DMAR table: width, flags, three units and their scopes, one reserved region.
+    virt_bridge_buses <- fake_bridge
+    len = build_dmar()
+    if not virt_parse_dmar(&tb[0], len) then return 3 end
+    if virt_width != 39 or not virt_dmar_ir or virt_unit_n != 3 or virt_reserved_n != 1 or virt_scope_n != 3 then return 3 end
+    if virt_units[0].base != 0xFED90000 or virt_units[0].all or virt_units[0].scopes != 1 then return 3 end
+    if virt_units[2].base != 0xFED92000 or not virt_units[2].all or virt_units[2].scopes != 0 then return 3 end
+    r = &virt_reserved[0]
+    if r.base != 0x7A000000 or r.limit != 0x7A1FFFFF or r.scopes != 1 or virt_reserved_devices(r) != 1 then return 3 end
+    if virt_scopes[1].kind != VIRT_SCOPE_BRIDGE or virt_scopes[1].dev != 0x1C or virt_scopes[1].owner != 1 then return 3 end
+    -- 4: each device's unit: its endpoint scope, the bridge's buses, the unit for all others.
+    if virt_unit_of(0, 2, 0) != 0 then return 4 end
+    if virt_unit_of(2, 0, 0) != 1 or virt_unit_of(3, 5, 1) != 1 then return 4 end
+    if virt_unit_of(0, 0x1F, 3) != 2 or virt_unit_of(5, 0, 0) != 2 or virt_unit_of(0, 0x14, 0) != 2 then return 4 end
+    -- 5: a table cut short or with another signature is refused and leaves no units.
+    if virt_parse_dmar(&tb[0], 47) or virt_unit_n != 0 or virt_dmar_found then return 5 end
+    tb[0] <- 'X'
+    if virt_parse_dmar(&tb[0], len) then return 5 end
+    -- 6: a scope running past its unit ends that unit's scopes without taking more.
+    build_dmar()
+    put16(48 + 2, 20)
+    if not virt_parse_dmar(&tb[0], len) or virt_units[0].scopes != 0 then return 6 end
+    -- 7: without a unit for all devices, a device no scope names has none.
+    build_dmar()
+    tb[48 + 24 + 24 + 4] <- 0
+    virt_parse_dmar(&tb[0], len)
+    if virt_unit_of(5, 0, 0) != VIRT_NONE or virt_unit_of(0, 2, 0) != 0 then return 7 end
+    return 0
+end

@@ -71,7 +71,7 @@ function makeVscode(state) {
       onDidChangeTextDocument: event(state.on.change),
       onDidSaveTextDocument: event(state.on.save),
       onDidCloseTextDocument: event(state.on.close),
-      findFiles: async () => [repo('kernel/irq.tmxl'), repo('kernel/pci.tmxl')].map((p) => ({ fsPath: p })),
+      findFiles: async () => [repo('kernel/arch/x86/ctx.tmxl'), repo('kernel/pci.tmxl')].map((p) => ({ fsPath: p })),
       createFileSystemWatcher: () => ({ onDidCreate() {}, onDidDelete() {}, dispose() {} }),
     },
     window: {
@@ -150,7 +150,7 @@ test('activation registers the providers, which answer on a real file', async ()
   assert.deepEqual(syms.map((s) => s.name), ['Cell', 'cells', 'push', 'sum', 'build', 'kmain']);
   assert.deepEqual(syms[0].children.map((s) => s.name), ['value', 'next']);
   const ws = await state.providers.workspace.provideWorkspaceSymbols('IrqFr');
-  assert.ok(ws.some((s) => s.name === 'IrqFrame' && s.containerName === 'irq.tmxl'));
+  assert.ok(ws.some((s) => s.name === 'IrqFrame' && s.containerName === 'ctx.tmxl'));
   d.text = d.text.replace('proc sum(', 'proc total(');
   state.on.change.forEach((fn) => fn({ document: d }));
   assert.ok(state.providers.symbols.provideDocumentSymbols(d).some((s) => s.name === 'total'));

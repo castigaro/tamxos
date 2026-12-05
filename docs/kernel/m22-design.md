@@ -217,7 +217,7 @@ proc hid_pointer_report(layout: @HidLayout, report: @u8, len: u64, out: @HidPoin
   the screen.
 - `console.tmxl` runs when a PS/2 controller or a USB keyboard is there;
   the unlock prompt takes USB keyboards too and polls USB while it
-  waits. `main.tmxl` runs `usb_init` after `ps2_init`, before the disk.
+  waits. `main.tmxl` runs `usb_init` after `ps2_init` (since M85c `arch_input_init`), before the disk.
 - The shell command `usb` (any user) lists the controllers and devices.
 - Container: `TAMXOS_USB=1` adds `qemu-xhci` with `usb-kbd`,
   `usb-tablet` and a `usb-hub` with a `usb-mouse` behind it and turns
@@ -268,7 +268,11 @@ proc hid_pointer_report(layout: @HidLayout, report: @u8, len: u64, out: @HidPoin
 - No warm reset of a USB 3 port that does not come up enabled.
 - Max burst and multiplier of SuperSpeed interrupt endpoints stay 0.
 - One event ring segment of 64 TRBs; a longer burst of unconsumed
-  events would overflow it.
+  events would overflow it. It did with 1.17.2 on the Pi, where a sound
+  card's 1000 events a second met a main loop waiting 170 ms and the
+  keyboard's and mouse's completions were lost; since 1.17.3 the segment
+  has 256 TRBs in a page of its own and a sound card interrupts on every
+  8th TD ([m95-design.md](m95-design.md)).
 - Only 4 KiB controller pages; no hand-back to the BIOS.
 - A child of a USB 3 hub is taken as super speed, super+ behind a hub
   is not detected, hub ports above 15 are ignored.

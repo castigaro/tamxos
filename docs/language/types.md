@@ -179,7 +179,7 @@ other or into integers, except through `trust`
 | an arena name | an element of that arena | like `mem`, in procedures of the arena's lifetime ([below](#arenas-and-lifetimes)) |
 
 ```
-static com1 : port@u8 = 0x3F8          -- serial.tmxl: COM1 base port
+static com1 : port@u8 = 0x3F8          -- arch/x86/uart.tmxl: COM1 base port
 
 proc serial_putc(c: u8) in any
     while com1[5] & LSR_THR_EMPTY == 0 do cpu.pause() end   -- in al, dx on 0x3FD
@@ -515,7 +515,10 @@ what the first core shares with it:
 - `core` code calls `core` procedures and **core-safe** `any`
   procedures. An `any` procedure is core-safe when it uses no static
   outside `in core`, calls through no procedure value, uses no `sys`
-  intrinsic, is no `asm proc`, and calls only core-safe procedures. The
+  intrinsic, is no `asm proc` whose body names a static or a procedure
+  of the program, and calls only core-safe procedures. An `asm proc`
+  whose body names neither is safe like an intrinsic, for `worker` and
+  the domains too (M89a, ADR 0135). The
   checker works this out over the whole program after every body is
   checked, and names the first reason: "cannot call 'lapic_write'
   (context any) from context core: it calls through a procedure value".
@@ -554,7 +557,8 @@ and the checker makes a race on a named static a compile error:
 - `worker` code calls `worker` procedures and **worker-safe** `any`
   procedures: those that use no static other than shared and guarded
   ones, call through no procedure value except one `in worker`, are no
-  `asm proc`, and call only worker-safe procedures. As for `core`, the
+  `asm proc` that names a static or a procedure, and call only
+  worker-safe procedures. As for `core`, the
   checker works it out after every body and names the first reason:
   "cannot call 'touch' (context any) from context worker: it calls
   'deeper', which is not worker-safe". `sys` intrinsics are allowed.
@@ -586,7 +590,8 @@ and the checker makes every way into it explicit.
   'add_file' (context fs) from context thread".
 - **`any` procedures** carry what they reach: the domains whose statics
   they use, and the first core's statics, that is every plain static,
-  `asm` procedures and calls through values. As for `core`, the checker
+  `asm` procedures that name a static or a procedure, and calls through
+  values. As for `core`, the checker
   spreads it from callee to caller after every body, over the calls made
   outside `enter`, and checks every call from another context: from a
   domain an `any` procedure may reach only that domain ("cannot call

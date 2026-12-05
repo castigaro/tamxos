@@ -462,7 +462,7 @@ Der Container baut ohne Rust (ADR 0021). Die SSH-Schlüssel haben das Image
 verlassen: Die `.env` erreicht den Container als Compose-Secret und den
 Gast als Firmware-Konfigurationsdatei `opt/tamxos/keys` von QEMU, die der
 Kernel beim Booten über die Ports 0x510 und 0x511 liest
-(`kernel/fwcfg.tmxl`, `kernel/keys.tmxl`); ohne sie zieht der Kernel einen
+(`kernel/arch/x86/fwcfg.tmxl`, `kernel/keys.tmxl`); ohne sie zieht der Kernel einen
 zufälligen Host-Schlüssel. Das Image ist daher für jede Installation
 dasselbe und kann veröffentlicht werden. Der Docker-Build kopiert ein
 Bootstrap-Image, das der Seed gebaut hat (`scripts/bootstrap.ps1`;
@@ -649,7 +649,7 @@ Fenster von 60 Zeilen überschritten hatte.
 ## M18 – Eine moderne Plattform
 
 TamXOs zieht auf QEMUs q35-Maschine um, noch von SeaBIOS gebootet (ADR 0028):
-- `kernel/acpi.tmxl` liest den RSDP, die XSDT oder RSDT, die MADT, die
+- `kernel/arch/x86/acpi.tmxl` liest den RSDP, die XSDT oder RSDT, die MADT, die
   FADT, die MCFG und die HPET-Tabelle und prüft jede Prüfsumme; aus der
   DSDT wird nur das Paket `_S5_` gelesen, ohne AML-Interpreter.
 - Local APIC und I/O-APIC lösen den 8259-PIC ab; ISA-Leitungen behalten

@@ -87,8 +87,10 @@ fn any_procedures_carry_what_they_reach() {
     ok(&with(&format!("{}proc wraps() in any\n    enter fs do\n        mid()\n    end\nend\nproc kmain(u: u64) in boot\n    wraps()\nend\n", peek)));
     let first = "proc bump() in any\n    plain <- plain + 1\nend\n";
     fails(&with(&format!("{}proc f() in fs\n    bump()\nend\nproc kmain(u: u64) in boot\nend\n", first)), "cannot call 'bump' (context any) from domain fs: it uses the static 'plain'");
-    let raw = "asm proc raw() in any\n    ret\nend\n";
+    let raw = "asm proc raw() in any\n    lea rax, [rip + plain]\n    ret\nend\n";
     fails(&with(&format!("{}proc f() in fs\n    raw()\nend\nproc kmain(u: u64) in boot\nend\n", raw)), "cannot call 'raw' (context any) from domain fs: it is an asm procedure");
+    let bare = "asm proc bare() in any\n    ret\nend\n";
+    ok(&with(&format!("{}proc f() in fs\n    bare()\nend\nproc kmain(u: u64) in boot\nend\n", bare)));
     ok(&with("asm proc raw() in fs\n    ret\nend\nproc f() in fs\n    raw()\nend\nproc kmain(u: u64) in boot\nend\n"));
 }
 

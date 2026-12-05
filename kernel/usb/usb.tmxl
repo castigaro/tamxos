@@ -2,7 +2,7 @@
 
 use "xhci.tmxl"
 use "hid.tmxl"
-use "../pit.tmxl"
+use "uac.tmxl"
 use "../serial.tmxl"
 
 const USB_MAX_DEVICES: u64 = 32
@@ -39,6 +39,7 @@ const USB_KIND_TABLET: u64 = 3
 const USB_KIND_HUB: u64 = 4
 const USB_KIND_OTHER: u64 = 5
 const USB_KIND_STORAGE: u64 = 6
+const USB_KIND_AUDIO: u64 = 7
 
 const USB_SPEED_FULL: u64 = 1
 const USB_SPEED_LOW: u64 = 2
@@ -52,6 +53,7 @@ const USB_REQ_GET_DESCRIPTOR: u8 = 6
 const USB_REQ_SET_CONFIGURATION: u8 = 9
 const USB_REQ_SET_IDLE: u8 = 0x0A
 const USB_REQ_SET_PROTOCOL: u8 = 0x0B
+const USB_REQ_SET_INTERFACE: u8 = 11
 const USB_REQ_SET_HUB_DEPTH: u8 = 12
 
 const USB_RT_DEVICE_IN: u8 = 0x80
@@ -209,6 +211,33 @@ static usb_xhci_open_interrupt : proc(u64, u64, u8, u64, u8, u64) -> u64 in usb 
 static usb_xhci_submit : proc(u64, u64, u64, @u8, u64) -> bool in usb in usb = xhci_submit
 static usb_xhci_open_bulk : proc(u64, u64, u8, u64, u64, u64) -> u64 in usb in usb = xhci_open_bulk
 static usb_xhci_poll : proc() in usb in usb = xhci_poll
+static usb_xhci_open_isoch : proc(u64, u64, u8, u64, u8, u64) -> u64 in usb in usb = xhci_open_isoch
+static usb_xhci_iso_put : proc(u64, u64, u64, u64, u64) -> bool in usb in usb = xhci_iso_put
+static usb_xhci_iso_queued : proc(u64, u64, u64) -> u64 in usb in usb = xhci_iso_queued
+
+-- A sound card's output (M95, ADR 0143): each device's choice from its descriptors, the card that plays, its endpoint and the bytes of one TD, the ring the audio service fills, and the TD buffers, whole pages that DMA reaches; 160 TDs queued, 160 ms at full speed, outlast a main loop that waits for the desktop.
+const USB_AUDIO_RING: u64 = 262144
+const USB_AUDIO_QUEUE: u64 = 160
+const USB_AUDIO_BUFS: u64 = 256
+const USB_AUDIO_BUF_BYTES: u64 = 49152
+-- The audio service's destination of the speakers, PROC_AUDIO_SPEAKERS.
+const USB_AUDIO_SPEAKERS: u64 = 0x200
+static usb_uac : [UacChoice; 32] in usb
+static usb_audio_dev : u64 in usb = 0xFFFFFFFFFFFFFFFF
+static usb_audio_dci : u64 in usb
+static usb_audio_td : u64 in usb
+static usb_audio_ring : [u8; 262144] in usb
+static usb_audio_w : u64 in usb
+static usb_audio_r : u64 in usb
+static usb_audio_on : bool in usb
+static usb_audio_seq : u64 in usb
+static usb_audio_played : u64 in usb
+static usb_audio_bufs : [u8; 53248] in usb
+static usb_audio_base : u64 in usb
+-- The tick of the last pump while sound flows, the longest wait between two pumps in ticks, and how often the pump found the card's queue empty.
+static usb_audio_last : u64 in usb
+static usb_audio_wait : u64 in usb
+static usb_audio_dry : u64 in usb
 static usb_clock : proc() -> u64 in usb in usb = usb_ticks
 static usb_log : proc(@u8, u64) in usb in usb = usb_klog
 
@@ -290,6 +319,7 @@ proc usb_kind_name(kind: u64) -> str in usb
     if kind == USB_KIND_KEYBOARD then return "keyboard" end
     if kind == USB_KIND_MOUSE then return "mouse" end
     if kind == USB_KIND_TABLET then return "tablet" end
+    if kind == USB_KIND_AUDIO then return "audio" end
     if kind == USB_KIND_HUB then return "hub" end
     if kind == USB_KIND_STORAGE then return "storage" end
     return "device"
@@ -374,6 +404,18 @@ proc usb_log_func(i: u64, f: u64, tail: str) in usb
 end
 
 -- Logs "usb: <what> on xhciC port P" for a device that never got a table entry of its own.
+-- The step of a device's setup that failed: the address, the first 8 bytes of the device descriptor, endpoint 0's packet size, the device descriptor, the configuration, SET_CONFIGURATION.
+static usb_step : u64 in usb
+
+proc usb_step_name(step: u64) -> str in usb
+    if step == 0 then return "the address" end
+    if step == 1 then return "the first device descriptor" end
+    if step == 2 then return "the packet size" end
+    if step == 3 then return "the device descriptor" end
+    if step == 4 then return "the configuration" end
+    return "set configuration"
+end
+
 proc usb_log_failed(i: u64, what: str) in usb
     o = &usb_text[0]
     var l = usb_put_str(o, USB_LINE_CAP, 0, "usb: ")
@@ -562,6 +604,7 @@ end
 proc usb_remove(i: u64) in usb
     e = &usb_devs[i]
     if not e.used then return end
+    if usb_audio_dev == i then usb_audio_dev <- USB_NONE end
     if e.kind == USB_KIND_HUB then
         for k in 0 .. USB_MAX_DEVICES do
             if usb_devs[k].used and usb_devs[k].parent == i then usb_remove(k) end
@@ -845,6 +888,14 @@ proc usb_parse_config(i: u64, b: @u8, total: u64, config: @u64) in usb
         e.desc_len <- tablet_len
     end
     if e.funcs == 0 and c_addr[USB_KIND_HUB] != 0 then usb_add_func(i, USB_KIND_HUB, c_iface[4], c_addr[4], c_mps[4], c_interval[4]) end
+    -- A sound card with an output the audio class offers is driven as one; its HID buttons stay unused (M95).
+    uac_parse(b, total, &usb_uac[i])
+    if usb_uac[i].found and c_addr[USB_KIND_KEYBOARD] == 0 and c_addr[USB_KIND_MOUSE] == 0 then
+        e.funcs <- 0
+        e.kind <- USB_KIND_AUDIO
+        e.class <- 1
+        return
+    end
     if e.funcs != 0 then
         e.kind <- usb_func(i, 0).kind
         e.class <- 3
@@ -988,6 +1039,147 @@ proc usb_setup_func(i: u64, f: u64) -> bool in usb
     -- Many mice stall SET_IDLE, which the request allows, so its result is ignored.
     usb_request(i, USB_RT_CLASS_INTERFACE_OUT, USB_REQ_SET_IDLE, 0, ifc)
     return usb_open_func(i, f)
+end
+
+-- Sets the sound card's streaming interface to its setting of 48 kHz stereo, opens its isochronous endpoint, sets the rate where the endpoint takes it and unmutes its feature unit; the first card plays, a second is logged and left (M95).
+proc usb_setup_audio(i: u64) in usb
+    e = &usb_devs[i]
+    c = &usb_uac[i]
+    if usb_audio_dev != USB_NONE and usb_devs[usb_audio_dev].used then
+        usb_log_device(i, ", another card plays")
+        return
+    end
+    var dci: u64 = 0
+    if usb_request(i, 0x01, USB_REQ_SET_INTERFACE, c.alt as u16, c.as_iface as u16) then
+        dci <- usb_xhci_open_isoch(e.ctrl, e.slot, c.ep_addr as u8, c.mps, c.interval as u8, e.speed)
+    end
+    if dci == 0 then
+        e.dead <- true
+        usb_log_device(i, " stopped")
+        return
+    end
+    if c.rate_ctrl then
+        var rate: [u8; 3]
+        rate[0] <- (UAC_RATE & 0xFF) as u8
+        rate[1] <- ((UAC_RATE >> 8) & 0xFF) as u8
+        rate[2] <- ((UAC_RATE >> 16) & 0xFF) as u8
+        usb_xhci_control(e.ctrl, e.slot, 0x22, 1, 0x0100, c.ep_addr as u16, &rate[0], 3)
+    end
+    if c.feature != 0 then
+        var off: [u8; 1]
+        off[0] <- 0
+        usb_xhci_control(e.ctrl, e.slot, 0x21, 1, 0x0100, (c.feature << 8 | c.ac_iface) as u16, &off[0], 1)
+    end
+    -- One TD per interval: a millisecond at full speed, 125 microseconds times two to the interval less one at high speed.
+    var period: u64 = 1000
+    if e.speed == USB_SPEED_HIGH and c.interval >= 1 and c.interval <= 4 then period <- (125 as u64) << (c.interval - 1) end
+    usb_audio_td <- uac_frame_bytes() * period / 1000
+    if usb_audio_td > c.mps then usb_audio_td <- c.mps end
+    if usb_audio_base == 0 then
+        base = (trust u64 &usb_audio_bufs[0] + 4095) & ~(4095 as u64)
+        if xhci_dma_prep(base, USB_AUDIO_BUF_BYTES) then usb_audio_base <- base end
+    end
+    usb_audio_dev <- i
+    usb_audio_dci <- dci
+    usb_audio_seq <- 0
+    usb_audio_w <- 0
+    usb_audio_r <- 0
+    usb_log_device(i, ", 48000 Hz stereo")
+end
+
+-- Keeps USB_AUDIO_QUEUE TDs on the card's endpoint while a stream plays or sound is left: from the ring, silence when it ran dry; from usb_poll.
+proc usb_audio_pump() in usb
+    if usb_audio_dev == USB_NONE or usb_audio_base == 0 or usb_audio_td == 0 then return end
+    e = &usb_devs[usb_audio_dev]
+    if e.dead or not e.used then return end
+    if not usb_audio_on and usb_audio_w == usb_audio_r then
+        usb_audio_last <- 0
+        return
+    end
+    now = usb_clock()
+    flowing = usb_audio_last != 0
+    if flowing and now - usb_audio_last > usb_audio_wait then usb_audio_wait <- now - usb_audio_last end
+    usb_audio_last <- now
+    var q = usb_xhci_iso_queued(e.ctrl, e.slot, usb_audio_dci)
+    if q == 0 and flowing then usb_audio_dry <- usb_audio_dry + 1 end
+    n = usb_audio_td
+    while q < USB_AUDIO_QUEUE do
+        buf = usb_audio_base + (usb_audio_seq % USB_AUDIO_BUFS) * n
+        if usb_audio_w - usb_audio_r >= n then
+            var done: u64 = 0
+            while done < n do
+                at = (usb_audio_r + done) % USB_AUDIO_RING
+                var piece = n - done
+                if piece > USB_AUDIO_RING - at then piece <- USB_AUDIO_RING - at end
+                mem.copy(trust @u8 (buf + done), &usb_audio_ring[at], piece)
+                done <- done + piece
+            end
+            usb_audio_r <- usb_audio_r + n
+            usb_audio_played <- usb_audio_played + n
+        else
+            mem.set(trust @u8 buf, 0, n)
+        end
+        if not usb_xhci_iso_put(e.ctrl, e.slot, usb_audio_dci, buf, n) then return end
+        usb_audio_seq <- usb_audio_seq + 1
+        q <- q + 1
+    end
+end
+
+-- The audio service's start (1), samples (2) and stop (3) for the card: a start of the speakers at 48 kHz stereo plays, samples go into the ring by position, a ring run over skips to half a ring behind.
+proc usb_audio_hook(op: u64, p: @u8, a: u64, b: u64) in any
+    enter usb do
+        if usb_audio_dev != USB_NONE then
+            if op == 1 then
+                usb_audio_on <- b & USB_AUDIO_SPEAKERS != 0 and a == UAC_RATE and b & 0xFF == UAC_CHANNELS
+                usb_audio_w <- 0
+                usb_audio_r <- 0
+            elif op == 3 then
+                usb_audio_on <- false
+            elif op == 2 and usb_audio_on then
+                var n = a
+                if n > USB_AUDIO_RING then n <- USB_AUDIO_RING end
+                if usb_audio_w - usb_audio_r + n > USB_AUDIO_RING then usb_audio_r <- (usb_audio_w + n - USB_AUDIO_RING / 2) & ~(3 as u64) end
+                var done: u64 = 0
+                while done < n do
+                    at = (usb_audio_w + done) % USB_AUDIO_RING
+                    var piece = n - done
+                    if piece > USB_AUDIO_RING - at then piece <- USB_AUDIO_RING - at end
+                    mem.copy(&usb_audio_ring[at], &p[done], piece)
+                    done <- done + piece
+                end
+                usb_audio_w <- usb_audio_w + n
+            end
+        end
+    end
+end
+
+-- Whether a sound card plays the speakers.
+proc usb_audio_present() -> bool in any
+    var on = false
+    enter usb do
+        on <- usb_audio_dev != USB_NONE
+    end
+    return on
+end
+
+-- The card's line for snd: its IDs, the bytes played and the TDs missed; 0 without a card.
+proc usb_audio_line(out: @u8, max: u64) -> u64 in usb
+    if usb_audio_dev == USB_NONE then return 0 end
+    e = &usb_devs[usb_audio_dev]
+    var l = usb_put_str(out, max, 0, "usb audio ")
+    l <- usb_put_hex(out, max, l, e.vendor, 4)
+    l <- usb_put_str(out, max, l, ":")
+    l <- usb_put_hex(out, max, l, e.product, 4)
+    l <- usb_put_str(out, max, l, " 48000 Hz stereo, played ")
+    l <- usb_put_dec(out, max, l, usb_audio_played)
+    l <- usb_put_str(out, max, l, " bytes, missed ")
+    l <- usb_put_dec(out, max, l, xhci_iso_misses(e.ctrl))
+    l <- usb_put_str(out, max, l, ", ran dry ")
+    l <- usb_put_dec(out, max, l, usb_audio_dry)
+    l <- usb_put_str(out, max, l, ", longest wait ")
+    l <- usb_put_dec(out, max, l, usb_audio_wait * 10)
+    l <- usb_put_str(out, max, l, " ms")
+    return l
 end
 
 -- Opens both bulk endpoints of a storage device and hands it to msc; a device that fails is logged as stopped.
@@ -1195,6 +1387,12 @@ proc usb_enumerate(c: u64, route: u64, root_port: u64, depth: u64, speed: u64, p
     end
     if not usb_enumerate_slot(i) then
         usb_log_failed(i, "setup failed for device")
+        o = &usb_text[0]
+        var l = usb_put_str(o, USB_LINE_CAP, 0, "usb: ")
+        l <- usb_put_where(o, USB_LINE_CAP, l, i)
+        l <- usb_put_str(o, USB_LINE_CAP, l, " stopped at ")
+        l <- usb_put_str(o, USB_LINE_CAP, l, usb_step_name(usb_step))
+        usb_log(o, l)
         usb_xhci_slot_disable(c, e.slot)
         usb_free(i)
         return USB_NONE
@@ -1204,21 +1402,26 @@ end
 
 proc usb_enumerate_slot(i: u64) -> bool in usb
     e = &usb_devs[i]
+    usb_step <- 0
     if not usb_xhci_address(e.ctrl, e.slot, e.speed, e.route as u32, e.root_port, e.tt_slot, e.tt_port) then return false end
     b = usb_ctl()
+    usb_step <- 1
     if usb_get_desc(i, USB_DESC_DEVICE, 0, b, 8) < 8 then return false end
     var want: u64 = 8
     if e.speed == USB_SPEED_HIGH then want <- 64 end
     if e.speed >= USB_SPEED_SUPER then want <- 512 end
     var mps = b[7] as u64
     if e.speed >= USB_SPEED_SUPER then mps <- 1 << (mps & 15) end
+    usb_step <- 2
     if mps != want and mps >= 8 then
         if not usb_xhci_set_mps0(e.ctrl, e.slot, mps) then return false end
     end
+    usb_step <- 3
     if usb_get_desc(i, USB_DESC_DEVICE, 0, b, 18) < 18 then return false end
     e.vendor <- b[8] as u64 | (b[9] as u64) << 8
     e.product <- b[10] as u64 | (b[11] as u64) << 8
     e.class <- b[4] as u64
+    usb_step <- 4
     if usb_get_desc(i, USB_DESC_CONFIG, 0, b, 9) < 9 then return false end
     var total = b[2] as u64 | (b[3] as u64) << 8
     if total > USB_DESC_BYTES then total <- USB_DESC_BYTES end
@@ -1239,10 +1442,15 @@ proc usb_enumerate_slot(i: u64) -> bool in usb
         usb_log(o, l)
         return true
     end
+    usb_step <- 5
     if not usb_request(i, USB_RT_DEVICE_OUT, USB_REQ_SET_CONFIGURATION, config as u16, 0) then return false end
     if e.kind == USB_KIND_HUB then return usb_setup_hub(i) end
     if e.kind == USB_KIND_STORAGE then
         usb_setup_storage(i)
+        return true
+    end
+    if e.kind == USB_KIND_AUDIO then
+        usb_setup_audio(i)
         return true
     end
     if not usb_setup_hid(i) then
@@ -1414,6 +1622,7 @@ proc usb_poll() in usb
         end
     end
     usb_retry_poll()
+    usb_audio_pump()
     for h in 0 .. USB_MAX_DEVICES do
         e = &usb_devs[h]
         if e.used and e.kind == USB_KIND_HUB and e.hub_pending != 0 then

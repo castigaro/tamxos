@@ -1,8 +1,10 @@
 # Code generation
 
-The code generator (`seed/src/lang/codegen.rs`, ported as
-`kernel/tamxl/gen.tmxl`) turns the checked program into x86-64 machine code
-with the project's own encoder. It is deliberately simple (ADR 0002): every
+The code generator (`seed/src/lang/codegen/`, ported as
+`kernel/tamxl/gen.tmxl` and `gen_x86.tmxl`) turns the checked program into
+x86-64 machine code with the project's own encoder: a lowering walks the
+program and drives an emitter of stack-machine operations (ADR 0129,
+[m87-design.md](../kernel/m87-design.md)). It is deliberately simple (ADR 0002): every
 expression goes through one accumulator, there is no register allocation and
 no optimizer, and the whole program becomes one byte vector. The `secret`
 label does not reach it: a `secret T` is generated exactly like `T`, so a
@@ -556,7 +558,7 @@ iretq
   one layout (ADR 0005).
 - The frame, from the lowest address: `r15` ... `r8`, `rdi`, `rsi`, `rbp`,
   `rbx`, `rdx`, `rcx`, `rax`, `vector`, `error`, then the CPU's `rip`, `cs`,
-  `rflags`, `rsp`, `ss`. `IrqFrame` in `kernel/irq.tmxl` mirrors it.
+  `rflags`, `rsp`, `ss`. `IrqFrame` in `kernel/arch/x86/ctx.tmxl` mirrors it.
 - Registers are restored from the frame, so a handler that writes
   `f.rax` changes `rax` of the interrupted code.
 - The stub does not realign the stack and saves no floating-point state:
@@ -612,6 +614,36 @@ The disk image puts stage 1 in sector 0, stage 2 in the next
 `stage2_sectors` sectors and the kernel blob after them, padded to whole
 sectors; the kernel's and stage 2's sector counts are patched into stage 1
 at offsets `0x1F8` (`u32`) and `0x1FC` (`u16`). See `docs/boot/protocol.md`.
+
+## AArch64
+
+The seed's AArch64 emitter (M87b, ADR 0130, `seed/src/lang/codegen/a64.rs`)
+drives the same lowering with x0 as the accumulator and x1 as the second
+register; the compiler in TamXL has its port in
+`kernel/tamxl/gen_a64.tmxl` (M87c, ADR 0131). Its machine, the
+harness of `tamxlc run --target aarch64` and its tests are on the
+design page [m87-design.md](../kernel/m87-design.md#m87b--the-seeds-aarch64-emitter-181).
+
+- Every push takes 16 bytes; arguments go left to right, parameter `i`
+  of `n` lies at `x29 + 16 + 16 × (n - 1 - i)`, the caller drops them,
+  the result comes back in x0, and a procedure keeps sp and x29.
+- A symbol's address is `adrp` and `add`, so an AArch64 image loads at
+  a 4 KiB boundary.
+- `mmio@` loads are followed by `dmb oshld`, `mmio@` stores preceded by
+  `dmb oshst`; a division by zero reaches `brk #0xD1`.
+- Floating point moves through d0 and d1 (s0 and s1); conversions into
+  integers saturate and give 0 for NaN as on x86, and `float.flags` and
+  `float.rounding` give MXCSR's numbers.
+- Between operations of straight-line code the emitter keeps the top of
+  the machine in registers (M96b, ADR 0145): a push is held back while
+  its value lies in x0 or x1, a left operand stays on the stack until
+  its operator pops it, and an `f64` stays in d0 or d1. Every label,
+  jump and call settles into x0 and x1 first, so no value lies in a
+  register across them.
+- Atomics are `ldar`, `stlr` and `ldxr`/`stlxr` loops with `dmb ish`
+  and need their word on an 8-byte boundary.
+- An `asm proc` body is assembled at its offset in the code, so `align`
+  counts from the code's start (M88c, ADR 0134).
 
 ## Known issues
 

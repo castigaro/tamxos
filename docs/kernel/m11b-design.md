@@ -11,7 +11,7 @@ Three more reserved names after `sys_services`, in this order:
 `sys_low : u64`, `sys_high : u64`, `sys_trap : u64` (all zero, bss). The
 restricted checker's rule 6 covers them like the other built-ins. The
 kernel fills `sys_low` with `run_base` and `sys_high` with `run_base +
-run_cap`, and `sys_trap` with the address of `run_trap`; the host harness
+run_cap`, and `sys_trap` with the address of `run_trap` (since M85c in `kernel/arch/x86/switch.tmxl`, its address from `arch_gate_run_trap`); the host harness
 fills `sys_low`/`sys_high` with the mapping's start and end and
 `sys_trap` with a second thunk that returns... (see below).
 
@@ -94,7 +94,7 @@ type) with a constant index `i >= N` is "index i is out of range for
   ```
 
   (`run_fault_addr` and `run_outcome` are the existing `u64` statics;
-  `RUN_BOUNDS` is 3; `run_program` clears `run_active` after `run_call`
+  `RUN_BOUNDS` is 3; `run_program` clears `run_active` after `run_call` (since M85c `arch_run_call`)
   returns, which it does through `.recover`.) The shell prints `fault:
   bounds at 0x<addr>`.
 - `scripts/run-safety-test.ps1` gains `oob.tmxl` (writes through an index

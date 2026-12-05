@@ -8,7 +8,8 @@ assembliert den Boot-Code (`boot/stage1.asm`, `boot/stage2.asm`) und die
 Rümpfe von `asm proc`-Deklarationen. Die Syntax ist der Intel-Syntax von
 NASM nahe, mit den Kommentaren und Literalen von TamXL. Diese Seite
 beschreibt Zeilen, Labels, Direktiven, Ausdrücke, Operanden, die Mnemonics
-und wie `asm proc`-Rümpfe mit dem Rest des Programms verbunden sind.
+und wie `asm proc`-Rümpfe mit dem Rest des Programms verbunden sind; der
+AArch64-Dialekt auf demselben Assembler steht in [asm-a64.md](asm-a64.md).
 
 ## Wo er verwendet wird
 
@@ -226,10 +227,11 @@ STEP equ 1
 end
 ```
 
-Der Kernel selbst benutzt vier asm procs: `gdt_reload_segments` in `gdt.tmxl`
+Die asm procs des Kernels liegen unter `kernel/arch/x86/` und bis M85d in
+den Dateien des Hypervisors; darunter `gdt_reload_segments` in `gdt.tmxl`
 (lädt die Segmentregister und `cs` mit einem Far-Return neu),
 `trigger_breakpoint` in `exceptions.tmxl` (ein `int3` für den Selbsttest),
-`run_call` in `tamxl/run.tmxl` (wechselt auf den Stack eines Programms,
+`arch_run_call` in `switch.tmxl` (wechselt auf den Stack eines Programms,
 sichert den Rückkehrkontext, zu dem ein Fault zurückläuft, und ruft das
 Programm auf) und `run_trap` daneben (hält eine Grenzverletzung fest und
 läuft zu diesem Kontext zurück).

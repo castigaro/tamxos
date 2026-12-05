@@ -3,7 +3,6 @@
 use "../blk.tmxl"
 use "xhci.tmxl"
 use "usb.tmxl"
-use "../pit.tmxl"
 use "../serial.tmxl"
 
 const MSC_NONE: u64 = 0xFFFFFFFFFFFFFFFF
@@ -71,11 +70,9 @@ end
 static msc_disks : [MscDisk; 8] in fs
 -- One past the highest index ever attached; a pulled disk keeps its index for the rest of the boot.
 static msc_n : u64 in fs
-static msc_data : [u8; 65536] in fs
-static msc_cbw : [u8; 32] in fs
-static msc_csw : [u8; 16] in fs
+-- What the controller reads and writes, the CBW, the CSW, the sense data and the data, each from a 64-byte line of its own with a line behind the last, so on a host whose DMA misses the caches no store to a neighbour shares a line with a transfer (M93).
+static msc_dma : [u8; 65856] in fs
 static msc_cdb : [u8; 16] in fs
-static msc_sense : [u8; 20] in fs
 static msc_line : [u8; 120] in fs
 static msc_moved : u64 in fs
 static msc_sense_key : u64 in fs
@@ -86,6 +83,16 @@ static msc_clear : proc(u64, u64, u64) -> bool in fs in fs = msc_usb_clear
 static msc_control : proc(u64, u64, u8, u8, u16, u16, @u8, u64) -> i64 in fs in fs = msc_usb_control
 static msc_clock : proc() -> u64 in fs in fs = fs_ticks
 static msc_log : proc(@u8, u64) in fs in fs = fs_klog
+
+const MSC_AT_CBW: u64 = 0
+const MSC_AT_CSW: u64 = 64
+const MSC_AT_SENSE: u64 = 128
+const MSC_AT_DATA: u64 = 192
+
+-- The byte at off of the controller's buffers, from the first 64-byte boundary of msc_dma.
+proc msc_buf(off: u64) -> @u8 in fs
+    return trust @u8 (((trust u64 &msc_dma[0] + 63) & ~(63 as u64)) + off)
+end
 
 -- Text building: each helper appends to msc_line and returns the new length, never past its end.
 -- The transfers of xhci.tmxl, each inside the domain usb.
@@ -208,7 +215,7 @@ proc msc_command(d: @MscDisk, cdb_len: u64, dir_in: bool, data: @u8, len: u64) -
     msc_moved <- 0
     if d.gone then return MSC_FAIL end
     d.tag <- d.tag + 1
-    b = &msc_cbw[0]
+    b = msc_buf(MSC_AT_CBW)
     mem.set(b, 0, 32)
     msc_put_le32(&b[0], MSC_CBW_SIG)
     msc_put_le32(&b[4], d.tag)
@@ -230,7 +237,7 @@ proc msc_command(d: @MscDisk, cdb_len: u64, dir_in: bool, data: @u8, len: u64) -
             msc_moved <- r as u64
         end
     end
-    c = &msc_csw[0]
+    c = msc_buf(MSC_AT_CSW)
     mem.set(c, 0, 16)
     var got = msc_bulk(d.ctrl, d.slot, d.bin, c, MSC_CSW_LEN)
     if got < 0 then
@@ -261,9 +268,10 @@ proc msc_request_sense(d: @MscDisk) in fs
     msc_sense_key <- 0
     msc_cdb_begin(SCSI_REQUEST_SENSE)
     msc_cdb[4] <- 18
-    mem.set(&msc_sense[0], 0, 20)
-    if msc_command(d, 6, true, &msc_sense[0], 18) == MSC_OK and msc_moved >= 3 then
-        msc_sense_key <- (msc_sense[2] & 0xF) as u64
+    sense = msc_buf(MSC_AT_SENSE)
+    mem.set(sense, 0, 20)
+    if msc_command(d, 6, true, sense, 18) == MSC_OK and msc_moved >= 3 then
+        msc_sense_key <- (sense[2] & 0xF) as u64
     end
 end
 
@@ -309,11 +317,11 @@ proc msc_inquiry(d: @MscDisk) -> bool in fs
     for t in 0 .. MSC_TRIES do
         msc_cdb_begin(SCSI_INQUIRY)
         msc_cdb[4] <- 36
-        mem.set(&msc_data[0], 0, 36)
-        if msc_scsi(d, 6, true, &msc_data[0], 36) == MSC_OK and msc_moved >= 32 then
+        mem.set(msc_buf(MSC_AT_DATA), 0, 36)
+        if msc_scsi(d, 6, true, msc_buf(MSC_AT_DATA), 36) == MSC_OK and msc_moved >= 32 then
             d.model_len <- 0
-            msc_model_add(d, &msc_data[8], 8)
-            msc_model_add(d, &msc_data[16], 16)
+            msc_model_add(d, msc_buf(MSC_AT_DATA + 8), 8)
+            msc_model_add(d, msc_buf(MSC_AT_DATA + 16), 16)
             return true
         end
         if d.gone then return false end
@@ -338,10 +346,10 @@ end
 proc msc_capacity(d: @MscDisk) -> bool in fs
     for t in 0 .. MSC_TRIES do
         msc_cdb_begin(SCSI_READ_CAPACITY10)
-        mem.set(&msc_data[0], 0, 32)
-        if msc_scsi(d, 10, true, &msc_data[0], 8) == MSC_OK and msc_moved >= 8 then
-            last = msc_get_be(&msc_data[0], 4)
-            d.block_size <- msc_get_be(&msc_data[4], 4)
+        mem.set(msc_buf(MSC_AT_DATA), 0, 32)
+        if msc_scsi(d, 10, true, msc_buf(MSC_AT_DATA), 8) == MSC_OK and msc_moved >= 8 then
+            last = msc_get_be(msc_buf(MSC_AT_DATA), 4)
+            d.block_size <- msc_get_be(msc_buf(MSC_AT_DATA + 4), 4)
             if last != 0xFFFFFFFF then
                 d.blocks <- last + 1
                 return true
@@ -349,11 +357,11 @@ proc msc_capacity(d: @MscDisk) -> bool in fs
             msc_cdb_begin(SCSI_SERVICE_IN16)
             msc_cdb[1] <- SCSI_READ_CAPACITY16
             msc_put_be(&msc_cdb[10], 32, 4)
-            mem.set(&msc_data[0], 0, 32)
-            if msc_scsi(d, 16, true, &msc_data[0], 32) == MSC_OK and msc_moved >= 12 then
-                big = msc_get_be(&msc_data[0], 8)
+            mem.set(msc_buf(MSC_AT_DATA), 0, 32)
+            if msc_scsi(d, 16, true, msc_buf(MSC_AT_DATA), 32) == MSC_OK and msc_moved >= 12 then
+                big = msc_get_be(msc_buf(MSC_AT_DATA), 8)
                 if big != 0xFFFFFFFFFFFFFFFF then
-                    d.block_size <- msc_get_be(&msc_data[8], 4)
+                    d.block_size <- msc_get_be(msc_buf(MSC_AT_DATA + 8), 4)
                     d.blocks <- big + 1
                     return true
                 end
@@ -364,7 +372,7 @@ proc msc_capacity(d: @MscDisk) -> bool in fs
     return false
 end
 
--- READ or WRITE of n blocks at lba with the data in msc_data, in the 16-byte form beyond 2^32 blocks.
+-- READ or WRITE of n blocks at lba with the data in the data buffer, in the 16-byte form beyond 2^32 blocks.
 proc msc_rw(d: @MscDisk, lba: u64, n: u64, write: bool) -> bool in fs
     bytes = n * MSC_SECTOR
     var cdb_len: u64 = 10
@@ -378,7 +386,7 @@ proc msc_rw(d: @MscDisk, lba: u64, n: u64, write: bool) -> bool in fs
         msc_put_be(&msc_cdb[2], lba, 4)
         msc_put_be(&msc_cdb[7], n, 2)
     end
-    return msc_scsi(d, cdb_len, not write, &msc_data[0], bytes) == MSC_OK and msc_moved == bytes
+    return msc_scsi(d, cdb_len, not write, msc_buf(MSC_AT_DATA), bytes) == MSC_OK and msc_moved == bytes
 end
 
 -- The interface
@@ -415,9 +423,10 @@ proc msc_attach(dev: u64, c: u64, slot: u64, iface: u8, bulk_in: u64, bulk_out: 
     d.iface <- iface as u64
     d.bin <- bulk_in
     d.bout <- bulk_out
-    msc_data[0] <- 0
-    if msc_control(c, slot, MSC_RT_CLASS_IN, MSC_REQ_MAX_LUN, 0, iface as u16, &msc_data[0], 1) == 1 then
-        d.max_lun <- (msc_data[0] & 0xF) as u64
+    lun = msc_buf(MSC_AT_DATA)
+    lun[0] <- 0
+    if msc_control(c, slot, MSC_RT_CLASS_IN, MSC_REQ_MAX_LUN, 0, iface as u16, lun, 1) == 1 then
+        d.max_lun <- (lun[0] & 0xF) as u64
     end
     if not msc_inquiry(d) then
         l = msc_put_str(msc_put_name(m), " does not answer")
@@ -471,7 +480,7 @@ proc msc_sectors(m: u64) -> u64 in fs
     return d.sectors
 end
 
--- Moves count sectors in pieces of up to 128 through msc_data, each piece tried twice.
+-- Moves count sectors in pieces of up to 128 through the data buffer, each piece tried twice.
 proc msc_transfer(m: u64, lba: u64, count: u64, buf: @u8, write: bool) -> bool in fs
     d = msc_get(m)
     if d == 0 or count == 0 or lba >= d.sectors or count > d.sectors - lba then return false end
@@ -483,12 +492,12 @@ proc msc_transfer(m: u64, lba: u64, count: u64, buf: @u8, write: bool) -> bool i
         var ok = false
         for t in 0 .. 2 do
             if not ok and not d.gone then
-                if write then mem.copy(&msc_data[0], p, n * MSC_SECTOR) end
+                if write then mem.copy(msc_buf(MSC_AT_DATA), p, n * MSC_SECTOR) end
                 ok <- msc_rw(d, lba + done, n, write)
             end
         end
         if not ok then return false end
-        if not write then mem.copy(p, &msc_data[0], n * MSC_SECTOR) end
+        if not write then mem.copy(p, msc_buf(MSC_AT_DATA), n * MSC_SECTOR) end
         done <- done + n
     end
     return true

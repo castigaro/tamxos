@@ -7,6 +7,7 @@ use crate::lang::ast::Program;
 use crate::lang::codegen::{self, EntryKind};
 use crate::lang::{parse_source, sema};
 use crate::manifest::Manifest;
+use crate::target::Target;
 use crate::{asm, image, x86};
 
 type R<T> = Result<T, String>;
@@ -46,6 +47,8 @@ pub struct Outputs {
     pub efi: Option<(String, Vec<u8>)>,
     pub map: String,
     pub listing: String,
+    /// The loader's bytes before the kernel in an aarch64 image, 0 for x86.
+    pub loader_len: usize,
 }
 
 pub fn run_build(args: &[String]) -> R<()> {
@@ -57,13 +60,23 @@ pub fn run_build(args: &[String]) -> R<()> {
     write(&opts.out_dir.join(&out.image_name), &out.image)?;
     write(&opts.out_dir.join(format!("{}.map", stem)), out.map.as_bytes())?;
     write(&opts.out_dir.join(format!("{}.lst", stem)), out.listing.as_bytes())?;
-    let mut summary = format!(
-        "wrote {} ({} bytes: stage1 512, stage2 {} sectors, kernel {} sectors)",
-        opts.out_dir.join(&out.image_name).display(),
-        out.image.len(),
-        out.stage2_sectors,
-        out.kernel_sectors
-    );
+    let mut summary = if out.loader_len > 0 {
+        format!(
+            "wrote {} ({} bytes: loader {} bytes, kernel {} bytes)",
+            opts.out_dir.join(&out.image_name).display(),
+            out.image.len(),
+            out.loader_len,
+            out.image.len() - out.loader_len
+        )
+    } else {
+        format!(
+            "wrote {} ({} bytes: stage1 512, stage2 {} sectors, kernel {} sectors)",
+            opts.out_dir.join(&out.image_name).display(),
+            out.image.len(),
+            out.stage2_sectors,
+            out.kernel_sectors
+        )
+    };
     if let Some((name, bytes)) = &out.efi {
         write(&opts.out_dir.join(name), bytes)?;
         summary.push_str(&format!(" and {} ({} bytes)", opts.out_dir.join(name).display(), bytes.len()));
@@ -74,6 +87,10 @@ pub fn run_build(args: &[String]) -> R<()> {
 
 /// Assembles the boot code and the loader, compiles the kernel unless `no_kernel`, and lays out the image and the loader in memory.
 pub fn produce(m: &Manifest, no_kernel: bool) -> R<Outputs> {
+    let target = Target::parse(&m.string_or("kernel", "target", "x86_64")?)?;
+    if target == Target::Aarch64 {
+        return produce_a64(m, no_kernel);
+    }
     let image_name = m.string("image", "out")?;
     let stage2_sectors = m.int_or("image", "stage2_sectors", 8)? as usize;
 
@@ -123,7 +140,49 @@ pub fn produce(m: &Manifest, no_kernel: bool) -> R<Outputs> {
         Some((out, loader, _)) => Some((out, image::build_efi(&loader.bytes, &loader.symbols, &kernel, kernel_memory)?)),
         None => None,
     };
-    Ok(Outputs { image_name, image, stage2_sectors, kernel_sectors: kernel.len().div_ceil(image::SECTOR), efi, map, listing })
+    Ok(Outputs { image_name, image, stage2_sectors, kernel_sectors: kernel.len().div_ceil(image::SECTOR), efi, map, listing, loader_len: 0 })
+}
+
+/// An aarch64 image (ADR 0132): the loader assembled at `[image] base`, the kernel at its label `kernel`, which is `[kernel] load_address`, and the image's size with the kernel's bss and stack in the loader's `image_size`.
+fn produce_a64(m: &Manifest, no_kernel: bool) -> R<Outputs> {
+    let image_name = m.string("image", "out")?;
+    let base = m.int("image", "base")? as u64;
+    let load_address = m.int_or("kernel", "load_address", 0x10_0000)? as u64;
+    let loader_path = m.path(&m.string("image", "loader")?);
+    let src = std::fs::read_to_string(&loader_path).map_err(|e| format!("cannot read {}: {}", loader_path.display(), e))?;
+    let name = loader_path.to_string_lossy().to_string();
+    let loader = asm::assemble_a64(&src, &name, base as i64, &|_| false)?;
+    if !loader.fixups.is_empty() {
+        return Err(format!("{}: boot code cannot reference external symbols", name));
+    }
+    let label = |l: &str| loader.symbols.iter().find(|(n, _)| n == l).map(|(_, v)| *v as u64).ok_or(format!("{}: the loader needs the label {}", name, l));
+    let kernel_at = label("kernel")?;
+    if kernel_at != load_address {
+        return Err(format!("{}: the label kernel lies at {:#x}, the kernel loads at {:#x}", name, kernel_at, load_address));
+    }
+    let size_at = (label("image_size")? - base) as usize;
+    let loader_len = (kernel_at - base) as usize;
+    if loader.bytes.len() > loader_len {
+        return Err(format!("{}: the loader runs past its label kernel", name));
+    }
+    let mut listing = format!("== {} ==\n{}\n", loader_path.display(), loader.listing);
+    let mut map = String::new();
+    for (n, value) in &loader.symbols {
+        map.push_str(&format!("{:016X} loader.{}\n", value, n));
+    }
+    let (kernel, kernel_memory) = if no_kernel {
+        eprintln!("note: building without a kernel");
+        (Vec::new(), 0)
+    } else {
+        materialize_generated(m)?;
+        compile_kernel_for(m, Target::Aarch64, &mut map, &mut listing)?
+    };
+    let mut image = loader.bytes.clone();
+    image.resize(loader_len, 0);
+    image.extend_from_slice(&kernel);
+    let size = loader_len as u64 + kernel_memory;
+    image[size_at..size_at + 8].copy_from_slice(&size.to_le_bytes());
+    Ok(Outputs { image_name, image, stage2_sectors: 0, kernel_sectors: 0, efi: None, map, listing, loader_len })
 }
 
 /// Writes the files of the `[generated]` section from hex values in the environment or the manifest's `.env`.
@@ -185,12 +244,17 @@ fn decode_hex(hex: &str) -> R<Vec<u8>> {
 
 /// Parses, checks and generates the kernel; appends its symbols and listing, and returns the blob with the bytes up to its end of bss and stack.
 pub fn compile_kernel(m: &Manifest, map: &mut String, listing: &mut String) -> R<(Vec<u8>, u64)> {
+    compile_kernel_for(m, Target::X86_64, map, listing)
+}
+
+/// `compile_kernel` for a target.
+pub fn compile_kernel_for(m: &Manifest, target: Target, map: &mut String, listing: &mut String) -> R<(Vec<u8>, u64)> {
     let load_address = m.int_or("kernel", "load_address", 0x10_0000)? as u64;
     let stack_size = m.int_or("kernel", "stack_size", 65536)? as u64;
     let sources: Vec<PathBuf> = m.list("kernel", "sources")?.iter().map(|s| m.path(s)).collect();
     let prog = load_program(&sources)?;
-    let checked = sema::check_kernel(&prog, &m.dir)?;
-    let out = codegen::generate(&checked, load_address, stack_size, EntryKind::Boot, false)?;
+    let checked = sema::check_kernel_for(&prog, &m.dir, target)?;
+    let out = codegen::generate_for(&checked, target, load_address, stack_size, EntryKind::Boot, false)?;
     for (name, off) in &out.symbols {
         map.push_str(&format!("{:016X} kernel.{}\n", load_address + off, name));
     }
@@ -223,14 +287,45 @@ pub fn compile_kernel(m: &Manifest, map: &mut String, listing: &mut String) -> R
 
 /// Compiles the given files for in-process execution; with `run`, calls kmain and returns its result as the exit code.
 pub fn run_host(args: &[String], run: bool) -> R<i32> {
-    let files: Vec<PathBuf> = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut target = Target::X86_64;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--target" {
+            i += 1;
+            target = Target::parse(args.get(i).ok_or("--target needs x86_64 or aarch64")?)?;
+        } else if !args[i].starts_with("--") {
+            files.push(PathBuf::from(&args[i]));
+        }
+        i += 1;
+    }
     if files.is_empty() {
         return Err("give at least one .tmxl file".to_string());
     }
     let restricted = args.iter().any(|a| a == "--restricted");
     let embed_dir = files[0].parent().map(Path::to_path_buf).unwrap_or_default();
     let prog = load_program(&files)?;
-    let checked = sema::check_with(&prog, &embed_dir, false, restricted)?;
+    let checked = sema::check_for(&prog, &embed_dir, false, restricted, target)?;
+    if target == Target::Aarch64 {
+        let out = codegen::generate_for(&checked, target, crate::qemu::PROG, 0, EntryKind::Host, restricted)?;
+        eprintln!(
+            "checked for aarch64: {} procedures, {} statics, text {} bytes, {} trust casts, image {:016X}",
+            checked.procs.len(),
+            checked.statics.len(),
+            out.text_size,
+            checked.trust_count,
+            out.image_hash()
+        );
+        if args.iter().any(|a| a == "--listing") {
+            eprintln!("{}", out.listing);
+        }
+        if !run {
+            return Ok(0);
+        }
+        let result = crate::qemu::run(&out)?;
+        println!("result: {}", result);
+        return Ok(result.min(100) as i32);
+    }
     let out = codegen::generate(&checked, 0, 0, EntryKind::Host, restricted)?;
     eprintln!(
         "checked: {} procedures, {} statics, text {} bytes, {} trust casts",
@@ -359,6 +454,46 @@ mod tests {
         let err = build(&m, &dir.join("out")).unwrap_err();
         assert!(err.starts_with("[efi] loader ") && err.ends_with("nowhere.asm does not exist"), "{}", err);
         assert!(!dir.join("out").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A manifest whose kernel is one file of `src` for `target`, with the repository's aarch64 loader.
+    fn target_manifest(dir: &Path, target: &str, src: &str) -> PathBuf {
+        std::fs::write(dir.join("k.tmxl"), src).unwrap();
+        let loader = Path::new(env!("CARGO_MANIFEST_DIR")).join("../boot/a64.asm");
+        let path = dir.join("t.toml");
+        let text = format!(
+            "[image]\nout = \"t.img\"\nloader = \"{}\"\nbase = 0x40200000\n\n[kernel]\ntarget = \"{}\"\nload_address = 0x40203000\nstack_size = 65536\nsources = [\"k.tmxl\"]\n",
+            loader.to_string_lossy().replace('\\', "/"),
+            target
+        );
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_aarch64_manifest_builds_the_loader_and_the_kernel() {
+        let dir = scratch("aarch64");
+        let kernel = "static room: [u8; 5000]\nproc kmain(dtb: u64) in boot\n    room[0] <- dtb as u8\n    cpu.hlt()\nend\n";
+        let m = Manifest::load(&target_manifest(&dir, "aarch64", kernel)).unwrap();
+        let out = produce(&m, false).unwrap();
+        assert_eq!(out.loader_len, 0x3000);
+        assert_eq!(&out.image[0x38..0x3C], b"ARM\x64");
+        assert_eq!(out.image[0..4], 0x1400_0010u32.to_le_bytes(), "b entry, past the 64-byte header");
+        let size = u64::from_le_bytes(out.image[16..24].try_into().unwrap());
+        assert!(size >= out.image.len() as u64 + 5000 + 65536, "{}", size);
+        assert_eq!(out.image[0x3000..0x3004], 0xAA00_03F3u32.to_le_bytes(), "mov x19, x0 opens the kernel");
+        assert!(out.map.contains("loader.kernel") && out.map.contains("kernel.kmain"));
+        let m = Manifest::load(&target_manifest(&dir, "aarch64", "static com: port@u8 = 0x3F8\nproc kmain(u: u64) -> u64 in boot\n    return u\nend\n")).unwrap();
+        let err = produce(&m, false).err().unwrap_or_default();
+        assert!(err.ends_with("k.tmxl:1: port@ is x86-64 only; this build targets aarch64"), "{}", err);
+        let text = std::fs::read_to_string(dir.join("t.toml")).unwrap().replace("0x40203000", "0x40204000");
+        std::fs::write(dir.join("t.toml"), text).unwrap();
+        let m = Manifest::load(&dir.join("t.toml")).unwrap();
+        let err = produce(&m, false).err().unwrap_or_default();
+        assert!(err.ends_with("the label kernel lies at 0x40203000, the kernel loads at 0x40204000"), "{}", err);
+        let m = Manifest::load(&target_manifest(&dir, "risc", kernel)).unwrap();
+        assert_eq!(produce(&m, false).err().as_deref(), Some("unknown target 'risc'; use x86_64 or aarch64"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

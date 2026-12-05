@@ -120,6 +120,11 @@ fn workers_reach_only_shared_and_guarded_statics() {
         &format!("{}proc work(i: u64) in worker\n    touch()\nend\nproc touch() in any\n    deeper()\nend\nproc deeper() in any\n    plain <- 1\nend\nproc kmain(u: u64) in boot\nend\n", base),
         "cannot call 'touch' (context any) from context worker: it calls 'deeper', which is not worker-safe",
     );
+    fails(
+        &format!("{}proc work(i: u64) in worker\n    say()\nend\nproc say() in any\n    asmish(1)\nend\nasm proc asmish(v: u64)\n    lea rax, [rip + plain]\n    ret\nend\nproc kmain(u: u64) in boot\nend\n", base),
+        "cannot call 'say' (context any) from context worker: it calls 'asmish', which is not worker-safe",
+    );
+    ok(&format!("{}proc work(i: u64) in worker\n    bare(i)\nend\nasm proc bare(v: u64)\n    ret\nend\nproc kmain(u: u64) in boot\nend\n", base));
     fails(&format!("{}proc work(i: u64) in worker\nend\nproc kmain(u: u64) in boot\n    work(1)\nend\n", base), "cannot call 'work' (context worker) from context boot");
     fails(&format!("{}proc slow() in thread\nend\nproc work(i: u64) in worker\n    slow()\nend\nproc kmain(u: u64) in boot\nend\n", base), "cannot call 'slow' (context thread) from context worker");
     fails(

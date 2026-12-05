@@ -1,0 +1,564 @@
+-- The desktop on the monitor through the guest (M69, ADR 0103): once the screen went to a guest with the card, the kernel asks the guest's daemon for a region of the shared memory, copies the tiles of the drawn picture that changed into it through fb_read and counts a generation up, and the daemon's viewer puts the changed rectangle onto the card's framebuffer, each cell as a square of the whole factor that fits, as TamXOs draws it. A stream of the connector carries the request and keeps the viewer alive; the first core steps everything from the main loop. While a viewer has the desktop, the region holds the device's login screen instead (0.67.0, ADR 0104), and a desktop that changed its size gets a new region.
+
+use "../fb.tmxl"
+use "vm.tmxl"
+use "../share.tmxl"
+use "vmshm.tmxl"
+use "../klog.tmxl"
+
+-- The header at the region's start: magic J X D S, version, the picture's width, height, stride and format (1 BGRA), where the pixels start, the generation TamXOs counts up after each change, the generation the guest has shown, the rectangle of the last change, the state.
+const SS_MAGIC: u32 = 0x53445854
+const SS_VERSION: u32 = 1
+const SS_FORMAT_BGRA: u32 = 1
+const SS_PIXELS_AT: u64 = 4096
+const SS_H_VERSION: u64 = 4
+const SS_H_WIDTH: u64 = 8
+const SS_H_HEIGHT: u64 = 12
+const SS_H_STRIDE: u64 = 16
+const SS_H_FORMAT: u64 = 20
+const SS_H_PIXELS: u64 = 24
+const SS_H_GEN: u64 = 32
+const SS_H_SEEN: u64 = 40
+const SS_H_RECT: u64 = 48
+const SS_H_STATE: u64 = 64
+const SS_STATE_SHOWING: u32 = 1
+-- The stream's owner, no program's pid, and the job's states.
+const SS_OWNER: u64 = 0xFFFFFFFFFFFFFFFF
+const SS_OFF: u64 = 0
+const SS_WANT: u64 = 1
+const SS_OPENING: u64 = 2
+const SS_FIRST: u64 = 3
+const SS_SHOWING: u64 = 4
+const SS_FAILED: u64 = 5
+-- The first try 2 s after the hand-over and every 3 s while the daemon is not there, at most 60 tries; a publish at most every 2 ticks, and every 50 at the latest when the guest did not show the last one.
+const SS_FIRST_TICKS: u64 = 200
+const SS_RETRY_TICKS: u64 = 300
+-- The wait before a new region is asked for after the desktop changed its size (0.67.0).
+const SS_RESIZE_TICKS: u64 = 50
+const SS_TRIES_MAX: u64 = 60
+const SS_MIN_TICKS: u64 = 2
+const SS_MAX_TICKS: u64 = 50
+const SS_TILE_SLOTS: u64 = 3072
+const SS_PAGES_MAX: u64 = 8192
+const SS_REQ_CAP: u64 = 96
+const SS_FRAME_CAP: u64 = 4096
+const SS_TEXT_CAP: u64 = 128
+const SS_PAGE_MASK: u64 = 0xFFFFFFFFFFFFF000
+
+-- The rectangle a publish changed, in the picture's pixels.
+record SsRect
+    any : bool
+    x0  : u64
+    y0  : u64
+    x1  : u64
+    y1  : u64
+end
+
+static ss_state : u64
+static ss_k : u64
+static ss_pid : u64
+static ss_stream : u64
+static ss_region_off : u64
+static ss_region_size : u64
+static ss_gen : u64
+-- Whether the region holds the device surface, the login screen, rather than the desktop (0.67.0).
+static ss_from_dev : bool
+static ss_frames : u64
+static ss_tries : u64
+static ss_next_tick : u64
+static ss_last_tick : u64
+static ss_width : u64
+static ss_height : u64
+static ss_pitch : u64
+-- The generation of every tile as last published, the host addresses of the region's pages, the request, a frame from the viewer, the viewer's first frame and why it ended.
+static ss_sent : [u32; 3072]
+static ss_pages : [u64; 8192]
+static ss_req : [u8; 96]
+static ss_frame : [u8; 4096]
+static ss_text : [u8; 128]
+static ss_text_n : u64
+static ss_why : [u8; 128]
+static ss_why_n : u64
+
+-- The region
+
+-- Writes n bytes at src into the region at off, page by page through the pages' host addresses; false past the region.
+proc ss_region_write(pages: @u64, npages: u64, off: u64, src: @u8, n: u64) -> bool in any
+    var done: u64 = 0
+    while done < n do
+        at = off + done
+        page = at / 4096
+        if page >= npages or page >= SS_PAGES_MAX then return false end
+        var piece = 4096 - at % 4096
+        if piece > n - done then piece <- n - done end
+        mem.copy(trust @u8 (pages[page] + at % 4096), &src[done], piece)
+        done <- done + piece
+    end
+    return true
+end
+
+proc ss_wr32(off: u64, v: u32) in any
+    var b: [u8; 4]
+    b[0] <- v as u8
+    b[1] <- (v >> 8) as u8
+    b[2] <- (v >> 16) as u8
+    b[3] <- (v >> 24) as u8
+    ss_region_write(&ss_pages[0], ss_region_size / 4096, off, &b[0], 4)
+end
+
+proc ss_wr64(off: u64, v: u64) in any
+    var b: [u8; 8]
+    for i in 0 .. 8 do b[i] <- (v >> (i * 8)) as u8 end
+    ss_region_write(&ss_pages[0], ss_region_size / 4096, off, &b[0], 8)
+end
+
+-- The 64-bit word at off of the region, read once.
+proc ss_rd64(off: u64) -> u64 in any
+    page = off / 4096
+    if page >= ss_region_size / 4096 or page >= SS_PAGES_MAX or off % 4096 > 4088 then return 0 end
+    p = trust @u64 (ss_pages[page] + off % 4096)
+    return atomic.load(&p[0])
+end
+
+-- Writes the header for a picture of w x h pixels with the stride: generation 0, nothing seen, showing.
+proc ss_header_write(w: u64, h: u64, stride: u64) in any
+    ss_width <- w
+    ss_height <- h
+    ss_pitch <- stride
+    ss_gen <- 0
+    ss_wr32(0, SS_MAGIC)
+    ss_wr32(SS_H_VERSION, SS_VERSION)
+    ss_wr32(SS_H_WIDTH, w as u32)
+    ss_wr32(SS_H_HEIGHT, h as u32)
+    ss_wr32(SS_H_STRIDE, stride as u32)
+    ss_wr32(SS_H_FORMAT, SS_FORMAT_BGRA)
+    ss_wr64(SS_H_PIXELS, SS_PIXELS_AT)
+    ss_wr64(SS_H_GEN, 0)
+    ss_wr64(SS_H_SEEN, 0)
+    ss_wr32(SS_H_RECT, 0)
+    ss_wr32(SS_H_RECT + 4, 0)
+    ss_wr32(SS_H_RECT + 8, 0)
+    ss_wr32(SS_H_RECT + 12, 0)
+    ss_wr32(SS_H_STATE, SS_STATE_SHOWING)
+    for i in 0 .. SS_TILE_SLOTS do ss_sent[i] <- 0xFFFFFFFF end
+    ss_from_dev <- false
+end
+
+-- Publishing
+
+-- Copies the tile at tx, ty of the drawn picture of w x h cells into the region through fb_read, row by row, clipped to the picture.
+proc ss_copy_tile(pages: @u64, npages: u64, w: u64, h: u64, tx: u64, ty: u64) in desk
+    var row: [u32; 32]
+    x0 = tx * FB_TILE
+    if x0 >= w then return end
+    var cols = FB_TILE
+    if cols > w - x0 then cols <- w - x0 end
+    for r in 0 .. FB_TILE do
+        y = ty * FB_TILE + r
+        if y < h then
+            for c in 0 .. FB_TILE do
+                if c < cols then row[c] <- fb_read((x0 + c) as u32, y as u32) end
+            end
+            ss_region_write(pages, npages, SS_PIXELS_AT + y * w * 4 + x0 * 4, trust @u8 &row[0], cols * 4)
+        end
+    end
+end
+
+-- Inside desk: the tiles whose generation differs from the one published go into the region, and the rectangle they span, in the drawn picture's cells, is noted.
+proc ss_publish_in(sent: @u32, pages: @u64, npages: u64, r: @SsRect) in desk
+    r.any <- false
+    if not fb_released or fb_width == 0 then return end
+    w = fb_width as u64
+    h = fb_height as u64
+    tiles_x = fb_tiles_x()
+    tiles_y = fb_tiles_y()
+    r.x0 <- w
+    r.y0 <- h
+    r.x1 <- 0
+    r.y1 <- 0
+    for ty in 0 .. FB_TILES_Y_MAX do
+        for tx in 0 .. FB_TILES_X_MAX do
+            if ty < tiles_y and tx < tiles_x then
+                slot = ty * FB_TILES_X_MAX + tx
+                gen = fb_tile_gen(tx, ty)
+                if sent[slot] != gen then
+                    sent[slot] <- gen
+                    ss_copy_tile(pages, npages, w, h, tx, ty)
+                    px = tx * FB_TILE
+                    py = ty * FB_TILE
+                    if px < r.x0 then r.x0 <- px end
+                    if py < r.y0 then r.y0 <- py end
+                    if px + FB_TILE > r.x1 then r.x1 <- px + FB_TILE end
+                    if py + FB_TILE > r.y1 then r.y1 <- py + FB_TILE end
+                    r.any <- true
+                end
+            end
+        end
+    end
+    if r.x1 > w then r.x1 <- w end
+    if r.y1 > h then r.y1 <- h end
+end
+
+-- Copies the device surface's lines y0 to y1 between x0 and x1 into the region through fb_read while the screen's fields point at the device (0.67.0).
+proc ss_copy_dev(pages: @u64, npages: u64, w: u64, x0: u64, y0: u64, x1: u64, y1: u64) in desk
+    var row: [u32; 2048]
+    fb_dev_begin()
+    for y in y0 .. y1 do
+        for x in 0 .. 2048 do
+            if x >= x0 and x < x1 then row[x] <- fb_read(x as u32, y as u32) end
+        end
+        if x1 > x0 then ss_region_write(pages, npages, SS_PIXELS_AT + y * w * 4 + x0 * 4, trust @u8 &row[x0 % 2048], (x1 - x0) * 4) end
+    end
+    fb_dev_end()
+end
+
+-- Publishes what changed since the last time: the pixels, then the rectangle, then the generation; true when anything did. While a viewer has the desktop, the device's login screen goes out instead, all of it at first and then the rectangle drawn since, and the whole desktop again after it.
+proc ss_publish() -> bool in any
+    var r: SsRect
+    r.any <- false
+    sent = &ss_sent[0]
+    pages = &ss_pages[0]
+    npages = ss_region_size / 4096
+    var local = false
+    enter desk do
+        local <- fb_local_now()
+    end
+    if local then
+        var x0: u32 = 0
+        var y0: u32 = 0
+        var x1: u32 = 0
+        var y1: u32 = 0
+        var got = false
+        enter desk do
+            got <- fb_dev_dirty_take(&x0, &y0, &x1, &y1)
+        end
+        if not ss_from_dev then
+            ss_from_dev <- true
+            got <- true
+            x0 <- 0
+            y0 <- 0
+            x1 <- ss_width as u32
+            y1 <- ss_height as u32
+        end
+        if not got then return false end
+        if x1 as u64 > ss_width then x1 <- ss_width as u32 end
+        if y1 as u64 > ss_height then y1 <- ss_height as u32 end
+        if x0 >= x1 or y0 >= y1 then return false end
+        w = ss_width
+        enter desk do
+            ss_copy_dev(pages, npages, w, x0 as u64, y0 as u64, x1 as u64, y1 as u64)
+        end
+        r.x0 <- x0 as u64
+        r.y0 <- y0 as u64
+        r.x1 <- x1 as u64
+        r.y1 <- y1 as u64
+        r.any <- true
+    else
+        if ss_from_dev then
+            ss_from_dev <- false
+            for i in 0 .. SS_TILE_SLOTS do sent[i] <- 0xFFFFFFFF end
+        end
+        enter desk do
+            ss_publish_in(sent, pages, npages, &r)
+        end
+    end
+    if not r.any then return false end
+    ss_wr32(SS_H_RECT, r.x0 as u32)
+    ss_wr32(SS_H_RECT + 4, r.y0 as u32)
+    ss_wr32(SS_H_RECT + 8, (r.x1 - r.x0) as u32)
+    ss_wr32(SS_H_RECT + 12, (r.y1 - r.y0) as u32)
+    ss_gen <- ss_gen + 1
+    ss_wr64(SS_H_GEN, ss_gen)
+    ss_frames <- ss_frames + 1
+    return true
+end
+
+-- The stream
+
+proc ss_starts(p: @u8, n: u64, s: str) -> bool in any
+    if n < s.len then return false end
+    for k in 0 .. s.len do
+        if p[k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+-- The two numbers after the word region in a text frame of n bytes at p; false without them.
+proc ss_text_region(p: @u8, n: u64, off: @u64, size: @u64) -> bool in any
+    var at: u64 = 0
+    while at + 7 <= n do
+        if p[at] == 'r' and p[at + 1] == 'e' and p[at + 2] == 'g' and p[at + 3] == 'i' and p[at + 4] == 'o' and p[at + 5] == 'n' and p[at + 6] == ' ' and (at == 0 or p[at - 1] == ' ') then
+            var i = at + 7
+            var v: u64 = 0
+            var digits: u64 = 0
+            while i < n and p[i] >= '0' and p[i] <= '9' and v < 1099511627776 do
+                v <- v * 10 + (p[i] - '0') as u64
+                i <- i + 1
+                digits <- digits + 1
+            end
+            if digits == 0 or i >= n or p[i] != ' ' then return false end
+            off^ <- v
+            i <- i + 1
+            v <- 0
+            digits <- 0
+            while i < n and p[i] >= '0' and p[i] <= '9' and v < 1099511627776 do
+                v <- v * 10 + (p[i] - '0') as u64
+                i <- i + 1
+                digits <- digits + 1
+            end
+            if digits == 0 then return false end
+            size^ <- v
+            return true
+        end
+        at <- at + 1
+    end
+    return false
+end
+
+proc ss_put_dec(at: u64, v: u64) -> u64 in any
+    var d: [u8; 20]
+    var n: u64 = 0
+    var x = v
+    loop
+        d[19 - n % 20] <- ('0' as u64 + x % 10) as u8
+        n <- n + 1
+        x <- x / 10
+        if x == 0 or n >= 20 then break end
+    end
+    var w = at
+    for i in 0 .. n do
+        if w < SS_REQ_CAP then
+            ss_req[w % SS_REQ_CAP] <- d[(20 - n + i) % 20]
+            w <- w + 1
+        end
+    end
+    return w
+end
+
+proc ss_put_str(at: u64, s: str) -> u64 in any
+    var w = at
+    for i in 0 .. s.len do
+        if w < SS_REQ_CAP then
+            ss_req[w % SS_REQ_CAP] <- s.bytes[i]
+            w <- w + 1
+        end
+    end
+    return w
+end
+
+-- Keeps why the job stopped, for screen and the log.
+proc ss_note(p: @u8, n: u64) in any
+    var m = n
+    if m > SS_TEXT_CAP then m <- SS_TEXT_CAP end
+    if m > 0 then mem.copy(&ss_why[0], p, m) end
+    ss_why_n <- m
+end
+
+proc ss_close_stream() in any
+    if ss_state == SS_OPENING or ss_state == SS_FIRST or ss_state == SS_SHOWING then vm_stream_close(ss_stream) end
+end
+
+-- Tries again after SS_RETRY_TICKS, or gives up after SS_TRIES_MAX tries with the viewer's last error text, or the plain one.
+proc ss_retry(now: u64) in any
+    ss_close_stream()
+    ss_tries <- ss_tries + 1
+    if ss_tries > SS_TRIES_MAX then
+        ss_state <- SS_FAILED
+        if ss_why_n == 0 then
+            s = "the guest's daemon did not take the desktop"
+            ss_note(&s.bytes[0], s.len)
+        end
+        klog_line("desk: the guest's daemon did not take the desktop, the monitor stays with the guest")
+        return
+    end
+    ss_state <- SS_WANT
+    ss_next_tick <- now + SS_RETRY_TICKS
+end
+
+-- Keeps the viewer's error text and tries again later, since a region may be free then (0.67.0); the tries' end names the text.
+proc ss_fail(p: @u8, n: u64) in any
+    ss_note(p, n)
+    ss_retry(arch_ticks())
+end
+
+-- The size the region should have: the drawn picture's, or the device's logical size while the device shows the login screen, which is drawn at that size.
+proc ss_wanted(fbi: @FbInfo, w: @u64, h: @u64) in any
+    if fbi.local then
+        w^ <- fbi.dev_width as u64
+        h^ <- fbi.dev_height as u64
+    else
+        w^ <- fbi.width as u64
+        h^ <- fbi.height as u64
+    end
+end
+
+-- Opens the stream with "desktop <w> <h> region <bytes>" for the drawn picture's size: a header page and its rows.
+proc ss_try_open(now: u64) in any
+    if not vm_guest_alive(ss_k, ss_pid) then
+        ss_state <- SS_OFF
+        return
+    end
+    var fbi: FbInfo
+    fb_info(&fbi)
+    if not fbi.released or fbi.width == 0 then
+        ss_next_tick <- now + SS_RETRY_TICKS
+        return
+    end
+    var pw: u64 = 0
+    var ph: u64 = 0
+    ss_wanted(&fbi, &pw, &ph)
+    pitch = pw * 4
+    var n = ss_put_str(0, "desktop ")
+    n <- ss_put_dec(n, pw)
+    n <- ss_put_str(n, " ")
+    n <- ss_put_dec(n, ph)
+    n <- ss_put_str(n, " region ")
+    n <- ss_put_dec(n, (SS_PIXELS_AT + pitch * ph + 4095) & SS_PAGE_MASK)
+    var s: u64 = 0
+    code = vm_stream_open(SS_OWNER, ss_pid, 0, true, &ss_req[0], n, &s)
+    if code != VM_ASK_OK then
+        ss_retry(now)
+        return
+    end
+    ss_stream <- s
+    ss_state <- SS_OPENING
+end
+
+-- The viewer's first frame: the region it got; the region's pages are looked up in the guest's share and the header written.
+proc ss_begin_show(n: u64) in any
+    var m = n
+    if m > SS_TEXT_CAP then m <- SS_TEXT_CAP end
+    mem.copy(&ss_text[0], &ss_frame[0], m)
+    ss_text_n <- m
+    var off: u64 = 0
+    var size: u64 = 0
+    if not ss_text_region(&ss_frame[0], n, &off, &size) then
+        s = "the viewer named no region"
+        ss_fail(&s.bytes[0], s.len)
+        return
+    end
+    var fbi: FbInfo
+    fb_info(&fbi)
+    var pw: u64 = 0
+    var ph: u64 = 0
+    ss_wanted(&fbi, &pw, &ph)
+    pitch = pw * 4
+    g = &vm_guests[ss_k % VM_SLOTS]
+    i = share_find(vmshm_id(g))
+    pages = size / 4096
+    if i == SHARE_NONE or off % 4096 != 0 or pages == 0 or pages > SS_PAGES_MAX or off / 4096 + pages > share_pages(i) or size < SS_PIXELS_AT + pitch * ph then
+        s = "the viewer's region does not fit the share or the screen"
+        ss_fail(&s.bytes[0], s.len)
+        return
+    end
+    for p in 0 .. SS_PAGES_MAX do
+        if p < pages then ss_pages[p] <- share_frame(&share_table[i], off / 4096 + p) end
+    end
+    ss_region_off <- off
+    ss_region_size <- size
+    ss_header_write(pw, ph, pitch)
+    ss_frames <- 0
+    ss_last_tick <- 0
+    ss_why_n <- 0
+    ss_state <- SS_SHOWING
+    klog_line("desk: the guest shows the desktop on the monitor")
+end
+
+-- The job
+
+-- Starts the job for the guest in slot k right after the display went to it; the guest's process id is known only once it started, so the first poll reads it.
+proc screenshare_start(k: u64) in any
+    ss_k <- k
+    ss_pid <- 0
+    ss_state <- SS_WANT
+    ss_tries <- 0
+    ss_frames <- 0
+    ss_gen <- 0
+    ss_why_n <- 0
+    ss_text_n <- 0
+    ss_from_dev <- false
+    ss_next_tick <- arch_ticks() + SS_FIRST_TICKS
+end
+
+-- Ends the job when the guest in slot k ends.
+proc screenshare_stop(k: u64) in any
+    if ss_state == SS_OFF or ss_k != k then return end
+    ss_close_stream()
+    if ss_state == SS_SHOWING then klog_line("desk: the guest showing the desktop ended, the monitor is dark") end
+    ss_state <- SS_OFF
+end
+
+-- Steps the job from the main loop: the open, the viewer's first frame, then the frames it sends and the publishing of changes.
+proc screenshare_poll() in any
+    if ss_state == SS_OFF or ss_state == SS_FAILED then return end
+    now = arch_ticks()
+    if ss_state == SS_WANT then
+        if now >= ss_next_tick then
+            if ss_pid == 0 then ss_pid <- vm_pids[ss_k % VM_SLOTS] end
+            ss_try_open(now)
+        end
+        return
+    end
+    if ss_state == SS_OPENING then
+        c = vm_stream_sent(ss_stream)
+        if c == VM_ASK_OK then
+            ss_state <- SS_FIRST
+        elif c != VM_STREAM_WAIT then
+            ss_retry(now)
+        end
+        return
+    end
+    var got: u64 = 0
+    c = vm_stream_read(ss_stream, &ss_frame[0], SS_FRAME_CAP, &got)
+    if c == VM_ASK_OK and got > 0 then
+        if ss_starts(&ss_frame[0], got, "error:") then
+            ss_fail(&ss_frame[0], got)
+            return
+        end
+        if ss_state == SS_FIRST and ss_starts(&ss_frame[0], got, "desktop ") then ss_begin_show(got) end
+    elif c == VM_ASK_OK then
+        ss_retry(now)
+        return
+    elif c != VM_STREAM_WAIT then
+        ss_retry(now)
+        return
+    end
+    if ss_state != SS_SHOWING then return end
+    if now - ss_last_tick < SS_MIN_TICKS then return end
+    var fbi: FbInfo
+    fb_info(&fbi)
+    var ww: u64 = 0
+    var hh: u64 = 0
+    ss_wanted(&fbi, &ww, &hh)
+    -- The desktop changed its size (a phone's shape came or went): the viewer gets a new region of that size.
+    if ww != ss_width or hh != ss_height then
+        ss_close_stream()
+        ss_state <- SS_WANT
+        ss_tries <- 0
+        ss_next_tick <- now + SS_RESIZE_TICKS
+        klog_line("desk: the desktop changed its size, the guest is asked for a new region")
+        return
+    end
+    if ss_rd64(SS_H_SEEN) != ss_gen and now - ss_last_tick < SS_MAX_TICKS then return end
+    if ss_publish() then ss_last_tick <- now end
+end
+
+-- For screen: the job's state, the guest's process id, the frames published and, for a failure, why.
+proc screenshare_state() -> u64 in any
+    return ss_state
+end
+
+proc screenshare_pid() -> u64 in any
+    return ss_pid
+end
+
+proc screenshare_frames() -> u64 in any
+    return ss_frames
+end
+
+proc screenshare_why(out: @u8, cap: u64) -> u64 in any
+    var n = ss_why_n
+    if n > cap then n <- cap end
+    if n > 0 then mem.copy(out, &ss_why[0], n) end
+    return n
+end

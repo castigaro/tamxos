@@ -1,5 +1,6 @@
--- Host test of the PCI configuration address encoding, the ECAM arithmetic, the capability walk and the extended space over a fake config space.
+-- Host test of the ECAM arithmetic, the capability walk, the extended space and the assignment of BARs over a fake config space.
 use "../pci.tmxl"
+use "../arch/test/arch.tmxl"
 
 const FAKE_DEV: u8 = 3
 
@@ -30,10 +31,6 @@ proc set8(offset: u64, v: u8) in any
 end
 
 proc kmain(u: u64) -> u64 in boot
-    if pci_address(0, 0, 0, 0) != 0x80000000 then return 1 end
-    if pci_address(1, 2, 3, 0x3C) != 0x80011300 | 0x3C then return 2 end
-    if pci_address(0, 31, 7, 0xFF) != 0x8000FFFC then return 3 end
-
     -- ECAM: bus << 20 | dev << 15 | func << 12 | offset above the base.
     if pci_ecam_address(0xB0000000, 0, 0, 0, 0) != 0xB0000000 then return 4 end
     if pci_ecam_address(0xB0000000, 1, 2, 3, 0x104) != 0xB0113104 then return 5 end
@@ -122,5 +119,79 @@ proc kmain(u: u64) -> u64 in boot
     if cfg[1] & 0xFFFF != 7 or cfg[4] != 0xF6000000 or cfg[5] != 0xE000000C or cfg[6] != 0 or cfg[7] != 0xF000000C or cfg[8] != 0 then return 28 end
     pci_devices[1].owner <- PCI_OWNER_FREE
     if not pci_claim_framebuffer(0xEFFFF000) or pci_devices[1].owner != PCI_OWNER_TAMXOS then return 29 end
+    return test_assign()
+end
+
+-- The fake function's INTx line for pin 1 to 4.
+proc line_of(d: @PciDevice, pin: u64) -> u64 in any
+    return 34 + pin
+end
+
+-- BARs from the windows: I/O of 64 bytes, 32-bit memory of 256 bytes taking a page, 64-bit memory of 16 KiB, an unimplemented BAR and 32-bit memory of 1 MiB; then a window too small for the last one.
+proc test_assign() -> u64 in boot
+    for i in 0 .. 1024 do cfg[i] <- 0 end
+    cfg[0] <- 0x10001AF4
+    cfg[4] <- 0x1
+    cfg[6] <- 0x4
+    cfg[0x3C / 4] <- 0x0100
+    bar_mask[0] <- 0xFFFFFFC0
+    bar_mask[1] <- 0xFFFFFF00
+    bar_mask[2] <- 0xFFFFC000
+    bar_mask[3] <- 0xFFFFFFFF
+    bar_mask[4] <- 0
+    bar_mask[5] <- 0xFFF00000
+    bar_masked <- true
+    e = &pci_devices[0]
+    e.bus <- 0
+    e.dev <- FAKE_DEV
+    e.func <- 0
+    e.header <- 0
+    pci_device_count <- 1
+    var w: PciWindows
+    w.io_next <- 0x1000
+    w.io_end <- 0x10000
+    w.mem_next <- 0x10000000
+    w.mem_end <- 0x3EFF0000
+    if pci_assign(&w, line_of) != 4 then return 30 end
+    if cfg[4] != 0x1001 or cfg[5] != 0x10000000 or cfg[6] != 0x10004004 or cfg[7] != 0 or cfg[8] != 0 or cfg[9] != 0x10100000 then return 31 end
+    if cfg[1] & 0xFFFF != 3 or cfg[0x3C / 4] != 0x0123 then return 32 end
+    if e.bar[0] != 0x1001 or e.bar[2] != 0x10004004 or e.bar[5] != 0x10100000 or e.irq_line != 35 then return 33 end
+    if pci_bar_address(e, 2) != 0x10004000 or pci_bar_size(e, 2) != 0x4000 or pci_bar_size(e, 1) != 0x100 then return 34 end
+    if w.io_next != 0x1040 or w.mem_next != 0x10200000 then return 35 end
+    w.io_next <- 0x2000
+    w.io_end <- 0x2020
+    w.mem_next <- 0x20000000
+    w.mem_end <- 0x20080000
+    if pci_assign(&w, line_of) != 2 then return 36 end
+    if cfg[4] != 0x1 or cfg[5] != 0x20000000 or cfg[6] != 0x20004004 or cfg[9] != 0 or cfg[1] & 0xFFFF != 2 then return 37 end
+    if pci_window_take(&w.mem_next, w.mem_end, 0x3000) != 0 or pci_window_take(&w.mem_next, w.mem_end, 0) != 0 then return 38 end
+    -- A host bridge alone leaves no endpoint.
+    e.class <- 1
+    if pci_endpoints() != 1 then return 39 end
+    e.class <- PCI_CLASS_BRIDGE
+    if pci_endpoints() != 0 or pci_count() != 1 then return 40 end
+    return test_pi_bridge(e)
+end
+
+-- The Pi's host bridge (M93): BARs at bus addresses short of their CPU addresses, the root port opened onto bus 1 with its memory window, and DMA only below 3 GiB.
+proc test_pi_bridge(e: @PciDevice) -> u64 in boot
+    pci_use_offset(0x540000000)
+    if pci_bar_address(e, 2) != 0x560004000 or pci_bar_address(e, 0) != 0 then return 41 end
+    pci_use_offset(0)
+    if pci_bar_address(e, 2) != 0x20004000 then return 42 end
+    bar_masked <- false
+    cfg[6] <- 0x40000000
+    cfg[7] <- 0x22000000
+    cfg[1] <- 0x00100000
+    pci_bridge_open(0, FAKE_DEV, 0, 1, 1, 0xC0000000, 0x100000000)
+    if cfg[6] != 0x40010100 or cfg[7] != 0x220000F0 or cfg[8] != 0xFFF0C000 or cfg[9] != 0x0000FFF0 or cfg[1] != 0x6 then return 43 end
+    pci_bridge_open(0, FAKE_DEV, 0, 2, 3, 0x1000000, 0x1000000)
+    if cfg[6] != 0x40030200 or cfg[8] != 0x0000FFF0 then return 44 end
+    pci_use_dma(0xC0000000, true)
+    if not pci_dma_prepare(0x100000, 0x2000) or pci_dma_prepare(0xBFFFF000, 0x2000) or not pci_dma_sync(0xBFFFF000, 0x1000) then return 45 end
+    if pci_dma_sync(0xFFFFFFFFFFFFF000, 0x2000) or not pci_dma_reach(0, 0xC0000000) then return 46 end
+    pci_use_dma(0, false)
+    if not pci_dma_prepare(0x100000000, 0x1000) or not pci_dma_sync(0xFFFFFFFFFFFFF000, 0x1000) then return 47 end
+    if pci_count_class(PCI_CLASS_BRIDGE) != 1 or pci_count_class(PCI_CLASS_NETWORK) != 0 then return 48 end
     return 0
 end

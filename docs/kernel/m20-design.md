@@ -54,7 +54,7 @@ proc <p>_model(i: u64, out: @u8, cap: u64) -> u64 in any   -- model text, trimme
 ```
 
 - **Polling.** Each call waits for completion by polling, with a timeout
-  of 5 s measured with `pit_ticks()`, spinning with `cpu.pause()`. A
+  of 5 s measured with `arch_ticks()`, spinning with `cpu.pause()`. A
   wait also ends after 200 million pauses without a tick, so a stopped
   timer cannot hang it. A timeout returns false and logs once. There
   are no interrupts in this round.

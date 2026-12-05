@@ -57,7 +57,7 @@ proc_poll, before a slice of the first core: net_kick set -> net_wake_core
 a core's pump that moved something  -> IPI 51 to the first core
 ```
 
-- `net_due()`: `net_kick` is set, or `pit_ticks` differs from
+- `net_due()`: `net_kick` is set, or `arch_ticks` differs from
   `net_pump_tick`, the tick at which the timers last ran.
 - `net_pumping` lets one pump run; the others return at once.
 - `cores` counts the pumps that moved frames or records: `net N` on

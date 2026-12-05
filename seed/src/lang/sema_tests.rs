@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use super::sema::{Checked, check, check_with};
+use super::sema::{Checked, check, check_for, check_with};
+use crate::target::Target;
 use super::types::Type;
 use super::*;
 
@@ -805,6 +806,98 @@ fn restricted_ok(src: &str) -> Checked {
     check_mode(src, true).unwrap_or_else(|e| panic!("{}", e))
 }
 
+/// The program checks for x86-64 and fails with exactly `error` for aarch64 (ADR 0119).
+fn x86_only_fails(src: &str, error: &str) {
+    let mut id = 0;
+    let prog = parse_source(src, "test.tmxl", &mut id).unwrap();
+    if let Err(e) = check_for(&prog, Path::new("."), false, false, Target::X86_64) {
+        panic!("the x86-64 check failed: {}", e);
+    }
+    assert_eq!(check_for(&prog, Path::new("."), false, false, Target::Aarch64).err().as_deref(), Some(error));
+}
+
+#[test]
+fn aarch64_refuses_what_only_x86_64_has() {
+    let e = |line: u32, what: &str| format!("test.tmxl:{}: {} x86-64 only; this build targets aarch64", line, what);
+    x86_only_fails("static com: port@u8 = 0x3F8\n", &e(1, "port@ is"));
+    x86_only_fails("proc f(q: port@u16)\nend\n", &e(1, "port@ is"));
+    x86_only_fails("proc f(g: guest@u64) -> u64\n    return 0\nend\n", &e(1, "guest@ is"));
+    x86_only_fails("record F\n    a: u64\nend\nhandler h at 32 (f: @F)\n    f.a <- 1\nend\n", &e(4, "handlers are"));
+    x86_only_fails("proc f() -> u64\n    return cpu.rdmsr(0x10)\nend\n", &e(2, "cpu.rdmsr is"));
+    x86_only_fails("proc f()\n    cpu.set_cr3(0x1000)\nend\n", &e(2, "cpu.set_cr3 is"));
+    x86_only_fails("proc f() -> u64\n    return cpu.rdtsc()\nend\n", &e(2, "cpu.rdtsc is"));
+    let mut id = 0;
+    let portable = "static buf: [u8; 8]\nproc f(fb: mmio@u32, p: phys@u8) -> u64\n    cpu.cli()\n    cpu.sti()\n    cpu.pause()\n    cpu.hlt()\n    mem.set(&buf[0], 1, 8)\n    fb[0] <- 7\n    return buf[7] as u64\nend\n";
+    let prog = parse_source(portable, "test.tmxl", &mut id).unwrap();
+    check_for(&prog, Path::new("."), false, false, Target::Aarch64).unwrap();
+    let prog = parse_source("proc f()\n    cpu.wrmsr(0x10, 1)\nend\n", "test.tmxl", &mut id).unwrap();
+    assert_eq!(check_for(&prog, Path::new("."), false, true, Target::Aarch64).err().as_deref(), Some("test.tmxl:2: cpu intrinsics are not allowed in a run program"));
+    let prog = parse_source("asm proc two() -> u64\n    mov rax, 2\n    ret\nend\n", "test.tmxl", &mut id).unwrap();
+    assert_eq!(check_for(&prog, Path::new("."), false, true, Target::Aarch64).err().as_deref(), Some("test.tmxl:1: asm procedures are not allowed in a run program"));
+}
+
+#[test]
+fn aarch64_assembles_asm_procs() {
+    let mut id = 0;
+    let good = "static n: u64 = 0\nasm proc two() -> u64\n    movz x0, #2\n    ret\nend\nasm proc use_n()\n    adr x0, n\n    bl two\n.again:\n    cbnz x1, .again\n    ret\nend\n";
+    let prog = parse_source(good, "test.tmxl", &mut id).unwrap();
+    check_for(&prog, Path::new("."), false, false, Target::Aarch64).unwrap();
+    let fails = |src: &str, msg: &str| {
+        let mut id = 0;
+        let prog = parse_source(src, "test.tmxl", &mut id).unwrap();
+        assert_eq!(check_for(&prog, Path::new("."), false, false, Target::Aarch64).err().as_deref(), Some(msg), "{}", src);
+    };
+    fails("asm proc two() -> u64\n    mov rax, 2\n    ret\nend\n", "test.tmxl:1 (asm proc two):1: unknown operand 'rax'");
+    fails("proc f()\nend\nasm proc g()\n    nop\n    bl missing\nend\n", "test.tmxl:3 (asm proc g):2: undefined symbol 'missing'");
+    fails("asm proc g()\n    add x0, x1, #5000\nend\n", "test.tmxl:1 (asm proc g):1: add x0, x1, #0x1388: immediate out of range");
+    let prog = parse_source("asm proc two() -> u64\n    mov rax, 2\n    ret\nend\n", "test.tmxl", &mut id).unwrap();
+    check_for(&prog, Path::new("."), false, false, Target::X86_64).unwrap();
+}
+
+#[test]
+fn aarch64_refuses_atomics_off_their_word() {
+    let rec = "record R
+    flag: bool
+    n: u64
+    m: u64
+end
+record S
+    tag: u32
+    r: R
+end
+static r: R
+static s: S
+static rs: [R; 2]
+static ws: [u64; 4]
+";
+    let e = |line: u32, op: &str, at: u64| format!("test.tmxl:{}: atomic.{} needs an 8-byte aligned word on aarch64; this one lies at byte {} of its record", line, op, at);
+    x86_only_fails(&format!("{}proc f() -> u64
+    return atomic.load(&r.n)
+end
+", rec), &e(15, "load", 1));
+    x86_only_fails(&format!("{}proc f()
+    atomic.store(&s.r.m, 1)
+end
+", rec), &e(15, "store", 13));
+    x86_only_fails(&format!("{}proc f() -> u64
+    return atomic.add(&rs[1].n, 1)
+end
+", rec), &e(15, "add", 18));
+    x86_only_fails(&format!("{}proc f(p: @R) -> bool
+    return atomic.cas(&p.m, 0, 1)
+end
+", rec), &e(15, "cas", 9));
+    let mut id = 0;
+    let fine = format!("{}proc f(p: @R, i: u64) -> u64
+    x = atomic.load(&ws[i])
+    y = atomic.swap(&ws[2], x)
+    return atomic.load(trust @u64 p) + y
+end
+", rec);
+    let prog = parse_source(&fine, "test.tmxl", &mut id).unwrap();
+    check_for(&prog, Path::new("."), false, false, Target::Aarch64).unwrap();
+}
+
 #[test]
 fn restricted_mode_rejects_trust() {
     let e = |line: u32| format!("test.tmxl:{}: trust is not allowed in a run program", line);
@@ -939,12 +1032,18 @@ fn core_code_calls_only_core_safe_any_procedures() {
 
 #[test]
 fn core_asm_procedures_and_the_restricted_mode() {
-    let base = "static slots : [u64; 4] in core\n";
+    let base = "static slots : [u64; 4] in core\nstatic plain : u64\n";
     ok(&format!("{}asm proc enter(c: u64) in core\n    ret\nend\nproc run() in core\n    enter(1)\nend\n{}", base, KMAIN));
     fails(
-        &format!("{}asm proc raw()\n    ret\nend\nproc run() in core\n    raw()\nend\n{}", base, KMAIN),
-        "test.tmxl:6: cannot call 'raw' (context any) from context core: it is an asm procedure",
+        &format!("{}asm proc raw()\n    lea rax, [rip + plain]\n    ret\nend\nproc run() in core\n    raw()\nend\n{}", base, KMAIN),
+        "test.tmxl:8: cannot call 'raw' (context any) from context core: it is an asm procedure",
     );
+    fails(
+        &format!("{}asm proc raw()\n    call run\n    ret\nend\nproc run() in core\n    raw()\nend\n{}", base, KMAIN),
+        "test.tmxl:8: cannot call 'raw' (context any) from context core: it is an asm procedure",
+    );
+    // A body that names no static and no procedure is as safe as an intrinsic (ADR 0135).
+    ok(&format!("{}asm proc bare() -> u64\n    mov rax, 1\n    ret\nend\nproc run() in core\n    bare()\nend\n{}", base, KMAIN));
     restricted_fails("static s : u64 in core\n", "test.tmxl:1: core is not allowed in a run program");
     restricted_fails("proc f() in core\nend\n", "test.tmxl:1: core is not allowed in a run program");
 }

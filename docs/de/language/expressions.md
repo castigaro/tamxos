@@ -100,7 +100,7 @@ Prozedurtyp). Ein Static vom Typ `u16be` oder `u32be` wird als `u16` oder
   Shift-Weite modulo 64.
 - Eine Division durch null in einem konstanten Ausdruck ist „division by zero
   in constant“; zur Laufzeit löst sie den Divisionsfehler des Prozessors aus
-  (Vektor 0).
+  (Vektor 0), auf aarch64 das `brk #0xD1` des Codegenerators (ADR 0130).
 - Ein Secret-Operand macht das Ergebnis secret (siehe
   [Secret-Werte](#secret-werte)); `/` und `%` weisen Secret-Operanden
   zurück.
@@ -111,7 +111,7 @@ Prozedurtyp). Ein Static vom Typ `u16be` oder `u32be` wird als `u16` oder
   IEEE 754 es vorschreibt, auch in Konstanten.
 
 ```
-proc pci_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 in any   -- pci.tmxl
+proc pci_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 in any   -- arch/x86/pcicfg.tmxl
     return 0x80000000 | (bus as u32) << 16 | ((dev & 0x1F) as u32) << 11 | ((func & 0x07) as u32) << 8 | (offset & 0xFC) as u32
 end
 ```

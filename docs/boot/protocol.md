@@ -144,3 +144,21 @@ The kernel blob starts with the entry stub the seed compiler emits: it zeroes
 bss, loads `rsp` with the end of the kernel's own stack, pushes `rdi` and
 calls `kmain`. `kmain` never returns. It logs `kernel: firmware uefi` or
 `kernel: firmware bios`, and hands `rsdp` to ACPI.
+
+## aarch64 (M88a)
+
+On ARM, QEMU's `-kernel` loads `tamxos-arm.img` as an arm64 Linux Image
+at RAM + 2 MiB (`0x40200000` in the `virt` machine) and enters it with
+the device tree's address in x0, at EL2 or EL1. The loader
+`boot/a64.asm` fills the image's first 12 KiB: the Image header with
+`image_size`, the step from EL2 to EL1, a boot map of four levels with
+four 1 GiB blocks (device memory, then normal memory) with the MMU and
+caches on. It jumps to the kernel at `0x40203000` with x0 unchanged;
+the kernel then builds its own tables (M88b, ADR 0133). The kernel's
+boot stub zeroes bss and stack, takes its stack and calls `kmain` with
+the tree's address. Since M89a this is `main.tmxl`'s `kmain`, whose
+first step `arch_boot_start` makes the BootInfo from the tree through
+`kernel/fdt.tmxl` (`BOOT_FIRMWARE_DT`, ADR 0135); it logs `kernel:
+firmware device tree`. The image, the loader's steps and the stub are
+on [docs/kernel/m88-design.md](../kernel/m88-design.md) (ADR 0132,
+ADR 0133).

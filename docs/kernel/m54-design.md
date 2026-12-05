@@ -9,7 +9,7 @@ ADR 0074 decides the shape; this page holds the details. Version 0.35.0.
 | `kernel/winmap.tmxl` | the domain `win`: `WinHeap`, `win_setup`, `win_fresh`, `win_drop`, `win_grow`, `win_cut`, `win_clear`, `win_fill`, `win_pin`, its own walk of the tables (`win_step`, `win_leaf`) |
 | `kernel/domain.tmxl` | `domain win after mem`; `fs` and `compile` after `win` |
 | `kernel/pmm.tmxl` | `pmm_promised`, `pmm_promise`, `pmm_unpromise`, `pmm_alloc_promised_as`, `pmm_pick`, `pmm_pick_high`; the free frames less the promised ones |
-| `kernel/proc.tmxl` | `PROC_WHY_PAGE` (11), `proc_page_fault`, `proc_save_frame`, `proc_heap_map` and `proc_sys_shrink` through `win`, `proc_range_ok` pins, `Process.pins`, `proc_serve`, `proc_bsp_pages` |
+| `kernel/proc.tmxl` | `PROC_WHY_PAGE` (11), `proc_page_fault`, `proc_save_frame` (since M85c through `arch_ctx_save`), `proc_heap_map` and `proc_sys_shrink` through `win`, `proc_range_ok` pins, `Process.pins`, `proc_serve`, `proc_bsp_pages` |
 | `kernel/smp.tmxl` | `core_trap` sends a page fault back with the registers, `core_run` fills it (`core_page`), `Core.pages` |
 | `kernel/main.tmxl` | the heap records from `smp_room`, `win_setup` after `proc_init` |
 | `kernel/shell.tmxl` | `cores` shows `pages N` |
@@ -66,7 +66,7 @@ inside `compile`.
 | Where | What |
 | --- | --- |
 | first core | `proc_recover`: vector 14 with error bit 0 clear and `rip` in the window calls `proc_page_fault(f, cr2)`, which saves the frame as the context and unwinds with `PROC_WHY_PAGE`; `proc_after` calls `win_fill` and makes the entry ready, or turns it into `PROC_WHY_FAULT` |
-| other cores | `core_trap`: the same test, `core_save`, `c.fault_addr`, `core_unwind(PROC_WHY_PAGE)`; `core_run` calls `core_page` and goes on with the slice, or gives the entry back as a page fault, which the first core tries once more and then ends |
+| other cores | `core_trap`: the same test, `core_save` (since M85c through `arch_ctx_save`), `c.fault_addr`, `core_unwind(PROC_WHY_PAGE)`; `core_run` calls `core_page` and goes on with the slice, or gives the entry back as a page fault, which the first core tries once more and then ends |
 
 A fault on a present page (error bit 0 set), outside the charged heap
 or in kernel code is what it was before. The registers go back exactly

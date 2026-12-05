@@ -19,9 +19,9 @@ controller**; it calls the decoders and state machines directly.
 
 ## PS/2, key maps and the local console (agent A)
 
-### `kernel/ps2.tmxl` – the i8042 controller
+### `kernel/arch/x86/ps2.tmxl` – the i8042 controller
 
-- `ps2_init() -> bool in boot` sets up the controller with bounded waits
+- `ps2_init() -> bool in boot` (since M85c `arch_input_init`) sets up the controller with bounded waits
   (no loop may hang the boot when the controller or a device is missing):
   1. Disable both ports.
   2. Flush the output buffer.
@@ -36,8 +36,8 @@ controller**; it calls the decoders and state machines directly.
 - Handlers at vector 33 (IRQ 1) and 44 (IRQ 12) read port 0x60 into one
   ring of 256 bytes per device and send the end of interrupt. IRQ 12
   needs the cascade line (`pic_enable` takes care of it). Remove
-  `irq_default_33` and `irq_default_44` from `kernel/irq_defaults.tmxl`.
-- `ps2_key_byte(out: @u8) -> bool` and `ps2_mouse_byte(out: @u8) -> bool`
+  `irq_default_33` and `irq_default_44` from `kernel/arch/x86/irq_defaults.tmxl`.
+- `ps2_key_byte(out: @u8) -> bool` (since M85c `arch_kbd_byte`) and `ps2_mouse_byte(out: @u8) -> bool` (since M85c `arch_mouse_byte`)
   take bytes from the rings in thread context. Counters for dropped bytes
   are fine.
 
@@ -192,13 +192,13 @@ controller**; it calls the decoders and state machines directly.
 
 ## Reboot, shell commands, container and scripts (agent C)
 
-- `kernel/power.tmxl`:
+- `kernel/power.tmxl` (the reset since M85c in `kernel/arch/x86/reset.tmxl`):
   - `power_request_reboot(ticks: u64) in any` arms a reboot that many
     timer ticks later.
   - `power_poll() in thread` (main loop) does nothing until then, then
     runs `fs_sync()`, reports `kernel: rebooting` and calls
     `power_reset()`.
-  - `power_reset() in any` disables interrupts and tries, in this
+  - `power_reset() in any` (since M85c `arch_reset`) disables interrupts and tries, in this
     order:
     1. the reset control register (port 0xCF9: 0x02, then 0x06);
     2. the 8042 pulse (wait for an empty input buffer, write 0xFE to

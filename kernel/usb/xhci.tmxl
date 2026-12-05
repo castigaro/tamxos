@@ -1,9 +1,8 @@
 -- xHCI host controller driver: rings, slots, control, interrupt and bulk transfers and root ports for up to four controllers, polled from the main loop.
 
 use "../pci.tmxl"
-use "../pit.tmxl"
 use "../pmm.tmxl"
-use "../intr.tmxl"
+use "../irq.tmxl"
 use "../serial.tmxl"
 use "../klog.tmxl"
 use "../domain.tmxl"
@@ -104,6 +103,9 @@ const XHCI_TRB_SETUP: u32 = 2
 const XHCI_TRB_DATA: u32 = 3
 const XHCI_TRB_STATUS: u32 = 4
 const XHCI_TRB_LINK: u32 = 6
+-- An isochronous TD's TRB and its bit that starts it as soon as possible, after the one before (M95).
+const XHCI_TRB_ISOCH: u32 = 5
+const XHCI_TRB_SIA: u32 = 0x80000000
 const XHCI_TRB_ENABLE_SLOT: u32 = 9
 const XHCI_TRB_DISABLE_SLOT: u32 = 10
 const XHCI_TRB_ADDRESS: u32 = 11
@@ -118,10 +120,12 @@ const XHCI_EV_PORT: u32 = 34
 
 const XHCI_CC_SUCCESS: u32 = 1
 const XHCI_CC_SHORT: u32 = 13
+const XHCI_CC_UNDERRUN: u32 = 14
 const XHCI_CC_STOPPED: u32 = 26
 const XHCI_CC_STOPPED_LEN: u32 = 27
 
 const XHCI_EP_CONTROL: u32 = 4
+const XHCI_EP_ISOCH_OUT: u32 = 1
 const XHCI_EP_INT_OUT: u32 = 3
 const XHCI_EP_INT_IN: u32 = 7
 const XHCI_EP_BULK_OUT: u32 = 2
@@ -131,6 +135,13 @@ const XHCI_EP_CERR: u32 = 6
 -- 64 TRBs per ring of 1 KiB, the last one a Link TRB on command and transfer rings.
 const XHCI_TRBS: u64 = 64
 const XHCI_RING_BYTES: u64 = 1024
+-- The controller's one isochronous ring: 256 TRBs in a page, so a sound card can hold about 250 TDs.
+const XHCI_ISO_TRBS: u64 = 256
+const XHCI_ISO_BYTES: u64 = 4096
+-- Every 8th isochronous TD interrupts on completion, so a sound card adds 125 events a second.
+const XHCI_ISO_IOC_EVERY: u64 = 8
+-- The event ring: 256 entries in a page, room for two seconds of a sound card's and a mouse's events while the main loop waits.
+const XHCI_EVENT_TRBS: u64 = 256
 const XHCI_RINGS_PER_SLOT: u64 = 3
 -- Rings 3 and 4 of a slot are its bulk endpoints, from a pool of four pairs per controller.
 const XHCI_SLOT_RINGS: u64 = 5
@@ -144,20 +155,21 @@ const XHCI_INT_MAX: u64 = 64
 const XHCI_PAGE: u64 = 4096
 const XHCI_DRAIN_MAX: u64 = 256
 
--- Layout of one controller's 100 KiB area: device contexts, transfer rings, input context, command ring, event ring, bounce buffers, DCBAA, ERST, bulk rings.
+-- Layout of one controller's 108 KiB area: device contexts, transfer rings, input context, command ring, bounce buffers, DCBAA, ERST, bulk rings, the isochronous ring, the event ring.
 const XHCI_OFF_DEVCTX: u64 = 0
 const XHCI_DEVCTX_BYTES: u64 = 2048
 const XHCI_OFF_RINGS: u64 = 32768
 const XHCI_OFF_INPUT: u64 = 81920
 const XHCI_OFF_CMD: u64 = 86016
-const XHCI_OFF_EVENT: u64 = 87040
 const XHCI_OFF_BOUNCE: u64 = 88064
 const XHCI_OFF_DCBAA: u64 = 89088
 const XHCI_OFF_ERST: u64 = 89344
 const XHCI_OFF_IBOUNCE: u64 = 89408
 const XHCI_OFF_BULK: u64 = 94208
-const XHCI_AREA: u64 = 102400
-const XHCI_DMA_SIZE: u64 = 413696
+const XHCI_OFF_ISO: u64 = 102400
+const XHCI_OFF_EVENT: u64 = 106496
+const XHCI_AREA: u64 = 110592
+const XHCI_DMA_SIZE: u64 = 446464
 const XHCI_MAP_MIN: u64 = 0x10000
 
 const XHCI_COMMAND_MS: u64 = 1000
@@ -224,9 +236,13 @@ record XhciCtrl
     blk_done  : bool
     blk_code  : u32
     blk_bytes : u64
+    -- Isochronous TDs missed or not played since the start (M95).
+    iso_misses : u64
+    -- The slot whose isochronous endpoint has the controller's isochronous ring, 0 for none.
+    iso_slot   : u64
 end
 
--- Ring 0 is endpoint 0, rings 1 and 2 serve interrupt endpoints, rings 3 and 4 bulk endpoints; dci 0 marks a free ring.
+-- Ring 0 is endpoint 0, rings 1 and 2 serve interrupt and isochronous endpoints, rings 3 and 4 bulk endpoints; dci 0 marks a free ring.
 record XhciSlot
     used   : bool
     enq    : [u64; 5]
@@ -238,6 +254,11 @@ record XhciSlot
     halted : [bool; 5]
     mps    : [u64; 5]
     pool   : u64
+    -- Rings of an isochronous endpoint and how many of their TDs the controller still holds (M95).
+    iso    : [bool; 5]
+    iso_q  : [u64; 5]
+    -- The position of the next isochronous TD the controller completes.
+    iso_done : [u64; 5]
 end
 
 record XhciWait
@@ -249,7 +270,7 @@ end
 static xhci_ctrls : [XhciCtrl; 4] in usb
 static xhci_slots : [XhciSlot; 64] in usb
 static xhci_n : u64 in usb
-static xhci_dma : [u8; 413696] in usb
+static xhci_dma : [u8; 446464] in usb
 static xhci_dma_base : u64 in usb
 static xhci_irqs : u64 shared
 static xhci_msg : [u8; 120] in usb
@@ -270,7 +291,7 @@ proc xhci_done_none(c: u64, slot: u64, dci: u64, bytes: u64, ok: bool) in usb
 end
 
 proc usb_ticks() -> u64 in usb
-    return pit_ticks()
+    return arch_ticks()
 end
 
 proc usb_klog(p: @u8, n: u64) in usb
@@ -290,6 +311,11 @@ proc xhci_msi_none(d: @PciDevice, vector: u8) -> bool in usb
     return false
 end
 
+-- DMA memory needs no preparing on a host whose devices snoop the caches; kmain points the hook at pci_dma_prepare (M93).
+proc xhci_dma_ready(addr: u64, size: u64) -> bool in usb
+    return true
+end
+
 -- MSI, or MSI-X entry 0 for interrupter 0 when the controller has only MSI-X, as QEMU's qemu-xhci does.
 proc xhci_msi_or_msix(d: @PciDevice, vector: u8) -> bool in any
     if pci_msi_enable(d, vector) then return true end
@@ -304,12 +330,15 @@ static xhci_clock : proc() -> u64 in usb in usb = usb_ticks
 static xhci_log : proc(@u8, u64) in usb in usb = usb_klog
 static xhci_alloc : proc(u64) -> u64 in usb in usb = xhci_dma_alloc
 static xhci_msi : proc(@PciDevice, u8) -> bool in usb in usb = xhci_msi_none
+static xhci_dma_prep : proc(u64, u64) -> bool in usb in usb = xhci_dma_ready
+-- A bulk transfer's buffer before the transfer and after one into it; kmain points it at pci_dma_sync.
+static xhci_dma_sync : proc(u64, u64) -> bool in usb in usb = xhci_dma_ready
 static xhci_done : proc(u64, u64, u64, u64, bool) in usb in usb = xhci_done_none
 
-handler xhci_msi_irq at 50 (f: @IrqFrame)
+-- The controllers' interrupt, attached to vector 50; the main loop polls the event rings.
+proc xhci_irq() in irq
     irq_wake()
     atomic.add(&xhci_irqs, 1)
-    intr_eoi_vector()
 end
 
 proc xhci_msg_str(s: str) in usb
@@ -379,7 +408,7 @@ end
 
 -- Timer ticks that cover ms milliseconds in full: one more than the rounded-up count, since the first tick may come at once; 100 Hz when the timer is not set up.
 proc xhci_ticks(ms: u64) -> u64 in any
-    var hz = timer_rate()
+    var hz = arch_tick_hz()
     if hz == 0 then hz <- 100 end
     return (ms * hz + 999) / 1000 + 1
 end
@@ -461,9 +490,12 @@ proc xhci_slot_of(c: u64, slot: u64) -> @XhciSlot in usb
 end
 
 proc xhci_ring(x: @XhciCtrl, slot: u64, r: u64) -> u64 in usb
+    s = &xhci_slots[x.index * XHCI_MAX_SLOTS + slot - 1]
     if r >= XHCI_BULK_RING then
-        s = &xhci_slots[x.index * XHCI_MAX_SLOTS + slot - 1]
         return x.area + XHCI_OFF_BULK + (s.pool * 2 + r - XHCI_BULK_RING) * XHCI_RING_BYTES
+    end
+    if r > 0 and s.iso[r] then
+        return x.area + XHCI_OFF_ISO
     end
     return x.area + XHCI_OFF_RINGS + ((slot - 1) * XHCI_RINGS_PER_SLOT + r) * XHCI_RING_BYTES
 end
@@ -476,17 +508,28 @@ proc xhci_devctx(x: @XhciCtrl, slot: u64) -> u64 in usb
     return x.area + XHCI_OFF_DEVCTX + (slot - 1) * XHCI_DEVCTX_BYTES
 end
 
--- Empties ring r of a slot for a fresh start with cycle 1.
+-- Empties ring r of a slot for a fresh start with cycle 1; an isochronous ring goes back to the controller.
 proc xhci_ring_reset(x: @XhciCtrl, s: @XhciSlot, slot: u64, r: u64) in usb
+    if r > 0 and r < XHCI_BULK_RING and s.iso[r] and x.iso_slot == slot then
+        x.iso_slot <- 0
+    end
+    s.iso[r] <- false
     mem.set(trust @u8 xhci_ring(x, slot, r), 0, XHCI_RING_BYTES)
     s.enq[r] <- 0
     s.cycle[r] <- 1
     s.busy[r] <- false
     s.halted[r] <- false
+    s.iso_q[r] <- 0
+    s.iso_done[r] <- 0
 end
 
 -- Writes one TRB with the producer cycle, the control dword last, and steps over the Link TRB at the end, which keeps a chained TD's chain bit; returns the TRB's address.
 proc xhci_ring_put(ring: u64, enq: @u64, cycle: @u32, param: u64, status: u32, control: u32) -> u64 in usb
+    return xhci_ring_put_in(ring, XHCI_TRBS, enq, cycle, param, status, control)
+end
+
+-- xhci_ring_put on a ring of trbs TRBs.
+proc xhci_ring_put_in(ring: u64, trbs: u64, enq: @u64, cycle: @u32, param: u64, status: u32, control: u32) -> u64 in usb
     idx = enq^
     at = ring + idx * 16
     trb = trust @u32 at
@@ -495,7 +538,7 @@ proc xhci_ring_put(ring: u64, enq: @u64, cycle: @u32, param: u64, status: u32, c
     trb[2] <- status
     trb[3] <- control | cycle^
     var next = idx + 1
-    if next == XHCI_TRBS - 1 then
+    if next == trbs - 1 then
         link = trust @u32 (ring + next * 16)
         link[0] <- ring as u32
         link[1] <- (ring >> 32) as u32
@@ -578,6 +621,21 @@ proc xhci_transfer_event(x: @XhciCtrl, p: u64, status: u32, control: u32) in usb
         return
     end
     for r in 1 .. XHCI_RINGS_PER_SLOT do
+        -- An event on an isochronous ring completes every TD up to the one it names, played or missed; a ring underrun says the controller holds none.
+        if s.dci[r] == dci and s.iso[r] then
+            ring = xhci_ring(x, slot, r)
+            if code == XHCI_CC_UNDERRUN then
+                s.iso_q[r] <- 0
+                s.iso_done[r] <- s.enq[r]
+            elif p >= ring and p < ring + (XHCI_ISO_TRBS - 1) * 16 then
+                at = (p - ring) / 16
+                n = (at + XHCI_ISO_TRBS - 1 - s.iso_done[r]) % (XHCI_ISO_TRBS - 1) + 1
+                if n >= s.iso_q[r] then s.iso_q[r] <- 0 else s.iso_q[r] <- s.iso_q[r] - n end
+                s.iso_done[r] <- (at + 1) % (XHCI_ISO_TRBS - 1)
+            end
+            if code != XHCI_CC_SUCCESS and code != XHCI_CC_SHORT and code != XHCI_CC_UNDERRUN then x.iso_misses <- x.iso_misses + 1 end
+            return
+        end
         if s.dci[r] == dci and s.busy[r] then
             s.busy[r] <- false
             ok = code == XHCI_CC_SUCCESS or code == XHCI_CC_SHORT
@@ -612,7 +670,7 @@ proc xhci_event(x: @XhciCtrl) -> bool in usb
     p = trb[0] as u64 | (trb[1] as u64) << 32
     status = trb[2]
     x.ev_deq <- x.ev_deq + 1
-    if x.ev_deq == XHCI_TRBS then
+    if x.ev_deq == XHCI_EVENT_TRBS then
         x.ev_deq <- 0
         x.ev_cycle <- x.ev_cycle xor 1
     end
@@ -800,6 +858,7 @@ proc xhci_slot_enable(c: u64) -> u64 in usb
         s.dci[r] <- 0
         s.busy[r] <- false
         s.halted[r] <- false
+        s.iso[r] <- false
         s.mps[r] <- 0
     end
     for r in 0 .. XHCI_RINGS_PER_SLOT do
@@ -818,9 +877,11 @@ proc xhci_slot_disable(c: u64, slot: u64) in usb
     x = &xhci_ctrls[c]
     xhci_command(x, 0, XHCI_TRB_DISABLE_SLOT << 10 | (slot as u32) << 24)
     s.used <- false
+    if x.iso_slot == slot then x.iso_slot <- 0 end
     for r in 0 .. XHCI_SLOT_RINGS do
         s.dci[r] <- 0
         s.busy[r] <- false
+        s.iso[r] <- false
     end
     if s.pool < XHCI_BULK_PAIRS then x.bulk_used <- x.bulk_used & ~(1 << s.pool) end
     s.pool <- XHCI_POOL_NONE
@@ -992,6 +1053,79 @@ proc xhci_open_interrupt(c: u64, slot: u64, address: u8, mps: u64, interval: u8,
     return dci
 end
 
+-- Configure Endpoint for an isochronous OUT endpoint on a free ring of the slot, which takes the controller's isochronous ring of 256 TRBs, its TDs one interval each of up to mps bytes (M95); the DCI, 0 on failure, also when another slot holds the isochronous ring.
+proc xhci_open_isoch(c: u64, slot: u64, address: u8, mps: u64, interval: u8, speed: u64) -> u64 in usb
+    s = xhci_slot_of(c, slot)
+    num = (address & 0xF) as u64
+    if s == 0 or num == 0 or address & 0x80 != 0 or mps == 0 or mps > 1024 then return 0 end
+    x = &xhci_ctrls[c]
+    dci = num * 2
+    var r: u64 = 0
+    var reopen = false
+    for k in 1 .. XHCI_RINGS_PER_SLOT do
+        if r == 0 and s.dci[k] == dci then
+            r <- k
+            reopen <- true
+        end
+    end
+    for k in 1 .. XHCI_RINGS_PER_SLOT do
+        if r == 0 and s.dci[k] == 0 then r <- k end
+    end
+    if r == 0 then return 0 end
+    xhci_ring_reset(x, s, slot, r)
+    if x.iso_slot != 0 then return 0 end
+    s.iso[r] <- true
+    mem.set(trust @u8 (x.area + XHCI_OFF_ISO), 0, XHCI_ISO_BYTES)
+    s.dci[r] <- dci
+    s.mps[r] <- mps
+    dw1 = XHCI_EP_ISOCH_OUT << 3 | (mps as u32) << 16
+    if not xhci_configure_ep(x, slot, r, dci, reopen, xhci_interval(interval, speed) << 16, dw1, (mps as u32) | (mps as u32) << 16) then
+        s.iso[r] <- false
+        s.dci[r] <- 0
+        return 0
+    end
+    x.iso_slot <- slot
+    return dci
+end
+
+-- The ring of the isochronous endpoint dci of the slot, 0 for none.
+proc xhci_iso_ring(s: @XhciSlot, dci: u64) -> u64 in usb
+    for k in 1 .. XHCI_RINGS_PER_SLOT do
+        if s.dci[k] == dci and s.iso[k] then return k end
+    end
+    return 0
+end
+
+-- How many TDs the controller still holds on the isochronous endpoint; 0 for none.
+proc xhci_iso_queued(c: u64, slot: u64, dci: u64) -> u64 in usb
+    s = xhci_slot_of(c, slot)
+    if s == 0 then return 0 end
+    r = xhci_iso_ring(s, dci)
+    if r == 0 then return 0 end
+    return s.iso_q[r]
+end
+
+-- Queues one TD of len bytes at addr on the isochronous endpoint, started after the one before, every 8th interrupting on completion, and rings the doorbell; false without the endpoint or with a full ring.
+proc xhci_iso_put(c: u64, slot: u64, dci: u64, addr: u64, len: u64) -> bool in usb
+    s = xhci_slot_of(c, slot)
+    if s == 0 then return false end
+    r = xhci_iso_ring(s, dci)
+    if r == 0 or s.iso_q[r] >= XHCI_ISO_TRBS - 8 then return false end
+    x = &xhci_ctrls[c]
+    var control = XHCI_TRB_ISOCH << 10 | XHCI_TRB_ISP | XHCI_TRB_SIA
+    if s.enq[r] % XHCI_ISO_IOC_EVERY == XHCI_ISO_IOC_EVERY - 1 then control <- control | XHCI_TRB_IOC end
+    xhci_ring_put_in(xhci_ring(x, slot, r), XHCI_ISO_TRBS, &s.enq[r], &s.cycle[r], addr, len as u32, control)
+    s.iso_q[r] <- s.iso_q[r] + 1
+    xhci_doorbell(x, slot, dci)
+    return true
+end
+
+-- The isochronous TDs the controller missed or could not play since it started.
+proc xhci_iso_misses(c: u64) -> u64 in usb
+    if c >= xhci_n then return 0 end
+    return xhci_ctrls[c].iso_misses
+end
+
 -- Configure Endpoint that adds endpoint dci on ring r with the given context dwords 0, 1 and 4, dropping it first when it is reopened.
 proc xhci_configure_ep(x: @XhciCtrl, slot: u64, r: u64, dci: u64, reopen: bool, dw0: u32, dw1: u32, dw4: u32) -> bool in usb
     var drop: u32 = 0
@@ -1080,6 +1214,7 @@ proc xhci_bulk(c: u64, slot: u64, dci: u64, buf: @u8, len: u64) -> i64 in usb
     dir_in = dci % 2 == 1
     ring = xhci_ring(x, slot, r)
     start = trust u64 buf
+    if not xhci_dma_sync(start, len) then return -1 end
     room = XHCI_BULK_MAX - (start & (XHCI_BULK_MAX - 1))
     var n0 = len
     if n0 > room then n0 <- room end
@@ -1131,6 +1266,7 @@ proc xhci_bulk(c: u64, slot: u64, dci: u64, buf: @u8, len: u64) -> i64 in usb
         return -1
     end
     if x.blk_code != XHCI_CC_SUCCESS then return -1 end
+    if dir_in then xhci_dma_sync(start, len) end
     return x.blk_bytes as i64
 end
 
@@ -1277,6 +1413,7 @@ proc xhci_scratchpads(x: @XhciCtrl, count: u64) -> bool in usb
     base = xhci_alloc(pages)
     if base == 0 then return false end
     if not x.ac64 and base + pages * XHCI_PAGE > 0x100000000 then return false end
+    if not xhci_dma_prep(base, pages * XHCI_PAGE) then return false end
     mem.set(trust @u8 base, 0, pages * XHCI_PAGE)
     list = trust @u64 base
     for k in 0 .. count do
@@ -1379,7 +1516,7 @@ proc xhci_setup(n: u64, pci_index: u64, d: @PciDevice) -> bool in usb
     erst = trust @u32 (x.area + XHCI_OFF_ERST)
     erst[0] <- event as u32
     erst[1] <- (event >> 32) as u32
-    erst[2] <- XHCI_TRBS as u32
+    erst[2] <- XHCI_EVENT_TRBS as u32
     x.ev_deq <- 0
     x.ev_cycle <- 1
     xhci_write32(x.rt + XHCI_RT_ERSTSZ, 1)
@@ -1445,7 +1582,7 @@ proc xhci_port_state(x: @XhciCtrl, training: @bool) -> u64 in usb
 end
 
 proc xhci_ms_of(ticks: u64) -> u64 in usb
-    var hz = timer_rate()
+    var hz = arch_tick_hz()
     if hz == 0 then hz <- 100 end
     return ticks * 1000 / hz
 end
@@ -1574,10 +1711,21 @@ end
 -- Sets up every xHCI controller, up to four; returns how many run.
 -- The PCI part stays the first core's at boot: memory and bus mastering on, then the controller is set up inside the domain.
 proc xhci_init() -> u64 in boot
+    arch_irq_attach(XHCI_VECTOR as u64, xhci_irq)
     enter usb do
         xhci_n <- 0
         xhci_dma_base <- (trust u64 &xhci_dma[0] + XHCI_PAGE - 1) & ~(XHCI_PAGE - 1)
     end
+    var ready = true
+    enter usb do
+        ready <- xhci_dma_prep(xhci_dma_base, XHCI_MAX_CTRLS * XHCI_AREA)
+        if not ready then
+            xhci_msg_len <- 0
+            xhci_msg_str("usb: the controllers' memory is beyond what devices reach")
+            xhci_msg_end()
+        end
+    end
+    if not ready then return 0 end
     var n: u64 = 0
     var found: u64 = 0
     for i in 0 .. pci_count() do

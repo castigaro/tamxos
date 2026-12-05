@@ -130,8 +130,10 @@ Threads.
   das eine Lösung verwendet, hat einen eigenen Namen (`10-bits.tmxl`) und kein
   erwartetes Ergebnis; prüfen Sie es mit `tamxlc check`.
 - Die Lösungen von Lektion 12 verwenden die echte Kernel-Shell
-  (`use "../../../kernel/shell.tmxl"`) und übersetzen daher die gesamte Shell
-  mit dem Compiler und dem Netzwerk-Stack dahinter.
+  (`use "../../../kernel/shell.tmxl"`) mit den x86-Prozeduren hinter ihren
+  `arch_*`-Namen, mit dem Wechsel und den Kernen, die die Shell erreicht
+  (`use "../../../kernel/arch/x86/kernel.tmxl"`), und übersetzen
+  daher die gesamte Shell mit dem Compiler und dem Netzwerk-Stack dahinter.
 
 Versuchen Sie eine Übung, bevor Sie nachsehen; ein falsches Ergebnis oder
 eine Fehlermeldung gehört zur Übung.

@@ -1,0 +1,129 @@
+-- The PL011 UART that the device tree's stdout-path names, the aarch64 side of arch_serial_init and arch_serial_out (M88a, ADR 0132), and its receive interrupt that fills a ring for the shell (M88c, ADR 0134); or the Raspberry Pi's mini UART, which the console polls (M91a, ADR 0139).
+
+const PL011_DR: u64 = 0
+const PL011_FR: u64 = 6
+const PL011_LCRH: u64 = 11
+const PL011_CR: u64 = 12
+const PL011_IMSC: u64 = 14
+const PL011_ICR: u64 = 17
+-- FR's bits for an empty receive FIFO and a full transmit FIFO.
+const PL011_FR_RXFE: u32 = 0x10
+const PL011_FR_TXFF: u32 = 0x20
+-- LCRH: eight data bits and the FIFOs; CR: the UART with its transmitter and receiver.
+const PL011_LCRH_8_FIFO: u32 = 0x70
+const PL011_CR_ON: u32 = 0x301
+-- IMSC and ICR: the receive and the receive timeout interrupt.
+const PL011_RX_INTS: u32 = 0x50
+const A64_RX_SIZE: u64 = 256
+-- The mini UART's data and line status registers as u32 indices, and the status bits for a received byte and room to send; the firmware sets its speed.
+const MINI_IO: u64 = 0
+const MINI_LSR: u64 = 5
+const MINI_LSR_READY: u32 = 0x1
+const MINI_LSR_EMPTY: u32 = 0x20
+
+static pl011 : mmio@u32
+static pl011_base : u64
+static pl011_on : bool
+-- Received bytes: the interrupt advances the head, the reader the tail.
+static a64_rx : [u8; 256]
+static a64_rx_head : u64
+static a64_rx_tail : u64
+static a64_rx_irq : u64
+static a64_rx_listening : bool
+-- The console is the mini UART at pl011's address rather than a PL011.
+static a64_mini : bool
+
+-- Points the serial console at the PL011 whose registers start at base, none for 0.
+proc a64_uart_set(base: u64) in any
+    pl011 <- trust mmio@u32 base
+    pl011_base <- base
+    pl011_on <- base != 0
+    a64_mini <- false
+end
+
+-- Points the serial console at the mini UART whose registers start at base, as the firmware set it up.
+proc a64_uart_set_mini(base: u64) in any
+    a64_uart_set(base)
+    a64_mini <- base != 0
+end
+
+proc a64_uart_is_mini() -> bool in any
+    return a64_mini
+end
+
+proc a64_uart_base() -> u64 in any
+    return pl011_base
+end
+
+proc a64_uart_irq() -> u64 in any
+    return a64_rx_irq
+end
+
+proc arch_serial_init() in any
+    if not pl011_on or a64_mini then return end
+    pl011[PL011_CR] <- 0
+    pl011[PL011_LCRH] <- PL011_LCRH_8_FIFO
+    pl011[PL011_CR] <- PL011_CR_ON
+end
+
+-- Waits while the transmit FIFO is full and sends one byte.
+proc arch_serial_out(c: u8) in any
+    if not pl011_on then return end
+    if a64_mini then
+        while pl011[MINI_LSR] & MINI_LSR_EMPTY == 0 do cpu.pause() end
+        pl011[MINI_IO] <- c as u32
+        return
+    end
+    while pl011[PL011_FR] & PL011_FR_TXFF != 0 do cpu.pause() end
+    pl011[PL011_DR] <- c as u32
+end
+
+-- Moves the received bytes into the ring; bytes beyond a full ring are dropped. The interrupt is cleared before the FIFO is emptied, so a byte that arrives meanwhile raises it again; QEMU's PL011 has no receive timeout that would catch it.
+proc a64_uart_rx() in irq
+    pl011[PL011_ICR] <- PL011_RX_INTS
+    while pl011[PL011_FR] & PL011_FR_RXFE == 0 do
+        c = (pl011[PL011_DR] & 0xFF) as u8
+        head = a64_rx_head
+        if head - a64_rx_tail < A64_RX_SIZE then
+            a64_rx[head % A64_RX_SIZE] <- c
+            atomic.store(&a64_rx_head, head + 1)
+        end
+    end
+end
+
+-- Takes received bytes through GIC interrupt intid from now on; false without a UART.
+proc a64_uart_listen(intid: u64, edge: bool) -> bool in boot
+    if not pl011_on or a64_mini or not a64_gic_attach(intid, a64_uart_rx) then return false end
+    a64_rx_irq <- intid
+    pl011[PL011_ICR] <- PL011_RX_INTS
+    pl011[PL011_IMSC] <- PL011_RX_INTS
+    a64_gic_enable(intid, edge)
+    a64_rx_listening <- true
+    return true
+end
+
+-- True when a received byte waits; without the interrupt it asks the FIFO.
+proc a64_uart_waiting() -> bool in any
+    if a64_mini then return pl011[MINI_LSR] & MINI_LSR_READY != 0 end
+    if not a64_rx_listening then return pl011_on and pl011[PL011_FR] & PL011_FR_RXFE == 0 end
+    return atomic.load(&a64_rx_head) != a64_rx_tail
+end
+
+-- The next received byte; false when none waits.
+proc a64_uart_read(out: @u8) -> bool in any
+    if a64_mini then
+        if pl011[MINI_LSR] & MINI_LSR_READY == 0 then return false end
+        out^ <- (pl011[MINI_IO] & 0xFF) as u8
+        return true
+    end
+    if not a64_rx_listening then
+        if not pl011_on or pl011[PL011_FR] & PL011_FR_RXFE != 0 then return false end
+        out^ <- (pl011[PL011_DR] & 0xFF) as u8
+        return true
+    end
+    tail = a64_rx_tail
+    if atomic.load(&a64_rx_head) == tail then return false end
+    out^ <- a64_rx[tail % A64_RX_SIZE]
+    a64_rx_tail <- tail + 1
+    return true
+end

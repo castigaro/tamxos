@@ -157,3 +157,23 @@ Er nullt bss, lädt `rsp` mit dem Ende des kerneleigenen Stacks, legt `rdi` auf
 den Stack und ruft `kmain` auf. `kmain` kehrt nie zurück. Es meldet
 `kernel: firmware uefi` oder `kernel: firmware bios` und reicht `rsdp` an
 ACPI weiter.
+
+## aarch64 (M88a)
+
+Auf ARM lädt `-kernel` von QEMU `tamxos-arm.img` als arm64-Linux-Image
+bei RAM + 2 MiB (`0x40200000` in der Maschine `virt`) und springt es mit
+der Adresse des Device Tree in x0 an, auf EL2 oder EL1. Der Lader
+`boot/a64.asm` füllt die ersten 12 KiB des Image: den Image-Kopf mit
+`image_size`, den Schritt von EL2 nach EL1, eine vierstufige
+Boot-Abbildung mit vier Blöcken zu 1 GiB (Gerätespeicher, dann normaler
+Speicher) mit MMU und Caches. Er springt mit unverändertem x0 zum Kernel
+bei `0x40203000`; danach baut der Kernel eigene Tabellen (M88b, ADR
+0133).
+Der Boot-Stub des Kernels nullt bss und Stack, nimmt seinen Stack und
+ruft `kmain` mit der Adresse des Baums auf. Seit M89a ist das `kmain`
+aus `main.tmxl`, dessen erster Schritt `arch_boot_start` aus dem Baum
+über `kernel/fdt.tmxl` die BootInfo macht (`BOOT_FIRMWARE_DT`, ADR
+0135); es schreibt `kernel: firmware device tree`. Das Image, die Schritte des
+Laders und der Stub stehen auf
+[docs/kernel/m88-design.md](../kernel/m88-design.md) (ADR 0132, ADR
+0133).

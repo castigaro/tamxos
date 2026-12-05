@@ -11,8 +11,8 @@ Verknüpfungen des Nutzers.
 
 | Datei | Was |
 | --- | --- |
-| `kernel/vmargs.tmxl` | `VmStartArgs`, `vmargs_parse`, `vmargs_merge`, `vmargs_format`, `vmargs_text`, die Codes `VMARGS_*` |
-| `kernel/shellvm.tmxl` | `shell_vm_defaults` liest `/vm/<name>/start`; `shell_vm_start` legt die Zeile darüber; `shell_vm_default`; die Usage-Zeile |
+| `kernel/virt/vmargs.tmxl` | `VmStartArgs`, `vmargs_parse`, `vmargs_merge`, `vmargs_format`, `vmargs_text`, die Codes `VMARGS_*` |
+| `kernel/virt/shellvm.tmxl` | `shell_vm_defaults` liest `/vm/<name>/start`; `shell_vm_start` legt die Zeile darüber; `shell_vm_default`; die Usage-Zeile |
 | `kernel/shell.tmxl` | `SHELL_HIST_MAX` 200, `shell_hist_load`, `shell_hist_save`, `shell_hist_push`, `shell_hist_path`, `shell_cmd_history`, `shell_hist_persist`, `shell_hist_buf` |
 | `kernel/term.tmxl` | die Auswahl: `sel_a`, `sel_b`, `sel_drawn_a`, `sel_drawn_b`; `term_select`, `term_select_none`, `term_cell_at`, `term_sel_text`; `term_flush` zeichnet gewählte Zellen invertiert |
 | `kernel/desktop.tmxl` | `DESKTOP_DRAG_SELECT`, `desk_select_begin`/`update`/`end`, `desk_sel_take`, `DESK_DO_COPY`, `desktop_paste` |
@@ -182,7 +182,7 @@ verschwindet.
 
 ## Tests
 
-- `kernel/tests/vmargs_test.tmxl`: der Parser, seine Fehler, das
+- `kernel/virt/tests/vmargs_test.tmxl`: der Parser, seine Fehler, das
   Mischen und die zurückgeschriebenen Worte.
 - `kernel/tests/shell_test.tmxl`: 260 und 261 (die Vorgaben aus der
   Datei, `vm default`), 262 (die Verlaufsdatei: Laden, Anhängen, Leere

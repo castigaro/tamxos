@@ -1,0 +1,146 @@
+-- The guest services of programs (ADR 0091, ADR 0100): asking a guest's daemon, its streams, finding a guest and its shared memory; proc.tmxl's proc_serve calls them after its range checks (M85d, ADR 0126).
+
+use "../proc.tmxl"
+use "vm.tmxl"
+use "vmshm.tmxl"
+use "vmboot.tmxl"
+
+-- Lets the thread me of program pr wait for a stream: a yield for the first PROC_ASK_SPINS empty rounds, then a tick's sleep per round.
+proc vmsys_wait(me: @Process, pr: @Process, idle: u64) in thread
+    if idle <= PROC_ASK_SPINS then
+        me.state <- PROC_READY
+    else
+        me.state <- PROC_SLEEP
+        me.wake_at <- arch_ticks() + 1
+    end
+    proc_block_now(pr)
+end
+
+-- Service 54: opens a stream of program pr to the daemon of the guest r.id and waits until its request went out; the code, with the handle (the stream's index plus one) in r.handle; PROC_SYS_FAIL for a request outside the program.
+proc virt_sys_guest_open(me: @Process, pr: @Process, r: @ProcGuestOpenReq) -> u64 in thread
+    r.handle <- 0
+    if r.n > VM_ASK_MAX then return VM_ASK_TOO_BIG end
+    if not proc_range_ok(pr, r.req, r.n) then return proc_fail(pr, PROC_E_ARG) end
+    var s: u64 = 0
+    code = vm_stream_open(pr.pid, r.id, pr.uid, pr.admin, trust @u8 r.req, r.n, &s)
+    if code != VM_ASK_OK then return code end
+    var idle: u64 = 0
+    loop
+        if not vm_stream_owned(s, pr.pid) then return VM_ASK_NO_STREAM end
+        c = vm_stream_sent(s)
+        if c == VM_ASK_OK then
+            r.handle <- s + 1
+            return VM_ASK_OK
+        end
+        if c != VM_STREAM_WAIT then
+            vm_stream_close(s)
+            return c
+        end
+        if vm_stream_at(s).moved then idle <- 0 else idle <- idle + 1 end
+        vmsys_wait(me, pr, idle)
+    end
+    return VM_ASK_NO_STREAM
+end
+
+-- Service 55: puts the next whole frame of the stream r.handle into r.out, waiting while none is complete; the code with the frame's length in r.got, VM_ASK_OK with r.got 0 at the stream's end; PROC_SYS_FAIL for a buffer outside the program, which ends the stream.
+proc virt_sys_guest_read(me: @Process, pr: @Process, r: @ProcGuestReadReq) -> u64 in thread
+    r.got <- 0
+    if r.handle == 0 or not vm_stream_owned(r.handle - 1, pr.pid) then return VM_ASK_NO_STREAM end
+    s = r.handle - 1
+    var idle: u64 = 0
+    loop
+        if not vm_stream_owned(s, pr.pid) then return VM_ASK_NO_STREAM end
+        if not proc_range_ok(pr, r.out, r.cap) then
+            vm_stream_fail(s, VM_ASK_ARG)
+            return proc_fail(pr, PROC_E_ARG)
+        end
+        var got: u64 = 0
+        code = vm_stream_read(s, trust @u8 r.out, r.cap, &got)
+        if code != VM_STREAM_WAIT then
+            r.got <- got
+            return code
+        end
+        if vm_stream_at(s).moved then idle <- 0 else idle <- idle + 1 end
+        vmsys_wait(me, pr, idle)
+    end
+    return VM_ASK_NO_STREAM
+end
+
+-- Service 57: the process id of the newest live guest started from /vm/<name>/ that program pr's user may reach, 0 for none; PROC_SYS_FAIL for a name outside the program.
+proc virt_sys_guest_find(pr: @Process, r: @ProcGuestFindReq) -> u64 in thread
+    if r.n == 0 or r.n > VMBOOT_NAME_MAX then return 0 end
+    if not proc_range_ok(pr, r.name, r.n) then return proc_fail(pr, PROC_E_ARG) end
+    var name: [u8; 32]
+    mem.copy(&name[0], trust @u8 r.name, r.n)
+    return vm_guest_find(&name[0], r.n, pr.uid, pr.admin)
+end
+
+-- Service 53: the id of the shared memory of the guest with process id pid, 0 when it has none or the program's user may not reach it.
+proc virt_sys_guest_shm(pr: @Process, pid: u64) -> u64 in thread
+    k = vm_guest_of(pid, pr.uid, pr.admin)
+    if k == VM_NONE then return 0 end
+    return vmshm_id(&vm_guests[k % VM_SLOTS])
+end
+
+-- The framed request of service 52, filled from the program's bytes right before each attempt to send, so no yield lies between.
+static vmsys_ask_msg : [u8; 65536]
+
+-- Service 52: sends the program's request to the daemon of the guest r.guest and puts the answer into r.out, waiting in rounds that yield, then sleep a tick each; the code, also in r.code, with the answer's length in r.got; PROC_SYS_FAIL for a buffer outside the program.
+proc virt_sys_guest_ask(me: @Process, pr: @Process, r: @ProcGuestAskReq) -> u64 in thread
+    r.got <- 0
+    r.code <- VM_ASK_OK
+    if r.n > VM_ASK_MAX then
+        r.code <- VM_ASK_TOO_BIG
+        return r.code
+    end
+    if not proc_range_ok(pr, r.req, r.n) or not proc_range_ok(pr, r.out, r.cap) then return proc_fail(pr, PROC_E_ARG) end
+    var a: VmAsk
+    if not vm_ask_begin(&a, r.guest, pr.uid, pr.admin, r.cap) then
+        r.code <- a.code
+        return r.code
+    end
+    var buf: [u8; 512]
+    var off: u64 = 0
+    var idle: u64 = 0
+    while a.phase != VM_ASK_DONE do
+        var framed: u64 = 0
+        if a.phase == VM_ASK_SEND then
+            if not proc_range_ok(pr, r.req, r.n) then
+                vm_ask_end(&a, VM_ASK_ARG)
+                break
+            end
+            framed <- vm_ask_frame(&vmsys_ask_msg[0], trust @u8 r.req, r.n)
+        end
+        m = vm_ask_step(&a, &vmsys_ask_msg[0], framed, &buf[0], 512)
+        if m != 0 then
+            if off + m > r.cap or not proc_range_ok(pr, r.out + off, m) then
+                vm_ask_end(&a, VM_ASK_ARG)
+                break
+            end
+            mem.copy(trust @u8 (r.out + off), &buf[0], m)
+            off <- off + m
+        end
+        if a.phase != VM_ASK_DONE and not a.moved then
+            idle <- idle + 1
+            if idle <= PROC_ASK_SPINS then
+                me.state <- PROC_READY
+            else
+                me.state <- PROC_SLEEP
+                me.wake_at <- arch_ticks() + 1
+            end
+            proc_block_now(pr)
+        elif a.moved then
+            idle <- 0
+        end
+    end
+    r.got <- off
+    r.code <- a.code
+    return r.code
+end
+
+-- Service 56: closes the stream b - 1 of program pr; VM_ASK_NO_STREAM for one it does not own.
+proc virt_sys_guest_close(pr: @Process, b: u64) -> u64 in thread
+    if b == 0 or not vm_stream_owned(b - 1, pr.pid) then return VM_ASK_NO_STREAM end
+    vm_stream_close(b - 1)
+    return VM_ASK_OK
+end

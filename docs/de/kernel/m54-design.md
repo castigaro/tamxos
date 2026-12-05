@@ -10,7 +10,7 @@ ADR 0074 legt die Form fest; diese Seite hält die Einzelheiten. Version
 | `kernel/winmap.tmxl` | die Domain `win`: `WinHeap`, `win_setup`, `win_fresh`, `win_drop`, `win_grow`, `win_cut`, `win_clear`, `win_fill`, `win_pin`, ein eigener Gang durch die Tabellen (`win_step`, `win_leaf`) |
 | `kernel/domain.tmxl` | `domain win after mem`; `fs` und `compile` nach `win` |
 | `kernel/pmm.tmxl` | `pmm_promised`, `pmm_promise`, `pmm_unpromise`, `pmm_alloc_promised_as`, `pmm_pick`, `pmm_pick_high`; die freien Frames abzüglich der versprochenen |
-| `kernel/proc.tmxl` | `PROC_WHY_PAGE` (11), `proc_page_fault`, `proc_save_frame`, `proc_heap_map` und `proc_sys_shrink` über `win`, `proc_range_ok` heftet fest, `Process.pins`, `proc_serve`, `proc_bsp_pages` |
+| `kernel/proc.tmxl` | `PROC_WHY_PAGE` (11), `proc_page_fault`, `proc_save_frame` (seit M85c über `arch_ctx_save`), `proc_heap_map` und `proc_sys_shrink` über `win`, `proc_range_ok` heftet fest, `Process.pins`, `proc_serve`, `proc_bsp_pages` |
 | `kernel/smp.tmxl` | `core_trap` gibt einen Seitenfehler mit den Registern zurück, `core_run` füllt ihn (`core_page`), `Core.pages` |
 | `kernel/main.tmxl` | die Heap-Records aus `smp_room`, `win_setup` nach `proc_init` |
 | `kernel/shell.tmxl` | `cores` zeigt `pages N` |
@@ -70,7 +70,7 @@ Compilers mappen in `compile`.
 | Wo | Was |
 | --- | --- |
 | erster Kern | `proc_recover`: Vektor 14 mit freiem Fehlerbit 0 und `rip` im Fenster ruft `proc_page_fault(f, cr2)`, das den Frame als Kontext sichert und mit `PROC_WHY_PAGE` zurückkehrt; `proc_after` ruft `win_fill` und macht den Eintrag bereit oder macht daraus `PROC_WHY_FAULT` |
-| andere Kerne | `core_trap`: dieselbe Prüfung, `core_save`, `c.fault_addr`, `core_unwind(PROC_WHY_PAGE)`; `core_run` ruft `core_page` und setzt die Scheibe fort oder gibt den Eintrag als Seitenfehler zurück, den der erste Kern noch einmal versucht und dann beendet |
+| andere Kerne | `core_trap`: dieselbe Prüfung, `core_save` (seit M85c über `arch_ctx_save`), `c.fault_addr`, `core_unwind(PROC_WHY_PAGE)`; `core_run` ruft `core_page` und setzt die Scheibe fort oder gibt den Eintrag als Seitenfehler zurück, den der erste Kern noch einmal versucht und dann beendet |
 
 Ein Fehler auf einer vorhandenen Seite (Fehlerbit 0 gesetzt), außerhalb
 des verbuchten Heaps oder im Kernelcode ist, was er vorher war. Die

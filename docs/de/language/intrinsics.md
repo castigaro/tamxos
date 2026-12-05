@@ -39,6 +39,13 @@ und `check_arena_call` in `seed/src/lang/sema.rs`, `gen_intrinsic` und
   wird, sodass auch ein unbekanntes `cpu.frob` die Einschränkung meldet.
   `mem.copy`, `mem.set`, `sys.write` und die `arena`-Intrinsics bleiben
   erlaubt.
+- Für einen Build mit dem Ziel aarch64 (ADR 0119,
+  [checker.md](checker.md#ziele)) sind `cpu.lgdt`, `cpu.lidt`,
+  `cpu.invlpg`, `cpu.cr2`, `cpu.cr3`, `cpu.set_cr3`, `cpu.rdtsc`,
+  `cpu.rdmsr` und `cpu.wrmsr` „cpu.rdmsr is x86-64 only; this build
+  targets aarch64“ mit ihrem Namen; `cpu.hlt`, `cpu.cli`, `cpu.sti` und
+  `cpu.pause` gibt es auf jedem Ziel, dort sind sie `wfi`, `msr daifset,
+  #3`, `msr daifclr, #3` und `yield` (ADR 0130).
 
 ## cpu
 
@@ -80,8 +87,8 @@ while com1[5] & LSR_THR_EMPTY == 0 do cpu.pause() end           -- spin politely
 if f.vector == EXCEPTION_PAGE_FAULT then
     exception_field("cr2", cpu.cr2())
 end
-if not paging_dry_run then cpu.set_cr3(pml4) end               -- paging.tmxl
-t = cpu.rdtsc()                                                -- ssh/random.tmxl
+cpu.set_cr3(root)                                              -- arch/x86/mmu.tmxl
+return cpu.rdtsc()                                             -- arch/x86/entropy.tmxl
 ```
 
 ## mem
@@ -93,7 +100,10 @@ t = cpu.rdtsc()                                                -- ssh/random.tmx
 
 - Beide kopieren vorwärts Byte für Byte (die Einstiegs-Stubs löschen das
   Direction-Flag), daher ist `mem.copy` nicht sicher, wenn sich die Bereiche
-  überlappen und `dst` über `src` liegt.
+  überlappen und `dst` über `src` liegt. Auf aarch64 bewegen beide acht
+  Bytes auf einmal und den Rest byteweise, vorwärts; nur überlappende
+  Bereiche, bei denen `dst` weniger als acht Bytes über `src` liegt,
+  enden anders (ADR 0130).
 - Die Zeiger sind `@u8`. Arrays werden als `&a[0]` übergeben, andere
   Zeigertypen werden mit `trust @u8` umgewandelt, und `str`-Daten als
   `&s.bytes[0]`.
@@ -190,6 +200,14 @@ so, dass jeder Thread jede Änderung ganz und in einer Reihenfolge sieht.
 - In einem Run-Programm prüft jedes, dass das Wort im Programm und auf
   einer 8-Byte-Grenze liegt; beides Fehlschlagen ist der Bounds-Fehler
   ([codegen.md](codegen.md#atomare-operationen)).
+- Auf aarch64 ist ein Laden `ldar`, ein Speichern `stlr` mit `dmb ish`,
+  und swap, add und cas sind Schleifen aus `ldxr`/`stlxr` mit `dmb ish`;
+  sie brauchen das Wort auf einer 8-Byte-Grenze. Eine Prüfung für
+  aarch64 weist `&place` neben seiner Grenze nach den Versätzen der
+  Records ab, die sie sieht („atomic.add needs an 8-byte aligned word on
+  aarch64; this one lies at byte 13 of its record“), und ein Wort hinter
+  einem schief liegenden Zeiger löst den Fehler zur Laufzeit aus
+  (ADR 0130).
 
 ```
 static hits : u64 shared

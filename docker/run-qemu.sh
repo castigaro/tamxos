@@ -7,9 +7,45 @@ if [ -w /dev/kvm ]; then
     ACCEL="-accel kvm"
     CPU="-cpu host"
 fi
+# tamxos-arm (M96c): the seed's ARM kernel from the image with its own disk, the network, the keys, the ramfb screen and USB input in QEMU's virt machine; a reset reboots inside QEMU.
+if [ "${TAMXOS_ARCH:-x86_64}" = "aarch64" ]; then
+    DISK="${TAMXOS_DISK:-/data/tamxos-arm-disk.img}"
+    if [ ! -f "$DISK" ]; then
+        mkdir -p "$(dirname "$DISK")"
+        truncate -s "${TAMXOS_DISK_SIZE:-256M}" "$DISK"
+    fi
+    KERNEL=/bootstrap/tamxos-arm.img
+    FWCFG=""
+    if [ -r /run/secrets/tamxos_env ]; then
+        FWCFG="-fw_cfg name=opt/tamxos/keys,file=/run/secrets/tamxos_env"
+        echo "run-qemu: keys passed through fw_cfg"
+    fi
+    MEM="${TAMXOS_MEM:-2G}"
+    SMP="${TAMXOS_SMP:-2}"
+    echo "run-qemu: aarch64 virt, memory $MEM, $SMP cpus, kernel $(sha256sum "$KERNEL" | cut -c1-16)"
+    : > /tmp/serial.log
+    qemu-system-aarch64 -machine virt,virtualization=on -accel tcg -cpu cortex-a72 -m "$MEM" -smp "$SMP" -nodefaults \
+        -kernel "$KERNEL" -drive file="$DISK",format=raw,if=none,id=disk0 -device virtio-blk-pci,drive=disk0 \
+        -device ramfb -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 \
+        -display none -monitor none -vnc :10 -qmp tcp:127.0.0.1:4444,server=on,wait=off \
+        -chardev stdio,id=serial0,logfile=/tmp/serial.log -serial chardev:serial0 \
+        -netdev user,id=net0,hostfwd=tcp::22-:22,hostfwd=tcp::80-:80,hostfwd=tcp::443-:443,hostfwd=tcp::7-:7,hostfwd=udp::7-:7,hostfwd=tcp::5900-:5900 \
+        -device virtio-net-pci,netdev=net0 $FWCFG &
+    QEMU_PID=$!
+    trap 'kill -TERM "$QEMU_PID" 2>/dev/null || true' TERM INT
+    set +e
+    wait "$QEMU_PID"
+    STATUS=$?
+    while kill -0 "$QEMU_PID" 2>/dev/null; do
+        wait "$QEMU_PID"
+        STATUS=$?
+    done
+    echo "run-qemu: qemu exited with status $STATUS"
+    exit "$STATUS"
+fi
 DISK="${TAMXOS_DISK:-/data/tamxos-disk.img}"
-BOOTSTRAP=/tamxos.img
-BOOTSTRAP_EFI=/tamxos.efi
+BOOTSTRAP=/bootstrap/tamxos.img
+BOOTSTRAP_EFI=/bootstrap/tamxos.efi
 STAMP="$(dirname "$DISK")/bootstrap-image.sha256"
 KEYS=/run/secrets/tamxos_env
 MARKER_SECTOR=8191
@@ -224,6 +260,14 @@ if [ -f "$HDA_FILE" ]; then
     HDA_ARGS="-audiodev none,id=snd0 -device intel-hda,id=hda0 -device hda-output,bus=hda0.0,audiodev=snd0"
     echo "run-qemu: one-shot hd audio controller"
 fi
+# A file usbaudio next to the disk adds QEMU's USB sound card (the audio class, 48 kHz stereo) on an xHCI controller of its own for the next start alone (M95), for snd-test; it is removed right away.
+USBAUDIO_ARGS=""
+USBAUDIO_FILE="$(dirname "$DISK")/usbaudio"
+if [ -f "$USBAUDIO_FILE" ]; then
+    rm -f "$USBAUDIO_FILE"
+    USBAUDIO_ARGS="-audiodev none,id=usnd0 -device qemu-xhci,id=xhcia -device usb-audio,bus=xhcia.0,audiodev=usnd0"
+    echo "run-qemu: one-shot usb sound card"
+fi
 if [ "$USB" = "1" ]; then
     MACHINE_OPTS="$MACHINE_OPTS,i8042=off"
     USB_ARGS="-device qemu-xhci,id=xhci -device usb-kbd,id=ukbd,bus=xhci.0,port=1 -device usb-tablet,id=utab,bus=xhci.0,port=2 -device usb-hub,id=uhub,bus=xhci.0,port=3 -device usb-mouse,id=umouse,bus=xhci.0,port=3.1"
@@ -237,7 +281,7 @@ if [ "$STICK" = "1" ]; then
 fi
 # The machine's own screen is the VNC display :10 (port 5910), and the tests drive its keyboard and mouse through QMP on 4444; a reset or a power off ends QEMU and Docker restarts the container.
 # The virtio devices sit on the root bus, where q35 keeps them as integrated endpoints with the legacy interface.
-qemu-system-x86_64     -machine "$MACHINE$MACHINE_OPTS" $ACCEL $CPU $IOMMU_ARGS -m "$MEM" -smp "$SMP" $FIRMWARE_ARGS $DISK_ARGS $TEST_DISK_ARGS $USB_ARGS     $VGA_ARGS -display none -monitor none -no-reboot     -vnc :10 -qmp tcp:127.0.0.1:4444,server=on,wait=off     -chardev stdio,id=serial0,logfile=/tmp/serial.log     -serial chardev:serial0     -netdev user,id=net0,hostfwd=tcp::22-:22,hostfwd=tcp::80-:80,hostfwd=tcp::443-:443,hostfwd=tcp::7-:7,hostfwd=udp::7-:7,hostfwd=tcp::5900-:5900     -device $NIC,netdev=net0 $PASSNIC_ARGS $HDA_ARGS     $FWCFG &
+qemu-system-x86_64     -machine "$MACHINE$MACHINE_OPTS" $ACCEL $CPU $IOMMU_ARGS -m "$MEM" -smp "$SMP" $FIRMWARE_ARGS $DISK_ARGS $TEST_DISK_ARGS $USB_ARGS     $VGA_ARGS -display none -monitor none -no-reboot     -vnc :10 -qmp tcp:127.0.0.1:4444,server=on,wait=off     -chardev stdio,id=serial0,logfile=/tmp/serial.log     -serial chardev:serial0     -netdev user,id=net0,hostfwd=tcp::22-:22,hostfwd=tcp::80-:80,hostfwd=tcp::443-:443,hostfwd=tcp::7-:7,hostfwd=udp::7-:7,hostfwd=tcp::5900-:5900     -device $NIC,netdev=net0 $PASSNIC_ARGS $HDA_ARGS $USBAUDIO_ARGS     $FWCFG &
 QEMU_PID=$!
 # The shell stays PID 1 so that it can log how QEMU ended; docker stop reaches QEMU through this trap.
 trap 'kill -TERM "$QEMU_PID" 2>/dev/null || true' TERM INT

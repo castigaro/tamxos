@@ -139,7 +139,7 @@ Gemeinsame Regeln:
   - `scripts/selfhost-test.ps1` vergleicht auch `tamxos.efi` Byte für
     Byte mit dem des Seeds.
 
-## Der Loader und die Übergabe (Agent B: `boot/uefi.asm`, Assembler und Encoder in Seed und Port, `kernel/boot_info.tmxl`, `kernel/acpi.tmxl` für den RSDP, `kernel/fb.tmxl` und der Desktop, wo Größen zählen, Tests)
+## Der Loader und die Übergabe (Agent B: `boot/uefi.asm`, Assembler und Encoder in Seed und Port, `kernel/boot_info.tmxl`, `kernel/arch/x86/acpi.tmxl` für den RSDP, `kernel/fb.tmxl` und der Desktop, wo Größen zählen, Tests)
 
 - **`boot/uefi.asm`** im Dialekt des Projekts, `bits 64`, `org 0x1000`,
   positionsunabhängig durch RIP-relative Adressierung.

@@ -282,3 +282,6 @@ Wie in Roadmap 6: Ein Meilenstein ist eine Runde und ein Pull Request,
 mit ADR und Design-Seite zuerst, den Host-Tests und den Skripten auf
 `tamxos-next`, den Tests der Stufe der Runde, der Doku in beiden
 Sprachen, dann Merge und Lenovo. Die Reihenfolge bestimmt der Nutzer.
+
+[roadmap8.md](roadmap8.md) geht ab M84 weiter: TamXOs auf dem Raspberry
+Pi 400.

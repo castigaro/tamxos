@@ -1,0 +1,272 @@
+-- System timer, the x86 side of arch_ticks and arch_tick_hz: the 8254 PIT or the local APIC timer drives vector 32 at ten times the tick rate, and the handler counts a tick every tenth step.
+
+use "../../irq.tmxl"
+use "intr.tmxl"
+use "lapic.tmxl"
+use "hpet.tmxl"
+use "../../serial.tmxl"
+
+-- Index 0 is the channel 0 data port, index 2 the channel 2 data port, index 3 the mode/command port.
+static pit_ports : port@u8 = 0x40
+-- Port 0x61: bit 0 gates channel 2, bit 1 drives the speaker, bit 5 reads channel 2's output.
+static pit_gate : port@u8 = 0x61
+
+const PIT_FREQUENCY: u32 = 1193182
+const PIT_MODE_CH0_SQUARE: u8 = 0x36
+-- Channel 2, low then high byte, mode 0: the output is low from the command until the count runs out while the gate is high.
+const PIT_MODE_CH2_ONESHOT: u8 = 0xB0
+const PIT_GATE_ON: u8 = 0x01
+const PIT_SPEAKER: u8 = 0x02
+const PIT_OUT2: u8 = 0x20
+const PIT_IRQ: u8 = 0
+
+const TIMER_PIT: u64 = 0
+const TIMER_APIC_HPET: u64 = 1
+const TIMER_APIC_PIT: u64 = 2
+const TIMER_NS_PER_S: u64 = 1000000000
+-- The APIC timer is counted down over this window, 10 ms.
+const TIMER_CALIBRATE_NS: u64 = 10000000
+-- PIT counts in the window: 1193182 Hz for 10 ms.
+const TIMER_CALIBRATE_PIT: u64 = 11932
+-- Bound on clock reads or port reads while waiting for the window to end.
+const TIMER_SPIN_MAX: u64 = 50000000
+
+-- A tick is TIMER_STEPS steps of the hardware timer, so that the first core can end a program's slice after 1 ms (M52).
+const TIMER_STEPS: u64 = 10
+
+static pit_tick_count : u64 shared
+static pit_step_count : u64
+static timer_kind : u64
+static timer_hz : u64 shared
+-- The APIC timer's counts per step.
+static timer_counts : u32
+-- The time stamp counter's rate in counts per millisecond, 0 when it was not measured; cores read it too.
+static timer_tsc_ms : u64 in core
+
+-- Clock and counter used by the calibration; tests stub them with fakes.
+static timer_clock_ns : proc() -> u64 = hpet_ns
+static timer_apic_count : proc() -> u32 = lapic_timer_current
+
+-- Programs channel 0 as a square wave of hz.
+proc pit_program(hz: u32) in boot
+    var divisor: u32 = 0xFFFF
+    if hz > 0 then
+        divisor <- PIT_FREQUENCY / hz
+    end
+    if divisor > 0xFFFF then
+        divisor <- 0xFFFF
+    end
+    if divisor == 0 then
+        divisor <- 1
+    end
+    pit_ports[3] <- PIT_MODE_CH0_SQUARE
+    pit_ports[0] <- (divisor & 0xFF) as u8
+    pit_ports[0] <- (divisor >> 8) as u8
+end
+
+-- APIC timer counts per tick of hz from counts measured over ns nanoseconds; 0 when the measurement is unusable.
+proc timer_counts_per_tick(counts: u64, ns: u64, hz: u32) -> u32 in any
+    if ns == 0 or hz == 0 or counts == 0 or counts > 0xFFFFFFFF then return 0 end
+    per = counts * TIMER_NS_PER_S / (ns * hz as u64)
+    if per == 0 or per > 0xFFFFFFFF then return 0 end
+    return per as u32
+end
+
+-- Nanoseconds that pit_counts of the 1193182 Hz PIT take.
+proc timer_pit_ns(pit_counts: u64) -> u64 in any
+    return pit_counts * TIMER_NS_PER_S / PIT_FREQUENCY as u64
+end
+
+-- Counts the APIC timer down over 10 ms of timer_clock_ns; false when the clock does not reach the end of the window.
+proc timer_measure_clock(counts: @u64, ns: @u64) -> bool in any
+    lapic_timer_oneshot()
+    tsc = cpu.rdtsc()
+    start = timer_clock_ns()
+    var now = start
+    var spins: u64 = 0
+    while now - start < TIMER_CALIBRATE_NS do
+        if spins >= TIMER_SPIN_MAX then
+            lapic_timer_stop()
+            return false
+        end
+        spins <- spins + 1
+        now <- timer_clock_ns()
+    end
+    left = timer_apic_count()
+    lapic_timer_stop()
+    counts^ <- LAPIC_COUNT_MAX as u64 - left as u64
+    ns^ <- now - start
+    timer_tsc_ms <- timer_tsc_rate(cpu.rdtsc() - tsc, now - start)
+    return true
+end
+
+-- Time stamp counts per millisecond from counts measured over ns nanoseconds.
+proc timer_tsc_rate(counts: u64, ns: u64) -> u64 in any
+    if ns == 0 then return 0 end
+    return counts * 1000 / (ns / 1000 + 1)
+end
+
+-- Counts the APIC timer down over a 10 ms one-shot of PIT channel 2; false when its output never rises.
+proc timer_measure_pit(counts: @u64, ns: @u64) -> bool in boot
+    gate = pit_gate[0] & ~(PIT_GATE_ON | PIT_SPEAKER)
+    pit_gate[0] <- gate
+    pit_ports[3] <- PIT_MODE_CH2_ONESHOT
+    pit_ports[2] <- (TIMER_CALIBRATE_PIT & 0xFF) as u8
+    pit_ports[2] <- (TIMER_CALIBRATE_PIT >> 8) as u8
+    lapic_timer_oneshot()
+    tsc = cpu.rdtsc()
+    pit_gate[0] <- gate | PIT_GATE_ON
+    var spins: u64 = 0
+    while pit_gate[0] & PIT_OUT2 == 0 do
+        if spins >= TIMER_SPIN_MAX then
+            lapic_timer_stop()
+            pit_gate[0] <- gate
+            return false
+        end
+        spins <- spins + 1
+    end
+    left = timer_apic_count()
+    lapic_timer_stop()
+    pit_gate[0] <- gate
+    counts^ <- LAPIC_COUNT_MAX as u64 - left as u64
+    ns^ <- timer_pit_ns(TIMER_CALIBRATE_PIT)
+    timer_tsc_ms <- timer_tsc_rate(cpu.rdtsc() - tsc, ns^)
+    return true
+end
+
+-- Calibrates the APIC timer with the HPET, else with PIT channel 2, and starts it periodic at hz; false when calibration fails.
+proc timer_start_apic(hz: u32) -> bool in boot
+    var counts: u64 = 0
+    var ns: u64 = 0
+    var kind = TIMER_APIC_PIT
+    var ok = false
+    if hpet_init() then
+        kind <- TIMER_APIC_HPET
+        ok <- timer_measure_clock(&counts, &ns)
+    end
+    if not ok then
+        kind <- TIMER_APIC_PIT
+        ok <- timer_measure_pit(&counts, &ns)
+    end
+    if not ok then return false end
+    per = timer_counts_per_tick(counts, ns, hz * TIMER_STEPS as u32)
+    if per == 0 then return false end
+    timer_counts <- per
+    timer_kind <- kind
+    lapic_timer_periodic(per)
+    return true
+end
+
+-- Starts the tick at hz: the calibrated APIC timer in APIC mode, else the PIT on IRQ 0, which stays unrouted while the APIC timer runs.
+proc timer_init(hz: u32) in boot
+    atomic.store(&timer_hz, hz as u64)
+    timer_kind <- TIMER_PIT
+    timer_counts <- 0
+    if intr_mode == INTR_APIC and hz > 0 then
+        if timer_start_apic(hz) then return end
+    end
+    if timer_tsc_ms == 0 then timer_tsc_pit() end
+    pit_program(hz * TIMER_STEPS as u32)
+    intr_enable_isa(PIT_IRQ)
+end
+
+-- Measures the time stamp counter over a 10 ms one-shot of PIT channel 2, for a machine without an APIC timer.
+proc timer_tsc_pit() in boot
+    gate = pit_gate[0] & ~(PIT_GATE_ON | PIT_SPEAKER)
+    pit_gate[0] <- gate
+    pit_ports[3] <- PIT_MODE_CH2_ONESHOT
+    pit_ports[2] <- (TIMER_CALIBRATE_PIT & 0xFF) as u8
+    pit_ports[2] <- (TIMER_CALIBRATE_PIT >> 8) as u8
+    tsc = cpu.rdtsc()
+    pit_gate[0] <- gate | PIT_GATE_ON
+    var spins: u64 = 0
+    while pit_gate[0] & PIT_OUT2 == 0 and spins < TIMER_SPIN_MAX do spins <- spins + 1 end
+    if spins < TIMER_SPIN_MAX then timer_tsc_ms <- timer_tsc_rate(cpu.rdtsc() - tsc, timer_pit_ns(TIMER_CALIBRATE_PIT)) end
+    pit_gate[0] <- gate
+end
+
+-- Microseconds from start, a reading of arch_us, to now: 0 when the counter went back, as it may between the processors of a virtual machine, and at most a second, so that one bad reading cannot outweigh a program's whole time.
+proc arch_since(start: u64) -> u64 in any
+    now = arch_us()
+    if now < start then return 0 end
+    if now - start > 1000000 then return 1000000 end
+    return now - start
+end
+
+-- Microseconds since the counter started, from the time stamp counter; 0 without its rate.
+proc arch_us() -> u64 in any
+    if timer_tsc_ms == 0 then return 0 end
+    t = cpu.rdtsc()
+    return t / timer_tsc_ms * 1000 + t % timer_tsc_ms * 1000 / timer_tsc_ms
+end
+
+-- The time stamp counter's cycles per millisecond, 0 before the timer measured it.
+proc arch_cycles_per_ms() -> u64 in any
+    return timer_tsc_ms
+end
+
+proc timer_source() -> u64 in any
+    return timer_kind
+end
+
+proc timer_print() in any
+    if timer_kind == TIMER_PIT then
+        serial_puts("timer: pit at ")
+        serial_put_dec(arch_tick_hz())
+        serial_puts(" Hz in 10 steps, tsc ")
+        serial_put_dec(timer_tsc_ms)
+        serial_line(" kHz")
+        return
+    end
+    serial_puts("timer: apic timer at ")
+    serial_put_dec(arch_tick_hz())
+    serial_puts(" Hz in 10 steps")
+    if timer_kind == TIMER_APIC_HPET then
+        serial_puts(", calibrated with hpet, ")
+    else
+        serial_puts(", calibrated with pit, ")
+    end
+    serial_put_dec(timer_counts as u64)
+    serial_puts(" counts per step, tsc ")
+    serial_put_dec(timer_tsc_ms)
+    serial_line(" kHz")
+end
+
+proc pit_watchdog_unset(f: @IrqFrame) in irq
+end
+
+-- Called on every step after counting and before the EOI; the run module uses it to stop a program after its time limit, the processes to end a slice.
+static pit_watchdog : proc(@IrqFrame) in irq = pit_watchdog_unset
+
+-- Every timer source raises vector 32, so the tick count does not depend on the source.
+handler pit_tick at 32 (f: @IrqFrame)
+    pit_step_count <- pit_step_count + 1
+    if pit_step_count >= TIMER_STEPS then
+        pit_step_count <- 0
+        atomic.add(&pit_tick_count, 1)
+    end
+    pit_watchdog(f)
+    intr_eoi(PIT_IRQ)
+end
+
+proc arch_ticks() -> u64 in any
+    return atomic.load(&pit_tick_count)
+end
+
+-- Ticks per second as the timer was set up; 0 before.
+proc arch_tick_hz() -> u64 in any
+    return atomic.load(&timer_hz)
+end
+
+proc pit_sleep(ticks: u64) in any
+    target = arch_ticks() + ticks
+    while arch_ticks() < target do
+        cpu.hlt()
+    end
+end
+
+proc pit_selftest() -> bool in any
+    before = arch_ticks()
+    pit_sleep(3)
+    return arch_ticks() >= before + 3
+end

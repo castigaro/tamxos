@@ -72,7 +72,7 @@ proc <p>_selftest() -> bool in any        -- the card is set up and its MAC is n
   transmit copies into the ring buffer. No offloads, no checksum
   offload, no VLAN, no jumbo frames, CRC stripped by the chip,
   broadcast accepted, no multicast filter (accept multicast too).
-- **Waits.** Every wait polls with a timeout measured with `pit_ticks()`
+- **Waits.** Every wait polls with a timeout measured with `arch_ticks()`
   and also ends after 200 million `cpu.pause()` without a tick, as in
   M20.
 - **Interrupts.** The driver enables the receive and link causes in the
@@ -89,7 +89,7 @@ proc <p>_selftest() -> bool in any        -- the card is set up and its MAC is n
   through `static <p>_map : proc(u64, u64) -> bool = pci_map_uncached`,
   the log through `static <p>_log : proc(@u8, u64) = serial_line_bytes`,
   the clock for the timeouts through `static <p>_clock : proc() -> u64
-  = pit_ticks`.
+  = arch_ticks`.
   The test's model watches the tail register writes, consumes transmit
   descriptors, fills receive descriptors with frames it wants to
   deliver, and sets the done bits.

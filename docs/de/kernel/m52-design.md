@@ -9,7 +9,7 @@ ADR 0067 legt die Form fest; diese Seite enthält die Einzelheiten. Version 0.28
 | `kernel/sched.tmxl` | `RunQueue`, `sched_setup`, `sched_lock`, `sched_push`, `sched_pop`, `sched_pop_first`, `sched_remove`, `sched_take`, `sched_waiting`, `sched_charge`, `sched_floor`; die Statics `sched_q`, `sched_nq`, `sched_procs`, `sched_first_runs` und `sched_vmin` sind `in core` |
 | `kernel/proc.tmxl` | `Process.own`, `rq`, `run_us`, `window_us`, `vtime`, `weight`, `back_why`, `back_ret`, `back_trap`; `proc_place`, `proc_queue`, `proc_back`, `proc_roll_window`, `proc_note_latency`, `proc_sched_cores`; `proc_poll`, `proc_kill_index` und `proc_watchdog` überarbeitet |
 | `kernel/smp.tmxl` | `core_loop`, `core_run`, `core_arm`, `core_probe`, `core_trap`; `Core.busy_us`, `probe`; `go`, `done`, `slice`, `ticks` und `busy` des Briefkastens sind weg |
-| `kernel/pit.tmxl` | `TIMER_STEPS`, `timer_tsc_ms`, `timer_us`, `timer_since` (0, wenn der Zähler zurückging, wie es zwischen virtuellen Prozessoren vorkommt, höchstens eine Sekunde), `timer_tsc_pit` |
+| `kernel/arch/x86/pit.tmxl` | `TIMER_STEPS`, `timer_tsc_ms` (seit M85d gelesen über `arch_cycles_per_ms`), `timer_us` (seit M85d `arch_us`), `timer_since` (seit M85d `arch_since`) (0, wenn der Zähler zurückging, wie es zwischen virtuellen Prozessoren vorkommt, höchstens eine Sekunde), `timer_tsc_pit` |
 | `kernel/irq.tmxl` | `irq_wake`, `irq_wake_key`, `irq_take_wait`, `irq_take_key` |
 | `kernel/net/*.tmxl` | Empfangsringe mit 256 Einträgen |
 | `programs/par.tmxl` | `spin [threads]` |
@@ -120,7 +120,7 @@ schnell.
   die lange dient nur dem Abrechnen der Zeit, sonst zählt `ps` einen
   Thread zu niedrig, der seinen Kern nie verlässt. Das Fokus-Gewicht
   2048 kommt mit `PROC_EV_FOCUS`.
-- Der Timer feuert jede 1 ms (`TIMER_STEPS` 10); `pit_ticks` zählt
+- Der Timer feuert jede 1 ms (`TIMER_STEPS` 10); `arch_ticks` zählt
   weiterhin 10 ms. Ab acht Kernen ist `sched_first_runs` false.
 - `cores` zeigt die Längen der Warteschlangen, `latency` und `keys` (beim Lesen
   zurückgesetzt).
