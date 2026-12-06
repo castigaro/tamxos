@@ -38,7 +38,7 @@ Common rules:
   real disk. They use RAM disks through the `blk_read`/`blk_write` hooks,
   as the file-system tests do.
 - Never format or overwrite an area that is not blank or not TamXOs's
-  own (the rule of M17 in `CLAUDE.md`).
+  own (the rule of M17 in `CONTRIBUTING.md`).
 - Code comments: one factual sentence.
 - Do not change `kernel/ssh/ssh.tmxl` or `kernel/net/tcp.tmxl` (the
   port's `front_test` counts their declarations).

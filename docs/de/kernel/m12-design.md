@@ -177,4 +177,4 @@ Verdrahtet die Benutzerauthentifizierung in `ssh.tmxl` auf die neuen
 Schlüssel, die Signatur mit dem angebotenen Schlüssel, der Passwort-Hash) und
 entfernt `SSH_PASSWORD`; misst `build tamxos.toml` auf TamXOs vor und nach dem
 Cache; führt die Server-Suite sowie `sftp-test.ps1` und `auth-test.ps1` aus;
-Doku (README, CLAUDE.md, Roadmap, deutsche Seiten).
+Doku (README, CONTRIBUTING.md, Roadmap, deutsche Seiten).

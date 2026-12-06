@@ -213,6 +213,21 @@ des Pi mit ihrer Lizenz enthalten dürfen.
 - Die Anleitung für den Pi führt vom Download bis zum Zugang über das
   Netz.
 
+1.19.1 am 05.12.2026: Ein Fenster, das im Vollbild schloss, etwa TamX Invaders nach F11, ließ seinen Platz als Vollbild markiert, und das nächste Fenster dort öffnete ohne Rahmen und Leiste; `desk_close` und jedes Öffnen eines Platzes löschen die Markierung nun ([m82-design.md](kernel/m82-design.md)).
+
+## M98 – Die Systemlautstärke (1.20.0)
+
+Ein Pegel von 0 bis 100 und eine Stummschaltung für alles, was die
+Lautsprecher spielen, die von HD Audio und einer USB-Soundkarte, gesetzt
+mit `volume` in der Shell und dem Lautsprecherknopf der Leiste und
+gehalten in `/etc/volume`; der Web-Desktop und der Viewer behalten die
+Lautstärke des Browsers (castigaro/tamxos#3).
+
+1.20.0 am 06.12.2026 (ADR 0148, [m98-design.md](kernel/m98-design.md)):
+Der Kernel skaliert die Samples der Lautsprecher in seinem Tonweg, mit
+dem Quadrat des Pegels als Verstärkung; der Ton von `snd-test` spielt
+bei 30 über beide Geräte.
+
 ## Wie die Runden laufen
 
 Wie in Roadmap 7: ein Meilenstein ist eine Runde und ein Pull Request,

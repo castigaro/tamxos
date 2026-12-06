@@ -1,4 +1,4 @@
-﻿# Checks TamXOs' own sound drivers (M70, M95) over SSH on the nested machine: one start with QEMU's HD Audio controller and its output codec, the boot line and snd naming the controller, the codec and its output path, programs/tone.tmxl playing its tone through the mixer to the speakers (the bytes played rising with little silence); one start with QEMU's USB sound card, the boot line and snd naming it and the tone played through it; and the plain start afterwards without a sound device.
+﻿# Checks TamXOs' own sound drivers (M70, M95) over SSH on the nested machine: one start with QEMU's HD Audio controller and its output codec, the boot line and snd naming the controller, the codec and its output path, programs/tone.tmxl playing its tone through the mixer to the speakers at the system volume of 30 (the bytes played rising with little silence); one start with QEMU's USB sound card, the volume back from /etc/volume, the boot line and snd naming the card and the tone played through it; and the plain start afterwards without a sound device, the volume set back to 100.
 param(
     [string]$ServerHost = "",
     [string]$RemoteAlias = "",
@@ -116,6 +116,9 @@ $snd = Remote "snd"
 Check ($snd -match "snd: hd audio 00:\S+ 8086:2668 codec 0") "snd names the controller" $snd
 Check ($snd -match "output pin 0x03 \(line out\) through 0x02, stream 1 at 48 kHz stereo") "snd names the output path" $snd
 Check ($snd -match "playback idle, played 0 bytes") "snd shows the playback idle before any sound" $snd
+# The tones play at the system volume of 30, so the samples pass the kernel's scaling on their way to either device (1.20.0).
+$vol = Remote "volume 30"
+Check ($vol -match "(?m)^volume 30\s*$") "volume sets the speakers to 30" $vol
 if ($failures -gt 0) { Finish }
 
 # 2: the tone and its libraries from this tree, so a copy on the disk older than it cannot stand in.
@@ -146,6 +149,7 @@ $toneId = "0"
 $log = Restart-Boot $false $true
 Check ($log -match "run-qemu: one-shot usb sound card") "QEMU started with the USB sound card" (Lines-Of $log "run-qemu:")
 Check ($log -match "usb: audio 46f4:0002 on xhci\d+ port \d+, 48000 Hz stereo") "the boot log names the USB sound card" (Lines-Of $log "usb:")
+Check ($log -match "volume: 30 from /etc/volume") "the volume came back from /etc/volume after the restart" (Lines-Of $log "volume:")
 $snd = Remote "snd"
 Check ($snd -match "snd: usb audio 46f4:0002 48000 Hz stereo, played 0 bytes") "snd names the card before any sound" $snd
 $toneId = Started (Remote "start /programs/tone.tmxl 5")
@@ -157,6 +161,8 @@ $snd = Remote "snd"
 Check ($snd -match "played (\d+) bytes" -and [int]$Matches[1] -ge 800000) "the card played at least 800000 bytes ($(if ($snd -match 'played (\d+) bytes') { $Matches[1] } else { '?' }))" $snd
 Check ($snd -match "ran dry (\d+), longest wait (\d+) ms") "snd names how often the queue ran dry and the longest wait ($(if ($snd -match 'ran dry \d+, longest wait \d+ ms') { $Matches[0] } else { '?' }))" $snd
 $toneId = "0"
+$vol = Remote "volume 100"
+Check ($vol -match "(?m)^volume 100\s*$") "volume goes back to 100" $vol
 
 # 5: the plain start has no sound device.
 $log = Restart-Boot $false

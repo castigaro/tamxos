@@ -75,8 +75,9 @@ die erbetenen Ziele: `PROC_AUDIO_VIEWERS` 0x100 und
 Haken `proc_audio_can` (kmain: `kernel_audio_can`, die Viewer und die
 Lautsprecher, wenn `hda_present`), welche davon spielen, gibt sie im
 Start an `proc_audio_hook` weiter (kmain: `kernel_audio_hook`, das
-`remote_audio_hook` und `hda_audio_hook` hintereinander ruft) und
-antwortet sie. Die Viewer spielen, außer der Start bat allein um die
+`remote_audio_hook` und `hda_audio_hook` hintereinander ruft, seit 1.20.0
+mit den Samples der Lautsprecher auf die Systemlautstärke skaliert,
+[m98-design.md](m98-design.md)) und antwortet sie. Die Viewer spielen, außer der Start bat allein um die
 Lautsprecher. `hda_audio_hook` startet den Strom für einen Start, der
 um die Lautsprecher mit 48 kHz stereo bittet, legt die Stücke nach
 Position in einen Ring von 256 KiB (ein überlaufener Ring springt auf

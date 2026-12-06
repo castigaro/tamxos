@@ -25,7 +25,7 @@ zu ändern ([stick.md](stick.md)).
 
 | Teil | Unterstützt | Auf echter Hardware getestet |
 | --- | --- | --- |
-| Prozessor | x86-64 mit Long Mode und 4-stufigem Paging; beliebig viele Kerne, TamXOs nutzt einen | Intel Kaby Lake (Lenovo ThinkCentre M710t) |
+| Prozessor | x86-64 mit Long Mode und 4-stufigem Paging; beliebig viele Kerne, TamXOs nutzt alle (getestet bis 64 in QEMU) | Intel Kaby Lake mit 4 Kernen (Lenovo ThinkCentre M710t) |
 | Speicher | 512 MiB oder mehr, auch oberhalb von 4 GiB | 16 GiB |
 | Bildschirm | der Framebuffer, den die Firmware einrichtet (VBE oder GOP), bis 4096x2400, 32 Bit pro Pixel; kein Grafiktreiber | Onboard- und NVIDIA-Karten über den Framebuffer der Firmware |
 | Platten | SATA über AHCI, NVMe, USB-Sticks mit 512-Byte-Blöcken | eine SATA-SSD, USB-Sticks |

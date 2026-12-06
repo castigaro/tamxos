@@ -70,4 +70,4 @@ Bootstrap-Image und lässt TamXOs den Kernel bauen, den es selbst ausführt
 
 Deployt zuerst aus einem lokalen Bootstrap, führt die Suite aus, veröffentlicht
 ein Release nur mit Zustimmung des Nutzers, schreibt den Roadmap-Eintrag, die
-Änderungen an README und `CLAUDE.md` sowie die deutschen Seiten.
+Änderungen an README und `CONTRIBUTING.md` sowie die deutschen Seiten.

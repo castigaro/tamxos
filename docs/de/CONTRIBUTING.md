@@ -61,6 +61,12 @@ sie mit ihren Dateien und Tests.
   hinzufügt, die letzte mit einer, die nur Fehler behebt (die erste
   wurde 1 mit den Namen und der ersten Veröffentlichung, ADR 0112).
   Skripte lesen sie aus `kernel/main.tmxl`.
+- **Versionsnummern in Texten werden weniger:** Im Idealfall steht eine
+  Versionsnummer an einer Stelle, den Konstanten oben. Doku, Kommentare,
+  Tests und Skripte nennen eine Version nur, wo wirklich etwas davon
+  abhängt, etwa ein Programm, das „TamXOs ab 1.4.0“ braucht. Eine
+  Änderung fügt keine weiteren hinzu und streicht die in dem Text, den
+  sie neu schreibt.
 - **Entscheidungen** kommen als kurze ADRs nach `docs/decisions/`.
   `docs/roadmap.md` und ihre Nachfolger ändern sich, wenn sich ein
   Meilenstein ändert.
@@ -314,7 +320,9 @@ Skripts sagt, was es prüft. Welche Tests eine Runde ausführt, in drei
 Stufen:
 
 1. **Immer:** `cargo test` in `seed/`, jeder `*_test.tmxl` über
-   `tamxlc run` lokal, dann auf `tamxos-next` `smoke`, `dev-test` (jeder
+   `tamxlc run` lokal, `node --test editors/vscode/test` (seine Tests
+   zählen die `use` von Kerneldateien, also ändert ein neues `use` sie),
+   dann auf `tamxos-next` `smoke`, `dev-test` (jeder
    Host-Test auf TamXOs selbst) und `selfhost-test` (das Image und das
    aarch64-Image, auf TamXOs gebaut, Byte für Byte die des Seeds).
 2. **Nach Bereich**, die Skripte dessen, was sich geändert hat:
@@ -375,7 +383,8 @@ Stufen:
      `selfhost-test`, `build-load-test`, `fs-threads-test`,
      `run-safety-test`, `proc-test`, `smp-test`, `threads-test`;
    - Ton und USB-Soundkarten (`kernel/snd/`, `kernel/usb/uac.tmxl`, der
-     isochrone Teil von `kernel/usb/xhci.tmxl`): `snd-test`, `usb-test`;
+     isochrone Teil von `kernel/usb/xhci.tmxl`, `kernel/volume.tmxl`):
+     `snd-test`, `usb-test`;
    - der AArch64-Encoder und -Assembler (`seed/src/a64`, `seed/src/asm`,
      `kernel/tamxl/a64.tmxl`, `kernel/tamxl/asm.tmxl`): `a64-decode-test`;
    - der Codegenerator (`seed/src/lang/codegen`, `kernel/tamxl/gen*.tmxl`):

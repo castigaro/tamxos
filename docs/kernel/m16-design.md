@@ -156,5 +156,5 @@ G (users and SSH) and H (desktop login). This page is their contract.
 ## Lead
 
 Deploys to `tamxos-next`, runs the suite there, writes the documentation
-(manual of the shell commands, README, CLAUDE.md, roadmap) in both
+(manual of the shell commands, README, CONTRIBUTING.md, roadmap) in both
 languages, and deploys to `tamxos` only after the merge.

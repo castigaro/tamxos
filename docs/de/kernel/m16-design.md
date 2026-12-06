@@ -168,5 +168,5 @@ G (Nutzer und SSH) und H (Desktop-Anmeldung). Diese Seite ist ihr Vertrag.
 ## Leitung
 
 Deployt auf `tamxos-next`, führt dort die Suite aus, schreibt die
-Dokumentation (Handbuch der Shell-Befehle, README, CLAUDE.md, Roadmap) in
+Dokumentation (Handbuch der Shell-Befehle, README, CONTRIBUTING.md, Roadmap) in
 beiden Sprachen und deployt erst nach dem Merge auf `tamxos`.

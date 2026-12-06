@@ -57,6 +57,11 @@ user guide is [programs.md](../guide/programs.md) and
   (`desk_order_push`: Alt+Tab, a new window, a dialog), when the window
   is minimized, and when the screen changes (`desktop_screen_changed`,
   phone mode included).
+- It also ends when the window closes, for example when its program
+  exits in full screen: `desk_close` clears `full` and repaints the
+  desktop with the bar. Every opening of a window slot clears `full`
+  as well (1.19.1). Before that, the next window in the slot opened
+  without its frame on black, with no bar.
 - While the window on top is full (`desk_full_on`), `desk_draw_status`
   and the painters of the bar's parts (address, uptime, clock, field,
   power button, minimized windows) draw nothing, and `desktop_repaint`
@@ -89,7 +94,9 @@ user guide is [programs.md](../guide/programs.md) and
   pixel, also cut and in two colours one after the other.
 - `desktop_test` 82: full screen on, the size asked for, the picture in
   the middle on black, no bar, back with the bar, and the end when a
-  shell window comes on top; 64 and 65 the place in phone mode and for
+  shell window comes on top; since 1.19.1 also a window closed in full
+  screen, after which the bar is back, and a slot left full that opens
+  framed; 64 and 65 the place in phone mode and for
   viewers.
 - On `tamxos-next`: tier 1 with `desktop-test`, `console-test`,
   `files-test`, `edit-test`, `apps-test`, `native-test`, `usb-test`,

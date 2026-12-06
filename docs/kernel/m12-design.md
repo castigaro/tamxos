@@ -170,4 +170,4 @@ Rewires `ssh.tmxl`'s user authentication to the new `kex_*` procedures
 offered key, the password hash) and removes `SSH_PASSWORD`; measures
 `build tamxos.toml` on TamXOs before and after the cache; runs the
 server suite plus `sftp-test.ps1` and `auth-test.ps1`; docs (README,
-CLAUDE.md, roadmap, German pages).
+CONTRIBUTING.md, roadmap, German pages).

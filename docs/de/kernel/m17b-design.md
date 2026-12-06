@@ -193,6 +193,6 @@ sachlicher Satz.
 - **Verdrahtung.** `tls_keys_init` kommt in `kmain` nach `users_init`.
 - **Dokumente.** ADR 0027, das Handbuch (`login.md`: HTTPS, die Warnung, der
   Fingerabdruck, der Zertifikats-Download, die Windows-Grenze), die Roadmap
-  und `CLAUDE.md` (Ports, Dateien, Skript), alles auch auf Deutsch.
+  und `CONTRIBUTING.md` (Ports, Dateien, Skript), alles auch auf Deutsch.
 - **Deploy und Test.** Zuerst `tamxos-next`, die ganze Suite plus
   `tls-test`, dann `tamxos` nach dem Merge.

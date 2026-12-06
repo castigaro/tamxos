@@ -233,6 +233,6 @@ agents B and A provide `fs_area_blank() -> bool` (B) and
   - a `diskpass` round trip.
 - **Docs.** ADR 0026, `docs/kernel/tamfs.md` (TamFS 3 and the volume
   format), the guide (disk encryption, the commands, the boot prompt),
-  the roadmap, `CLAUDE.md`, and the German pages.
+  the roadmap, `CONTRIBUTING.md`, and the German pages.
 - `tamxos` gets the round after the merge and stays plain unless the user
   encrypts it.

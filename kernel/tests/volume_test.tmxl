@@ -1,0 +1,103 @@
+-- Host test of volume.tmxl: the gain of each level and the mute, the samples scaled at the gain, the text of /etc/volume both ways, the steps, and /etc/volume on a RAM disk.
+
+use "../volume.tmxl"
+use "../arch/test/arch.tmxl"
+
+const DISK_SIZE: u64 = 2097152
+const DISK_SECTORS: u64 = DISK_SIZE / BLK_SECTOR
+
+static disk : [u8; DISK_SIZE] in fs
+static src : [u8; 8]
+static dst : [u8; 8]
+static text : [u8; 16]
+
+proc ram_read(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(buf, &disk[sector * BLK_SECTOR], count * BLK_SECTOR)
+    return true
+end
+
+proc ram_write(sector: u64, count: u64, buf: @u8) -> bool in fs
+    mem.copy(&disk[sector * BLK_SECTOR], buf, count * BLK_SECTOR)
+    return true
+end
+
+-- The signed 16-bit sample k of dst.
+proc sample(k: u64) -> i64 in any
+    var s = (dst[k * 2] as u32 | (dst[k * 2 + 1] as u32) << 8) as i64
+    if s >= 32768 then s <- s - 65536 end
+    return s
+end
+
+proc put(k: u64, v: i64) in any
+    u = (v + 65536) as u64
+    src[k * 2] <- (u & 0xFF) as u8
+    src[k * 2 + 1] <- ((u >> 8) & 0xFF) as u8
+end
+
+proc text_is(n: u64, s: str) -> bool in any
+    if n != s.len then return false end
+    for i in 0 .. n do
+        if text[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc parse(s: str) -> u64 in any
+    return volume_parse(&s.bytes[0], s.len)
+end
+
+proc kmain(u: u64) -> u64 in boot
+    -- 1: the gain: full at 100, a quarter at 50, the square of the share below, none at 0 or muted, and the samples pass unchanged only at full volume.
+    if volume_gain_of(100, false) != VOLUME_UNITY or volume_gain_of(50, false) != 16384 or volume_gain_of(10, false) != 655 then return 1 end
+    if volume_gain_of(0, false) != 0 or volume_gain_of(80, true) != 0 or volume_gain_of(250, false) != VOLUME_UNITY then return 1 end
+    if volume_get() != 100 or volume_is_muted() or not volume_unity() then return 1 end
+    -- 2: the samples at the gain: positive and negative halved at about 71, untouched at 100, silent when muted, an odd byte left out.
+    put(0, 20000)
+    put(1, -20000)
+    put(2, 32767)
+    put(3, -32768)
+    atomic.store(&volume_level, 100)
+    volume_apply(&src[0], &dst[0], 8)
+    if sample(0) != 20000 or sample(1) != -20000 or sample(2) != 32767 or sample(3) != -32768 then return 2 end
+    atomic.store(&volume_level, 50)
+    volume_apply(&src[0], &dst[0], 8)
+    if sample(0) != 5000 or sample(1) != -5000 or sample(2) != 8191 or sample(3) != -8192 or volume_unity() then return 2 end
+    atomic.store(&volume_muted, 1)
+    dst[6] <- 0x55
+    volume_apply(&src[0], &dst[0], 7)
+    if sample(0) != 0 or sample(1) != 0 or sample(2) != 0 or dst[6] != 0x55 then return 2 end
+    atomic.store(&volume_muted, 0)
+    -- 3: the file's text: the level, " muted" when muted, a line end; read back with or without line end, anything else refused.
+    if not text_is(volume_format(80, false, &text[0]), "80\n") or not text_is(volume_format(100, true, &text[0]), "100 muted\n") or not text_is(volume_format(5, false, &text[0]), "5\n") then return 3 end
+    if parse("80\n") != 80 or parse("100 muted\r\n") != 100 | 0x100 or parse("0") != 0 or parse("7 muted") != 7 | 0x100 then return 3 end
+    if parse("") != VOLUME_BAD or parse("101") != VOLUME_BAD or parse("loud") != VOLUME_BAD or parse("50 mute") != VOLUME_BAD or parse("50 mutedx") != VOLUME_BAD then return 3 end
+    -- 4: the steps without a disk: ten louder up to 100, which also ends the mute, ten quieter down to 0, which keeps it; the write fails, the sound changes all the same.
+    atomic.store(&volume_level, 95)
+    atomic.store(&volume_muted, 1)
+    if volume_step(true) or volume_get() != 100 or volume_is_muted() then return 4 end
+    if volume_set(5, true) or volume_get() != 5 or not volume_is_muted() then return 4 end
+    if volume_step(false) or volume_get() != 0 or not volume_is_muted() then return 4 end
+    -- 5: /etc/volume on a RAM disk: written by volume_set, read back by volume_read, a damaged file leaves the volume as it is.
+    enter fs do
+        blk_sectors <- DISK_SECTORS
+    end
+    enter fs do
+        blk_read <- ram_read
+    end
+    enter fs do
+        blk_write <- ram_write
+    end
+    var bad = false
+    enter fs do
+        bad <- not fs_format(DISK_SECTORS)
+    end
+    if bad then return 5 end
+    if volume_read() then return 5 end
+    if not volume_set(60, true) then return 5 end
+    atomic.store(&volume_level, 100)
+    atomic.store(&volume_muted, 0)
+    if not volume_read() or volume_get() != 60 or not volume_is_muted() then return 5 end
+    junk = "sixty\n"
+    if not etc_write(VOLUME_PATH, &junk.bytes[0], junk.len, VOLUME_MODE_64) or volume_read() or volume_get() != 60 then return 5 end
+    return 0
+end

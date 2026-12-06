@@ -69,7 +69,9 @@ start, the destinations asked for: `PROC_AUDIO_VIEWERS` 0x100 and
 hook `proc_audio_can` (kmain: `kernel_audio_can`, the viewers and the
 speakers when `hda_present`) which of them play, passes them in the
 start to `proc_audio_hook` (kmain: `kernel_audio_hook`, which chains
-`remote_audio_hook` and `hda_audio_hook`) and answers them. The
+`remote_audio_hook` and `hda_audio_hook`, since 1.20.0 with the speakers'
+samples scaled to the system volume, [m98-design.md](m98-design.md)) and
+answers them. The
 viewers play unless the start asked for the speakers alone.
 `hda_audio_hook` starts the stream for a start that asks for the
 speakers at 48 kHz stereo, puts the pieces into a ring of 256 KiB by

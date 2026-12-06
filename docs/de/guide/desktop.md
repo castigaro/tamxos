@@ -25,11 +25,16 @@ Von links nach rechts zeigt die Statusleiste:
   die Uhr der Maschine kein Datum zeigt;
 - die Knöpfe der minimierten Fenster ([Fenster](#fenster));
 - der Name der Maschine ([shell.md](shell.md#hostname-name--admins)) und ihre IP-Adresse;
+- den Knopf der Lautstärke, einen Lautsprecher, durchgestrichen, solange
+  der Ton stumm ist (1.20.0, [Die Lautstärke](#die-lautstärke));
 - den Knopf der Fensterliste, drei Balken (M66, [Die Fensterliste](#die-fensterliste));
 - den Ausschaltknopf ([Dialoge und der Ausschaltknopf](#dialoge-und-der-ausschaltknopf)).
 
 Auf einem Handy ([Auf einem Handy](#auf-einem-handy)) zeigt die Leiste
-nur die Uhrzeit links und die beiden Knöpfe rechts.
+nur die Uhrzeit links und die drei Knöpfe rechts.
+
+Ein Knopf eines minimierten Fensters, dessen Titel nicht zwischen
+Uhrzeit und Adresse passt, zeigt den Titel gekürzt (1.20.0).
 
 ## Fenster
 
@@ -202,6 +207,20 @@ phone off` tippt
 zu seiner früheren Größe zurück. Die Programme ordnen sich für den
 schmalen Bildschirm an: Files zeigt eine Seite und Edit den Baum oder
 den Text, eins nach dem anderen, die Knöpfe von Calc wachsen.
+
+## Die Lautstärke
+
+Der Lautsprecher in der Statusleiste öffnet den Dialog „volume“: den
+Pegel von 0 bis 100, dahinter `muted`, solange der Ton aus ist, und die
+Knöpfe louder, quieter, mute (unmute, solange stumm) und close. Lauter
+und leiser ändern den Pegel um zehn, lauter beendet auch die
+Stummschaltung, und der Dialog kommt mit dem neuen Pegel wieder, bis
+close. Die Lautstärke gilt für alles, was die Lautsprecher der Maschine
+spielen, über HD Audio oder eine USB-Soundkarte, und bleibt über
+Neustarts, wie auch `volume` in der Shell sie setzt
+([shell.md](shell.md#volume-0-100updownmuteunmute)). Im Web-Desktop und
+im nativen Viewer gilt die Lautstärke des Browsers oder des eigenen
+Rechners; der Lautsprecher setzt die der Maschine (1.20.0).
 
 ## Dialoge und der Ausschaltknopf
 

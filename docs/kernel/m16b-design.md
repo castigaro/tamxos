@@ -271,5 +271,5 @@ controller**; it calls the decoders and state machines directly.
 - Deploys to `tamxos-next` and runs the whole suite there. Then writes
   ADR 0025, the roadmap entry (PS/2 leaves M18), the guide pages (the
   window, the local login, `reboot`, `keymap`, `logout`, the screen over
-  an SSH tunnel), `CLAUDE.md` and the German pages. Updates `tamxos`
+  an SSH tunnel), `CONTRIBUTING.md` and the German pages. Updates `tamxos`
   only after the merge.

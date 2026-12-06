@@ -1,0 +1,153 @@
+-- The system volume (1.20.0, ADR 0148): a level from 0 to 100 and a mute, kept in /etc/volume and applied to the samples the speakers play, HD Audio's and a USB sound card's; the viewers' sound keeps the browser's own volume.
+
+use "etc.tmxl"
+use "fs.tmxl"
+use "serial.tmxl"
+
+const VOLUME_PATH: str = "/etc/volume"
+-- Owner read and write, others read: every session may read the volume, only the system writes it.
+const VOLUME_MODE_64: u64 = 6 * 8 + 4
+const VOLUME_FILE_MAX: u64 = 32
+const VOLUME_MAX: u64 = 100
+-- What louder and quieter change the level by.
+const VOLUME_STEP: u64 = 10
+-- The gain at full volume, in 1/65536.
+const VOLUME_UNITY: u64 = 65536
+const VOLUME_BAD: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- The level and whether the sound is muted; shared, since the audio service applies them on any core.
+static volume_level : u64 shared = 100
+static volume_muted : u64 shared
+
+proc volume_get() -> u64 in any
+    return atomic.load(&volume_level)
+end
+
+proc volume_is_muted() -> bool in any
+    return atomic.load(&volume_muted) != 0
+end
+
+-- The gain of a level in 1/65536: the square of the level's share, so each step sounds alike; 0 when muted.
+proc volume_gain_of(level: u64, muted: bool) -> u64 in any
+    if muted then return 0 end
+    var l = level
+    if l > VOLUME_MAX then l <- VOLUME_MAX end
+    return l * l * VOLUME_UNITY / (VOLUME_MAX * VOLUME_MAX)
+end
+
+-- True while the samples pass unchanged: full volume, not muted.
+proc volume_unity() -> bool in any
+    return volume_gain_of(volume_get(), volume_is_muted()) == VOLUME_UNITY
+end
+
+-- Writes n bytes of 16-bit little-endian samples from src to dst at the current gain; n is cut to whole samples.
+proc volume_apply(src: @u8, dst: @u8, n: u64) in any
+    gain = volume_gain_of(volume_get(), volume_is_muted()) as i64
+    for k in 0 .. n / 2 do
+        var s = (src[k * 2] as u32 | (src[k * 2 + 1] as u32) << 8) as i64
+        if s >= 32768 then s <- s - 65536 end
+        s <- s * gain / VOLUME_UNITY as i64
+        u = (s + 65536) as u64
+        dst[k * 2] <- (u & 0xFF) as u8
+        dst[k * 2 + 1] <- ((u >> 8) & 0xFF) as u8
+    end
+end
+
+-- The text of /etc/volume for a level and the mute: "80" or "80 muted" and a line end; its length.
+proc volume_format(level: u64, muted: bool, out: @u8) -> u64 in any
+    var n: u64 = 0
+    if level >= 100 then
+        out[0] <- '1'
+        out[1] <- '0'
+        out[2] <- '0'
+        n <- 3
+    elif level >= 10 then
+        out[0] <- ('0' as u64 + level / 10) as u8
+        out[1] <- ('0' as u64 + level % 10) as u8
+        n <- 2
+    else
+        out[0] <- ('0' as u64 + level) as u8
+        n <- 1
+    end
+    if muted then
+        m = " muted"
+        mem.copy(&out[n], &m.bytes[0], m.len)
+        n <- n + m.len
+    end
+    out[n] <- 10
+    return n + 1
+end
+
+-- The level of a text "80" or "80 muted" with an optional line end, the mute in bit 8; VOLUME_BAD for anything else.
+proc volume_parse(p: @u8, len: u64) -> u64 in any
+    var n = len
+    while n > 0 and (p[n - 1] == 10 or p[n - 1] == 13 or p[n - 1] == ' ') do n <- n - 1 end
+    var i: u64 = 0
+    var level: u64 = 0
+    while i < n and p[i] >= '0' and p[i] <= '9' do
+        level <- level * 10 + (p[i] - '0') as u64
+        if level > VOLUME_MAX then return VOLUME_BAD end
+        i <- i + 1
+    end
+    if i == 0 then return VOLUME_BAD end
+    if i == n then return level end
+    m = " muted"
+    if n - i != m.len then return VOLUME_BAD end
+    for k in 0 .. m.len do
+        if p[i + k] != m.bytes[k] then return VOLUME_BAD end
+    end
+    return level | 0x100
+end
+
+-- Sets the level, at most 100, and the mute, and keeps them in /etc/volume; false when the file cannot be written, the sound then changed all the same.
+proc volume_set(level: u64, muted: bool) -> bool in any
+    var l = level
+    if l > VOLUME_MAX then l <- VOLUME_MAX end
+    atomic.store(&volume_level, l)
+    var m: u64 = 0
+    if muted then m <- 1 end
+    atomic.store(&volume_muted, m)
+    var text: [u8; 16]
+    n = volume_format(l, muted, &text[0])
+    return etc_write(VOLUME_PATH, &text[0], n, VOLUME_MODE_64)
+end
+
+-- One step louder or quieter; louder also ends the mute.
+proc volume_step(up: bool) -> bool in any
+    var l = volume_get()
+    if up then
+        l <- l + VOLUME_STEP
+        return volume_set(l, false)
+    end
+    if l < VOLUME_STEP then l <- 0 else l <- l - VOLUME_STEP end
+    return volume_set(l, volume_is_muted())
+end
+
+-- Takes the volume of /etc/volume when it holds one; true then.
+proc volume_read() -> bool in any
+    var buf: [u8; 32]
+    got = etc_read_full(VOLUME_PATH, &buf[0], VOLUME_FILE_MAX)
+    if got == FS_NONE then return false end
+    v = volume_parse(&buf[0], got)
+    if v == VOLUME_BAD then return false end
+    atomic.store(&volume_level, v & 0xFF)
+    atomic.store(&volume_muted, (v >> 8) & 1)
+    return true
+end
+
+-- Takes /etc/volume at boot and logs the volume.
+proc volume_load() in boot
+    var text: [u8; 48]
+    from = volume_read()
+    var n: u64 = 0
+    m = "volume: "
+    mem.copy(&text[0], &m.bytes[0], m.len)
+    n <- m.len
+    n <- n + volume_format(volume_get(), volume_is_muted(), &text[n]) - 1
+    if from then
+        f = " from /etc/volume"
+        mem.copy(&text[n], &f.bytes[0], f.len)
+        n <- n + f.len
+    end
+    serial_line_bytes(&text[0], n)
+end

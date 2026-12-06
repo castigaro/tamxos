@@ -16,7 +16,7 @@ planned TamXInvader, ports of foreign code and scientific functions all
 want real floating point. The user decided to add it completely and
 ready for the future, at the level of C and Rust, in one round, instead of
 the smallest part the next program needs. The rule of the project's
-CLAUDE.md that a feature enters the seed only when three call sites need
+CONTRIBUTING.md that a feature enters the seed only when three call sites need
 it does not apply to this round.
 
 ## Decision

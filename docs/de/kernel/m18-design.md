@@ -405,7 +405,7 @@ Gemeinsame Regeln:
   (wenn vorhanden, bewegt sich der Zähler) und `pmm-high`.
 - **Dokumente.** ADR 0028 (Plattform, Rückfallwege, die behaltenen
   Timer-Namen), das Handbuch (`poweroff`, die Ausgabe von `net` und
-  `pci`), `docs/kernel/` und die Roadmap. `CLAUDE.md` bekommt die
+  `pci`), `docs/kernel/` und die Roadmap. `CONTRIBUTING.md` bekommt die
   Maschine, den Speicher, das neue Skript und `poweroff`. Alles auch auf
   Deutsch.
 - **Deploy und Test.** Zuerst `tamxos-next`: die ganze Suite plus

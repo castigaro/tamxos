@@ -385,7 +385,7 @@ Common rules:
   counter moves) and `pmm-high`.
 - **Docs.** ADR 0028 (platform, fallbacks, the kept timer names), the
   guide (`poweroff`, the `net` and `pci` output), `docs/kernel/` and the
-  roadmap. `CLAUDE.md` gets the machine, the memory, the new script
+  roadmap. `CONTRIBUTING.md` gets the machine, the memory, the new script
   and `poweroff`. All of it also in German.
 - **Deploy and test.** `tamxos-next` first: the whole suite plus
   `platform-test`. Then `tamxos` after the merge, which switches it to

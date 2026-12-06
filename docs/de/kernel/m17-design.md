@@ -245,6 +245,6 @@ Dateisystem. Der Lead ändert `kmain`; die Agenten B und A liefern
   - ein `diskpass` hin und zurück.
 - **Dokumentation.** ADR 0026, `docs/kernel/tamfs.md` (TamFS 3 und das
   Volume-Format), das Handbuch (Plattenverschlüsselung, die Befehle, die
-  Boot-Abfrage), die Roadmap, `CLAUDE.md` und die deutschen Seiten.
+  Boot-Abfrage), die Roadmap, `CONTRIBUTING.md` und die deutschen Seiten.
 - `tamxos` bekommt die Runde nach dem Merge und bleibt unverschlüsselt, es
   sei denn, der Nutzer verschlüsselt es.

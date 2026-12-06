@@ -62,6 +62,11 @@ schaut. Die Entscheidung ist ADR 0116; das Benutzerhandbuch sind
   (`desk_order_push`: Alt+Tab, ein neues Fenster, ein Dialog), wenn das
   Fenster minimiert wird und wenn sich der Bildschirm ändert
   (`desktop_screen_changed`, auch der Handy-Modus).
+- Es endet auch, wenn das Fenster schließt, etwa wenn sein Programm im
+  Vollbild endet: `desk_close` löscht `full` und zeichnet den Desktop mit
+  der Leiste neu. Auch jedes Öffnen eines Fensterplatzes löscht `full`
+  (1.19.1). Vorher öffnete das nächste Fenster auf diesem Platz ohne
+  Rahmen auf Schwarz, ohne Leiste.
 - Solange das vordere Fenster im Vollbild ist (`desk_full_on`), zeichnen
   `desk_draw_status` und die Maler der Teile der Leiste (Adresse,
   Laufzeit, Uhr, Feld, Ein/Aus-Knopf, minimierte Fenster) nichts, und
@@ -97,8 +102,10 @@ schaut. Die Entscheidung ist ADR 0116; das Benutzerhandbuch sind
   und in zwei Farben nacheinander.
 - `desktop_test` 82: Vollbild an, die erbetene Größe, das Bild in der
   Mitte auf Schwarz, keine Leiste, zurück mit Leiste, und das Ende, wenn
-  ein Shell-Fenster nach vorn kommt; 64 und 65 der Ort im Handy-Modus
-  und für Viewer.
+  ein Shell-Fenster nach vorn kommt; seit 1.19.1 auch ein Fenster, das im
+  Vollbild schließt, wonach die Leiste zurück ist, und ein im Vollbild
+  hinterlassener Platz, der mit Rahmen öffnet; 64 und 65 der Ort im
+  Handy-Modus und für Viewer.
 - Auf `tamxos-next`: Stufe 1 mit `desktop-test`, `console-test`,
   `files-test`, `edit-test`, `apps-test`, `native-test`, `usb-test`,
   `desk-load-test` und `pass-test`.

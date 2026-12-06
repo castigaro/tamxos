@@ -471,6 +471,30 @@ output pin 0x14 (speaker) through 0x02, stream 1 at 48 kHz stereo
 playback idle, played 11520000 bytes, silence 57344 bytes, waiting 0 bytes, starts 2
 ```
 
+### volume [0-100|up|down|mute|unmute]
+
+Shows the system volume of the machine's speakers, or sets it (1.20.0,
+ADR 0148): a level from 0 to 100, `up` and `down` ten steps louder or
+quieter (`up` also ends the mute), `mute` and `unmute`. The level holds
+for everything the speakers play, through HD Audio or a USB sound card;
+the web desktop and the native viewer keep the browser's or the
+computer's own volume. `/etc/volume` keeps it across restarts, and the
+boot log names it (`volume: 80 from /etc/volume`). Every user may set
+it; the speaker in the desktop's status bar sets it too.
+
+```
+tamxos:/# volume
+volume 100
+tamxos:/# volume 40
+volume 40
+tamxos:/# volume mute
+volume 40, muted
+```
+
+Errors: `usage: volume [0-100|up|down|mute|unmute]` for another word or
+a level above 100; `volume: cannot write /etc/volume, the volume holds
+until the next restart` without a disk.
+
 ### cores [fault \<n\>]
 
 Lists the cores (M37): `cpu0`, the first one, which keeps the kernel,

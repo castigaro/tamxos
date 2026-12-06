@@ -185,6 +185,6 @@ after use. Code comments: one factual sentence.
 - **Wiring.** `tls_keys_init` goes into `kmain` after `users_init`.
 - **Docs.** ADR 0027, the guide (`login.md`: HTTPS, the warning, the
   fingerprint, the certificate download, the Windows limit), the roadmap
-  and `CLAUDE.md` (ports, files, script), all also in German.
+  and `CONTRIBUTING.md` (ports, files, script), all also in German.
 - **Deploy and test.** `tamxos-next` first, the whole suite plus
   `tls-test`, then `tamxos` after the merge.

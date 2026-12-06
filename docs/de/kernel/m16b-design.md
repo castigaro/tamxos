@@ -280,5 +280,5 @@ den PS/2-Controller**; er ruft die Dekoder und Zustandsautomaten direkt auf.
 - Setzt auf `tamxos-next` ein und lässt dort die ganze Suite laufen.
   Schreibt dann ADR 0025, den Roadmap-Eintrag (PS/2 verlässt M18), die
   Handbuchseiten (das Fenster, die lokale Anmeldung, `reboot`, `keymap`,
-  `logout`, der Bildschirm über einen SSH-Tunnel), `CLAUDE.md` und die
+  `logout`, der Bildschirm über einen SSH-Tunnel), `CONTRIBUTING.md` und die
   deutschen Seiten. Aktualisiert `tamxos` erst nach dem Merge.

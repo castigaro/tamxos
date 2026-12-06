@@ -54,6 +54,11 @@ lists them with their files and tests.
   last with one that only fixes (the first became 1 with the names and
   the first public release, ADR 0112). Scripts read it from
   `kernel/main.tmxl`.
+- **Version numbers in texts get fewer:** ideally a version number
+  stands in one place, the constants above. Docs, comments, tests and
+  scripts name a version only where something really depends on it,
+  such as a program that "needs TamXOs 1.4.0 or later". A change adds
+  no others and drops the ones in the text it rewrites.
 - **Decisions** go to `docs/decisions/` as short ADRs. `docs/roadmap.md`
   and its successors change when a milestone changes.
 - **Docs stay current in both languages** with every round: the user
@@ -284,7 +289,8 @@ running instance from the developer machine; the first line of each
 script says what it checks. Which tests a round runs, in three tiers:
 
 1. **Always:** `cargo test` in `seed/`, every `*_test.tmxl` through
-   `tamxlc run` locally, then on `tamxos-next` `smoke`, `dev-test` (every
+   `tamxlc run` locally, `node --test editors/vscode/test` (its tests
+   count the uses of kernel files, so a new `use` changes them), then on `tamxos-next` `smoke`, `dev-test` (every
    host test on TamXOs itself) and `selfhost-test` (the image and the
    aarch64 image built on TamXOs, byte for byte the seed's).
 2. **By area**, the scripts of what changed:
@@ -344,8 +350,8 @@ script says what it checks. Which tests a round runs, in three tiers:
      `selfhost-test`, `build-load-test`, `fs-threads-test`,
      `run-safety-test`, `proc-test`, `smp-test`, `threads-test`;
    - sound and USB sound cards (`kernel/snd/`, `kernel/usb/uac.tmxl`,
-     the isochronous part of `kernel/usb/xhci.tmxl`): `snd-test`,
-     `usb-test`;
+     the isochronous part of `kernel/usb/xhci.tmxl`, `kernel/volume.tmxl`):
+     `snd-test`, `usb-test`;
    - the AArch64 encoder and assembler (`seed/src/a64`, `seed/src/asm`,
      `kernel/tamxl/a64.tmxl`, `kernel/tamxl/asm.tmxl`): `a64-decode-test`;
    - the code generator (`seed/src/lang/codegen`, `kernel/tamxl/gen*.tmxl`):

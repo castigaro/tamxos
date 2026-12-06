@@ -206,6 +206,20 @@ licence.
 - The guide for the Pi covers the way from the download to remote
   access.
 
+1.19.1 on 2026-12-05: a window that closed in full screen, such as TamX Invaders ending after F11, left its slot marked full, and the next window there opened without frame or bar; `desk_close` and every opening of a slot now clear it ([m82-design.md](kernel/m82-design.md)).
+
+## M98 – The system volume (1.20.0)
+
+A level from 0 to 100 and a mute for everything the speakers play,
+HD Audio's and a USB sound card's, set with the shell's `volume` and the
+bar's speaker button and kept in `/etc/volume`; the web desktop and the
+viewer keep the browser's volume (castigaro/tamxos#3).
+
+1.20.0 on 2026-12-06 (ADR 0148, [m98-design.md](kernel/m98-design.md)):
+the kernel scales the speakers' samples in its sound path, with the
+square of the level as the gain; the tone of `snd-test` plays at 30
+through both devices.
+
 ## How the rounds run
 
 As in roadmap 7: one milestone is one round and one pull request, with

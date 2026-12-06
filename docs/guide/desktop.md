@@ -21,11 +21,16 @@ From left to right the status bar shows:
   machine's clock shows no date;
 - the buttons of the minimized windows ([Windows](#windows));
 - the machine's name ([shell.md](shell.md#hostname-name--admins)) and its IP address;
+- the volume's button, a speaker, crossed out while the sound is muted
+  (1.20.0, [The volume](#the-volume));
 - the task list's button, three bars (M66, [The task list](#the-task-list));
 - the power button ([Dialogs and the power button](#dialogs-and-the-power-button)).
 
 On a phone ([On a phone](#on-a-phone)) the bar shows only the time of
-day at the left and the two buttons at the right.
+day at the left and the three buttons at the right.
+
+A minimized window's button whose title does not fit between the time
+and the address shows the title cut short (1.20.0).
 
 ## Windows
 
@@ -181,6 +186,19 @@ browser with a mouse logs in or an admin types `screen phone off`
 to the size it had. The programs lay themselves out for the narrow
 screen: Files shows one pane and Edit the tree or the text at a time,
 Calc's buttons grow.
+
+## The volume
+
+The speaker in the status bar opens the dialog "volume": the level from
+0 to 100, `muted` behind it while the sound is off, and the buttons
+louder, quieter, mute (unmute while muted) and close. Louder and quieter
+move the level by ten, louder also ends the mute, and the dialog comes
+back with the new level until close. The volume holds for everything
+the machine's speakers play, through HD Audio or a USB sound card, and
+stays across restarts, as the shell's `volume` sets it too
+([shell.md](shell.md#volume-0-100updownmuteunmute)). In the web desktop
+and the native viewer the browser's or the computer's own volume
+applies; the speaker sets the machine's (1.20.0).
 
 ## Dialogs and the power button
 

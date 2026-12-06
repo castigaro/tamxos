@@ -25,7 +25,7 @@ anything on the PC ([stick.md](stick.md)).
 
 | Part | Supported | Tested on real hardware |
 | --- | --- | --- |
-| processor | x86-64 with long mode, 4-level paging; any number of cores, TamXOs uses one | Intel Kaby Lake (Lenovo ThinkCentre M710t) |
+| processor | x86-64 with long mode, 4-level paging; any number of cores, TamXOs uses all of them (tested up to 64 in QEMU) | Intel Kaby Lake with 4 cores (Lenovo ThinkCentre M710t) |
 | memory | 512 MiB or more, also above 4 GiB | 16 GiB |
 | screen | the framebuffer the firmware sets up (VBE or GOP), up to 4096x2400, 32 bits per pixel; no graphics driver | onboard and NVIDIA cards through the firmware's framebuffer |
 | disks | SATA through AHCI, NVMe, USB sticks with 512-byte blocks | a SATA SSD, USB sticks |

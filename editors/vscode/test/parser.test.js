@@ -82,7 +82,7 @@ test('shell.tmxl: record fields, constants, statics and procedures with their co
 
 test('desktop.tmxl: statics of record and procedure types', () => {
   const info = parseFile('kernel/desktop.tmxl');
-  assert.equal(info.uses.length, 10);
+  assert.equal(info.uses.length, 11);
   assert.equal(decl(info, 'desk_screen').typeText, 'Rect');
   const log = decl(info, 'desktop_log');
   assert.equal(log.type.k, 'proc');

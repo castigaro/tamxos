@@ -40,7 +40,7 @@ Gemeinsame Regeln:
   MMIO oder die echte Platte, sondern benutzen RAM-Platten über die
   Hooks `blk_read`/`blk_write`, wie die Dateisystemtests.
 - Nie einen Bereich formatieren oder überschreiben, der nicht leer ist
-  oder nicht TamXOs gehört (die Regel aus M17 in `CLAUDE.md`).
+  oder nicht TamXOs gehört (die Regel aus M17 in `CONTRIBUTING.md`).
 - Code-Kommentare: ein sachlicher Satz.
 - `kernel/ssh/ssh.tmxl` und `kernel/net/tcp.tmxl` bleiben unverändert
   (`front_test` des Ports zählt ihre Deklarationen).

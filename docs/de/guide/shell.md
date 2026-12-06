@@ -494,6 +494,32 @@ output pin 0x14 (speaker) through 0x02, stream 1 at 48 kHz stereo
 playback idle, played 11520000 bytes, silence 57344 bytes, waiting 0 bytes, starts 2
 ```
 
+### volume [0-100|up|down|mute|unmute]
+
+Zeigt die Systemlautstärke der Lautsprecher der Maschine oder setzt sie
+(1.20.0, ADR 0148): einen Pegel von 0 bis 100, `up` und `down` zehn
+Schritte lauter oder leiser (`up` beendet auch die Stummschaltung),
+`mute` und `unmute`. Der Pegel gilt für alles, was die Lautsprecher
+spielen, über HD Audio oder eine USB-Soundkarte; der Web-Desktop und der
+native Viewer behalten die Lautstärke des Browsers oder des eigenen
+Rechners. `/etc/volume` hält sie über Neustarts, und das
+Boot-Protokoll nennt sie (`volume: 80 from /etc/volume`). Jeder Benutzer
+darf sie setzen; der Lautsprecher in der Statusleiste des Desktops setzt
+sie ebenso.
+
+```
+tamxos:/# volume
+volume 100
+tamxos:/# volume 40
+volume 40
+tamxos:/# volume mute
+volume 40, muted
+```
+
+Fehler: `usage: volume [0-100|up|down|mute|unmute]` bei einem anderen
+Wort oder einem Pegel über 100; `volume: cannot write /etc/volume, the
+volume holds until the next restart` ohne Platte.
+
 ### cores [fault \<n\>]
 
 Listet die Kerne (M37): `cpu0`, den ersten, der den Kernel behält, mit dem

@@ -67,4 +67,4 @@ from a bootstrap image, and lets TamXOs build the kernel it runs
 
 Deploys from a local bootstrap first, runs the suite, publishes a release
 only with the user's approval, writes the roadmap entry, the README and
-`CLAUDE.md` changes and the German pages.
+`CONTRIBUTING.md` changes and the German pages.
