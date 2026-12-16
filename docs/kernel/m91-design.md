@@ -184,12 +184,12 @@ to the bootloader. `pi-eeprom.ps1` keeps the image's own lines and sets:
 | Key | Value | Why |
 | --- | --- | --- |
 | `BOOT_UART` | 1 | the bootloader logs on the serial port |
-| `BOOT_ORDER` | 0xF12 | the network, then the card, then again |
+| `BOOT_ORDER` | 0xF21 | the card, then the network, then again (ADR 0150; 0xF12 before, which waited about 15 minutes for the network with the PC off) |
 | `TFTP_IP` | the PC's address | the TFTP server without DHCP option 66 |
 | `DHCP_TIMEOUT` | 60000 | 60 s for an address: with 10 s the first start got none behind a switch, which may hold a port for 30 s after the link comes up |
 | `DHCP_REQ_TIMEOUT` | 4000 | a new request every 4 s, the bootloader's default |
 | `TFTP_FILE_TIMEOUT` | 60000 | 60 s per file, for a kernel of 4 MB over the PC's Wi-Fi |
-| `NET_BOOT_MAX_RETRIES` | 1 | one more try before the card |
+| `NET_BOOT_MAX_RETRIES` | 1 | one more try over the network |
 | `NET_INSTALL_AT_POWER_ON` | 0 | no network install screen |
 
 The script compares nothing but the changed section with the original:

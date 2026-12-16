@@ -32,8 +32,9 @@ is ADR 0109; this page is how they are built.
   `out` and calls `sys_audio_put` with `n * 4` bytes; the frames count
   on even without a destination.
 - **The clock.** `AM_LEAD_MS` is 60. `am_due_at(m, now_ms)` is
-  `(now_ms + AM_LEAD_MS) * 48000 / 1000` less the frames sent, at most `AM_FRAMES`; more than a
-  second behind, it moves `frames` to `AM_FRAMES` before that point.
+  `(now_ms + AM_LEAD_MS) * 48000 / 1000` less the frames sent, at most `AM_FRAMES`; more than
+  twice the lead behind, it moves `frames` to `now_ms` and mixes one lead
+  (M100, [m100-design.md](m100-design.md)).
   `am_due` takes `sys_uptime_ms` since `am_start`; `am_pump` is
   `am_due`, `am_mix`, `am_send`.
 

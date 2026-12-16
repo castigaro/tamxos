@@ -52,6 +52,8 @@ step of their capabilities, the pin enabled (`0x40`, `0xC0` for
 headphones) with EAPD when it has it, and the converter put on stream
 1 at the format `0x0011` (48 kHz, 16 bits, two channels). The boot line
 names the function, the codec, the pin with its kind and the converter.
+Since M99 every output pin is set up this way, not only the best, and a
+headphone jack mutes the speaker ([m99-design.md](m99-design.md)).
 
 ## The stream
 
@@ -80,7 +82,9 @@ stream for a stop. `hda_poll` reads LPIB, counts what the link played
 since the last poll, lets a fill that fell behind catch up, and fills
 up to `HDA_AHEAD` (57344 bytes, about 300 ms) ahead in chunks of
 4 KiB: from the ring while it has sound, silence otherwise, counted in
-`silence` while a program's sound is on.
+`silence` while a program's sound is on. Since M100 silence fills only
+up to `HDA_FLOOR` (about 21 ms) and the played bytes are cleared
+([m100-design.md](m100-design.md)).
 
 `lib/sys.tmxl` gains `SYS_AUDIO_VIEWERS`, `SYS_AUDIO_SPEAKERS` and
 `sys_audio_start_to(rate, channels, dest)`, which answers the

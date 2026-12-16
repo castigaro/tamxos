@@ -31,7 +31,7 @@ zu ändern ([stick.md](stick.md)).
 | Platten | SATA über AHCI, NVMe, USB-Sticks mit 512-Byte-Blöcken | eine SATA-SSD, USB-Sticks |
 | Netzwerkkarte | Intel 8254x, 82574L, 82579, I217/I218/I219 (e1000); Intel 82575/82576 bis I350, I210/I211, I225/I226 (igb); Realtek RTL8111/8168, RTL8125 (rtl) | Realtek RTL8168G; die Intel-Karten nur als Modelle von QEMU |
 | Tastatur und Maus | PS/2, und USB über xHCI, auch hinter Hubs | USB-Tastaturen und -Mäuse |
-| Ton | Intel HD Audio mit dem Lautsprecher-, Line-out- oder Kopfhörer-Pin seines Codecs; USB-Soundkarten der Audio-Klasse ([shell.md](shell.md#snd)); der Browser-Desktop und der Viewer spielen ihn ebenfalls ([login.md](login.md)) | HD Audio des ThinkCentre (Realtek ALC662), lokal und über den Browser-Desktop; eine USB-Soundkarte am Pi 400 |
+| Ton | Intel HD Audio mit jedem Lautsprecher-, Line-out- und Kopfhörer-Pin seines Codecs, wobei eine Kopfhörer- oder Line-Out-Buchse, die einen Stecker erkennt, den Lautsprecher stumm schaltet; USB-Soundkarten der Audio-Klasse ([shell.md](shell.md#snd)); der Browser-Desktop und der Viewer spielen ihn ebenfalls ([login.md](login.md)) | HD Audio des ThinkCentre (Realtek ALC662), lokal und über den Browser-Desktop; eine USB-Soundkarte am Pi 400 |
 | nicht unterstützt | WLAN, Bluetooth, Grafikbeschleunigung, Controller nur für USB 2 (EHCI), mehr als eine Netzwerkkarte zugleich | |
 
 Ohne unterstützte Netzwerkkarte läuft TamXOs trotzdem, nur ohne SSH und

@@ -263,10 +263,10 @@ und `tamxlc` für Windows und Linux, die VS-Code-Erweiterung und
 
 ## Start über das Netz (für die Entwicklung)
 
-Während der Entwicklung holt der Pi Firmware und Kernel über das Netz
-vom Entwicklungs-PC, sodass ein neuer Kernel keinen Kartenwechsel
-braucht. Die Karte bleibt seine Platte, und der Pi startet von ihr, wenn
-der PC aus ist. Einmal einrichten:
+Der Bootloader des Pi schaut zuerst auf die Karte, sodass TamXOs nach
+einem Stromausfall in Sekunden startet. Startet die Karte nicht, etwa
+weil sie nicht im Pi steckt, holt der Bootloader Firmware und Kernel
+über das Netz vom Entwicklungs-PC. Einmal einrichten:
 
 1. TFTP aus dem lokalen Netz erlauben, in einer PowerShell als
    Administrator:
@@ -290,9 +290,10 @@ der PC aus ist. Einmal einrichten:
    grün, während der Bootloader seinen EEPROM schreibt, dann startet der
    Pi neu.
 
-Danach `scripts\pi-tftp.ps1` starten, solange mit dem Pi gearbeitet wird.
-Ein neuer Kernel kommt mit `tamxlc netboot` nach `build\pi-boot`, und
-`reboot` auf der seriellen Konsole startet ihn. Bekommt der PC eine neue
+Ein neuer Kernel kommt über das Netz auf die Karte, wie unter *TamXOs
+aktualisieren*: `scp` ins TamFS, `cp` nach `/boot`, dann `reboot`. Für
+einen Start ohne Karte `scripts\pi-tftp.ps1` starten; `tamxlc netboot`
+legt einen neuen Kernel nach `build\pi-boot`. Bekommt der PC eine neue
 Adresse, Schritt 3 und 4 wiederholen.
 
 ## Wenn etwas schiefgeht

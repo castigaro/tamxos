@@ -255,10 +255,10 @@ On the developer machine, in PowerShell, from the repository's root:
 
 ## Starting over the network (for development)
 
-During development the Pi takes the firmware and the kernel from the
-development PC over the network, so a new kernel needs no card swap.
-The card stays its disk, and the Pi starts from it when the PC is off.
-Set it up once:
+The Pi's bootloader looks at the card first, so TamXOs starts within
+seconds after a power cut. When the card does not start, for example
+when it is out of the Pi, the bootloader takes the firmware and the
+kernel from the development PC over the network. Set it up once:
 
 1. Allow TFTP from the local network, in an administrator PowerShell:
 
@@ -280,9 +280,10 @@ Set it up once:
    card back and switch the Pi on. The screen turns green while the
    bootloader writes its EEPROM, then the Pi starts again.
 
-From then on, start `scripts\pi-tftp.ps1` while working with the Pi. A
-new kernel goes into `build\pi-boot` with `tamxlc netboot`, and `reboot`
-on the serial console starts it. When the PC gets a new address, repeat
+A new kernel goes onto the card over the network, as under *Updating
+TamXOs*: `scp` into TamFS, `cp` to `/boot`, then `reboot`. For a start
+without the card, run `scripts\pi-tftp.ps1`; `tamxlc netboot` puts a new
+kernel into `build\pi-boot`. When the PC gets a new address, repeat
 step 3 and 4.
 
 ## When something goes wrong

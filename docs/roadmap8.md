@@ -220,6 +220,29 @@ the kernel scales the speakers' samples in its sound path, with the
 square of the level as the gain; the tone of `snd-test` plays at 30
 through both devices.
 
+## M99 – Headphones (1.21.0)
+
+The HD Audio driver drove only its best pin, on the Lenovo the speaker,
+so headphones in the jack stayed silent. Now every output of the codec
+plays, and headphones in a jack that senses a plug mute the speaker.
+
+1.21.0 (ADR 0149, [m99-design.md](kernel/m99-design.md)): up to four
+output pins with their paths and converters on the one stream, the
+headphone jack looked at every quarter second, `snd` with a line for
+each output and the jack's state.
+
+## M100 – Sound on time (1.22.0)
+
+A game's sound came about 360 ms after the hit on the Lenovo, and the
+viewers' lead grew after every stall. The rear line-out jack left the
+speaker playing.
+
+1.22.0 (ADR 0151, [m100-design.md](kernel/m100-design.md)): the HD Audio
+driver fills silence only about 21 ms ahead and clears what the link
+played, `snd` shows the lowest lead and the longest poll gap, the mixer
+skips a part that would play late, the web desktop and the viewer keep
+at most 0.3 s, and a plug in a line-out jack mutes the speaker.
+
 ## How the rounds run
 
 As in roadmap 7: one milestone is one round and one pull request, with

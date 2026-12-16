@@ -1,4 +1,4 @@
-﻿# Checks M56c on tamxos-next: a throwaway user fills the disk over scp until it is refused with the admins' share still free, more is refused to the user, tam still writes into the share, and everything goes again at the end.
+﻿# Checks M56c on tamxos-next: a throwaway user fills the disk with copies of one upload and then over scp until it is refused with the admins' share still free, more is refused to the user, tam still writes into the share, and everything goes again at the end.
 param(
     [string]$ServerHost = "",
     [string]$RemoteAlias = "",
@@ -84,9 +84,19 @@ try {
     $share = [Math]::Min([long][Math]::Floor($before.Total / 20), 262144)
     Check ($before.Kept -eq $share -and $before.Free -gt $share + 256) "df keeps $($before.Kept) of $($before.Total) blocks for admins, $($before.Free) free" $before.Text
 
+    # The user fills all but a few megabytes with copies of one upload, since cp inside TamXOs is far faster than an upload; cp reads its input, so each copy has a session of its own.
+    $seed = Join-Path $work "seed.bin"
+    New-Blocks $seed 1024
+    $code = Upload $tempKey $seed "${target}:seed.bin"
+    Check ($code -eq 0) "$name uploaded 4 MiB" "scp exit code $code"
+    $copies = [Math]::Max(0, [long][Math]::Floor(($before.Free - $share - 768) / 1028) - 1)
+    for ($i = 1; $i -le $copies; $i++) { As-User "cp seed.bin c$i.bin" | Out-Null }
+    $mid = Df-Now (As-User "df")
+    Check ($mid.Free -gt $share + 256) "$name filled the disk with $copies copies to $($mid.Free) blocks free" $mid.Text
+
     # More than the user may take: everything free above the share and a megabyte beyond it.
     $big = Join-Path $work "fill.bin"
-    New-Blocks $big ($before.Free - $share + 256)
+    New-Blocks $big ($mid.Free - $share + 256)
     $code = Upload $tempKey $big "${target}:fill.bin"
     $full = Df-Now (As-User "df")
     Check ($code -ne 0) "the upload of $name beyond the free blocks is refused" "scp exit code $code"

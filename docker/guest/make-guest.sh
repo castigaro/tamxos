@@ -114,7 +114,8 @@ INIT
 sed -i "s/MODULES/$modules/" "$work/init"
 chmod +x "$work/init"
 mknod -m 600 "$work/dev/console" c 5 1 || true
-(cd "$work" && find . | cpio -o -H newc --quiet | gzip -9) > "$out/initrd"
+# The same tree gives the same initrd byte for byte (fixed times, sorted names), so the tests send it to TamXOs only when it changed.
+(cd "$work" && find . -exec touch -h -d @0 {} + && find . | LC_ALL=C sort | cpio -o -H newc --quiet --reproducible | gzip -9 -n) > "$out/initrd"
 printf 'console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init nokaslr noapic panic=-1\n' > "$out/cmdline"
 # The set's description for the program that takes guest sets over from the stick (M76b): titles, texts, the memory and its start words.
 cat > "$out/about" <<'ABOUT'

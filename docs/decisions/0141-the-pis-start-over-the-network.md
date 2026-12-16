@@ -1,6 +1,6 @@
 # ADR 0141 – The Pi's start over the network
 
-Status: accepted (1.14.0)
+Status: accepted (1.14.0); its boot order changed by ADR 0150
 
 ## Context
 

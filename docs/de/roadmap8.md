@@ -228,6 +228,31 @@ Der Kernel skaliert die Samples der Lautsprecher in seinem Tonweg, mit
 dem Quadrat des Pegels als Verstärkung; der Ton von `snd-test` spielt
 bei 30 über beide Geräte.
 
+## M99 – Kopfhörer (1.21.0)
+
+Der HD-Audio-Treiber trieb nur seinen besten Pin, am Lenovo den
+Lautsprecher, also blieben Kopfhörer in der Buchse stumm. Jetzt spielt
+jeder Ausgang des Codecs, und Kopfhörer in einer Buchse, die einen
+Stecker erkennt, schalten den Lautsprecher stumm.
+
+1.21.0 (ADR 0149, [m99-design.md](kernel/m99-design.md)): bis zu vier
+Ausgangs-Pins mit ihren Pfaden und Wandlern am einen Strom, die
+Kopfhörerbuchse jede Viertelsekunde befragt, `snd` mit einer Zeile je
+Ausgang und dem Zustand der Buchse.
+
+## M100 – Ton ohne Verzögerung (1.22.0)
+
+Der Ton eines Spiels kam auf dem Lenovo rund 360 ms nach dem Treffer,
+und der Vorlauf der Viewer wuchs nach jedem Hänger. Die hintere
+Line-Out-Buchse ließ den Lautsprecher weiterspielen.
+
+1.22.0 (ADR 0151, [m100-design.md](kernel/m100-design.md)): Der
+HD-Audio-Treiber füllt Stille nur etwa 21 ms voraus und löscht, was der
+Link spielte, `snd` zeigt den niedrigsten Vorlauf und die längste
+Poll-Lücke, der Mischer überspringt einen Teil, der zu spät käme, der
+Web-Desktop und der Viewer halten höchstens 0,3 s, und ein Stecker in
+einer Line-Out-Buchse schaltet den Lautsprecher stumm.
+
 ## Wie die Runden laufen
 
 Wie in Roadmap 7: ein Meilenstein ist eine Runde und ein Pull Request,

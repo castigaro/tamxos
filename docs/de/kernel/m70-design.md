@@ -57,6 +57,9 @@ Fähigkeiten gesetzt, der Pin für die Ausgabe freigegeben (`0x40`,
 `0xC0` für Kopfhörer) mit EAPD, wenn er es hat, und der Wandler auf
 Strom 1 mit dem Format `0x0011` (48 kHz, 16 Bit, zwei Kanäle) gesetzt.
 Die Startzeile nennt Funktion, Codec, Pin mit Art und Wandler.
+Seit M99 wird so jeder Ausgangs-Pin eingerichtet, nicht nur der beste,
+und eine Kopfhörerbuchse schaltet den Lautsprecher stumm
+([m99-design.md](m99-design.md)).
 
 ## Der Strom
 
@@ -86,7 +89,9 @@ einen halben Ring zurück) und hält den Strom bei einem Stopp an.
 spielte, lässt eine zurückgefallene Füllung aufholen und füllt bis
 `HDA_AHEAD` (57344 Bytes, etwa 300 ms) voraus in Stücken von 4 KiB: aus
 dem Ring, solange er Ton hat, sonst Stille, in `silence` gezählt,
-solange der Ton eines Programms an ist.
+solange der Ton eines Programms an ist. Seit M100 füllt Stille nur bis
+`HDA_FLOOR` (etwa 21 ms), und die gespielten Bytes werden gelöscht
+([m100-design.md](m100-design.md)).
 
 `lib/sys.tmxl` bekommt `SYS_AUDIO_VIEWERS`, `SYS_AUDIO_SPEAKERS` und
 `sys_audio_start_to(rate, channels, dest)`, das die spielenden Ziele

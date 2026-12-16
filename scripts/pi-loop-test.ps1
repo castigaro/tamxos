@@ -112,7 +112,7 @@ try {
 
     $eeprom = Join-Path $work "eeprom"
     $text = & (Join-Path $PSScriptRoot "pi-eeprom.ps1") -TftpIp 192.0.2.1 -Out $eeprom 2>&1 | Out-String
-    Check ($text -match "(?m)^BOOT_ORDER=0xf12\r?$" -and $text -match "(?m)^TFTP_IP=192\.0\.2\.1\r?$" -and $text -match "(?m)^BOOT_UART=1\r?$") "pi-eeprom.ps1 sets the network first, the PC as the TFTP server and the bootloader's log" $text
+    Check ($text -match "(?m)^BOOT_ORDER=0xf21\r?$" -and $text -match "(?m)^TFTP_IP=192\.0\.2\.1\r?$" -and $text -match "(?m)^BOOT_UART=1\r?$") "pi-eeprom.ps1 sets the card first, the PC as the TFTP server and the bootloader's log" $text
     $upd = [IO.File]::ReadAllBytes((Join-Path $eeprom "pieeprom.upd"))
     $orig = [IO.File]::ReadAllBytes((Join-Path $root "build\pi-eeprom-src\pieeprom-2026-11-17.bin"))
     $first = -1

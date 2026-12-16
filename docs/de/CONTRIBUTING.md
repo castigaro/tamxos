@@ -254,7 +254,11 @@ sie mit ihren Dateien und Tests.
   Repositorys) und die `.env` auf den Docker-Host, startet den Container
   und lässt TamXOs seinen eigenen Kernel bauen, installieren und starten
   (`-NoSelfBuild` lässt das aus, `-Reinstall` legt den Bootstrap wieder in
-  den Bootbereich).
+  den Bootbereich). Es, `selfhost-test`, `dev-test` und `install-test`
+  senden nur die Dateien, deren SHA-256 von der Liste `/.tree.sha256`
+  abweicht, die der letzte Upload auf TamXOs hinterlassen hat
+  (`scripts/sendtree.ps1`); wird diese Datei gelöscht, sendet der nächste
+  Upload alles.
 - Zwei Instanzen: `tamxos` (Ports 2222→22, 8080→80, 8444→443, 5900→5900,
   7007→7) und `tamxos-next` (2223, 8081, 8445, 5901, 7008;
   `docker/instance-next.env`: 3 GiB, 4 Kerne, UEFI, die Testplatten).
@@ -269,6 +273,18 @@ sie mit ihren Dateien und Tests.
   bleibt. `smoke`, `ssh-test`, `sftp-test`, `dev-test` (die portablen
   Host-Tests), `selfhost-test` und `cross-selfhost-test` nehmen
   `-Instance arm` (M96c).
+- Ein zweiter Docker-Host auf dem Entwicklungsrechner führt eine Instanz
+  wie `tamxos-next` für die Bahn local von `scripts/suite.ps1` aus: WSL2
+  mit Docker Engine, systemd und einem sshd, der nur Schlüssel annimmt,
+  benannt durch `TAMXOS_LOCAL_ALIAS`, `TAMXOS_LOCAL_HOST`,
+  `TAMXOS_LOCAL_TREE` und `TAMXOS_LOCAL_WSL` in `scripts/site.env`. Jedes
+  Skript erreicht ihn über `-RemoteAlias` und `-ServerHost`. WSL braucht
+  das NAT-Netz mit `localhostForwarding`, weil das gespiegelte Netz die
+  Ports, die Docker veröffentlicht, nicht durchreicht, und es beendet eine
+  Distribution, sobald keine Sitzung offen ist; der Läufer hält deshalb
+  eine offen und stoppt den Container danach. Seine Weiterleitung trägt
+  nur TCP, deshalb bleiben die Tests des UDP-Echos (`echo-test`,
+  `nic-test`) in der Bahn server.
 - Der Container führt QEMUs q35-Maschine aus (`TAMXOS_MACHINE`, `pc` für
   i440fx) mit `TAMXOS_MEM`, `TAMXOS_SMP`, `TAMXOS_FIRMWARE` (`bios` oder
   `uefi`), `TAMXOS_NIC`, `TAMXOS_USB`, `TAMXOS_STICK`, `TAMXOS_SCREEN` und
@@ -407,9 +423,23 @@ Stufen:
    - nur Doku: Stufe 1 genügt.
 3. **Die ganze Suite** (die Skripte der Stufen 1 und 2, die auf
    `tamxos-next` ohne einen Menschen laufen, mit `memory-test`,
-   `cores-test` und `windows-test`) einmal je Meilenstein, auf seinem
-   letzten Schritt vor dessen Merge, und vor jedem öffentlichen Release,
-   mit einem Start über SeaBIOS (`/data/firmware` mit `bios`): Unter UEFI
+   `cores-test` und `windows-test`) nur einmal je Meilenstein, auf seinem
+   letzten Schritt vor dessen Merge; ein öffentliches Release und eine
+   Korrekturrunde brauchen keinen weiteren Lauf. `scripts/suite.ps1`
+   führt sie nach der Liste `scripts/suite.txt` in zwei Bahnen
+   nebeneinander aus: die Bahn server auf `tamxos-next` und die Bahn local
+   auf einem zweiten Docker-Host auf dem Entwicklungsrechner (siehe
+   Ausrollen), der die Compiler- und Platten-Szenarien übernimmt; ohne
+   diesen Host laufen alle Skripte auf `tamxos-next`. Jede Bahn rollt
+   zuerst aus, die Zeitmessungen beenden die Bahn server, und die Logs,
+   mit den Sekunden seit dem Start des Skripts in jeder Zeile, und
+   `summary.txt` landen in `build/suite/<Zeit>/`; `-Only`, `-From` und
+   `-SkipDeploy` führen einen Teil aus, und ein zweiter Lauf neben einem
+   laufenden wird abgewiesen. `desk-load-test` führt `console-test` und
+   `apps-test` unter Last aus, deshalb haben sie keine eigene Zeile in der
+   Liste. Mit beiden Bahnen dauert sie etwa 45 Minuten, auf `tamxos-next`
+   allein etwa zwei Stunden, und wird deshalb mit ihrer Zeit angekündigt,
+   bevor sie startet. Sie enthält einen Start über SeaBIOS (`/data/firmware` mit `bios`): Unter UEFI
    ist der Bereich des Kernels reserviert, unter dem BIOS ist er nutzbarer
    Speicher. Ein Schritt innerhalb eines Meilensteins, der berührt,
    worauf jeder Test steht – `boot/`, den Startablauf in
@@ -424,9 +454,9 @@ Stufen:
 
 Bedingungen der Skripte:
 
-- `console-test` und `desktop-test` laufen nie gleichzeitig;
-  `files-test`, `edit-test` und `apps-test` nie neben ihnen oder
-  einander.
+- `console-test` und `desktop-test` laufen nie gleichzeitig auf einer
+  Instanz; `files-test`, `edit-test` und `apps-test` nie neben ihnen
+  oder einander.
 - `crypt-test` braucht `TAMXOS_DISK_PASSPHRASE` in der lokalen und der
   ausgerollten `.env` und lässt die Platte verschlüsselt zurück;
   `unlock-test` braucht diese verschlüsselte Platte.

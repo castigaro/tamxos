@@ -13,6 +13,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot "site.ps1")
+. (Join-Path $PSScriptRoot "sendtree.ps1")
 if ($RemoteAlias -eq "") { $RemoteAlias = Get-SiteAlias }
 
 $ErrorActionPreference = "Stop"
@@ -208,10 +209,11 @@ if ($failures -gt 0) { Finish }
 $null = Remote "mkdir vm"
 $null = Remote "mkdir vm/linux"
 $ErrorActionPreference = "Continue"
-$upload = (& scp @scpOptions $kernelFile $initrdFile (Join-Path $local "cmdline") "${target}:vm/linux/" 2>&1 | Out-String)
+$sentGuest = Send-Changed @($kernelFile, $initrdFile, (Join-Path $local "cmdline")) "vm/linux" $scpOptions $target
+$upload = "sent $sentGuest of the three files, the others were there already"
 $ErrorActionPreference = "Stop"
 $listing = Remote "ls /vm/linux"
-Check ($listing -match "kernel" -and $listing -match "initrd" -and $listing -match "cmdline") "kernel, initrd and cmdline lie in /vm/linux" "$upload`n$listing"
+Check ($sentGuest -ge 0 -and $listing -match "kernel" -and $listing -match "initrd" -and $listing -match "cmdline") "kernel, initrd and cmdline lie in /vm/linux" "$upload`n$listing"
 # The disk image of M60a: an image left by an earlier run goes first, vm disk makes a fresh one of 64 MiB.
 $null = Remote-Quiet "rm /vm/linux/disk"
 $made = Remote "vm disk linux 64"

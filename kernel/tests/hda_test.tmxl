@@ -1,4 +1,4 @@
--- Host test of snd/hda.tmxl against a controller model behind the register hooks: the reset, the codec found, CORB and RIRB at 256 entries over the DMA area, the codec's output path found through the verbs seen and set up, the stream descriptor over the BDL, a start that fills silence ahead, pieces copied behind the link position, the wrap of the cyclic buffer, a stop, starts refused for another rate or without the speakers, the release, and a codec without an output pin.
+-- Host test of snd/hda.tmxl against a controller model behind the register hooks: the reset, the codec found, CORB and RIRB at 256 entries over the DMA area, the codec's output path found through the verbs seen and set up, the stream descriptor over the BDL, a start that fills silence ahead, pieces copied behind the link position, the wrap of the cyclic buffer, a stop, starts refused for another rate or without the speakers, the release, a codec without an output pin, and a codec with a speaker and a headphone jack: both outputs on the stream, the speaker muted while headphones are in, a jack without sense and a shared converter (M99); silence filled only a little ahead, played bytes cleared, a program's sound up to HDA_AHEAD with its lowest lead, and a line-out jack that mutes the speaker (M100).
 
 use "../snd/hda.tmxl"
 use "../arch/test/arch.tmxl"
@@ -42,6 +42,12 @@ static m_verbs_n : u64
 static m_no_pin : bool
 -- The model lets the first command after a reset pass without a response, as the Lenovo's codec does (0.67.0).
 static m_sleepy : bool
+-- The second model (M99): a speaker at pin 3 and headphones at pin 5 behind converter 4, or behind converter 2 when shared; whether pin 5 senses a plug, and whether one is in; pin 5 a line out instead (M100).
+static m_two : bool
+static m_line : bool
+static m_shared : bool
+static m_detect : bool
+static m_plug : bool
 static m_resets : u64
 static m_mapped : u64
 static m_map_size : u64
@@ -66,7 +72,19 @@ proc t_codec(cmd: u32) -> u32 in any
         if nid == 0 and payload == HDA_PARAM_VENDOR then return 0x1AF40012 end
         if nid == 0 and payload == HDA_PARAM_NODES then return 0x00010001 end
         if nid == 1 and payload == HDA_PARAM_FG_TYPE then return 1 end
-        if nid == 1 and payload == HDA_PARAM_NODES then return 0x00020002 end
+        if nid == 1 and payload == HDA_PARAM_NODES then
+            if m_two then return 0x00020004 end
+            return 0x00020002
+        end
+        if m_two and nid == 4 and payload == HDA_PARAM_WIDGET then return 0x00000005 end
+        if m_two and nid == 4 and payload == HDA_PARAM_OUT_AMP then return 0x00003F1F end
+        if m_two and nid == 5 and payload == HDA_PARAM_WIDGET then return (HDA_WIDGET_PIN << 20) | 0x104 end
+        if m_two and nid == 5 and payload == HDA_PARAM_PIN_CAPS then
+            if m_detect then return 0x1001C end
+            return 0x10018
+        end
+        if m_two and nid == 5 and payload == HDA_PARAM_CONN_LEN then return 1 end
+        if m_two and nid == 5 and payload == HDA_PARAM_OUT_AMP then return 0x1F end
         if nid == 2 and payload == HDA_PARAM_WIDGET then return 0x00000005 end
         if nid == 2 and payload == HDA_PARAM_OUT_AMP then return 0x00003F1F end
         if nid == 3 and payload == HDA_PARAM_WIDGET then return (HDA_WIDGET_PIN << 20) | 0x104 end
@@ -76,9 +94,22 @@ proc t_codec(cmd: u32) -> u32 in any
         return 0
     end
     if verb == HDA_VERB_GET_CONN and nid == 3 and payload == 0 then return 2 end
+    if m_two and verb == HDA_VERB_GET_CONN and nid == 5 and payload == 0 then
+        if m_shared then return 2 end
+        return 4
+    end
     if verb == HDA_VERB_GET_CONFIG and nid == 3 then
         if m_no_pin then return 0x41014010 end
+        if m_two then return 0x90170110 end
         return 0x01014010
+    end
+    if m_two and verb == HDA_VERB_GET_CONFIG and nid == 5 then
+        if m_line then return 0x01014020 end
+        return 0x0221401F
+    end
+    if m_two and verb == HDA_VERB_GET_SENSE and nid == 5 then
+        if m_plug then return HDA_SENSE_PRESENT end
+        return 0
     end
     return 0
 end
@@ -242,6 +273,24 @@ proc t_saw(cmd: u32) -> bool in any
     return false
 end
 
+-- How often the codec saw the command word.
+proc t_count(cmd: u32) -> u64 in any
+    var n: u64 = 0
+    for i in 0 .. 128 do
+        if i < m_verbs_n and m_verbs[i] == cmd then n <- n + 1 end
+    end
+    return n
+end
+
+-- True when two texts hold the same bytes.
+proc t_is(a: str, b: str) -> bool in any
+    if a.len != b.len then return false end
+    for i in 0 .. a.len do
+        if a.bytes[i] != b.bytes[i] then return false end
+    end
+    return true
+end
+
 -- True when the log holds the text.
 proc t_log_has(s: str) -> bool in any
     if s.len > m_log_n then return false end
@@ -295,31 +344,31 @@ proc kmain(u: u64) -> u64 in boot
     if m_sdcbl as u64 != HDA_BUF or m_sdlvi != 7 or m_sdfmt != HDA_FORMAT or ((m_sdbdpu as u64) << 32 | m_sdbdpl as u64) != hda_dma_base + HDA_BDL_OFF or m_sdctl != HDA_STREAM << 20 then return 3 end
     bdl = trust @u64 (hda_dma_base + HDA_BDL_OFF)
     if bdl[0] != hda_dma_base + HDA_BUF_OFF or bdl[1] != HDA_PIECE or bdl[14] != hda_dma_base + HDA_BUF_OFF + 7 * HDA_PIECE or bdl[15] != HDA_PIECE or hda.running then return 3 end
-    -- 4: a start for the speakers runs the stream over a silent buffer, and the first poll fills HDA_AHEAD bytes of silence.
+    -- 4: a start for the speakers runs the stream over a silent buffer, and the first poll fills only HDA_FLOOR bytes of silence.
     for i in 0 .. 8192 do t_pat[i] <- ((i * 3 + 1) & 0xFF) as u8 end
     for i in 0 .. 4096 do t_pat2[i] <- ((i * 5 + 7) & 0xFF) as u8 end
     hda_audio_hook(1, &t_pat[0], 48000, 2 | HDA_DEST_SPEAKERS)
     if not hda.running or m_sdctl & HDA_SD_RUN == 0 or hda.starts != 1 then return 4 end
     hda_poll()
     buf = trust @u8 (hda_dma_base + HDA_BUF_OFF)
-    if hda.fill != HDA_AHEAD or hda.played != 0 or hda.silence != HDA_AHEAD or buf[0] != 0 or buf[HDA_AHEAD - 1] != 0 then return 4 end
-    -- 5: a piece waits in the ring until the link moved; then it goes in behind the silence, and silence follows it when the ring is empty again.
+    if hda.fill != HDA_FLOOR or hda.played != 0 or hda.silence != HDA_FLOOR or buf[0] != 0 or buf[HDA_FLOOR - 1] != 0 or hda.lead_low != HDA_AHEAD then return 4 end
+    -- 5: a piece goes in right behind the little silence, and no more silence follows while it is ahead; once the link passed it, the played bytes are clear, the lowest lead is 0, and silence fills HDA_FLOOR again.
     hda_audio_hook(2, &t_pat[0], 8192, 0)
     hda_poll()
-    if hda.fill != HDA_AHEAD or hda_waiting() != 8192 then return 5 end
+    if hda.fill != HDA_FLOOR + 8192 or hda_waiting() != 0 or buf[HDA_FLOOR] != t_pat[0] or buf[HDA_FLOOR + 8191] != t_pat[8191] or hda.silence != HDA_FLOOR then return 5 end
     m_sdlpib <- 16384
     hda_poll()
-    if hda.played != 16384 or hda.fill != 16384 + HDA_AHEAD or hda_waiting() != 0 then return 5 end
-    if buf[HDA_AHEAD] != t_pat[0] or buf[HDA_AHEAD + 8191] != t_pat[8191] or buf[HDA_AHEAD + 8192] != 0 or hda.silence != HDA_AHEAD + 8192 then return 5 end
+    if hda.played != 16384 or hda.fill != 16384 + HDA_FLOOR or hda_waiting() != 0 or hda.lead_low != 0 then return 5 end
+    if buf[HDA_FLOOR] != 0 or buf[HDA_FLOOR + 8191] != 0 or hda.silence != 2 * HDA_FLOOR then return 5 end
     -- 6: the link position wraps at the buffer's end and the fill follows it round; a piece lands where the fill stands.
     m_sdlpib <- (HDA_BUF - 4096) as u32
     hda_poll()
-    if hda.played != HDA_BUF - 4096 or hda.fill != HDA_BUF - 4096 + HDA_AHEAD then return 6 end
+    if hda.played != HDA_BUF - 4096 or hda.fill != HDA_BUF - 4096 + HDA_FLOOR then return 6 end
     hda_audio_hook(2, &t_pat2[0], 4096, 0)
-    m_sdlpib <- 0
+    m_sdlpib <- 4096
     hda_poll()
-    at6 = (HDA_BUF - 4096 + HDA_AHEAD) % HDA_BUF
-    if hda.played != HDA_BUF or hda.fill != HDA_BUF + HDA_AHEAD or buf[at6] != t_pat2[0] or buf[at6 + 4095] != t_pat2[4095] or hda_waiting() != 0 then return 6 end
+    at6 = (HDA_BUF - 4096 + HDA_FLOOR) % HDA_BUF
+    if hda.played != HDA_BUF + 4096 or hda.fill != HDA_BUF + 4096 + 4096 or buf[at6 + 4096] != t_pat2[0] or buf[at6 + 8191] != t_pat2[4095] or hda_waiting() != 0 then return 6 end
     -- 7: a stop ends the stream.
     hda_audio_hook(3, &t_pat[0], 0, 0)
     if hda.running or m_sdctl & HDA_SD_RUN != 0 then return 7 end
@@ -344,5 +393,73 @@ proc kmain(u: u64) -> u64 in boot
     m_sleepy <- true
     m_log_n <- 0
     if not hda_setup(&d) or m_sleepy or hda.vendor != 0x1AF40012 or hda.pin != 3 or hda.dac != 2 or m_rirbwp != hda.rirb_rp as u32 then return 11 end
+    -- 12: a speaker and a headphone jack that senses a plug: both pins enabled, the headphones' with their amplifier, both converters on stream 1 at the format, the speaker the best output, the jack looked at once and found empty; the boot lines name both.
+    if hda.outs_n != 1 or hda.out_pin[0] != 3 or hda.out_jack[0] != 0 then return 12 end
+    m_two <- true
+    m_detect <- true
+    m_verbs_n <- 0
+    m_log_n <- 0
+    if not hda_setup(&d) or hda.outs_n != 2 or hda.out_pin[0] != 3 or hda.out_kind[0] != 1 or hda.out_dac[0] != 2 or hda.out_pin[1] != 5 or hda.out_kind[1] != 2 or hda.out_dac[1] != 4 then return 12 end
+    if hda.pin != 3 or hda.pin_kind != 1 or hda.dac != 2 or hda.path_n != 2 or hda.path[0] != 3 or hda.out_jack[0] != 0 or hda.out_jack[1] != HDA_JACK_SENSE or hda.plugged or hda_speaker_muted() then return 12 end
+    if not t_saw(0x00370740) or not t_saw(0x005707C0) or not t_saw(0x00570C02) or not t_saw(0x0053B01F) or not t_saw(0x0043B01F) then return 12 end
+    if t_count(0x00270610) != 1 or t_count(0x00470610) != 1 or not t_saw(0x00220011) or not t_saw(0x00420011) or t_count(0x005F0900) != 1 or t_saw(0x00370700) then return 12 end
+    hda_announce()
+    if not t_log_has("output pin 0x03 (speaker) through 0x02, stream 1") or not t_log_has("hda: output pin 0x05 (headphones, unplugged) through 0x04") then return 12 end
+    -- 13: headphones in mute the speaker pin at the next look, a quarter of a second on, and out enable it again; the poll looks no sooner.
+    atomic.store(&arch_test_ticks, 100)
+    m_plug <- true
+    m_verbs_n <- 0
+    m_log_n <- 0
+    hda_poll()
+    if not hda.plugged or not hda_speaker_muted() or hda.out_jack[1] & HDA_JACK_IN == 0 or not t_is(hda_mute_reason(), "headphones") or not t_saw(0x00370700) or not t_log_has("hda: headphones in") then return 13 end
+    m_plug <- false
+    m_verbs_n <- 0
+    atomic.store(&arch_test_ticks, 100 + HDA_SENSE_TICKS - 1)
+    hda_poll()
+    if m_verbs_n != 0 or not hda.plugged then return 13 end
+    atomic.store(&arch_test_ticks, 100 + HDA_SENSE_TICKS)
+    hda_poll()
+    if hda.plugged or hda_speaker_muted() or hda.out_jack[1] & HDA_JACK_IN != 0 or not t_saw(0x005F0900) or not t_saw(0x00370740) or not t_log_has("hda: headphones out") then return 13 end
+    -- 14: headphones without a sense of their own, behind the speaker's converter: the converter goes on the stream once, the jack is never asked, and the speaker stays on with a plug in.
+    m_detect <- false
+    m_shared <- true
+    m_plug <- true
+    m_verbs_n <- 0
+    if not hda_setup(&d) or hda.outs_n != 2 or hda.out_dac[0] != 2 or hda.out_dac[1] != 2 or hda.out_jack[1] != 0 or hda_jacks() != 0 then return 14 end
+    if t_count(0x00270610) != 1 or t_count(0x00220011) != 1 or not t_saw(0x005707C0) then return 14 end
+    atomic.store(&arch_test_ticks, 1000)
+    hda_poll()
+    if hda.plugged or hda_speaker_muted() or t_saw(0x005F0900) or t_saw(0x00370700) then return 14 end
+    -- 15: a program's sound goes up to HDA_AHEAD bytes ahead of the link and the rest waits; the lowest lead is taken once a program's sound went into the buffer.
+    m_detect <- false
+    m_shared <- false
+    m_two <- false
+    m_plug <- false
+    if not hda_setup(&d) then return 15 end
+    m_sdlpib <- 0
+    hda_audio_hook(1, &t_pat[0], 48000, 2 | HDA_DEST_SPEAKERS)
+    for k in 0 .. 8 do hda_audio_hook(2, &t_pat[0], 8192, 0) end
+    quiet15 = hda.silence
+    hda_poll()
+    if hda.fill != HDA_AHEAD or hda_waiting() != 65536 - HDA_AHEAD or hda.silence != quiet15 or hda.lead_low != HDA_AHEAD then return 15 end
+    m_sdlpib <- 16384
+    hda_poll()
+    if hda.played != 16384 or hda.lead_low != HDA_AHEAD - 16384 or hda.fill != 65536 or hda_waiting() != 0 then return 15 end
+    hda_audio_hook(3, &t_pat[0], 0, 0)
+    -- 16: a line-out jack that senses a plug: the pin enabled as a line out, a plug mutes the speaker for the line out, pulling it enables the speaker again.
+    m_two <- true
+    m_line <- true
+    m_detect <- true
+    m_verbs_n <- 0
+    m_log_n <- 0
+    if not hda_setup(&d) or hda.outs_n != 2 or hda.out_kind[1] != 0 or hda.out_jack[1] != HDA_JACK_SENSE or not t_saw(0x00570740) or t_saw(0x005707C0) or hda.plugged then return 16 end
+    atomic.store(&arch_test_ticks, 5000)
+    m_plug <- true
+    hda_poll()
+    if not hda.plugged or not hda_speaker_muted() or not t_is(hda_mute_reason(), "line out") or not t_saw(0x00370700) or not t_log_has("hda: line out in") then return 16 end
+    m_plug <- false
+    atomic.store(&arch_test_ticks, 5000 + HDA_SENSE_TICKS)
+    hda_poll()
+    if hda.plugged or hda_speaker_muted() or not t_log_has("hda: line out out") then return 16 end
     return 0
 end

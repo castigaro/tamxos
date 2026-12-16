@@ -36,8 +36,8 @@ Entscheidung ist ADR 0109; diese Seite beschreibt, wie sie gebaut sind.
   weiter.
 - **Die Uhr.** `AM_LEAD_MS` ist 60. `am_due_at(m, now_ms)` ist `(now_ms + AM_LEAD_MS) * 48000
   / 1000` weniger die gesendeten Frames, höchstens `AM_FRAMES`; liegt sie
-  mehr als eine Sekunde zurück, setzt sie `frames` auf `AM_FRAMES` vor
-  diesen Punkt. `am_due` nimmt `sys_uptime_ms` seit `am_start`;
+  mehr als zweimal den Vorlauf zurück, setzt sie `frames` auf `now_ms`
+  und mischt einen Vorlauf (M100, [m100-design.md](m100-design.md)). `am_due` nimmt `sys_uptime_ms` seit `am_start`;
   `am_pump` ist `am_due`, `am_mix`, `am_send`.
 
 ## Der Synthesizer (`lib/audio/opl.tmxl`)

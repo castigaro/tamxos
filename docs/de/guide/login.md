@@ -194,7 +194,9 @@ Titel „TamXOs desktop“, den Feldern user und password und dem Knopf
   getippt wurde; `stats` in der Statusleiste legt drei Zeilen über das
   Bild, jede Sekunde erneuert (0.62.0): Rate und Stücke des Tons, den
   kleinsten Vorlauf, den der eingeplante Ton beim Eintreffen eines
-  Stücks hatte, die längste Lücke zwischen Stücken und die Leerläufe,
+  Stücks hatte, die längste Lücke zwischen Stücken, die Leerläufe und
+  die als `late` verworfenen Stücke, solange der Ton mehr als 0,3 s
+  voraus lag,
   die Rate der Kacheln und die Nachrichten, die sie tragen (1.4.1), und
   den Zustand des Audiokontexts, mit `viewers` in der Shell als TamXOs'
   Seite davon ([shell.md](shell.md#viewers)). Solange das Handy den
@@ -332,7 +334,7 @@ tamxos-view [--user <name>] --snapshot <file.png> <host>[:port]  save the screen
   Antwort nicht und melden sich von selbst wieder an.
 - Der Viewer spielt den Ton, den ein Programm schickt, etwa den eines
   Videos, auf dem Standard-Ausgabegerät von Windows, etwa 0,1 s
-  verzögert; Ton, der mehr als eine Sekunde zurückliegt, verwirft er.
+  verzögert; Ton, der mehr als 0,3 s zurückliegt, verwirft er.
   Ohne Ausgabegerät gibt er einmal `tamxos-view: no sound: …` aus und
   zeigt den Desktop ohne Ton.
 

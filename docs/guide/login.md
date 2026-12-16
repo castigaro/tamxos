@@ -184,7 +184,9 @@ desktop" with the fields user and password and the button "log in".
   touched, clicked or typed in; `stats` in the status bar lays three
   lines over the picture, refreshed every second (0.62.0): the sound's
   rate and pieces, the smallest lead the scheduled sound had when a
-  piece came, the longest gap between pieces and the dry runs, the
+  piece came, the longest gap between pieces, the dry runs and the
+  pieces dropped as `late` while the sound was more than 0.3 s ahead,
+  the
   tiles' rate and the messages that carry them (1.4.1), and the audio
   context's state, with `viewers` in the shell as TamXOs' side of it
   ([shell.md](shell.md#viewers)). While the phone has the desktop, a
@@ -316,7 +318,7 @@ tamxos-view [--user <name>] --snapshot <file.png> <host>[:port]  save the screen
   know this answer and log in again by themselves.
 - The viewer plays the sound a program sends, such as a video's, on
   Windows' default output device, about 0.1 s behind; it drops sound
-  that falls more than a second behind. Without an output device it
+  that falls more than 0.3 s behind. Without an output device it
   prints `tamxos-view: no sound: …` once and shows the desktop without
   sound.
 

@@ -8,7 +8,9 @@ if (Test-Path $siteFile) {
 }
 
 function Get-SiteValue([string]$Name, $Default = $null) {
-    $value = $script:SiteValues[$Name]
+    # An environment variable of the same name wins, so scripts/suite.ps1 can point a lane at another Docker host.
+    $value = [Environment]::GetEnvironmentVariable($Name)
+    if (-not $value) { $value = $script:SiteValues[$Name] }
     if ($value) { return $value }
     if ($null -ne $Default) { return $Default }
     throw "scripts/site.env: $Name is missing (see scripts/site.env.example)"

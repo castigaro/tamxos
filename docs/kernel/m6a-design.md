@@ -139,3 +139,9 @@ doubled), so `kernel/net/tcp.tmxl` is a single flat name. The scp sink takes
 several files per session, follows `D`/`E` records with a directory prefix
 (eight levels, 55 bytes) and ends when the client closes its input; the
 source keeps the full path and announces only its base name.
+
+The sink later took 64 KiB per `fs_write`, as `cp` does: every
+`fs_write` is a journal transaction of its own, and pieces of 4 KiB held
+an upload at about 0.25 MB/s on the home server and 0.3 MB/s on a
+faster PC, where 64 KiB reach about 1.4 MB/s. The source still sends
+pieces of 4 KiB, which its reply buffer of 4352 bytes holds.

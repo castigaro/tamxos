@@ -145,3 +145,10 @@ Die scp-Senke nimmt mehrere Dateien je Sitzung an, folgt `D`/`E`-Sätzen mit
 einem Verzeichnispräfix (acht Ebenen, 55 Bytes) und endet, wenn der Client
 seine Eingabe schließt; die Quelle behält den vollen Pfad und kündigt nur
 ihren Basisnamen an.
+
+Die Senke schreibt später 64 KiB je `fs_write`, wie `cp`: Jedes
+`fs_write` ist eine eigene Journal-Transaktion, und Stücke von 4 KiB
+hielten einen Upload auf etwa 0,25 MB/s auf dem Heimserver und 0,3 MB/s
+auf einem schnelleren PC, während 64 KiB etwa 1,4 MB/s erreichen. Die
+Quelle sendet weiter Stücke von 4 KiB, die ihr Antwortpuffer von 4352
+Bytes fasst.

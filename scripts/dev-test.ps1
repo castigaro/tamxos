@@ -11,6 +11,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot "site.ps1")
+. (Join-Path $PSScriptRoot "sendtree.ps1")
 if ($RemoteAlias -eq "") { $RemoteAlias = Get-SiteAlias }
 
 $ErrorActionPreference = "Stop"
@@ -71,14 +72,10 @@ if (-not $SkipUpload) {
         New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
         Copy-Item $_.FullName $dest
     }
-    & scp @scpOptions (Join-Path $stageRoot "tamxos.toml") "${target}:tamxos.toml" 2>&1 | Out-Null
-    # scp runs in the staging folder with relative names, so no client sends a Windows path as a name.
-    Push-Location $stageRoot
-    & scp @scpOptions -r "boot" "kernel" "clients" "docs" "lib" "programs" "${target}:" 2>&1 | Out-Null
-    Pop-Location
-    if ($LASTEXITCODE -ne 0) { Write-Output "FAIL: upload failed with scp exit code $LASTEXITCODE"; exit 1 }
+    $sent = Send-Tree $stageRoot $scpOptions $sshOptions $target
     Remove-Item -Recurse -Force $stageRoot
-    Write-Output "OK: sources uploaded"
+    if ($sent -lt 0) { Write-Output "FAIL: upload failed, an scp ended with an error"; exit 1 }
+    Write-Output "OK: sources uploaded ($sent file(s) sent)"
 }
 
 $tests = Get-ChildItem $kernelDir -Recurse -File -Filter *_test.tmxl | Where-Object { $_.FullName -match "[\\/]tests[\\/]" } | Sort-Object FullName

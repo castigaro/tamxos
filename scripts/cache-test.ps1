@@ -146,8 +146,12 @@ try {
         }
     } while ($refused -lt $cores -and (Get-Date) -lt $deadline)
     Check ($refused -eq $cores) "every grower was refused" ""
-    Start-Sleep -Seconds 3
-    $low = Cache-State
+    # The caches shrink in steps after the refusals, so the state is read again until it holds or 15 s pass.
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        Start-Sleep -Seconds 1
+        $low = Cache-State
+    } while (-not ($low.Level -ne "green" -and $low.File -eq 0 -and $low.Screen -eq 0 -and $low.Df -eq 1) -and (Get-Date) -lt $deadline)
     Check ($low.Level -ne "green" -and $low.File -eq 0 -and $low.Screen -eq 0 -and $low.Df -eq 1) "at level $($low.Level) the file cache is down to its static MiB and the screen's copy is gone" $low.Text
 
     # 3: the file reads back intact without the cache, and the shell answers.

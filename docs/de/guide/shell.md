@@ -470,13 +470,19 @@ viewers 1 logged in of 4 slots, tiles 48213 sound pieces 9120 sound on
 
 TamXOs' eigenes Tongerät (M70, ADR 0102): der HD-Audio-Controller, den
 der Start beanspruchte, mit PCI-Funktion und Kennungen, Adresse und
-Hersteller des Codecs, der Ausgangs-Pin, den er treibt (Lautsprecher,
-Line-Out oder Kopfhörer), und der Wandler dahinter, der Strom und sein
-Format, dann die Wiedergabe: `running` oder `idle`, die vom Controller
+Hersteller des Codecs, eine Zeile je Ausgangs-Pin, den er treibt
+(Lautsprecher, Line-Out oder Kopfhörer), mit dem Wandler dahinter, dem
+Strom und seinem Format, eine Kopfhörer- oder Line-Out-Buchse, die
+einen Stecker erkennt, mit `plugged in` oder `unplugged` und, solange
+ein Stecker steckt, `speaker muted for headphones` oder `speaker muted
+for line out` (M99, M100, ADR 0149, ADR 0151), dann die
+Wiedergabe: `running` oder `idle`, die vom Controller
 gespielten Bytes, die Bytes Stille, die eingefüllt wurden, während der
 Ton eines Programms nicht nachkam, die gesendeten Bytes, die warten,
 und die Starts (die Probe des Players auf die Lautsprecher zählt als
-einer). `snd: none` ohne Controller, `snd: hd audio released to a
+einer), und sobald ein Strom lief, seine Zeitwerte: der niedrigste
+Vorlauf des Tons vor dem Controller, 0, wenn er leer lief, und die
+längste Lücke zwischen zwei Blicken des Treibers. `snd: none` ohne Controller, `snd: hd audio released to a
 guest`, während ein Gast ihn hat, `snd: hd audio failed, see the
 boot log`, wenn er nicht hochkam. Eine USB-Soundkarte der Audio-Klasse
 (M95, ADR 0143) steht vorn, mit ihren Kennungen, den gespielten Bytes,
@@ -491,7 +497,10 @@ an beide.
 tamxos:/# snd
 snd: hd audio 00:1f.3 8086:a2f0 codec 0 vendor 10ec0255
 output pin 0x14 (speaker) through 0x02, stream 1 at 48 kHz stereo
-playback idle, played 11520000 bytes, silence 57344 bytes, waiting 0 bytes, starts 2
+output pin 0x21 (headphones, plugged in) through 0x03, stream 1 at 48 kHz stereo
+speaker muted for headphones
+playback idle, played 11520000 bytes, silence 4096 bytes, waiting 0 bytes, starts 2
+timing: lowest lead 62 ms, longest poll gap 9 ms
 ```
 
 ### volume [0-100|up|down|mute|unmute]

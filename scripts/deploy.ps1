@@ -18,6 +18,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot "site.ps1")
+. (Join-Path $PSScriptRoot "sendtree.ps1")
 if ($RemoteAlias -eq "") { $RemoteAlias = Get-SiteAlias }
 
 $ErrorActionPreference = "Stop"
@@ -45,7 +46,9 @@ if ($Down) {
     return
 }
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$tmpDir = [System.IO.Path]::GetTempPath()
+# A folder of this process, so that two deploys to different hosts can run side by side (scripts/suite.ps1).
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "tamxos-deploy-$PID"
+New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 $archive = Join-Path $tmpDir "tamxos-deploy.tar.gz"
 
 # The bootstrap image comes from -Bootstrap or from the newest GitHub release whose tag starts with bootstrap-.
@@ -211,13 +214,9 @@ Get-ChildItem $kernelDir -Recurse -File -Filter *.tmxl | ForEach-Object {
     New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
     Copy-Item $_.FullName $dest
 }
-& scp @scpOptions (Join-Path $stageRoot "tamxos.toml") "${target}:tamxos.toml" 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "upload of tamxos.toml failed" }
-# scp runs in the staging folder with relative names, so no client sends a Windows path as a name.
-Push-Location $stageRoot
-& scp @scpOptions -r "boot" "kernel" "clients" "docs" "lib" "programs" "${target}:" 2>&1 | Out-Null
-Pop-Location
-if ($LASTEXITCODE -ne 0) { throw "upload of boot/ and kernel/ failed" }
+$sent = Send-Tree $stageRoot $scpOptions $sshOptions $target
+if ($sent -lt 0) { throw "upload of the sources failed" }
+Write-Host "Sources: $sent file(s) sent"
 Remove-Item -Recurse -Force $stageRoot
 
 $build = Remote "build tamxos.toml"
@@ -244,4 +243,5 @@ while ((Log-Since $since) -notmatch "booted") {
 }
 if ((Log-Since $since) -notmatch "boot area installed by TamXOs") { throw "the boot area does not hold the kernel TamXOs built" }
 Wait-Shell
+Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
 Write-Output "Deployed to ${RemoteAlias}:${RemoteDir}; TamXOs runs the kernel it built"

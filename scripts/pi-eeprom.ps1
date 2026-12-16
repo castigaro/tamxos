@@ -1,4 +1,4 @@
-﻿# Writes the files that switch a Raspberry Pi 4 or 400 to starting over the network (M91b, ADR 0141): the bootloader image of the pinned release with bootconf.txt replaced, its signature file and recovery.bin, into build\pi-eeprom; copied onto the card's boot partition, the Pi's bootloader flashes the image at the next start. The configuration tries the network first with the development PC as the TFTP server, then the SD card, and logs the bootloader's steps on the serial port.
+﻿# Writes the files that switch a Raspberry Pi 4 or 400 to starting over the network (M91b, ADR 0141): the bootloader image of the pinned release with bootconf.txt replaced, its signature file and recovery.bin, into build\pi-eeprom; copied onto the card's boot partition, the Pi's bootloader flashes the image at the next start. The configuration tries the SD card first, then the network with the development PC as the TFTP server (ADR 0150), and logs the bootloader's steps on the serial port.
 param(
     [string]$TftpIp = "",
     [string]$Out = ""
@@ -65,7 +65,7 @@ $old = [Text.Encoding]::ASCII.GetString($image, $conf.Offset + 24, $conf.Length 
 
 # The new configuration: the image's own lines with these keys set or added.
 $set = [ordered]@{
-    BOOT_UART = "1"; BOOT_ORDER = "0xf12"; TFTP_IP = $TftpIp; DHCP_TIMEOUT = "60000"; DHCP_REQ_TIMEOUT = "4000"; TFTP_FILE_TIMEOUT = "60000"; NET_BOOT_MAX_RETRIES = "1"; NET_INSTALL_AT_POWER_ON = "0"
+    BOOT_UART = "1"; BOOT_ORDER = "0xf21"; TFTP_IP = $TftpIp; DHCP_TIMEOUT = "60000"; DHCP_REQ_TIMEOUT = "4000"; TFTP_FILE_TIMEOUT = "60000"; NET_BOOT_MAX_RETRIES = "1"; NET_INSTALL_AT_POWER_ON = "0"
 }
 $lines = @($old -split "`n" | Where-Object { $_ -ne "" })
 foreach ($k in $set.Keys) {

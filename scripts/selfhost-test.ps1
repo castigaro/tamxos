@@ -10,6 +10,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot "site.ps1")
+. (Join-Path $PSScriptRoot "sendtree.ps1")
 if ($RemoteAlias -eq "") { $RemoteAlias = Get-SiteAlias }
 
 $ErrorActionPreference = "Stop"
@@ -97,15 +98,8 @@ if (-not $SkipUpload) {
         New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
         Copy-Item $_.FullName $dest
     }
-    foreach ($m in @("tamxos.toml", "tamxos-arm.toml", "tamxos-pi.toml")) {
-        & scp @scpOptions (Join-Path $stageRoot $m) "${target}:$m" 2>&1 | Out-Null
-        Check ($LASTEXITCODE -eq 0) "uploaded $m" "scp exit code $LASTEXITCODE"
-    }
-    # scp runs in the staging folder with relative names, so no client sends a Windows path as a name.
-    Push-Location $stageRoot
-    & scp @scpOptions -r "boot" "kernel" "clients" "docs" "lib" "programs" "${target}:" 2>&1 | Out-Null
-    Pop-Location
-    Check ($LASTEXITCODE -eq 0) "uploaded boot/ and kernel/" "scp exit code $LASTEXITCODE"
+    $sent = Send-Tree $stageRoot $scpOptions $sshOptions $target
+    Check ($sent -ge 0) "uploaded the manifests, boot/ and kernel/ ($sent file(s) sent)" "an scp ended with an error"
     Remove-Item -Recurse -Force $stageRoot
 }
 

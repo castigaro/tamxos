@@ -11,6 +11,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot "site.ps1")
+. (Join-Path $PSScriptRoot "sendtree.ps1")
 if ($RemoteAlias -eq "") { $RemoteAlias = Get-SiteAlias }
 
 $ErrorActionPreference = "Stop"
@@ -93,13 +94,7 @@ function Upload-Sources([string]$suffix) {
             Copy-Item $_.FullName $dest
         }
     }
-    & scp @scpOptions (Join-Path $stageRoot "tamxos.toml") "${target}:tamxos.toml" 2>&1 | Out-Null
-    $ok = ($LASTEXITCODE -eq 0)
-    # scp runs in the staging folder with relative names, so no client sends a Windows path as a name.
-    Push-Location $stageRoot
-    & scp @scpOptions -r "boot" "kernel" "clients" "docs" "lib" "programs" "${target}:" 2>&1 | Out-Null
-    Pop-Location
-    $ok = $ok -and ($LASTEXITCODE -eq 0)
+    $ok = (Send-Tree $stageRoot $scpOptions $sshOptions $target) -ge 0
     Remove-Item -Recurse -Force $stageRoot
     return $ok
 }

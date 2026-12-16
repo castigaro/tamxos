@@ -449,12 +449,17 @@ viewers 1 logged in of 4 slots, tiles 48213 sound pieces 9120 sound on
 
 TamXOs' own sound device (M70, ADR 0102): the HD Audio controller the
 boot claimed with its PCI function and ids, the codec's address and
-vendor, the output pin it drives (a speaker, a line out or headphones)
-and the converter behind it, the stream and its format, then the
+vendor, a line for each output pin it drives (a speaker, a line out or
+headphones) with the converter behind it, the stream and its format,
+a headphone or line-out jack that senses a plug with `plugged in` or
+`unplugged` and, while a plug is in, `speaker muted for headphones` or
+`speaker muted for line out` (M99, M100, ADR 0149, ADR 0151), then the
 playback: `running` or `idle`, the bytes played by the controller, the
 bytes of silence filled while a program's sound did not keep up, the
 bytes a program sent that wait, and the starts (the player's probe of
-the speakers counts as one). `snd: none` without a controller, `snd: hd audio released to a guest` while a guest has it,
+the speakers counts as one), and once a stream ran its timing: the
+lowest lead the sound had over the controller, 0 when it ran dry, and
+the longest gap between two looks of the driver. `snd: none` without a controller, `snd: hd audio released to a guest` while a guest has it,
 `snd: hd audio failed, see the boot log` when it did not come up.
 A USB sound card of the audio class (M95, ADR 0143) comes first, with
 its ids, the bytes it played, the isochronous transfers it missed, how
@@ -468,7 +473,10 @@ the sound goes to both.
 tamxos:/# snd
 snd: hd audio 00:1f.3 8086:a2f0 codec 0 vendor 10ec0255
 output pin 0x14 (speaker) through 0x02, stream 1 at 48 kHz stereo
-playback idle, played 11520000 bytes, silence 57344 bytes, waiting 0 bytes, starts 2
+output pin 0x21 (headphones, plugged in) through 0x03, stream 1 at 48 kHz stereo
+speaker muted for headphones
+playback idle, played 11520000 bytes, silence 4096 bytes, waiting 0 bytes, starts 2
+timing: lowest lead 62 ms, longest poll gap 9 ms
 ```
 
 ### volume [0-100|up|down|mute|unmute]

@@ -1,4 +1,4 @@
--- The HD Audio controller (M70, ADR 0102): TamXOs' own sound driver for the speakers. Polled from the main loop, no domain: the audio service feeds a ring on the first core, and the poll copies it into the controller's cyclic DMA buffer ahead of the link position, silence when the ring is empty; the codec is set up once through CORB and RIRB, from its audio function group to an output pin and the converter behind it. Register access, mapping and the log sit behind hooks, so the host test runs against a controller model.
+-- The HD Audio controller (M70, ADR 0102): TamXOs' own sound driver for the speakers. Polled from the main loop, no domain: the audio service feeds a ring on the first core, and the poll copies it into the controller's cyclic DMA buffer ahead of the link position, silence when the ring is empty; the codec is set up once through CORB and RIRB, from its audio function group to every output pin and the converter behind it, and a headphone or line-out jack that senses a plug mutes the speakers while one is in (M99, M100); silence fills only a little ahead of the link, so a program's sound plays soon after it was sent, and played bytes are cleared (M100). Register access, mapping and the log sit behind hooks, so the host test runs against a controller model.
 
 use "../pci.tmxl"
 use "../klog.tmxl"
@@ -62,8 +62,9 @@ const HDA_RIRB_OFF: u64 = 1024
 const HDA_BDL_OFF: u64 = 4096
 const HDA_BUF_OFF: u64 = 8192
 const HDA_MAP_SIZE: u64 = 0x4000
--- How far the poll fills ahead of the link position (about 300 ms), the most bytes it copies at once, and the ring the sound a program sends waits in.
+-- How far the poll fills a program's sound ahead of the link position (about 300 ms), how far it fills silence when the ring is empty (about 21 ms, M100), the most bytes it copies at once, and the ring the sound a program sends waits in.
 const HDA_AHEAD: u64 = 57344
+const HDA_FLOOR: u64 = 4096
 const HDA_CHUNK: u64 = 4096
 const HDA_SW_RING: u64 = 262144
 -- How many spins a wait on a register allows.
@@ -72,6 +73,8 @@ const HDA_SPINS: u64 = 2000000
 const HDA_VERB_GET_PARAM: u32 = 0xF00
 const HDA_VERB_GET_CONN: u32 = 0xF02
 const HDA_VERB_GET_CONFIG: u32 = 0xF1C
+const HDA_VERB_GET_SENSE: u32 = 0xF09
+const HDA_VERB_SET_SENSE: u32 = 0x709
 const HDA_VERB_SET_SELECT: u32 = 0x701
 const HDA_VERB_SET_POWER: u32 = 0x705
 const HDA_VERB_SET_STREAM: u32 = 0x706
@@ -96,14 +99,32 @@ const HDA_WIDGET_PIN: u32 = 4
 const HDA_WCAP_IN_AMP: u32 = 0x2
 const HDA_WCAP_OUT_AMP: u32 = 0x4
 const HDA_WCAP_CONN_LIST: u32 = 0x100
+const HDA_PINCAP_TRIGGER: u32 = 0x2
+const HDA_PINCAP_DETECT: u32 = 0x4
 const HDA_PINCAP_OUTPUT: u32 = 0x10
 const HDA_PINCAP_EAPD: u32 = 0x10000
 -- A path from a pin to its converter has at most this many widgets.
 const HDA_PATH_MAX: u64 = 4
+-- The most outputs the driver drives, and the most pins it ranks.
+const HDA_OUTS: u64 = 4
+const HDA_PINS_MAX: u64 = 32
+-- The default devices of a pin's configuration.
+const HDA_KIND_LINE: u32 = 0
+const HDA_KIND_SPEAKER: u32 = 1
+const HDA_KIND_HEADPHONES: u32 = 2
+-- An output's jack: it senses a plug, its sense needs a trigger first, and a plug is in.
+const HDA_JACK_SENSE: u32 = 1
+const HDA_JACK_TRIGGER: u32 = 2
+const HDA_JACK_IN: u32 = 4
+-- The bytes of a millisecond of the stream, for the timing in snd.
+const HDA_BYTES_MS: u64 = 192
+-- The presence bit of a pin's sense, and the ticks between two looks at the jacks when the timer's rate is not known (250 ms at 100 Hz).
+const HDA_SENSE_PRESENT: u32 = 0x80000000
+const HDA_SENSE_TICKS: u64 = 25
 const HDA_NO_RESPONSE: u32 = 0xFFFFFFFF
 const HDA_MSG_CAP: u64 = 160
 
--- The one controller the driver runs: whether it is up, released to a guest or failed, which PCI function (its bdf as bus << 8 | dev << 3 | func, and the vendor and device), the registers' base, the stream counts, the output stream descriptor's address, the CORB and RIRB sizes and the RIRB read pointer, the codec's address and vendor, the function group, the pin with its kind, the converter and the path between them, and the playback: running, the bytes filled into the buffer and played by the link, the last link position, the bytes of silence filled while a program's ring was empty, and the starts.
+-- The one controller the driver runs: whether it is up, released to a guest or failed, which PCI function (its bdf as bus << 8 | dev << 3 | func, and the vendor and device), the registers' base, the stream counts, the output stream descriptor's address, the CORB and RIRB sizes and the RIRB read pointer, the codec's address and vendor, the function group, the best pin with its kind, the converter and the path between them, and the playback: running, the bytes filled into the buffer and played by the link, the last link position, the bytes of silence filled while a program's ring was empty, and the starts; then every output the driver drives (M99), the best first, with its pin, kind, converter and jack, the tick of the next look at the jacks; the playback's timing (M100): the lowest lead of the fill over the link at a poll once a program's sound went into the buffer, the longest gap between two polls in microseconds and the time of the last; and whether a plug is in a jack.
 record HdaCtrl
     present   : bool
     released  : bool
@@ -132,6 +153,16 @@ record HdaCtrl
     lpib_last : u64
     silence   : u64
     starts    : u64
+    outs_n    : u64
+    out_pin   : [u32; 4]
+    out_kind  : [u32; 4]
+    out_dac   : [u32; 4]
+    out_jack  : [u32; 4]
+    sense_next : u64
+    lead_low  : u64
+    gap_max   : u64
+    poll_us   : u64
+    plugged   : bool
 end
 
 static hda : HdaCtrl
@@ -365,7 +396,7 @@ proc hda_pin_rank(nid: u32) -> u64 in any
     return 0
 end
 
--- Follows the connection lists from nid towards an audio output, at most HDA_PATH_MAX widgets deep, recording the path; a selector on the way is pointed at the entry taken, a mixer's input for it unmuted; true with hda.dac set.
+-- Follows the connection lists from nid towards an audio output, at most HDA_PATH_MAX widgets deep, recording the path; a selector, or a pin with more than one connection, is pointed at the entry taken, a mixer's input for it unmuted; true with hda.dac set.
 proc hda_find_path(nid: u32, depth: u64) -> bool in any
     if depth >= HDA_PATH_MAX then return false end
     hda.path[depth % HDA_PATH_MAX] <- nid
@@ -391,7 +422,7 @@ proc hda_find_path(nid: u32, depth: u64) -> bool in any
             entry <- (r >> ((i % 4) * 8)) & 0x7F
         end
         if entry != 0 and hda_find_path(entry, depth + 1) then
-            if kind == HDA_WIDGET_SELECTOR then hda_verb(nid, HDA_VERB_SET_SELECT, i as u32) end
+            if kind == HDA_WIDGET_SELECTOR or (kind == HDA_WIDGET_PIN and count > 1) then hda_verb(nid, HDA_VERB_SET_SELECT, i as u32) end
             if kind == HDA_WIDGET_MIXER and caps & HDA_WCAP_IN_AMP != 0 then
                 hda_verb4(nid, HDA_VERB4_AMP, 0x7000 | ((i as u32) << 8) | hda_gain(nid, HDA_PARAM_IN_AMP))
             end
@@ -403,7 +434,45 @@ proc hda_find_path(nid: u32, depth: u64) -> bool in any
     return false
 end
 
--- Finds the codec's audio function group and in it the best output pin with a converter behind it, and sets the path up for the stream: power on, output amplifiers at 0 dB, the pin enabled with EAPD, the converter on the stream at the format; false with a message.
+-- Powers the path hda_find_path recorded for pin, sets its output amplifiers to 0 dB, enables the pin (0x40, 0xC0 for headphones) with EAPD, and puts its converter on the stream at the format unless an output set up before it (a bit in done) shares that converter; the output is recorded as number k.
+proc hda_output_setup(pin: u32, k: u64, done: u64) in any
+    for q in 0 .. HDA_PATH_MAX do
+        if q < hda.path_n then
+            nid = hda.path[q]
+            hda_verb(nid, HDA_VERB_SET_POWER, 0)
+            if hda_param(nid, HDA_PARAM_WIDGET) & HDA_WCAP_OUT_AMP != 0 then
+                hda_verb4(nid, HDA_VERB4_AMP, 0xB000 | hda_gain(nid, HDA_PARAM_OUT_AMP))
+            end
+        end
+    end
+    config = hda_verb(pin, HDA_VERB_GET_CONFIG, 0)
+    kind = (config >> 20) & 0xF
+    caps = hda_param(pin, HDA_PARAM_PIN_CAPS)
+    var control: u32 = 0x40
+    if kind == HDA_KIND_HEADPHONES then control <- 0xC0 end
+    hda_verb(pin, HDA_VERB_SET_PIN, control)
+    if caps & HDA_PINCAP_EAPD != 0 then hda_verb(pin, HDA_VERB_SET_EAPD, 2) end
+    var shared = false
+    for j in 0 .. HDA_OUTS do
+        if done & (1 << j) != 0 and hda.out_dac[j] == hda.dac then shared <- true end
+    end
+    if not shared then
+        hda_verb(hda.dac, HDA_VERB_SET_STREAM, HDA_STREAM << 4)
+        hda_verb4(hda.dac, HDA_VERB4_FORMAT, HDA_FORMAT)
+    end
+    -- A headphone or line-out jack whose pin senses a plug and whose configuration does not override it.
+    var jack: u32 = 0
+    if (kind == HDA_KIND_HEADPHONES or kind == HDA_KIND_LINE) and caps & HDA_PINCAP_DETECT != 0 and (config >> 30) & 3 == 0 and (config >> 8) & 1 == 0 then
+        jack <- HDA_JACK_SENSE
+        if caps & HDA_PINCAP_TRIGGER != 0 then jack <- jack | HDA_JACK_TRIGGER end
+    end
+    hda.out_pin[k] <- pin
+    hda.out_kind[k] <- kind
+    hda.out_dac[k] <- hda.dac
+    hda.out_jack[k] <- jack
+end
+
+-- Finds the codec's audio function group and in it every output pin with a converter behind it, at most HDA_OUTS of them in rank order, and sets each one's path up for the stream; HD Audio hands one stream to every converter on its number. The best output's pin, kind, converter and path stay in hda.pin, hda.pin_kind, hda.dac and hda.path. Then the jacks are sensed once; false with a message.
 proc hda_codec_setup() -> bool in any
     hda.vendor <- hda_param(0, HDA_PARAM_VENDOR)
     -- A codec fresh from the link reset may let the first command pass (the Lenovo's does): the RIRB starts afresh and the question goes out once more.
@@ -427,41 +496,148 @@ proc hda_codec_setup() -> bool in any
     sub = hda_param(hda.afg, HDA_PARAM_NODES)
     wstart = (sub >> 16) & 0xFF
     wcount = sub & 0xFF
-    var best: u32 = 0
-    var best_rank: u64 = 0
+    var pins: [u32; 32]
+    var ranks: [u64; 32]
+    var np: u64 = 0
     for i in 0 .. 128 do
         if (i as u32) < wcount then
             nid = wstart + i as u32
             if hda_widget_type(nid) == HDA_WIDGET_PIN then
                 rank = hda_pin_rank(nid)
-                if rank > best_rank then
-                    best_rank <- rank
-                    best <- nid
+                if rank > 0 and np < HDA_PINS_MAX then
+                    pins[np] <- nid
+                    ranks[np] <- rank
+                    np <- np + 1
                 end
             end
         end
     end
-    if best == 0 then return hda_give_up("codec has no output pin") end
-    hda.pin <- best
-    hda.pin_kind <- (hda_verb(best, HDA_VERB_GET_CONFIG, 0) >> 20) & 0xF
-    hda.path_n <- 0
-    if not hda_find_path(best, 0) then return hda_give_up("codec has no converter behind its output pin") end
-    for k in 0 .. HDA_PATH_MAX do
-        if k < hda.path_n then
-            nid = hda.path[k]
-            hda_verb(nid, HDA_VERB_SET_POWER, 0)
-            if hda_param(nid, HDA_PARAM_WIDGET) & HDA_WCAP_OUT_AMP != 0 then
-                hda_verb4(nid, HDA_VERB4_AMP, 0xB000 | hda_gain(nid, HDA_PARAM_OUT_AMP))
+    if np == 0 then return hda_give_up("codec has no output pin") end
+    -- The candidates in rank order, the best first.
+    var cand: [u32; 4]
+    var nc: u64 = 0
+    for step in 0 .. 3 do
+        for k in 0 .. HDA_PINS_MAX do
+            if k < np and ranks[k] == 3 - step and nc < HDA_OUTS then
+                cand[nc] <- pins[k]
+                nc <- nc + 1
             end
         end
     end
-    var control: u32 = 0x40
-    if hda.pin_kind == 2 then control <- 0xC0 end
-    hda_verb(best, HDA_VERB_SET_PIN, control)
-    if hda_param(best, HDA_PARAM_PIN_CAPS) & HDA_PINCAP_EAPD != 0 then hda_verb(best, HDA_VERB_SET_EAPD, 2) end
-    hda_verb(hda.dac, HDA_VERB_SET_STREAM, HDA_STREAM << 4)
-    hda_verb4(hda.dac, HDA_VERB4_FORMAT, HDA_FORMAT)
+    -- The outputs are set up from the last candidate to the best, so a selector two paths share points along the better one, and the best path found is the one kept.
+    var done: u64 = 0
+    var keep_path: [u32; 4]
+    var keep_n: u64 = 0
+    var keep_dac: u32 = 0
+    for j in 0 .. HDA_OUTS do
+        if j < nc then
+            k = nc - 1 - j
+            hda.path_n <- 0
+            if hda_find_path(cand[k], 0) then
+                hda_output_setup(cand[k], k, done)
+                done <- done | (1 << k)
+                for q in 0 .. HDA_PATH_MAX do keep_path[q] <- hda.path[q] end
+                keep_n <- hda.path_n
+                keep_dac <- hda.dac
+            end
+        end
+    end
+    -- The outputs set up move together in rank order.
+    hda.outs_n <- 0
+    hda.plugged <- false
+    for k in 0 .. HDA_OUTS do
+        if done & (1 << k) != 0 then
+            n = hda.outs_n
+            hda.out_pin[n] <- hda.out_pin[k]
+            hda.out_kind[n] <- hda.out_kind[k]
+            hda.out_dac[n] <- hda.out_dac[k]
+            hda.out_jack[n] <- hda.out_jack[k]
+            hda.outs_n <- n + 1
+        end
+    end
+    if hda.outs_n == 0 then return hda_give_up("codec has no converter behind its output pin") end
+    for q in 0 .. HDA_PATH_MAX do hda.path[q] <- keep_path[q] end
+    hda.path_n <- keep_n
+    hda.dac <- keep_dac
+    hda.pin <- hda.out_pin[0]
+    hda.pin_kind <- hda.out_kind[0]
+    hda.sense_next <- 0
+    hda_sense()
     return true
+end
+
+-- Jacks
+
+-- True when the output's jack senses a plug; a pin whose sense needs a trigger gets one first.
+proc hda_jack_in(k: u64) -> bool in any
+    pin = hda.out_pin[k]
+    if hda.out_jack[k] & HDA_JACK_TRIGGER != 0 then hda_verb(pin, HDA_VERB_SET_SENSE, 0) end
+    r = hda_verb(pin, HDA_VERB_GET_SENSE, 0)
+    return r != HDA_NO_RESPONSE and r & HDA_SENSE_PRESENT != 0
+end
+
+-- The number of outputs whose jack senses a plug.
+proc hda_jacks() -> u64 in any
+    var n: u64 = 0
+    for k in 0 .. HDA_OUTS do
+        if k < hda.outs_n and hda.out_jack[k] & HDA_JACK_SENSE != 0 then n <- n + 1 end
+    end
+    return n
+end
+
+-- Looks at the jacks: each plug that went in or came out logs "hda: headphones in" or "hda: line out out" and the like; while any jack has a plug the speaker pins are disabled, once none has they are enabled again. The jacks keep their own control.
+proc hda_sense() in any
+    if hda_jacks() == 0 then return end
+    var plugged = false
+    for k in 0 .. HDA_OUTS do
+        if k < hda.outs_n and hda.out_jack[k] & HDA_JACK_SENSE != 0 then
+            now_in = hda_jack_in(k)
+            was_in = hda.out_jack[k] & HDA_JACK_IN != 0
+            if now_in then
+                plugged <- true
+                hda.out_jack[k] <- hda.out_jack[k] | HDA_JACK_IN
+            else
+                hda.out_jack[k] <- hda.out_jack[k] & ~HDA_JACK_IN
+            end
+            if now_in != was_in then
+                hda_msg_reset()
+                hda_msg_str(hda_pin_kind_text(hda.out_kind[k]))
+                if now_in then hda_msg_str(" in") else hda_msg_str(" out") end
+                hda_msg_end()
+            end
+        end
+    end
+    if plugged == hda.plugged then return end
+    hda.plugged <- plugged
+    var control: u32 = 0x40
+    if plugged then control <- 0 end
+    for k in 0 .. HDA_OUTS do
+        if k < hda.outs_n and hda.out_kind[k] == HDA_KIND_SPEAKER then hda_verb(hda.out_pin[k], HDA_VERB_SET_PIN, control) end
+    end
+end
+
+-- The kind of the jack the speaker is muted for: headphones when they are in, else a line out.
+proc hda_mute_reason() -> str in any
+    for k in 0 .. HDA_OUTS do
+        if k < hda.outs_n and hda.out_kind[k] == HDA_KIND_HEADPHONES and hda.out_jack[k] & HDA_JACK_IN != 0 then return "headphones" end
+    end
+    return "line out"
+end
+
+-- The ticks between two looks at the jacks: a quarter second at the timer's rate.
+proc hda_sense_every() -> u64 in any
+    hz = arch_tick_hz()
+    if hz < 4 then return HDA_SENSE_TICKS end
+    return hz / 4
+end
+
+-- True when the driver mutes a speaker for a plug in a jack.
+proc hda_speaker_muted() -> bool in any
+    if not hda.plugged then return false end
+    for k in 0 .. HDA_OUTS do
+        if k < hda.outs_n and hda.out_kind[k] == HDA_KIND_SPEAKER then return true end
+    end
+    return false
 end
 
 -- The stream
@@ -486,12 +662,16 @@ proc hda_stream_setup() in any
     hda.running <- false
 end
 
--- Starts the stream over a silent buffer; the poll fills it from the ring.
+-- Starts the stream over a silent buffer, the jacks looked at first and the timing reset; the poll fills it from the ring.
 proc hda_start_stream() in any
+    hda_sense()
     mem.set(trust @u8 (hda_dma_base + HDA_BUF_OFF), 0, HDA_BUF)
     hda.fill <- 0
     hda.played <- 0
     hda.lpib_last <- 0
+    hda.lead_low <- HDA_AHEAD
+    hda.gap_max <- 0
+    hda.poll_us <- 0
     hda.starts <- hda.starts + 1
     hda_wr32(hda.sd + HDA_SD_CTL, HDA_STREAM << 20 | HDA_SD_RUN)
     hda.running <- true
@@ -574,7 +754,20 @@ proc hda_pin_kind_text(kind: u32) -> str in any
     return "output"
 end
 
--- The boot line: the function, the codec and its output path.
+-- An output's pin, kind and converter for a line: "pin 0x15 (speaker) through 0x03", a jack's state after its kind.
+proc hda_msg_out(k: u64) in any
+    hda_msg_str("output pin 0x")
+    hda_msg_hex(hda.out_pin[k] as u64, 2)
+    hda_msg_str(" (")
+    hda_msg_str(hda_pin_kind_text(hda.out_kind[k]))
+    if hda.out_jack[k] & HDA_JACK_SENSE != 0 then
+        if hda.out_jack[k] & HDA_JACK_IN != 0 then hda_msg_str(", plugged in") else hda_msg_str(", unplugged") end
+    end
+    hda_msg_str(") through 0x")
+    hda_msg_hex(hda.out_dac[k] as u64, 2)
+end
+
+-- The boot lines: the function, the codec and its best output path, then a line for each other output.
 proc hda_announce() in any
     hda_msg_reset()
     hda_msg_bdf()
@@ -586,16 +779,19 @@ proc hda_announce() in any
     hda_msg_dec(hda.codec as u64)
     hda_msg_str(" vendor ")
     hda_msg_hex(hda.vendor as u64, 8)
-    hda_msg_str(", output pin 0x")
-    hda_msg_hex(hda.pin as u64, 2)
-    hda_msg_str(" (")
-    hda_msg_str(hda_pin_kind_text(hda.pin_kind))
-    hda_msg_str(") through 0x")
-    hda_msg_hex(hda.dac as u64, 2)
+    hda_msg_str(", ")
+    hda_msg_out(0)
     hda_msg_str(", stream ")
     hda_msg_dec(HDA_STREAM as u64)
     hda_msg_str(" at 48 kHz stereo")
     hda_msg_end()
+    for k in 1 .. HDA_OUTS do
+        if k < hda.outs_n then
+            hda_msg_reset()
+            hda_msg_out(k)
+            hda_msg_end()
+        end
+    end
 end
 
 -- Takes the first HD Audio controller the PCI scan found (the chipset's comes before a graphics card's), claims it and brings it up; "hda: none" without one. A controller that fails is left free for a guest.
@@ -694,21 +890,49 @@ proc hda_audio_hook(op: u64, p: @u8, a: u64, b: u64) in any
     end
 end
 
--- Keeps the buffer filled HDA_AHEAD bytes ahead of the link position, from the ring while it has sound and with silence otherwise; from the main loop.
+-- Clears n bytes of the cyclic buffer from position at, round its end.
+proc hda_clear(at: u64, n: u64) in any
+    buf = hda_dma_base + HDA_BUF_OFF
+    var done: u64 = 0
+    while done < n do
+        pos = (at + done) % HDA_BUF
+        var piece = n - done
+        if piece > HDA_BUF - pos then piece <- HDA_BUF - pos end
+        mem.set(trust @u8 (buf + pos), 0, piece)
+        done <- done + piece
+    end
+end
+
+-- Looks at the jacks every quarter second, and keeps the buffer filled ahead of the link position: a program's sound up to HDA_AHEAD bytes, silence only up to HDA_FLOOR, so sound sent later plays soon. The bytes the link played are cleared, so a poll too late lets the link play silence, not old sound. From the main loop.
 proc hda_poll() in any
-    if not hda.present or not hda.running then return end
+    if not hda.present then return end
+    now = arch_ticks()
+    if hda_jacks() != 0 and now >= hda.sense_next then
+        hda.sense_next <- now + hda_sense_every()
+        hda_sense()
+    end
+    if not hda.running then return end
+    us = arch_us()
+    if hda.poll_us != 0 and us > hda.poll_us and us - hda.poll_us > hda.gap_max then hda.gap_max <- us - hda.poll_us end
+    hda.poll_us <- us
     lpib = hda_rd32(hda.sd + HDA_SD_LPIB) as u64 % HDA_BUF
-    hda.played <- hda.played + (lpib + HDA_BUF - hda.lpib_last) % HDA_BUF
+    moved = (lpib + HDA_BUF - hda.lpib_last) % HDA_BUF
+    hda_clear(hda.lpib_last, moved)
+    hda.played <- hda.played + moved
     hda.lpib_last <- lpib
     if hda.played > hda.fill then hda.fill <- hda.played & ~3 end
+    if hda_on and hda_r != 0 and hda.fill - hda.played < hda.lead_low then hda.lead_low <- hda.fill - hda.played end
     buf = hda_dma_base + HDA_BUF_OFF
     for guard in 0 .. 64 do
-        if hda.fill - hda.played >= HDA_AHEAD then break end
+        ahead = hda.fill - hda.played
+        if ahead >= HDA_AHEAD then break end
+        avail = hda_w - hda_r
+        has = avail != 0 and hda_on
+        if not has and ahead >= HDA_FLOOR then break end
         pos = hda.fill % HDA_BUF
         var n = HDA_CHUNK
         if n > HDA_BUF - pos then n <- HDA_BUF - pos end
-        avail = hda_w - hda_r
-        if avail != 0 and hda_on then
+        if has then
             if n > avail then n <- avail end
             rpos = hda_r % HDA_SW_RING
             if n > HDA_SW_RING - rpos then n <- HDA_SW_RING - rpos end

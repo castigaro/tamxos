@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Milliseconds gathered after a start or an underrun before the first write.
 const PREBUFFER_MS: usize = 100;
-/// Milliseconds of sound the viewer holds at most; pieces beyond it are dropped.
-const CAP_MS: usize = 1000;
+/// Milliseconds of sound the viewer holds at most; pieces beyond it are dropped, so the sound stays close to the picture.
+const CAP_MS: usize = 300;
 /// Bytes of one sample of one channel.
 const SAMPLE_BYTES: usize = 2;
 
@@ -325,15 +325,15 @@ mod tests {
     }
 
     #[test]
-    fn drops_pieces_beyond_one_second() {
+    fn drops_pieces_beyond_300_ms() {
         let mut p = Pacer::new(1000, 1);
-        assert_eq!(p.push(&[0; 1500]).map(|c| c.len()), Some(1500));
-        assert_eq!(p.push(&[0; 600]), None);
-        assert_eq!(p.dropped(), 600);
         assert_eq!(p.push(&[0; 500]).map(|c| c.len()), Some(500));
-        p.finished(1500);
-        assert_eq!(p.push(&[0; 600]).map(|c| c.len()), Some(600));
-        assert_eq!(p.queued(), 1100);
+        assert_eq!(p.push(&[0; 200]), None);
+        assert_eq!(p.dropped(), 200);
+        assert_eq!(p.push(&[0; 100]).map(|c| c.len()), Some(100));
+        p.finished(500);
+        assert_eq!(p.push(&[0; 200]).map(|c| c.len()), Some(200));
+        assert_eq!(p.queued(), 300);
     }
 
     #[test]

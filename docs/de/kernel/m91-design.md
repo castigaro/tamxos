@@ -188,12 +188,12 @@ behält die eigenen Zeilen des Images und setzt:
 | Schlüssel | Wert | Warum |
 | --- | --- | --- |
 | `BOOT_UART` | 1 | der Bootloader schreibt sein Protokoll auf die serielle Schnittstelle |
-| `BOOT_ORDER` | 0xF12 | das Netz, dann die Karte, dann von vorn |
+| `BOOT_ORDER` | 0xF21 | die Karte, dann das Netz, dann von vorn (ADR 0150; vorher 0xF12, das bei ausgeschaltetem PC rund 15 Minuten auf das Netz wartete) |
 | `TFTP_IP` | die Adresse des PCs | der TFTP-Server ohne DHCP-Option 66 |
 | `DHCP_TIMEOUT` | 60000 | 60 s für eine Adresse: mit 10 s bekam der erste Start hinter einem Switch keine, der einen Port nach dem Link bis zu 30 s zurückhalten kann |
 | `DHCP_REQ_TIMEOUT` | 4000 | alle 4 s eine neue Anfrage, der Standard des Bootloaders |
 | `TFTP_FILE_TIMEOUT` | 60000 | 60 s je Datei, für einen Kernel von 4 MB über das WLAN des PCs |
-| `NET_BOOT_MAX_RETRIES` | 1 | ein weiterer Versuch vor der Karte |
+| `NET_BOOT_MAX_RETRIES` | 1 | ein weiterer Versuch über das Netz |
 | `NET_INSTALL_AT_POWER_ON` | 0 | kein Bildschirm der Netzinstallation |
 
 Das Skript vergleicht nur den geänderten Abschnitt mit dem Original: den

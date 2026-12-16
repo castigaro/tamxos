@@ -231,6 +231,10 @@ lists them with their files and tests.
   repository) and the `.env` to the Docker host, starts the container
   and lets TamXOs build, install and boot its own kernel (`-NoSelfBuild`
   skips that, `-Reinstall` puts the bootstrap back into the boot area).
+  It, `selfhost-test`, `dev-test` and `install-test` send only the files
+  whose SHA-256 differs from the list `/.tree.sha256` that the last
+  upload left on TamXOs (`scripts/sendtree.ps1`); deleting that file
+  makes the next upload send everything.
 - Two instances: `tamxos` (ports 2222→22, 8080→80, 8444→443, 5900→5900,
   7007→7) and `tamxos-next` (2223, 8081, 8445, 5901, 7008;
   `docker/instance-next.env`: 3 GiB, 4 cores, UEFI, the test disks).
@@ -244,6 +248,17 @@ lists them with their files and tests.
   `smoke`, `ssh-test`, `sftp-test`, `dev-test` (the portable host tests),
   `selfhost-test` and `cross-selfhost-test` take `-Instance arm`
   (M96c).
+- A second Docker host on the developer machine runs an instance like
+  `tamxos-next` for the lane local of `scripts/suite.ps1`: WSL2 with
+  Docker Engine, systemd and an sshd that takes keys only, named by
+  `TAMXOS_LOCAL_ALIAS`, `TAMXOS_LOCAL_HOST`, `TAMXOS_LOCAL_TREE` and
+  `TAMXOS_LOCAL_WSL` in `scripts/site.env`. Every script reaches it
+  through `-RemoteAlias` and `-ServerHost`. WSL needs NAT networking with
+  `localhostForwarding`, since mirrored networking does not pass the
+  ports Docker publishes, and it ends a distribution once no session is
+  open, so the runner keeps one open and stops the container afterwards.
+  Its forwarding carries TCP only, so the tests of the UDP echo
+  (`echo-test`, `nic-test`) stay in the server lane.
 - The container runs QEMU's q35 machine (`TAMXOS_MACHINE`, `pc` for
   i440fx) with `TAMXOS_MEM`, `TAMXOS_SMP`, `TAMXOS_FIRMWARE` (`bios` or
   `uefi`), `TAMXOS_NIC`, `TAMXOS_USB`, `TAMXOS_STICK`, `TAMXOS_SCREEN` and
@@ -374,8 +389,22 @@ script says what it checks. Which tests a round runs, in three tiers:
    - docs only: tier 1 is enough.
 3. **The whole suite** (the scripts of tiers 1 and 2 that run on
    `tamxos-next` without a person, with `memory-test`, `cores-test` and
-   `windows-test`) once per milestone, on its last step before that
-   step's merge, and before every public release, with one start through
+   `windows-test`) only once per milestone, on its last step before that
+   step's merge; a public release and a fix round need no other run.
+   `scripts/suite.ps1` runs it from the list `scripts/suite.txt` in two
+   lanes side by side: lane server on `tamxos-next` and lane local on a
+   second Docker host on the developer machine (see Deploying), which
+   takes the compiler and disk scenarios; without that host every script
+   runs on `tamxos-next`. Each lane deploys first, the timing tests end
+   the server lane, and the logs, with the seconds since the script's
+   start on every line, and `summary.txt` go to `build/suite/<time>/`;
+   `-Only`, `-From` and `-SkipDeploy` run a part, and a second run beside
+   a running one is refused. `desk-load-test` runs `console-test` and
+   `apps-test` under load, so the list has no line of their own. It
+   takes about 45 minutes with both lanes and about two hours on
+   `tamxos-next` alone, so it is announced with its time before it
+   starts. It includes
+   one start through
    SeaBIOS (`/data/firmware` with `bios`): under UEFI the kernel's region
    is reserved, under the BIOS it is usable RAM. A step inside a
    milestone that touches what every test stands on – `boot/`, the boot
@@ -390,9 +419,9 @@ script says what it checks. Which tests a round runs, in three tiers:
 
 Constraints of the scripts:
 
-- `console-test` and `desktop-test` never run at the same time;
-  `files-test`, `edit-test` and `apps-test` never beside them or each
-  other.
+- `console-test` and `desktop-test` never run at the same time on one
+  instance; `files-test`, `edit-test` and `apps-test` never beside them
+  or each other.
 - `crypt-test` needs `TAMXOS_DISK_PASSPHRASE` in the local and the
   deployed `.env` and leaves the disk encrypted; `unlock-test` needs that
   encrypted disk.

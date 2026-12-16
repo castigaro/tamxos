@@ -19,8 +19,8 @@ needed all of that again.
   pitch, looping or not. `am_play` takes a free voice or the oldest,
   `am_play_on` a chosen one; handles tell a reused voice apart. The
   output is 48 kHz stereo, the rate the speakers take, kept 60 ms ahead
-  of the clock (`am_due`); a long stall skips what it missed instead of
-  playing a backlog.
+  of the clock (`am_due`); a stall skips what it missed instead of
+  playing a backlog (since ADR 0151 once it is more than the lead late).
 - **Sums before samples.** `am_mix` adds the voices into 32-bit sums,
   so a synthesizer can add its own before `am_send` clamps them into
   16-bit samples and hands them to the system; `am_pump` does all three

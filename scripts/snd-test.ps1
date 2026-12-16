@@ -141,6 +141,7 @@ Check ($snd -match "playback idle") "the playback ended idle" $snd
 Check ($snd -match "played (\d+) bytes" -and [int]$Matches[1] -ge 800000) "the controller played at least 800000 bytes ($(if ($snd -match 'played (\d+) bytes') { $Matches[1] } else { '?' }))" $snd
 Check ($snd -match "silence (\d+) bytes" -and [int]$Matches[1] -lt 300000) "less than 300000 bytes of silence were filled ($(if ($snd -match 'silence (\d+) bytes') { $Matches[1] } else { '?' }))" $snd
 Check ($snd -match "starts 1") "the stream started once" $snd
+Check ($snd -match "timing: lowest lead (\d+) ms, longest poll gap (\d+) ms") "snd shows the playback's timing ($(if ($snd -match 'timing: (.+)') { $Matches[1].Trim() } else { '?' }))" $snd
 $ps = Remote "ps"
 Check ($ps -match "(?m)^\s*$toneId \S+\s+done 0\s") "tone.tmxl ended as done 0" $ps
 $toneId = "0"
