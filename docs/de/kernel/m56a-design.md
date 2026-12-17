@@ -50,6 +50,16 @@ die Kopie bei Gelb zurück und nimmt sie wieder, sobald die Caches wachsen
 dürfen und der Desktop den Bildschirm hat; dann zeichnet es den ganzen
 Desktop neu, sodass die Kopie jeden Pixel hält.
 
+Es wird keine Kopie genommen, solange der Desktop für einen
+Viewer oder ein Handy im RAM liegt, wo `fb_read` das Bild selbst liest.
+Ein Wechsel des Bildschirms (`fb_set_raw`) markiert die Kopie als
+ungültig, behält aber ihre Frames; `fb_shadow_take` verwendet sie
+wieder, wenn die neue Größe passt, und gibt sie sonst zurück, und
+`fb_shadow_give` gibt sie auch dann bei Gelb zurück. Früher ging eine im
+RAM genommene Kopie verloren, wenn der Desktop auf das Gerät
+zurückkehrte: 3 MiB des Besitzers `cache`, die niemand hielt, und der
+cache-test fand sie bei Rot. `fb_shadow_test` deckt das ab.
+
 ## Die Stufen
 
 `mem_reserve` nimmt die freien Frames plus die Frames der Caches als

@@ -253,6 +253,12 @@ Poll-Lücke, der Mischer überspringt einen Teil, der zu spät käme, der
 Web-Desktop und der Viewer halten höchstens 0,3 s, und ein Stecker in
 einer Line-Out-Buchse schaltet den Lautsprecher stumm.
 
+1.22.1: Die Schattenkopie des Bildschirms verliert keine 3 MiB mehr,
+wenn der Desktop nach einem Viewer aus dem RAM zurückkommt; dort wird
+keine genommen, und eine, die ein Wechsel des Bildschirms hinterließ,
+wird wiederverwendet oder zurückgegeben
+([m56a-design.md](kernel/m56a-design.md)).
+
 ## Wie die Runden laufen
 
 Wie in Roadmap 7: ein Meilenstein ist eine Runde und ein Pull Request,

@@ -47,6 +47,15 @@ back at yellow and takes it again once the caches may grow and the
 desktop owns the screen, then repaints the whole desktop so that the
 copy holds every pixel.
 
+No copy is taken while the desktop is in RAM for a viewer
+or a phone, where `fb_read` reads the picture itself. A change of the
+screen (`fb_set_raw`) marks the copy invalid but keeps its frames;
+`fb_shadow_take` reuses them when the new size fits and gives them back
+otherwise, and `fb_shadow_give` gives them back at yellow even then.
+Before this was so, a copy taken in RAM was lost when the desktop went back onto
+the device: 3 MiB of the owner `cache` that no one held, and the
+cache-test found them at red. `fb_shadow_test` covers it.
+
 ## The levels
 
 `mem_reserve` takes the free frames plus the caches' frames as free

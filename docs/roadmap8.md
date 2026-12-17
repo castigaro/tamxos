@@ -243,6 +243,11 @@ played, `snd` shows the lowest lead and the longest poll gap, the mixer
 skips a part that would play late, the web desktop and the viewer keep
 at most 0.3 s, and a plug in a line-out jack mutes the speaker.
 
+1.22.1: the screen's RAM copy no longer leaks 3 MiB when the desktop
+comes back from RAM after a viewer; no copy is taken there, and one a
+change of the screen left behind is reused or given back
+([m56a-design.md](kernel/m56a-design.md)).
+
 ## How the rounds run
 
 As in roadmap 7: one milestone is one round and one pull request, with

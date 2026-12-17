@@ -93,14 +93,14 @@ function Goal([long]$usable, [long]$screen) {
     return $g
 }
 
-# Waits until the file cache is at its goal and the screen's copy is there.
+# Waits until the file cache is at its goal and the screen's copy is there; frames of the owner cache beyond both, such as a lost copy, keep it waiting.
 function Wait-Grown([string]$what) {
     $deadline = (Get-Date).AddSeconds($GrowSeconds)
     $s = Cache-State
     do {
         $s = Cache-State
         $goal = Goal $s.Usable $s.Screen
-        if ($s.Level -eq "green" -and $s.Screen -gt 0 -and $s.Df -eq $goal -and $s.File -ge $goal - 1) { return $s }
+        if ($s.Level -eq "green" -and $s.Screen -gt 0 -and $s.Df -eq $goal -and $s.File -ge $goal - 1 -and $s.File -le $goal + 1) { return $s }
         Start-Sleep -Seconds 3
     } while ((Get-Date) -lt $deadline)
     Check $false "the caches grew $what" $s.Text

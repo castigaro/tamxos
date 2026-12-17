@@ -61,7 +61,7 @@ des Seeds), Live-Skripte sind `scripts/<name>.ps1`.
 | 0.34.0 | Das Startmenü des UEFI-Laders | `boot/uefi.asm`, `kernel/install.tmxl` | [bootmenu-design.md](bootmenu-design.md) | 0073, 0075 | `seed/src/asm/tests.rs`, `asm_test`, `screen_test` | `dualboot-test`, `uefi-test` |
 | M54 | Seiten bei Bedarf | `kernel/winmap.tmxl`, `kernel/pmm.tmxl`, `kernel/proc.tmxl`, `kernel/smp.tmxl` | [m54-design.md](m54-design.md) | 0074 | `winmap_test`, `proc_test` | `pages-test` |
 | M55 | Auslagerung | `kernel/swap.tmxl`, `kernel/winmap.tmxl`, `kernel/pmm.tmxl`, `kernel/proc.tmxl` | [m55-design.md](m55-design.md) | 0076 | `swap_test`, `winmap_test`, `proc_test` | `swap-test` |
-| M56a | Caches aus Frames | `kernel/fs.tmxl`, `kernel/fb.tmxl`, `kernel/memlevel.tmxl`, `kernel/desktop.tmxl` | [m56a-design.md](m56a-design.md) | 0077 | `fscache_test`, `desktop_test` | `cache-test` |
+| M56a | Caches aus Frames | `kernel/fs.tmxl`, `kernel/fb.tmxl`, `kernel/memlevel.tmxl`, `kernel/desktop.tmxl` | [m56a-design.md](m56a-design.md) | 0077 | `fscache_test`, `desktop_test`, `fb_shadow_test` | `cache-test` |
 | M56b | Speicher teilen | `kernel/share.tmxl`, `kernel/winmap.tmxl`, `kernel/proc.tmxl`, `docker/run-qemu.sh` | [m56b-design.md](m56b-design.md) | 0078 | `share_test`, `screen_test` | `share-test`, `edit-test` |
 | M56c | Der Anteil der Admins an der Platte | `kernel/fs.tmxl`, `kernel/proc.tmxl`, `kernel/shell.tmxl`, `tools/tamfs/src/fs.rs` | [m56c-design.md](m56c-design.md) | 0079 | `fs_perm_test` | `diskshare-test`, `tamfs-test` |
 | M57 | Was die Maschinen können | `kernel/virt/virt.tmxl`, `kernel/arch/x86/acpi.tmxl`, `kernel/virt/shellvirt.tmxl`, `docker/run-qemu.sh` | [m57-design.md](m57-design.md) | 0082 | `virt_test` | `virt-test` |
