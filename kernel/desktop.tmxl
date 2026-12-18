@@ -13,7 +13,7 @@ use "clock.tmxl"
 use "proc.tmxl"
 use "volume.tmxl"
 
-const DESKTOP_VERSION: str = "TamXOs 1.22.1"
+const DESKTOP_VERSION: str = "TamXOs 1.24.1"
 const DESKTOP_TITLE: str = "shell"
 const DESKTOP_TICK_HZ: u64 = 100
 
@@ -64,6 +64,10 @@ const DESKTOP_BUTTON_W: u32 = 10
 const DESKTOP_BUTTONS: u32 = 3
 -- Every further shell window opens this much further right and down.
 const DESKTOP_CASCADE: u32 = 24
+-- Shell windows open in the middle of the screen below the bar, each further one a cascade step on (M101); host tests that count on the corner turn it off.
+static desk_shell_center : bool in desk = true
+-- The pixels desk_paint_clip painted since the boot, which host tests read.
+static desk_paint_px : u64 in desk
 
 -- The window table holds 32 slots; kmain opens 8 to 32 of them by the RAM (M56a).
 const DESK_WINDOWS_MAX: u64 = 32
@@ -1081,30 +1085,90 @@ proc desk_draw_start(clip: @Rect) in desk
     dialog_draw(&desk_login, r.x, r.y, r.w, r.h, clip)
 end
 
--- Repaints everything inside the rectangle in depth order: the background, the start screen or the icon, every window that reaches into it, the status bar if it does; the pointer is lifted while it lies in the way.
+-- Band k of the rectangle c around the pointer: 0 the rows above it, 1 its rows, 2 the rows below it; false when the band is empty.
+proc desk_ptr_band(c: @Rect, k: u64, out: @Rect) -> bool in desk
+    top = ptr_y
+    bot = ptr_y + PTR_H
+    var y0 = c.y
+    var y1 = c.y + c.h
+    if k == 0 then
+        if y1 > top then y1 <- top end
+    elif k == 1 then
+        if y0 < top then y0 <- top end
+        if y1 > bot then y1 <- bot end
+    else
+        if y0 < bot then y0 <- bot end
+    end
+    if y1 <= y0 then return false end
+    rect_set(out, c.x, y0, c.w, y1 - y0)
+    return true
+end
+
+-- Repaints everything inside the rectangle in depth order: the background, the start screen or the icon, every window that reaches into it, the status bar if it does. A rectangle the pointer lies in is painted in the bands around it, the pointer lifted only for its own rows (M101), or lifted for all of it while it lies on the bar, which draws whole.
 proc desk_paint_rect(r: @Rect) in desk
+    desk_paint_banded(r, DESK_NONE)
+end
+
+-- Draws the window on top, i, alone inside the rectangle, in the bands around the pointer; nothing below it is painted first, so nothing shows through while it is drawn (1.24.1).
+proc desk_paint_top(i: u64, r: @Rect) in desk
+    desk_paint_banded(r, i)
+end
+
+-- Paints the rectangle, everything when win is DESK_NONE, else window win alone, with the pointer lifted only for its rows.
+proc desk_paint_banded(r: @Rect, win: u64) in desk
     if desk_hidden or not desktop_ready then return end
     var c: Rect
     if not rect_clip(&c, r, &desk_screen) then return end
-    covered = desktop_pointer_overlaps(c.x, c.y, c.w, c.h)
-    if covered then desktop_pointer_hide() end
+    if not desktop_pointer_overlaps(c.x, c.y, c.w, c.h) then
+        desk_paint_part(&c, win)
+        return
+    end
+    if ptr_y < DESKTOP_STATUS_H then
+        desktop_pointer_hide()
+        desk_paint_part(&c, win)
+        desktop_pointer_show()
+        return
+    end
+    for k in 0 .. 3 do
+        var b: Rect
+        if desk_ptr_band(&c, k, &b) then
+            if k == 1 then desktop_pointer_hide() end
+            desk_paint_part(&b, win)
+            if k == 1 then desktop_pointer_show() end
+        end
+    end
+end
+
+-- Paints the clipped rectangle c: everything when win is DESK_NONE, else only window win, which lies on top.
+proc desk_paint_part(c: @Rect, win: u64) in desk
+    if win == DESK_NONE then
+        desk_paint_clip(c)
+        return
+    end
+    w = &desk_wins[win]
+    desk_draw_frame(w, not desk_kbd_desktop, c)
+    if w.kind == DESK_KIND_SHELL then term_flush(w.term, c, true) end
+end
+
+-- Paints the clipped rectangle c without regard to the pointer; the pixels painted add up in desk_paint_px for the host test.
+proc desk_paint_clip(c: @Rect) in desk
+    desk_paint_px <- desk_paint_px + c.w as u64 * c.h as u64
     var below: Rect
     rect_set(&below, 0, DESKTOP_STATUS_H, fb_width, fb_height - DESKTOP_STATUS_H)
     var b: Rect
-    if rect_clip(&b, &c, &below) then fb_rect(b.x, b.y, b.w, b.h, DESKTOP_COLOR_BACKGROUND) end
-    if desktop_user == USERS_NONE then desk_draw_start(&c) end
-    desk_draw_icons(&c)
+    if rect_clip(&b, c, &below) then fb_rect(b.x, b.y, b.w, b.h, DESKTOP_COLOR_BACKGROUND) end
+    if desktop_user == USERS_NONE then desk_draw_start(c) end
+    desk_draw_icons(c)
     var wr: Rect
     for k in 0 .. desk_count do
         w = &desk_wins[desk_order[k]]
         desk_rect(w, &wr)
-        if rect_overlaps(&wr, &c) then
-            desk_draw_frame(w, k + 1 == desk_count and not desk_kbd_desktop, &c)
-            if w.kind == DESK_KIND_SHELL then term_flush(w.term, &c, true) end
+        if rect_overlaps(&wr, c) then
+            desk_draw_frame(w, k + 1 == desk_count and not desk_kbd_desktop, c)
+            if w.kind == DESK_KIND_SHELL then term_flush(w.term, c, true) end
         end
     end
     if c.y < DESKTOP_STATUS_H then desk_draw_status() end
-    if covered then desktop_pointer_show() end
 end
 
 -- Repaints the title bar of window i, which changes with the focus.
@@ -1495,7 +1559,7 @@ proc desk_raise(i: u64) in desk
     desk_paint_title(old)
 end
 
--- The default grid for the screen and the corner of the next shell window, cascaded from the first while that fits.
+-- The default grid for the screen and the corner of the next shell window: the first in the middle below the bar, each further one cascaded from it while that fits.
 proc desk_place_shell(w: @Window) in desk
     if desk_phone then
         w.x <- 0
@@ -1512,11 +1576,19 @@ proc desk_place_shell(w: @Window) in desk
     for k in 0 .. DESK_WINDOWS_MAX do
         if desk_wins[k].used and desk_wins[k].kind == DESK_KIND_SHELL then others <- others + 1 end
     end
-    var x = DESKTOP_WIN_X + others * DESKTOP_CASCADE
-    var y = DESKTOP_WIN_Y + others * DESKTOP_CASCADE
-    if x + desk_win_w(cols) > fb_width or y + desk_win_h(rows) > fb_height then
-        x <- DESKTOP_WIN_X
-        y <- DESKTOP_WIN_Y
+    var x0 = DESKTOP_WIN_X
+    var y0 = DESKTOP_WIN_Y
+    ww = desk_win_w(cols)
+    wh = desk_win_h(rows)
+    if desk_shell_center and ww <= fb_width and wh + DESKTOP_STATUS_H <= fb_height then
+        x0 <- (fb_width - ww) / 2
+        y0 <- DESKTOP_STATUS_H + (fb_height - DESKTOP_STATUS_H - wh) / 2
+    end
+    var x = x0 + others * DESKTOP_CASCADE
+    var y = y0 + others * DESKTOP_CASCADE
+    if x + ww > fb_width or y + wh > fb_height then
+        x <- x0
+        y <- y0
     end
     w.x <- x
     w.y <- y
@@ -1562,6 +1634,7 @@ proc desk_open_shell() -> u64 in desk
     w.gen <- w.gen + 1
     term_init(w.term, w.cols, w.rows, w.x + DESKTOP_GRID_DX, w.y + DESKTOP_GRID_DY)
     desk_do(DESK_DO_SHELL_OPEN, i, w.gen, desktop_user as u64, 0, 0)
+    desk_report_opened(i)
     old = desk_top()
     desk_order_push(i)
     var r: Rect
@@ -1655,6 +1728,16 @@ proc desk_apply(i: u64, now: u64) in desk
     desk_drawn_at <- now
     var damage: Rect
     desk_rect(w, &damage)
+    -- The window on top that only moved covers its new place: it is drawn there alone, and only what it left is repainted, so the windows below do not flash through it (1.24.1).
+    if i == desk_top() and damage.w == old.w and damage.h == old.h then
+        desk_paint_top(i, &damage)
+        var parts: [Rect; 4]
+        n = rect_minus(&old, &damage, &parts[0])
+        for k in 0 .. 4 do
+            if k < n then desk_paint_rect(&parts[k]) end
+        end
+        return
+    end
     rect_union(&damage, &old)
     desk_paint_rect(&damage)
 end
@@ -1813,10 +1896,19 @@ end
 
 -- Reports a terminal window's corner and grid size on the serial console.
 proc desk_report_window(i: u64) in desk
+    desk_report_geometry(i, "desktop: window at ")
+end
+
+-- Reports where a new shell window opened, in words of its own, so that a script tells it from the end of a move (M101).
+proc desk_report_opened(i: u64) in desk
+    desk_report_geometry(i, "desktop: window opened at ")
+end
+
+proc desk_report_geometry(i: u64, head: str) in desk
     w = &desk_wins[i]
     if w.kind != DESK_KIND_SHELL then return end
     var line: [u8; 64]
-    var n = desk_put_str(&line[0], 0, "desktop: window at ")
+    var n = desk_put_str(&line[0], 0, head)
     n <- desk_put_dec(&line[0], n, w.x as u64)
     line[n] <- ','
     n <- desk_put_dec(&line[0], n + 1, w.y as u64)
@@ -2124,7 +2216,7 @@ proc desk_bar_press(px: u32) in desk
     end
 end
 
--- Opens what icon k stands for: a shell window, a program, or one of the user's shortcuts, which the first core runs in a new shell window (M65b).
+-- Opens what icon k stands for: a shell window, a program, or one of the user's shortcuts, which the first core starts directly when it is a start and runs in a new shell window otherwise (M65b, M101).
 proc desk_icon_open(k: u64) in desk
     if k == 0 then
         desk_open_shell()
@@ -3351,10 +3443,19 @@ proc desktop_program_flush(i: u64, x: u32, y: u32, pw: u32, ph: u32) in desk
     var r: Rect
     if not rect_clip(&r, &want, &body) then return end
     if desk_top() == i then
-        covered = desktop_pointer_overlaps(r.x, r.y, r.w, r.h)
-        if covered then desktop_pointer_hide() end
-        desk_blit(w, &r)
-        if covered then desktop_pointer_show() end
+        if not desktop_pointer_overlaps(r.x, r.y, r.w, r.h) then
+            desk_blit(w, &r)
+            return
+        end
+        -- The pointer is lifted only while the rows under it are copied, so it stays on the screen for the rest of a large picture (M101).
+        for k in 0 .. 3 do
+            var b: Rect
+            if desk_ptr_band(&r, k, &b) then
+                if k == 1 then desktop_pointer_hide() end
+                desk_blit(w, &b)
+                if k == 1 then desktop_pointer_show() end
+            end
+        end
     else
         desk_paint_rect(&r)
     end

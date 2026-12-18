@@ -38,7 +38,8 @@ hda_poll, while the stream runs
 
 `lead_low` starts at `HDA_AHEAD` and `gap_max` at 0 with each stream.
 `snd` prints `timing: lowest lead <ms> ms, longest poll gap <ms> ms`
-once a stream has started; a lowest lead of 0 means the link caught up
+once a stream has started, since M101 with the silence ahead and the
+underruns ([m101-design.md](m101-design.md)); a lowest lead of 0 means the link caught up
 with the fill.
 
 ## The mixer

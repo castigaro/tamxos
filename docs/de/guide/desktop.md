@@ -40,8 +40,8 @@ Uhrzeit und Adresse passt, zeigt den Titel gekürzt (1.20.0).
 
 Eine Sitzung beginnt mit einem leeren Desktop: die Symbole `Shell`,
 `Files`, `Edit`, `View`, `Calc` und `Clock` oben links und sonst nichts. Enter oder ein Doppelklick auf das
-erste Symbol öffnet ein Shell-Fenster; jedes weitere öffnet sich etwas
-weiter rechts und unten, bis zu einem Fenster pro 256 MiB RAM zugleich,
+erste Symbol öffnet ein Shell-Fenster in der Bildschirmmitte; jedes
+weitere öffnet sich etwas weiter rechts und unten, bis zu einem Fenster pro 256 MiB RAM zugleich,
 8 bis 32 (M56a). Jedes
 Shell-Fenster hat eine eigene Shell, die als Nutzer der Sitzung läuft.
 Ein Doppelklick auf `Files` startet den Dateimanager
@@ -51,9 +51,11 @@ Betrachter, den Rechner und die Uhr ([programs.md](programs.md)),
 jeweils als Nutzer der Sitzung. Ihre eigenen Verknüpfungen folgen
 darauf (M65b): `shortcut add Hello start /programs/hello.tmxl` in
 einer Shell setzt ein Symbol `Hello` mit einem `H` auf den Desktop, und
-ein Doppelklick darauf öffnet ein neues Shell-Fenster, das den Befehl
-ausführt, sodass seine Ausgabe zu lesen ist und `exit` es schließt;
-`shortcut add GPU vm start gpu` ist die andere, die der Lenovo braucht.
+ein Doppelklick darauf startet das Programm wie die festen Symbole.
+Jeder andere Befehl und ein Start, der scheitert, öffnet ein neues
+Shell-Fenster, das ihn ausführt, sodass seine Ausgabe zu lesen ist und
+`exit` es schließt; `shortcut add GPU vm start gpu` ist die andere, die
+der Lenovo braucht.
 Ein Name darf bis zu 32 Zeichen lang sein, mit Leerzeichen in
 doppelten Anführungszeichen: `shortcut add "TamX Invaders" ...`
 beschriftet sein Symbol in zwei Zeilen, `TamX` und `Invaders`; eine

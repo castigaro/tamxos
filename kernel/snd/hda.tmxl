@@ -124,7 +124,7 @@ const HDA_SENSE_TICKS: u64 = 25
 const HDA_NO_RESPONSE: u32 = 0xFFFFFFFF
 const HDA_MSG_CAP: u64 = 160
 
--- The one controller the driver runs: whether it is up, released to a guest or failed, which PCI function (its bdf as bus << 8 | dev << 3 | func, and the vendor and device), the registers' base, the stream counts, the output stream descriptor's address, the CORB and RIRB sizes and the RIRB read pointer, the codec's address and vendor, the function group, the best pin with its kind, the converter and the path between them, and the playback: running, the bytes filled into the buffer and played by the link, the last link position, the bytes of silence filled while a program's ring was empty, and the starts; then every output the driver drives (M99), the best first, with its pin, kind, converter and jack, the tick of the next look at the jacks; the playback's timing (M100): the lowest lead of the fill over the link at a poll once a program's sound went into the buffer, the longest gap between two polls in microseconds and the time of the last; and whether a plug is in a jack.
+-- The one controller the driver runs: whether it is up, released to a guest or failed, which PCI function (its bdf as bus << 8 | dev << 3 | func, and the vendor and device), the registers' base, the stream counts, the output stream descriptor's address, the CORB and RIRB sizes and the RIRB read pointer, the codec's address and vendor, the function group, the best pin with its kind, the converter and the path between them, and the playback: running, the bytes filled into the buffer and played by the link, the last link position, the bytes of silence filled while a program's ring was empty, and the starts; then every output the driver drives (M99), the best first, with its pin, kind, converter and jack, the tick of the next look at the jacks; the playback's timing (M100): the lowest lead of the fill over the link at a poll once a program's sound went into the buffer, the longest gap between two polls in microseconds and the time of the last, the silence the fill keeps ahead of the link, which grows after each underrun (M101), and the underruns; whether a plug is in a jack, and whether silence goes ahead of the next sound after an underrun.
 record HdaCtrl
     present   : bool
     released  : bool
@@ -162,7 +162,10 @@ record HdaCtrl
     lead_low  : u64
     gap_max   : u64
     poll_us   : u64
+    floor     : u64
+    underruns : u64
     plugged   : bool
+    late      : bool
 end
 
 static hda : HdaCtrl
@@ -662,14 +665,18 @@ proc hda_stream_setup() in any
     hda.running <- false
 end
 
--- Starts the stream over a silent buffer, the jacks looked at first and the timing reset; the poll fills it from the ring.
+-- Starts the stream over a silent buffer, the jacks looked at first and the timing reset; the poll fills it from the ring. The stream descriptor is reset first, so the link position starts at 0 again: a stop leaves it where it stood, and the next start read that as an underrun of as much.
 proc hda_start_stream() in any
     hda_sense()
+    hda_stream_setup()
     mem.set(trust @u8 (hda_dma_base + HDA_BUF_OFF), 0, HDA_BUF)
     hda.fill <- 0
     hda.played <- 0
     hda.lpib_last <- 0
     hda.lead_low <- HDA_AHEAD
+    hda.floor <- HDA_FLOOR
+    hda.underruns <- 0
+    hda.late <- false
     hda.gap_max <- 0
     hda.poll_us <- 0
     hda.starts <- hda.starts + 1
@@ -903,7 +910,7 @@ proc hda_clear(at: u64, n: u64) in any
     end
 end
 
--- Looks at the jacks every quarter second, and keeps the buffer filled ahead of the link position: a program's sound up to HDA_AHEAD bytes, silence only up to HDA_FLOOR, so sound sent later plays soon. The bytes the link played are cleared, so a poll too late lets the link play silence, not old sound. From the main loop.
+-- Looks at the jacks every quarter second, and keeps the buffer filled ahead of the link position: a program's sound up to HDA_AHEAD bytes, silence only up to the floor, HDA_FLOOR at a start, so sound sent later plays soon; after an underrun the floor grows and its silence goes first, so a main loop that stalls that long again does not break the sound. The bytes the link played are cleared, so a poll too late lets the link play silence, not old sound. From the main loop.
 proc hda_poll() in any
     if not hda.present then return end
     now = arch_ticks()
@@ -920,15 +927,26 @@ proc hda_poll() in any
     hda_clear(hda.lpib_last, moved)
     hda.played <- hda.played + moved
     hda.lpib_last <- lpib
-    if hda.played > hda.fill then hda.fill <- hda.played & ~3 end
+    -- The link overtook the fill: the margin was short by what it played beyond, so the floor grows by that and a chunk, up to HDA_AHEAD, and silence of the floor goes ahead of the next sound (M101).
+    if hda.played > hda.fill then
+        short = hda.played - hda.fill
+        hda.fill <- hda.played & ~3
+        var grown = hda.floor + short + HDA_CHUNK
+        if grown > HDA_AHEAD then grown <- HDA_AHEAD end
+        hda.floor <- grown & ~3
+        hda.underruns <- hda.underruns + 1
+        hda.late <- true
+    end
     if hda_on and hda_r != 0 and hda.fill - hda.played < hda.lead_low then hda.lead_low <- hda.fill - hda.played end
     buf = hda_dma_base + HDA_BUF_OFF
     for guard in 0 .. 64 do
         ahead = hda.fill - hda.played
+        -- The silence of a floor that grew to HDA_AHEAD is complete when the fill stops there, so the sound may follow at the next poll.
+        if hda.late and ahead >= hda.floor then hda.late <- false end
         if ahead >= HDA_AHEAD then break end
         avail = hda_w - hda_r
-        has = avail != 0 and hda_on
-        if not has and ahead >= HDA_FLOOR then break end
+        has = avail != 0 and hda_on and not hda.late
+        if not has and ahead >= hda.floor then break end
         pos = hda.fill % HDA_BUF
         var n = HDA_CHUNK
         if n > HDA_BUF - pos then n <- HDA_BUF - pos end

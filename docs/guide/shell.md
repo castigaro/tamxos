@@ -459,7 +459,8 @@ bytes of silence filled while a program's sound did not keep up, the
 bytes a program sent that wait, and the starts (the player's probe of
 the speakers counts as one), and once a stream ran its timing: the
 lowest lead the sound had over the controller, 0 when it ran dry, and
-the longest gap between two looks of the driver. `snd: none` without a controller, `snd: hd audio released to a guest` while a guest has it,
+the longest gap between two looks of the driver, the silence it keeps
+ahead, which grows after each time it ran dry, and how often that was. `snd: none` without a controller, `snd: hd audio released to a guest` while a guest has it,
 `snd: hd audio failed, see the boot log` when it did not come up.
 A USB sound card of the audio class (M95, ADR 0143) comes first, with
 its ids, the bytes it played, the isochronous transfers it missed, how
@@ -476,7 +477,7 @@ output pin 0x14 (speaker) through 0x02, stream 1 at 48 kHz stereo
 output pin 0x21 (headphones, plugged in) through 0x03, stream 1 at 48 kHz stereo
 speaker muted for headphones
 playback idle, played 11520000 bytes, silence 4096 bytes, waiting 0 bytes, starts 2
-timing: lowest lead 62 ms, longest poll gap 9 ms
+timing: lowest lead 62 ms, longest poll gap 9 ms, silence ahead 21 ms, underruns 0
 ```
 
 ### volume [0-100|up|down|mute|unmute]
@@ -1025,8 +1026,9 @@ tamxos:/# history
 
 Your shortcuts on the desktop (M65b,
 [desktop.md](desktop.md#windows)): each is an icon after the six fixed
-ones (seven on a stick, with the installer), and a double click on it opens a new shell window that runs the
-command. `shortcut add <name> <command>` adds one or replaces the one
+ones (seven on a stick, with the installer), and a double click on it starts the program
+when the command is `start <path> [<args>]`, or opens a new shell window that runs the
+command otherwise, also when the start fails. `shortcut add <name> <command>` adds one or replaces the one
 of that name, `shortcut rm <name>` removes it, `shortcut` alone lists
 them as `<name>: <command>`. A name is up to 32 characters, printable
 ASCII or Latin-1 such as `ü` and `ß`; with spaces it goes in double

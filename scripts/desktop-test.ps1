@@ -220,13 +220,18 @@ function Server([string]$command) {
 
 $testStart = (Server "date +%Y-%m-%dT%H:%M:%S").Trim()
 
-# The geometry of the test's own window as the log last reported it, or the default 16,32 size 80x24 before the first move: only lines since the test began count, since another session before it (a user who maximized a window, 0.56.1) would be taken for the test's fresh window otherwise.
+# The geometry of the test's own window as the log last reported a move of it, or where it opened, the first shell window since the test began (M101 opens it in the middle), or the default 16,32 size 80x24: only lines since the test began count, since another session before it (a user who maximized a window, 0.56.1) would be taken for the test's fresh window otherwise.
 function Get-Geometry {
     $log = Server "docker logs --since $testStart $Container 2>&1"
     $at = $log.LastIndexOf("kernel: entered kmain")
     if ($at -ge 0) { $log = $log.Substring($at) }
     $found = [regex]::Matches($log, "desktop: window at (\d+),(\d+) size (\d+)x(\d+)")
-    if ($found.Count -eq 0) { return [pscustomobject]@{ X = 16; Y = 32; Cols = 80; Rows = 24 } }
+    if ($found.Count -eq 0) {
+        $opened = [regex]::Matches($log, "desktop: window opened at (\d+),(\d+) size (\d+)x(\d+)")
+        if ($opened.Count -eq 0) { return [pscustomobject]@{ X = 16; Y = 32; Cols = 80; Rows = 24 } }
+        $first = $opened[0]
+        return [pscustomobject]@{ X = [int]$first.Groups[1].Value; Y = [int]$first.Groups[2].Value; Cols = [int]$first.Groups[3].Value; Rows = [int]$first.Groups[4].Value }
+    }
     $last = $found[$found.Count - 1]
     return [pscustomobject]@{ X = [int]$last.Groups[1].Value; Y = [int]$last.Groups[2].Value; Cols = [int]$last.Groups[3].Value; Rows = [int]$last.Groups[4].Value }
 }
@@ -366,6 +371,9 @@ try {
 
         $tiles = Collect-Tiles $viewer 5
         if ($tiles -ge 10) { Pass "received $tiles tiles after the login and the shell window" } else { Fail "received only $tiles tiles, expected at least 10" }
+        # The window opened in the middle (M101); the steps below point at the default corner, so it goes there first.
+        Restore-Window $viewer
+        Collect-Tiles $viewer 2 | Out-Null
 
         Send-Text $viewer "whoami"
         $tiles = Collect-Tiles $viewer 3
@@ -385,20 +393,23 @@ try {
         $tiles = Collect-Tiles $viewer 3
         if ($tiles -ge 1) { Pass "the PASTE message typed a command, $tiles tiles changed" } else { Fail "no tile arrived after the PASTE message" }
 
-        # A shortcut (M65b): shortcut add puts a seventh icon on the desktop (at 400,40), a double click on it opens a second shell window that runs the command; the window is closed with exit and the shortcut removed.
+        # A shortcut (M65b): shortcut add puts a seventh icon on the desktop (at 400,40), a double click on it opens a second shell window that runs the command; the window is closed with exit and the shortcut removed. The icon lies under the default window, which moves down out of its way first and back afterwards.
         Send-Text $viewer "shortcut add Hi echo hi"
         Collect-Tiles $viewer 3 | Out-Null
-        $before = Get-Geometry
+        Drag-Window $viewer (16 + 100) (32 + 6) 0 200 "16,232 size 80x24" "moving the window below the icons"
+        $opened = ([regex]::Matches((Server "docker logs --since $testStart $Container 2>&1"), "desktop: window opened at")).Count
         Send-Mouse $viewer 410 50 1
         Send-Mouse $viewer 410 50 0
         Send-Mouse $viewer 410 50 1
         Send-Mouse $viewer 410 50 0
         $tiles = Collect-Tiles $viewer 3
-        if ($tiles -ge 1) { Pass "a double click on the shortcut's icon changed $tiles tiles" } else { Fail "no tile arrived after the double click on the shortcut's icon" }
+        $more = ([regex]::Matches((Server "docker logs --since $testStart $Container 2>&1"), "desktop: window opened at")).Count
+        if ($tiles -ge 1 -and $more -gt $opened) { Pass "a double click on the shortcut's icon opened a shell window, $tiles tiles changed" } else { Fail "the double click on the shortcut's icon opened no shell window ($tiles tiles)" }
         Send-Text $viewer "exit"
         Collect-Tiles $viewer 2 | Out-Null
         Send-Text $viewer "shortcut rm Hi"
         Collect-Tiles $viewer 2 | Out-Null
+        Drag-Window $viewer (16 + 100) (232 + 6) 0 (-200) "16,32 size 80x24" "moving the window back up"
 
         # Shortcuts at work (1.1.0): the right button on free space (900,500) opens the menu and Enter its new shortcut..., the form takes a name and a command and saves on Enter; ~/.shortcuts has it and ~/.desktop its cell 14 6; a drag moves it two cells on to 16 6; a click, Delete, Up and Enter delete it again.
         $owned = "/home/$($owner.Name)"
@@ -464,7 +475,8 @@ try {
             Send-Bytes $viewer ([byte[]]@(0x1F, 0, 2, 1, 154, 0, 205))
             Send-Bytes $viewer ([byte[]]@(0x1F, 0, 3, 1, 164, 0, 210))
             Start-Sleep -Milliseconds 800
-            $fingersLine = (Invoke-Tam "ps") -split "`n" | Where-Object { $_ -match "fingers" } | Select-Object -First 1
+            # The running one: ps keeps ended programs, such as those of an earlier run, until their slot is taken again.
+            $fingersLine = (Invoke-Tam "ps") -split "`n" | Where-Object { $_ -match "fingers" -and $_ -notmatch "\s(killed|done)\s" } | Select-Object -Last 1
             $fingersId = if ($fingersLine) { ($fingersLine.Trim() -split '\s+')[0] } else { "" }
             $fingersLog = if ($fingersId) { Invoke-Tam "log $fingersId" } else { "" }
             if ($fingersLog -match "fingers: taken" -and $fingersLog -match "fingers: 0 down -?\d+ -?\d+" -and $fingersLog -match "fingers: 0 up -?\d+ -?\d+ moves 1") { Pass "fingers.tmxl logged the press, one move and the release" } else { Fail "the fingers' log: $fingersLog" }

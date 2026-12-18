@@ -248,6 +248,35 @@ comes back from RAM after a viewer; no copy is taken there, and one a
 change of the screen left behind is reused or given back
 ([m56a-design.md](kernel/m56a-design.md)).
 
+## M101 – A calmer desktop (1.23.0)
+
+After a restart the first local login left a shell window over the
+icons, every shortcut opened a shell window, the pointer flickered over
+TamX Puck's window, and moving that window broke its sound up.
+
+1.23.0 (ADR 0152, [m101-design.md](kernel/m101-design.md)): keys are
+dropped for half a second after a local login, shell windows open in
+the middle, a shortcut that is a `start` begins its program without a
+shell, drawing lifts the pointer only for its own rows, and the sound's
+floor grows after an underrun.
+
+## M102 – The framebuffer write-combining (1.24.0)
+
+TamX Puck drew a frame in 6 to 9 ms on the Lenovo but needed 51 ms to
+copy it into the framebuffer, which the firmware makes uncached: 16
+frames a second, and stalls of the main loop while the desktop copied.
+
+1.24.0 (ADR 0153, [m102-design.md](kernel/m102-design.md)): entry 1 of
+the PAT becomes write-combining on every core, and the framebuffer's
+pages take PWT. TamX Puck now runs at 62 to 80 frames a second on the
+Lenovo, a frame copied in 4 ms.
+
+1.24.1: a second start of the sound no longer counts the link position
+the last stream left as an underrun, a floor grown to its largest lets
+the sound in again, and a window that moves is drawn at its new place
+alone, so the windows below no longer flash through it
+([m101-design.md](kernel/m101-design.md)).
+
 ## How the rounds run
 
 As in roadmap 7: one milestone is one round and one pull request, with

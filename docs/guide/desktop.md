@@ -36,8 +36,8 @@ and the address shows the title cut short (1.20.0).
 
 A session begins with an empty desktop: the icons `Shell`, `Files`,
 `Edit`, `View`, `Calc` and `Clock` at the top left and nothing else. Enter, or a double click on the
-first icon, opens a shell window; every further one opens a little
-further right and down, up to one window per 256 MiB of RAM at a time,
+first icon, opens a shell window in the middle of the screen; every
+further one opens a little further right and down, up to one window per 256 MiB of RAM at a time,
 8 to 32 (M56a). Each shell
 window has a shell of its own, running as the session's user. A double
 click on `Files` starts the file manager
@@ -46,10 +46,11 @@ click on `Files` starts the file manager
 viewer, the calculator and the clock ([programs.md](programs.md)), each
 as the session's user. Your own shortcuts follow them (M65b): `shortcut
 add Hello start /programs/hello.tmxl` in a shell puts an icon `Hello`
-with an `H` on the desktop, and a double click on it opens a new shell
-window that runs the command, so its output is there to read and
-`exit` closes it; `shortcut add GPU vm start gpu` is the other one the
-Lenovo wants. A name may be up to 32 characters long, with spaces in
+with an `H` on the desktop, and a double click on it starts the
+program as the fixed icons do. Any other command, and a start that
+fails, opens a new shell window that runs it, so its output is there to
+read and `exit` closes it; `shortcut add GPU vm start gpu` is the other
+one the Lenovo wants. A name may be up to 32 characters long, with spaces in
 double quotes: `shortcut add "TamX Invaders" ...` labels its icon in
 two lines, `TamX` and `Invaders`; a line holds eight characters, and a
 name too long for two ends in `..`. A shortcut may show a picture of

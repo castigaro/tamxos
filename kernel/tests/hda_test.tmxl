@@ -213,6 +213,8 @@ proc t_reg_write(off: u64, v: u32) in any
         m_dpubase <- v
     elif off == T_SD + HDA_SD_CTL then
         m_sdctl <- v & 0x00FFFFFF
+        -- A stream reset puts the link position back to 0, as the controller does.
+        if v & HDA_SD_SRST != 0 then m_sdlpib <- 0 end
     elif off == T_SD + HDA_SD_CBL then
         m_sdcbl <- v
     elif off == T_SD + HDA_SD_LVI then
@@ -352,23 +354,37 @@ proc kmain(u: u64) -> u64 in boot
     hda_poll()
     buf = trust @u8 (hda_dma_base + HDA_BUF_OFF)
     if hda.fill != HDA_FLOOR or hda.played != 0 or hda.silence != HDA_FLOOR or buf[0] != 0 or buf[HDA_FLOOR - 1] != 0 or hda.lead_low != HDA_AHEAD then return 4 end
-    -- 5: a piece goes in right behind the little silence, and no more silence follows while it is ahead; once the link passed it, the played bytes are clear, the lowest lead is 0, and silence fills HDA_FLOOR again.
+    -- 5: a piece goes in right behind the little silence, and no more silence follows while it is ahead. Once the link passed it, an underrun: the played bytes are clear, the lowest lead is 0, the floor grows by what the link played beyond the fill and a chunk, and its silence goes ahead (M101).
     hda_audio_hook(2, &t_pat[0], 8192, 0)
     hda_poll()
     if hda.fill != HDA_FLOOR + 8192 or hda_waiting() != 0 or buf[HDA_FLOOR] != t_pat[0] or buf[HDA_FLOOR + 8191] != t_pat[8191] or hda.silence != HDA_FLOOR then return 5 end
+    if hda.floor != HDA_FLOOR or hda.underruns != 0 then return 5 end
     m_sdlpib <- 16384
-    hda_poll()
-    if hda.played != 16384 or hda.fill != 16384 + HDA_FLOOR or hda_waiting() != 0 or hda.lead_low != 0 then return 5 end
-    if buf[HDA_FLOOR] != 0 or buf[HDA_FLOOR + 8191] != 0 or hda.silence != 2 * HDA_FLOOR then return 5 end
-    -- 6: the link position wraps at the buffer's end and the fill follows it round; a piece lands where the fill stands.
-    m_sdlpib <- (HDA_BUF - 4096) as u32
-    hda_poll()
-    if hda.played != HDA_BUF - 4096 or hda.fill != HDA_BUF - 4096 + HDA_FLOOR then return 6 end
     hda_audio_hook(2, &t_pat2[0], 4096, 0)
+    hda_poll()
+    grown5 = HDA_FLOOR + 4096 + HDA_CHUNK
+    if hda.played != 16384 or hda.floor != grown5 or hda.underruns != 1 or hda.lead_low != 0 then return 5 end
+    if hda.fill != 16384 + grown5 + 4096 or hda_waiting() != 0 or hda.silence != HDA_FLOOR + grown5 then return 5 end
+    if buf[HDA_FLOOR] != 0 or buf[HDA_FLOOR + 8191] != 0 or buf[16384 + grown5 - 1] != 0 or buf[16384 + grown5] != t_pat2[0] or buf[16384 + grown5 + 4095] != t_pat2[4095] then return 5 end
+    -- 6: a new stream starts with the little floor again; the link wraps at the buffer's end and the fill follows it round without an underrun, the sound across the end where it belongs.
+    hda_audio_hook(3, &t_pat[0], 0, 0)
+    m_sdlpib <- 0
+    hda_audio_hook(1, &t_pat[0], 48000, 2 | HDA_DEST_SPEAKERS)
+    if hda.floor != HDA_FLOOR or hda.underruns != 0 then return 6 end
+    hda_poll()
+    for k in 0 .. 16 do hda_audio_hook(2, &t_pat[0], 8192, 0) end
+    hda_poll()
+    m_sdlpib <- 40960
+    hda_poll()
+    m_sdlpib <- 81920
+    hda_poll()
+    m_sdlpib <- 122880
+    hda_poll()
+    if hda.played != 122880 or hda.fill != HDA_FLOOR + 131072 or hda_waiting() != 0 or hda.underruns != 0 then return 6 end
+    if buf[100] != t_pat[(HDA_BUF + 100 - HDA_FLOOR) % 8192] or buf[HDA_BUF - 1] != t_pat[(HDA_BUF - 1 - HDA_FLOOR) % 8192] then return 6 end
     m_sdlpib <- 4096
     hda_poll()
-    at6 = (HDA_BUF - 4096 + HDA_FLOOR) % HDA_BUF
-    if hda.played != HDA_BUF + 4096 or hda.fill != HDA_BUF + 4096 + 4096 or buf[at6 + 4096] != t_pat2[0] or buf[at6 + 8191] != t_pat2[4095] or hda_waiting() != 0 then return 6 end
+    if hda.played != HDA_BUF + 4096 or hda.fill != HDA_BUF + 4096 + HDA_FLOOR or hda.underruns != 0 or buf[100] != 0 then return 6 end
     -- 7: a stop ends the stream.
     hda_audio_hook(3, &t_pat[0], 0, 0)
     if hda.running or m_sdctl & HDA_SD_RUN != 0 then return 7 end
@@ -461,5 +477,33 @@ proc kmain(u: u64) -> u64 in boot
     atomic.store(&arch_test_ticks, 5000 + HDA_SENSE_TICKS)
     hda_poll()
     if hda.plugged or hda_speaker_muted() or not t_log_has("hda: line out out") then return 16 end
+    -- 17: a stream started again after the link stood deep in the buffer begins at position 0, so its first poll is no underrun and the floor stays small.
+    m_two <- false
+    m_line <- false
+    m_detect <- false
+    m_plug <- false
+    if not hda_setup(&d) then return 17 end
+    hda_audio_hook(1, &t_pat[0], 48000, 2 | HDA_DEST_SPEAKERS)
+    hda_poll()
+    m_sdlpib <- 49152
+    hda_audio_hook(3, &t_pat[0], 0, 0)
+    hda_audio_hook(1, &t_pat[0], 48000, 2 | HDA_DEST_SPEAKERS)
+    if m_sdlpib != 0 then return 17 end
+    hda_poll()
+    if hda.underruns != 0 or hda.floor != HDA_FLOOR or hda.played != 0 or hda.fill != HDA_FLOOR then return 17 end
+    -- 18: an underrun that grows the floor to HDA_AHEAD fills that much silence, and the next poll copies the program's sound again instead of more silence.
+    for k in 0 .. 16 do hda_audio_hook(2, &t_pat[0], 8192, 0) end
+    m_sdlpib <- 100000
+    hda_poll()
+    fill18 = hda.fill
+    if hda.underruns != 1 or hda.floor != HDA_AHEAD or hda.late or fill18 - hda.played < HDA_AHEAD or fill18 - hda.played >= HDA_AHEAD + HDA_CHUNK then return 18 end
+    quiet18 = hda.silence
+    waiting18 = hda_waiting()
+    m_sdlpib <- 100000 + 8192
+    hda_poll()
+    if hda.silence != quiet18 or hda_waiting() >= waiting18 or hda.fill <= fill18 then return 18 end
+    at18 = fill18 % HDA_BUF
+    if buf[at18] != t_pat[0] or buf[at18 + 4095] != t_pat[4095] then return 18 end
+    hda_audio_hook(3, &t_pat[0], 0, 0)
     return 0
 end

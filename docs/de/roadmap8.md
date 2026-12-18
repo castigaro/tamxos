@@ -259,6 +259,39 @@ keine genommen, und eine, die ein Wechsel des Bildschirms hinterließ,
 wird wiederverwendet oder zurückgegeben
 ([m56a-design.md](kernel/m56a-design.md)).
 
+## M101 – Ein ruhigerer Desktop (1.23.0)
+
+Nach einem Neustart ließ der erste lokale Login ein Shell-Fenster über
+den Symbolen offen, jede Verknüpfung öffnete ein Shell-Fenster, der
+Mauszeiger flackerte über dem Fenster von TamX Puck, und das Verschieben
+dieses Fensters ließ seinen Ton abreißen.
+
+1.23.0 (ADR 0152, [m101-design.md](kernel/m101-design.md)): Tasten
+werden eine halbe Sekunde nach einem lokalen Login verworfen,
+Shell-Fenster öffnen in der Mitte, eine Verknüpfung, die ein `start` ist,
+startet ihr Programm ohne Shell, das Zeichnen hebt den Zeiger nur für
+seine eigenen Zeilen ab, und die Untergrenze des Tons wächst nach einem
+Unterlauf.
+
+## M102 – Der Bildschirmspeicher mit Write-Combining (1.24.0)
+
+TamX Puck zeichnete ein Bild auf dem Lenovo in 6 bis 9 ms, brauchte aber
+51 ms, um es in den Bildschirmspeicher zu kopieren, den die Firmware
+ungepuffert einblendet: 16 Bilder pro Sekunde und Stockungen der
+Hauptschleife, während der Desktop kopierte.
+
+1.24.0 (ADR 0153, [m102-design.md](kernel/m102-design.md)): Eintrag 1
+der PAT wird auf jedem Kern Write-Combining, und die Seiten des
+Bildschirmspeichers bekommen PWT. TamX Puck läuft auf dem Lenovo jetzt
+mit 62 bis 80 Bildern pro Sekunde, ein Bild in 4 ms kopiert.
+
+1.24.1: Ein zweiter Start des Tons zählt die Position des Links, die
+der letzte Strom hinterließ, nicht mehr als Unterlauf, eine Untergrenze,
+die auf ihr Größtes wuchs, lässt den Ton wieder herein, und ein Fenster,
+das verschoben wird, wird an seiner neuen Stelle allein gezeichnet,
+sodass die Fenster darunter nicht mehr durchblitzen
+([m101-design.md](kernel/m101-design.md)).
+
 ## Wie die Runden laufen
 
 Wie in Roadmap 7: ein Meilenstein ist eine Runde und ein Pull Request,

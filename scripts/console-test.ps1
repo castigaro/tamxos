@@ -213,7 +213,13 @@ function Get-Geometry {
     $at = $log.LastIndexOf("kernel: entered kmain")
     if ($at -ge 0) { $log = $log.Substring($at) }
     $found = [regex]::Matches($log, "desktop: window at (\d+),(\d+) size (\d+)x(\d+)")
-    if ($found.Count -eq 0) { return [pscustomobject]@{ X = $homeX; Y = $homeY; Cols = $homeCols; Rows = $homeRows } }
+    if ($found.Count -eq 0) {
+        # Before the first move, where the first shell window opened (M101 opens it in the middle).
+        $opened = [regex]::Matches($log, "desktop: window opened at (\d+),(\d+) size (\d+)x(\d+)")
+        if ($opened.Count -eq 0) { return [pscustomobject]@{ X = $homeX; Y = $homeY; Cols = $homeCols; Rows = $homeRows } }
+        $first = $opened[0]
+        return [pscustomobject]@{ X = [int]$first.Groups[1].Value; Y = [int]$first.Groups[2].Value; Cols = [int]$first.Groups[3].Value; Rows = [int]$first.Groups[4].Value }
+    }
     $last = $found[$found.Count - 1]
     return [pscustomobject]@{ X = [int]$last.Groups[1].Value; Y = [int]$last.Groups[2].Value; Cols = [int]$last.Groups[3].Value; Rows = [int]$last.Groups[4].Value }
 }

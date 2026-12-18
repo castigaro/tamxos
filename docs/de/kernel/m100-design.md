@@ -38,7 +38,8 @@ hda_poll, solange der Strom läuft
 
 `lead_low` beginnt mit jedem Strom bei `HDA_AHEAD` und `gap_max` bei 0.
 `snd` gibt `timing: lowest lead <ms> ms, longest poll gap <ms> ms` aus,
-sobald ein Strom lief; ein niedrigster Vorlauf von 0 heißt, der Link
+sobald ein Strom lief, seit M101 mit der vorgehaltenen Stille und den
+Unterläufen ([m101-design.md](m101-design.md)); ein niedrigster Vorlauf von 0 heißt, der Link
 hat die Füllung eingeholt.
 
 ## Der Mischer

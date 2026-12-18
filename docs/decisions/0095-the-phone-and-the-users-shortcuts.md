@@ -1,6 +1,6 @@
 # ADR 0095 – The phone's keyboard and the user's shortcuts
 
-Status: accepted (0.55.0), amended (1.0.1)
+Status: accepted (0.55.0), amended (1.0.1); a shortcut that is a start runs without a shell window since ADR 0152
 
 Amendment (1.0.1): the limit of eight letters, digits, `-` or `_` was
 never asked for and is lifted. A name has up to 32 characters,

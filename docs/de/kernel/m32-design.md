@@ -47,7 +47,8 @@ kennt; `desk_write(i, …)` füttert das Terminal und zeichnet.
 Geometrie: Das erste Shell-Fenster öffnet sich bei (16, 32) mit dem
 Standardraster des Bildschirms (höchstens 80×24), jedes weitere 24 Pixel
 weiter rechts und unten, solange das passt, sonst wieder an der
-Standardecke. Der Rahmen ist wie in M4 (Rand, 12 px Titelleiste, 6 px
+Standardecke; seit M101 öffnet das erste in der Bildschirmmitte
+([m101-design.md](m101-design.md)). Der Rahmen ist wie in M4 (Rand, 12 px Titelleiste, 6 px
 untere Leiste mit dem orangen Griff), die Titelleiste endet jetzt mit
 drei 10 px breiten Knöpfen: minimieren, maximieren und schließen. Die
 Titelleiste des fokussierten Fensters ist `0x2A3A55` mit orangem Text,

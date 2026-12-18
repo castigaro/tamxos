@@ -42,7 +42,8 @@ of its own; `desk_write(i, …)` feeds the terminal and flushes.
 
 Geometry: the first shell window opens at (16, 32) with the screen's
 default grid (80×24 at most), every further one 24 pixels further right
-and down while that fits, else at the default corner again. The frame
+and down while that fits, else at the default corner again; since M101
+the first opens in the middle of the screen ([m101-design.md](m101-design.md)). The frame
 is as in M4 (border, 12 px title bar, 6 px bottom bar with the orange
 handle), the title bar now ends with three 10 px buttons: minimize,
 maximize and close. The focused window's title bar is `0x2A3A55` with

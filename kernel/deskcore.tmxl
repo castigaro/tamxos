@@ -17,6 +17,8 @@ static desk_shell_cwd : [u8; 8192]
 static desk_shell_cwd_len : [u64; 32]
 -- The command line a shell window opened for a shortcut types once its shell started (M65b).
 static desk_shell_cmd : [u8; 8192]
+-- How a shortcut's start begins a program; host tests put a stand-in here.
+static desk_start_proc : proc(@u8, u64, @u8, u64, u32, bool, @u8, u64, @u8, u64, @u64) -> u64 in thread = proc_start
 static desk_shell_cmd_len : [u64; 32]
 -- The text of the session user's ~/.shortcuts as it is read, and a shortcut's picture as read.
 static desk_shortcut_buf : [u8; 32768]
@@ -610,18 +612,77 @@ proc desk_layout_save(uid: u32) in thread
     end
 end
 
--- Runs shortcut k of the session's user: a new shell window whose shell types the command once it started (M65b).
+-- Runs shortcut k of the session's user: start <path> begins the program without a window of the shell (M101), any other command, or a start that fails, runs in a new shell window whose shell types the command once it started (M65b).
 proc desk_shortcut_run(k: u64, uid: u32) in thread
     var cmd: [u8; 256]
     var n: u64 = 0
     var i = DESK_NONE
     enter desk do
         n <- desk_shortcut_cmd_at(k, &cmd[0], 256)
-        if n > 0 then i <- desktop_open_shell_for(uid, false) end
     end
-    if n == 0 or i == DESK_NONE then return end
+    if n == 0 or desk_shortcut_start(&cmd[0], n, uid) then return end
+    enter desk do
+        i <- desktop_open_shell_for(uid, false)
+    end
+    if i == DESK_NONE then return end
     mem.copy(&desk_shell_cmd[i * 256], &cmd[0], n)
     desk_shell_cmd_len[i] <- n
+end
+
+-- Starts the program of a shortcut whose command is start <path> [<args>] without a shell window, as the fixed icons do (M101): the path from the user's home, a directory's main.tmxl, the home as the working directory; false for any other command, start -t, a path of the boot partition or a start that fails, which the caller runs in a shell window that shows why.
+proc desk_shortcut_start(cmd: @u8, n: u64, uid: u32) -> bool in thread
+    word = "start "
+    if n <= word.len then return false end
+    for k in 0 .. word.len do
+        if cmd[k] != word.bytes[k] then return false end
+    end
+    var a = word.len
+    while a < n and cmd[a] == ' ' do a <- a + 1 end
+    var e = a
+    while e < n and cmd[e] != ' ' do e <- e + 1 end
+    if e == a or cmd[a] == '-' then return false end
+    var rest = e
+    while rest < n and cmd[rest] == ' ' do rest <- rest + 1 end
+    var home: [u8; 256]
+    var home_len: u64 = 0
+    var info: UserInfo
+    var known = false
+    var admin = false
+    enter fs do
+        known <- users_info(uid, &info)
+        admin <- users_is_admin(uid)
+    end
+    if known then
+        hn = path_resolve(&"".bytes[0], 0, &info.home[0], info.home_len, &home[0], 256)
+        if hn != PATH_BAD then home_len <- hn end
+    end
+    var path: [u8; 256]
+    pn = path_resolve(&home[0], home_len, &cmd[a], e - a, &path[0], PATH_MAX)
+    if pn == PATH_BAD then return false end
+    var boot = false
+    var dir = false
+    var st: FsStat
+    enter fs do
+        users_enter(uid, admin)
+        boot <- vfs_boot(&path[0], pn)
+        if not boot then dir <- fs_stat(&path[0], pn, &st) and st.kind == FS_KIND_DIR end
+        users_leave()
+    end
+    if boot then return false end
+    var name: [u8; 64]
+    var at: u64 = 0
+    var nlen = proc_name_of(&path[0], pn, &at)
+    if nlen > 64 then nlen <- 64 end
+    mem.copy(&name[0], &path[at], nlen)
+    var len = pn
+    if dir then
+        tail = "/main.tmxl"
+        if len + tail.len > PATH_MAX then return false end
+        mem.copy(&path[len], &tail.bytes[0], tail.len)
+        len <- len + tail.len
+    end
+    var pid: u64 = 0
+    return desk_start_proc(&path[0], len, &name[0], nlen, uid, admin, &home[0], home_len, &cmd[rest], n - rest, &pid) == PROC_START_OK
 end
 
 -- The shell's hook after shortcut add or rm: the desktop of that user shows the file anew.

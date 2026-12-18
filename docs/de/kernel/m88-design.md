@@ -219,6 +219,10 @@ Eine Seite oder ein Block auf aarch64:
 | `PAGE_USER` | AP[1] (Bit 6) |
 | kein `PAGE_GLOBAL` | nG (Bit 11) |
 | `PAGE_NO_EXEC` | PXN (Bit 53), UXN (Bit 54) |
+
+Auf x86 wählt `PAGE_WRITE_THROUGH` allein Eintrag 1 der PAT, den M102
+für den Bildschirmspeicher zu Write-Combining macht
+([m102-design.md](m102-design.md)).
 | `PAGE_SHARED` | Software-Bit 55 |
 
 `arch_pte_flags` liest jedes Bit zurück und liefert `PAGE_ACCESSED` für

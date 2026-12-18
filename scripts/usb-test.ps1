@@ -299,9 +299,13 @@ try {
     $listing = Remote "ls -l $userHome"
     Check ($listing -match "(?m)^d\S{6} $name\s+\d+ usbtest\r?$") "$userHome/usbtest exists and belongs to $name" $listing
 
-    # 5: the tablet drags the title bar by +40,+30.
-    $steps = @((Abs-Line ($homeX + 100) ($homeY + 6)), "sleep 0.2", (Button-Line "utab" $true), "sleep 0.2", (Abs-Line ($homeX + 140) ($homeY + 36)), "sleep 0.2", (Button-Line "utab" $false), "sleep 0.2")
-    Window-Steps $steps "56,62 size 80x24" "the tablet dragging the title bar by +40,+30"
+    # 5: the tablet drags the title bar from where the window opened, in the middle (M101), to 40,30 beyond the default corner.
+    $openX = $homeX
+    $openY = $homeY
+    $opened = [regex]::Match((Log-Since $script:since), "desktop: window opened at (\d+),(\d+) size")
+    if ($opened.Success) { $openX = [int]$opened.Groups[1].Value; $openY = [int]$opened.Groups[2].Value }
+    $steps = @((Abs-Line ($openX + 100) ($openY + 6)), "sleep 0.2", (Button-Line "utab" $true), "sleep 0.2", (Abs-Line ($homeX + 140) ($homeY + 36)), "sleep 0.2", (Button-Line "utab" $false), "sleep 0.2")
+    Window-Steps $steps "56,62 size 80x24" "the tablet dragging the title bar to +40,+30 beyond the corner"
 
     # 6: the mouse behind the hub drags it back from where the tablet left the pointer.
     $steps = @((Button-Line "umouse" $true), "sleep 0.2") + (Move-Steps (-40) (-30)) + @("sleep 0.2", (Button-Line "umouse" $false), "sleep 0.2")

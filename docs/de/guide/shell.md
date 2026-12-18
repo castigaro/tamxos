@@ -482,7 +482,8 @@ Ton eines Programms nicht nachkam, die gesendeten Bytes, die warten,
 und die Starts (die Probe des Players auf die Lautsprecher zählt als
 einer), und sobald ein Strom lief, seine Zeitwerte: der niedrigste
 Vorlauf des Tons vor dem Controller, 0, wenn er leer lief, und die
-längste Lücke zwischen zwei Blicken des Treibers. `snd: none` ohne Controller, `snd: hd audio released to a
+längste Lücke zwischen zwei Blicken des Treibers, die Stille, die er
+vorhält und die nach jedem Leerlaufen wächst, und wie oft das war. `snd: none` ohne Controller, `snd: hd audio released to a
 guest`, während ein Gast ihn hat, `snd: hd audio failed, see the
 boot log`, wenn er nicht hochkam. Eine USB-Soundkarte der Audio-Klasse
 (M95, ADR 0143) steht vorn, mit ihren Kennungen, den gespielten Bytes,
@@ -500,7 +501,7 @@ output pin 0x14 (speaker) through 0x02, stream 1 at 48 kHz stereo
 output pin 0x21 (headphones, plugged in) through 0x03, stream 1 at 48 kHz stereo
 speaker muted for headphones
 playback idle, played 11520000 bytes, silence 4096 bytes, waiting 0 bytes, starts 2
-timing: lowest lead 62 ms, longest poll gap 9 ms
+timing: lowest lead 62 ms, longest poll gap 9 ms, silence ahead 21 ms, underruns 0
 ```
 
 ### volume [0-100|up|down|mute|unmute]
@@ -1084,8 +1085,9 @@ tamxos:/# history
 
 Ihre Verknüpfungen auf dem Desktop (M65b,
 [desktop.md](desktop.md#fenster)): Jede ist ein Symbol hinter den sechs
-festen (auf einem Stick sieben, mit dem Installer), und ein Doppelklick darauf öffnet ein neues Shell-Fenster, das
-den Befehl ausführt. `shortcut add <Name> <Befehl>` legt eine an oder
+festen (auf einem Stick sieben, mit dem Installer), und ein Doppelklick darauf startet das Programm,
+wenn der Befehl `start <Pfad> [<Argumente>]` ist, oder öffnet sonst ein neues Shell-Fenster, das
+den Befehl ausführt, auch wenn der Start scheitert. `shortcut add <Name> <Befehl>` legt eine an oder
 ersetzt die dieses Namens, `shortcut rm <Name>` entfernt sie,
 `shortcut` allein listet sie als `<Name>: <Befehl>`. Ein Name hat bis
 zu 32 Zeichen, druckbares ASCII oder Latin-1 wie `ü` und `ß`; mit
