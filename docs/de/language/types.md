@@ -18,7 +18,7 @@ die sie verwenden, stehen in [checker.md](checker.md), der Maschinencode in
 | Typ | Größe im Speicher | Werttyp | Anmerkungen |
 | --- | --- | --- | --- |
 | `u8` `u16` `u32` `u64` | 1, 2, 4, 8 | ja | Ganzzahlen ohne Vorzeichen |
-| `i32` `i64` | 4, 8 | ja | Ganzzahlen mit Vorzeichen (Zweierkomplement) |
+| `i8` `i16` `i32` `i64` | 1, 2, 4, 8 | ja | Ganzzahlen mit Vorzeichen (Zweierkomplement) |
 | `f32` `f64` | 4, 8 | ja | IEEE 754 binary32 und binary64 (ADR 0111); nur in Programmen |
 | benannter Typ `N` | wie seine Basis | ja | `type N = u64` oder `type N = f64`: ein Typ, der sich nicht mit seiner Basis mischt |
 | `bool` | 1 | ja | `false` = 0, `true` = 1 |
@@ -39,16 +39,15 @@ Records, Unions, Arrays und die Big-Endian-Typen existieren nur im Speicher
 (Statics, lokale Variablen mit einem solchen Typ, die Ziele von Zeigern) und
 werden über Places wie `r.f`, `a[i]` oder `p^` erreicht.
 
-Es gibt kein `i8`, kein `i16` und keinen `void`-Typ, den man schreiben
-könnte: Eine Prozedur ohne `-> T` gibt nichts zurück, und einen solchen
-Aufruf als Wert zu verwenden ist der Fehler
-„a value is needed here, found unit“.
+Es gibt keinen `void`-Typ, den man schreiben könnte: Eine Prozedur ohne
+`-> T` gibt nichts zurück, und einen solchen Aufruf als Wert zu verwenden
+ist der Fehler „a value is needed here, found unit“.
 
 ## Ganzzahlen
 
 - Ein Wert eines Ganzzahltyps wird normalisiert in seinem 64-Bit-Wort
-  gehalten: `u8`, `u16` und `u32` sind nullerweitert, `i32` ist
-  vorzeichenerweitert, `u64` und `i64` nutzen alle Bits.
+  gehalten: `u8`, `u16` und `u32` sind nullerweitert, `i8`, `i16` und
+  `i32` sind vorzeichenerweitert, `u64` und `i64` nutzen alle Bits.
 - Arithmetik läuft in 64 Bit, und das Ergebnis wird auf den Operandentyp
   normalisiert, sodass jede Operation überläuft (wrap): `200 + 100` als `u8`
   ist 44.
@@ -57,11 +56,16 @@ Aufruf als Wert zu verwenden ist der Fehler
   Konvertiert wird mit `as`
   ([expressions.md](expressions.md#konvertierungen-mit-as)). Shifts sind die
   Ausnahme: Die Shift-Weite darf jeden Ganzzahltyp haben.
-- Bei `i32` und `i64` sind Vergleiche, `/`, `%` und `>>` vorzeichenbehaftet,
-  bei den Typen ohne Vorzeichen sind sie vorzeichenlos.
+- Bei `i8`, `i16`, `i32` und `i64` sind Vergleiche, `/`, `%` und `>>`
+  vorzeichenbehaftet, bei den Typen ohne Vorzeichen sind sie vorzeichenlos.
 - Literale haben keinen eigenen Typ; sie nehmen den Typ an, den der Kontext
   erwartet, und müssen hineinpassen („literal 300 does not fit u8“). Ohne
   erwarteten Typ ist ein Literal ein `u64`.
+- `i8` hält -128 bis 127 und `i16` -32768 bis 32767 (M107, ADR 0157). Sie
+  können alles, was `i32` kann: benannte Typen, `secret`, Felder, Arrays,
+  Statics, Union-Payloads, Zeigerziele außer `port@`, `for`-Zähler und
+  `match`. Ein Index vom Typ `i8` oder `i16` wird geprüft, da er negativ
+  sein kann.
 
 ## Gleitkommazahlen
 
@@ -137,8 +141,8 @@ proc demo(p: ProcIndex, b: BlobIndex) -> u64 in any
 end
 ```
 
-- Die Basis ist eine von `u8`, `u16`, `u32`, `u64`, `i32` und `i64` oder,
-  für einen benannten Gleitkommatyp, `f32` oder `f64`
+- Die Basis ist eine von `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`
+  und `i64` oder, für einen benannten Gleitkommatyp, `f32` oder `f64`
   ([declarations.md](declarations.md#type)).
 - Operatoren arbeiten zwischen zwei Werten desselben benannten Typs und
   zwischen einem benannten Wert und einem Literal; Ergebnisse von

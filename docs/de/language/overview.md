@@ -207,7 +207,8 @@ und die is-Bindung (M10, ADR 0015), der eingeschränkte Modus und `sys.write`
 (M11, ADR 0016), Arenen mit Lebensdauern (M14, ADR 0020),
 zusammengesetzte Zuweisung und benannte Schleifen (M105, ADR 0155),
 `match` auf Ganzzahlen und Bools mit Bereichen, `..=` und `for` mit `by`
-und `reverse` (M106, ADR 0156). Weiterhin zurückgestellt, jeweils mit
+und `reverse` (M106, ADR 0156), die vorzeichenbehafteten `i8` und `i16`
+(M107, ADR 0157). Weiterhin zurückgestellt, jeweils mit
 seiner Runde von
 [Roadmap 9](../roadmap9.md) (ADR 0155):
 

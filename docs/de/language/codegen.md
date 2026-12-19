@@ -28,10 +28,11 @@ Image-Layout und die bekannten Probleme.
   den linken Operanden nach `rax` und wendet die Instruktion an (`add`,
   `sub`, `imul`, `div`/`idiv`, `shl`, `shr`/`sar`, `and`, `or`, `xor`).
 - Das Ergebnis wird danach auf seinen Typ normalisiert: `movzx eax, al` für
-  `u8`, `movzx eax, ax` für `u16`, `mov eax, eax` für `u32`, `movsxd rax,
-  eax` für `i32`; `u64`, `i64`, Zeiger und `bool` brauchen nichts.
+  `u8`, `movzx eax, ax` für `u16`, `mov eax, eax` für `u32`, `movsx rax, al`
+  für `i8`, `movsx rax, ax` für `i16`, `movsxd rax, eax` für `i32`; `u64`,
+  `i64`, Zeiger und `bool` brauchen nichts.
 - Vergleiche erzeugen `cmp rax, rcx`, `setcc al` und `movzx eax, al`, mit den
-  vorzeichenbehafteten Bedingungscodes für `i32`/`i64` und sonst den
+  vorzeichenbehafteten Bedingungscodes für `i8` bis `i64` und sonst den
   vorzeichenlosen.
 - `and`/`or` testen jeden Operanden mit `test eax, eax` und springen; das
   Ergebnis wird als 0 oder 1 materialisiert.
@@ -145,8 +146,9 @@ ret
   Typ des Lokals, in den Formen eines Ladens aus dem Speicher:
   `movzx eax, byte [rbp + d]` für `u8` und `bool`,
   `movzx eax, word [rbp + d]` für `u16`, `mov eax, dword [rbp + d]` für
-  `u32`, `movsxd rax, dword [rbp + d]` für `i32` und `mov rax, [rbp + d]`
-  für alles Übrige.
+  `u32`, `movsx rax, byte [rbp + d]` für `i8`, `movsx rax, word [rbp + d]`
+  für `i16`, `movsxd rax, dword [rbp + d]` für `i32` und
+  `mov rax, [rbp + d]` für alles Übrige.
 - Ein Speichern mit `<-` in ein Lokal schreibt alle 64 Bit (`lea rax,
   [rbp + d]`, der Wert, `mov [rcx], rax`), gleich welchen Typ das Lokal hat,
   sodass der Slot den auf seinen Typ normalisierten Wert enthält. Ein
@@ -171,6 +173,8 @@ benutzt immer das 8-Byte-Speichern (siehe [Stack-Frames](#stack-frames)).
 | --- | --- | --- | --- |
 | `mem`, `mmio`, `frame`, Arenen | `u8`, `bool` | `movzx eax, byte [rax]` | `mov [rcx], al` |
 | | `u16` | `movzx eax, word [rax]` | `mov [rcx], ax` |
+| | `i8` | `movsx rax, byte [rax]` | `mov [rcx], al` |
+| | `i16` | `movsx rax, word [rax]` | `mov [rcx], ax` |
 | | `u16be` | `movzx eax, word [rax]`, `xchg al, ah` | `xchg al, ah`, `mov [rcx], ax` |
 | | `u32` | `mov eax, [rax]` | `mov [rcx], eax` |
 | | `u32be` | `mov eax, [rax]`, `bswap eax` | `bswap eax`, `mov [rcx], eax` |
@@ -753,6 +757,9 @@ seine Tests stehen auf der Designseite
 - Gleitkomma läuft über d0 und d1 (s0 und s1); Umwandlungen in ganze
   Zahlen sättigen und geben für NaN 0 wie auf x86, und `float.flags`
   und `float.rounding` geben die Zahlen von MXCSR.
+- Ladebefehle erweitern `i8`, `i16` und `i32` mit `ldrsb`, `ldrsh` und
+  `ldrsw` vorzeichenrichtig, und das Normalisieren ist `sxtb`, `sxth` und
+  `sxtw` (M107).
 - Zwischen Operationen geradlinigen Codes hält der Emitter die Spitze
   der Maschine in Registern (M96b, ADR 0145): Ein Push wird
   zurückgehalten, solange sein Wert in x0 oder x1 liegt, ein linker

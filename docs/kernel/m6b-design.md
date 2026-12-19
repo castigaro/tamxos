@@ -45,7 +45,7 @@ with `cargo run --release -- run <test.tmxl>` from `seed/`.
   32 | len` (`str_add`, `str_ptr`, `str_len`, `str_equal`, incremental
   `str_mark`/`str_add_byte`/`str_since`), and name interning
   (`name_intern(p, n) -> id`, `name_find`, `name_ptr`, `name_len`,
-  `name_is(id, "text")`), ids 1-based, 0 = none, 16384 names.
+  `name_is(id, "text")`), ids 1-based, 0 = none, 32768 names.
 - `diag.tmxl`: `diag_reset`, `diag_ok`, `diag_begin(file, line)`,
   `diag_text`/`diag_bytes`/`diag_name`/`diag_ref`/`diag_dec`/`diag_byte`,
   `diag_end() -> false`, `diag_error(file, line, "text") -> false`,
@@ -58,7 +58,7 @@ with `cargo run --release -- run <test.tmxl>` from `seed/`.
   `tok_at(i) -> @Token`, `tok_count`.
 - `ast.tmxl`: node kinds `N_*`/`T_*`, operators `UN_*`/`BIN_*`, spaces
   `SP_*`, contexts `CTX_*`, `record AstNode`, the arena `ast_nodes`
-  (262144 nodes, slot 0 reserved), `ast_new(kind, line, file) -> id`,
+  (786432 nodes, slot 0 reserved), `ast_new(kind, line, file) -> id`,
   `ast_node(id) -> @AstNode`, `ast_kind`, `ast_next`, lists `AstList`
   with `ast_list_clear`/`ast_list_append`/`ast_list_len`, and the program
   lists `prog_uses`, `prog_records`, `prog_consts`, `prog_statics`,
@@ -237,17 +237,70 @@ through `fs_read`; the host test provides embedded files.
   kernel/main.tmxl` shows the `kmain` line; `scp -O tam@host:kernel/main.tmxl`
   downloads it back identical.
 
-## Memory budget
+## Capacities and peak use
 
-| arena | size |
-| --- | --- |
-| string arena | 2 MiB |
-| names | 16384 × 24 B + 128 KiB hash |
-| tokens (one file at a time) | 131072 × 16 B = 2 MiB |
-| nodes (whole program) | 262144 × 64 B = 16 MiB |
-| source text (one file at a time) | 256 KiB |
+Every table of the compiler is a static or an arena of the domain
+`compile`, so it lies in the bss: the kernel image does not grow by it,
+but the bss of the kernel and of every host test that includes the
+kernel does. The peak is the largest use over every host test, program,
+course and series example, the programs of `tamxos-apps` and the three
+manifests, each checked and generated for x86-64 and AArch64, plain and
+restricted (measured on 2026-12-19). A round that brings a table above
+70 % raises it before it runs full and deploys with a bootstrap
+(CONTRIBUTING, "Fixed tables of the self-hosted compiler").
 
-All of it is bss; the kernel image does not grow by it.
+| Table | Where | Capacity | Peak | Set by |
+| --- | --- | --- | --- | --- |
+| names | `strings.tmxl` `name_table`; `ck_names` and `asm_name_sym` have a slot per name | 32768 | 18325 (56 %) | `tamxos.toml` |
+| string arena | `strings.tmxl` `str_arena` | 2 MiB | 410324 B (20 %) | `shell_test` |
+| tokens per file | `token.tmxl` `tok_arena` | 131072 | 48569 (37 %) | `kernel/shell.tmxl` |
+| source bytes per file | `source.tmxl` `src_buffer` | 512 KiB | 268723 B (51 %) | `check_test.tmxl` itself |
+| source files per program | `source.tmxl` `src_files` | 512 | 235 (46 %) | `tamxos.toml` |
+| use lines per file, files queued | `driver.tmxl` | 256, 512 | 39, 103 | `tamxos-arm.toml` |
+| nodes, 64 B each | `ast.tmxl` `ast_nodes` | 786432 | 517854 (66 %) | `desktop_test` |
+| types, type lists | `types.tmxl` | 65536, 65536 | 2682, 1484 | `proc_test`, `fuzz_web_test` |
+| records, fields | `types.tmxl` | 1024, 16384 | 232, 2239 | `tamxos.toml` |
+| unions, cases, named types, arenas, lifetimes | `types.tmxl` | 1024, 16384, 1024, 256, 64 | 5, 23, 4, 35, 1 | the course |
+| procedures | `check.tmxl` `ck_procs` and its tables per procedure, `gen.tmxl` `GEN_PROC_CAP` | 16384 | 6606 (40 %) | `tamxos.toml` |
+| statics | `check.tmxl` `ck_statics`, `gen.tmxl` `GEN_STATIC_CAP` | 8192 | 2984 (36 %) | `tamxos.toml` |
+| blobs | `check.tmxl` `ck_blob_off`, `gen.tmxl` `GEN_BLOB_CAP` | 16384 | 6809 (42 %) | `shell_test` |
+| parameters | `check.tmxl` `ck_param_names` | 32768 | 11243 (34 %) | `proc_test` |
+| locals | `check.tmxl` `ck_locals` | 65536 | 15248 (23 %) | `desktop_test` |
+| blob arena | `check.tmxl` `blob_arena` | 8 MiB | 3835216 B (46 %) | `ntfs_test` |
+| calls by name | `check.tmxl` `CK_CORE_EDGES` | 131072 | 29498 (23 %) | `shell_test` |
+| calls from core, from worker | `check.tmxl` `CK_CORE_PENDING` | 4096 | 88, 20 | the course, the chat |
+| scope entries | `check.tmxl` `CK_SCOPE_CAP` | 4096 | 105 | `desktop_test` |
+| AArch64 code of an asm procedure | `check.tmxl` `CK_ASM_CAP` | 16 KiB | 4360 B | `tamxos-arm.toml` |
+| fixups | `gen.tmxl` `g_fix` | 131072 | 79725 (61 %) | `tamxos-arm.toml` |
+| relocations | `gen.tmxl` `g_reloc_pos` | 65536 | 499 | `tamxos.toml` |
+| symbols | `gen.tmxl` `g_sym_name` | 32768 | 16397 (50 %) | `shell_test` |
+| line entries | `gen.tmxl` `GEN_LINES_CAP` | 32768 | 72699 wanted | `shell_test` |
+| labels, jumps per procedure | `gen.tmxl` `GEN_LABEL_CAP`, `GEN_LREF_CAP` | 16384, 32768 | 2566, 3848 | `t_main` of `desktop_test` |
+| index checks, locals per procedure | `gen.tmxl` `GEN_INDEX_CAP`, `GEN_LOCAL_CAP` | 4096, 4096 | 77, 179 | `t_main` of `desktop_test`, `kmain` of `math_test` |
+| nested loops | `gen.tmxl` `GEN_LOOP_CAP`, `check.tmxl` `CK_LOOP_CAP` | 64 | 4 | the course |
+| tokens, lines, symbols, fixups of one asm body | `asm.tmxl` | 65536, 8192, 4096, 4096 | 6726, 1209, 289, 6 | `boot/uefi.asm` |
+| kernel blob | `build.tmxl` `BUILD_KERNEL_CAP` | 4 MiB | 3659856 B (87 %) | `tamxos.toml` |
+| image and `tamxos.efi` | `build.tmxl` `BUILD_IMAGE_CAP` | 4 MiB + 128 KiB | 3681792 B (85 %) | `tamxos.toml` |
+| stage 2, loader | `build.tmxl` | 64 KiB, 64 KiB | 4096 B, 12288 B | `tamxos.toml`, `tamxos-arm.toml` |
+
+- The line table is the one soft limit: `gen_line_note` stops filling at
+  its capacity, so only the debug lines after it are missing. Host tests
+  and the solutions of lesson 12 go beyond it; programs that `start`
+  runs stay far below (TamX Puck 5606), and `proc_dbg` in
+  `kernel/proc.tmxl` keeps the same 32768.
+- The x86 kernel meets the BIOS boot partition before the kernel buffer:
+  in both compilers stage 2 and the kernel end before the marker in
+  sector 8191, so the kernel may take 8149 sectors and takes 7149. The
+  buffer limits only the ARM kernel (3433568 bytes).
+- Each MiB of the tables is a MiB of bss in every host test that includes
+  the kernel: `proc_test` needs 163 MiB of the 256 MiB area `test` takes
+  first (`RUN_TEST_MAX`), so it never fits the 128 MiB of the first
+  fallback; the largest on AArch64, `serterm_test`, needs 118 MiB.
+- Small tables bound one construct, not the program: the diagnostic's
+  256 bytes, 64 `guest@` bindings, 16 locks held, 63 domains, 256 nested
+  `for` bounds, 256 manifest entries.
+- The peaks come from a scratch harness on the seed library that runs a
+  copy of the compiler with counters (never in the repository).
 
 ## Round 2 – checker, assembler, manifest and image writer
 
@@ -256,11 +309,13 @@ All of it is bss; the kernel image does not grow by it.
 Types are interned: structurally equal types share one id, so type
 equality is id equality. Predefined ids: `TY_ID_U8` = 1, `TY_ID_U16`,
 `TY_ID_U32`, `TY_ID_U64`, `TY_ID_I32`, `TY_ID_I64`, `TY_ID_U16BE`,
-`TY_ID_U32BE` = 8, `TY_ID_BOOL` = 9, `TY_ID_STR` = 10, `TY_ID_UNIT` = 11.
+`TY_ID_U32BE` = 8, `TY_ID_BOOL` = 9, `TY_ID_STR` = 10, `TY_ID_UNIT` = 11;
+`TY_ID_I8` = 14 and `TY_ID_I16` = 15 follow `TY_ID_F64` (M107), and
+`ik_type_id` maps an integer kind to its id.
 
 ```
 const TY_INT, TY_BOOL, TY_PTR, TY_STR, TY_RECORD, TY_ARRAY, TY_PROC, TY_UNIT
-const IK_U8 = 1 .. IK_I64 = 6, IK_U16BE = 7, IK_U32BE = 8        -- IntKind in the seed's order
+const IK_U8 = 1 .. IK_I64 = 6, IK_U16BE = 7, IK_U32BE = 8, IK_I8 = 9, IK_I16 = 10   -- IntKind in the seed's order
 record TypeRec kind: u32 int_kind: u32 space: u32 rec: u32 elem: u32 ctx: u32 params: u32 ret: u32 count: u64 end
 proc ty_reset() in compile                             -- re-takes slot 0 after arena.reset(compile) (M14)
 proc ty_ptr(space: u64, elem: u64) -> u64, ty_array(elem: u64, count: u64) -> u64, ty_record(rec: u64) -> u64, ty_proc(params: u64, ret: u64, ctx: u64) -> u64
@@ -306,7 +361,7 @@ Outputs (all with accessors, 0-based indices like the seed):
   `proc_line(i)`, `proc_vector(i)` (`PROC_NO_VECTOR` = 256 when none),
   `proc_decl(i)` (the `N_PROC` node).
 - Blobs `blob_count`, `blob_ptr(i)`, `blob_len(i)` in one blob arena
-  (1 MiB): string literals and embedded files in first-seen order, exactly
+  (8 MiB): string literals and embedded files in first-seen order, exactly
   as the seed pushes them.
 - `check_trust_count()`, `check_frame_escapes()`, `check_entry()` (proc
   index of `kmain` plus one, 0 when absent).
@@ -437,9 +492,7 @@ static, the stack after a 16-byte alignment, symbols, fixup resolution
 with "32-bit absolute fixup out of range", `patch_entry_bss_count` with
 "bss too large"). No listing.
 
-Capacities: 65536 fixups, 16384 labels and 32768 label references per
-procedure, 4096 local offsets, 64 nested loops, 4096 blob and static
-offsets, 65536 relocations, 32768 symbols (since M106).
+The capacities are in the table of [Capacities and peak use](#capacities-and-peak-use).
 
 ### Code generator test (`kernel/tamxl/tests/gen_test.tmxl`)
 
@@ -477,7 +530,7 @@ reference external symbols"), loads, checks and generates the kernel
 (`load_address`, `stack_size`, `sources`, `ENTRY_BOOT`), builds the image
 with `image_build` and writes it under the manifest's `image.out` name
 through `build_write`. Static buffers: 4 MiB for the kernel blob, 4 MiB
-for the image. The shell command `build <manifest>` prints the seed's
+and 128 KiB for the image. The shell command `build <manifest>` prints the seed's
 two report lines (`kernel: N procedures, M statics, text T bytes, blob B
 bytes, bss S bytes, K trust casts` and `wrote <name> (<bytes> bytes: stage1
 512, stage2 <n> sectors, kernel <k> sectors)`).

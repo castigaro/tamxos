@@ -390,8 +390,8 @@ end
   must be a constant above 0"); without it the step is 1. `reverse` runs
   the same range from its top down.
 - The range is empty when `a >= b` for `..` or `a > b` for `..=`, so
-  `for i in 0 .. 0 reverse` and `for i in 1 ..= 0` do not run. For `i32`
-  and `i64` counters the comparisons are signed.
+  `for i in 0 .. 0 reverse` and `for i in 1 ..= 0` do not run. For `i8`,
+  `i16`, `i32` and `i64` counters the comparisons are signed.
 - The counter never wraps: after the body the loop ends when fewer than
   `s` values are left to the end of the range, so `for c in 0 as u8 ..=
   255` runs 256 times and a `reverse` loop ends at `a`, also at 0 or at

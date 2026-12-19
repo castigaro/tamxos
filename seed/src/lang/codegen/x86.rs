@@ -146,8 +146,14 @@ impl X86 {
     fn load_mem(&mut self, m: Mem, ty: &Type) -> R<()> {
         match (ty.width(), ty.plain()) {
             (_, Type::Union(_)) => return Err("internal error: a union loaded as a value".to_string()),
+            (1, Type::Int(IntKind::I8)) => {
+                self.emit(Mn::Movsx, &[Operand::Reg(RAX), Operand::Mem(m.sized(Width::B8))])?;
+            }
             (1, _) => {
                 self.emit(Mn::Movzx, &[Operand::Reg(EAX), Operand::Mem(m.sized(Width::B8))])?;
+            }
+            (2, Type::Int(IntKind::I16)) => {
+                self.emit(Mn::Movsx, &[Operand::Reg(RAX), Operand::Mem(m.sized(Width::B16))])?;
             }
             (2, Type::Int(IntKind::U16Be)) => {
                 self.emit(Mn::Movzx, &[Operand::Reg(EAX), Operand::Mem(m.sized(Width::B16))])?;
@@ -519,6 +525,12 @@ impl Emitter for X86 {
             Type::Int(IntKind::I32) => {
                 self.emit(Mn::Movsxd, &[Operand::Reg(RAX), Operand::Reg(EAX)])?;
             }
+            Type::Int(IntKind::I8) => {
+                self.emit(Mn::Movsx, &[Operand::Reg(RAX), Operand::Reg(AL)])?;
+            }
+            Type::Int(IntKind::I16) => {
+                self.emit(Mn::Movsx, &[Operand::Reg(RAX), Operand::Reg(AX)])?;
+            }
             _ => {}
         }
         Ok(())
@@ -692,6 +704,8 @@ impl Emitter for X86 {
                     IntKind::U32 => (0.0, 4294967295.0, 0, 0xFFFF_FFFF),
                     IntKind::I32 => (-2147483648.0, 2147483647.0, i32::MIN as i64 as u64, i32::MAX as u64),
                     IntKind::I64 => (-9223372036854775808.0, 9223372036854775808.0, i64::MIN as u64, i64::MAX as u64),
+                    IntKind::I8 => (-128.0, 127.0, i8::MIN as i64 as u64, i8::MAX as u64),
+                    IntKind::I16 => (-32768.0, 32767.0, i16::MIN as i64 as u64, i16::MAX as u64),
                     _ => (0.0, 18446744073709551616.0, 0, u64::MAX),
                 };
                 let zero = self.new_label();

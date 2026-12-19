@@ -516,9 +516,11 @@ Regeln, die eine Änderung an einer Stelle anderswo brechen kann:
   anderen; `align_test` prüft es (ADR 0136).
 - **Feste Tabellen des selbst gehosteten Compilers**
   (`kernel/tamxl/strings.tmxl` 32768 Namen, `gen.tmxl` 32768 Symbole,
-  8192 Prozeduren und 131072 Fixups, `check.tmxl` 8192 Prozeduren und 131072 Aufrufe,
-  `ast.tmxl` 524288 Knoten, `asm.tmxl` 32769 Namensplätze, `source.tmxl`
-  512 KiB je Datei): Antwortet ein Deploy mit `too many …` oder
+  16384 Prozeduren, 8192 Statics, 16384 Blobs und 131072 Fixups,
+  `check.tmxl` dieselben Prozeduren, Statics und Blobs, 32768 Parameter
+  und 131072 Aufrufe, `ast.tmxl` 786432 Knoten, `asm.tmxl` 32769
+  Namensplätze, `source.tmxl` 512 Dateien je Programm und 512 KiB je
+  Datei): Antwortet ein Deploy mit `too many …` oder
   `file too large`, werden sie
   vergrößert und mit `-Bootstrap` aus `scripts/bootstrap.ps1`
   ausgerollt, denn der laufende Kernel baut mit seinen alten Grenzen.
@@ -527,7 +529,12 @@ Regeln, die eine Änderung an einer Stelle anderswo brechen kann:
   eines für alle ihre Verwendungen; der Host-Test mit den meisten
   Literalen, `shell_test`, erreicht die Grenze also zuerst; `dev-test`
   antwortete für ihn bei 16384 `too many symbols` (M103), was M106
-  verdoppelte.
+  verdoppelte. Die Tabelle der Kapazitäten in
+  [m6b-design.md](kernel/m6b-design.md) führt jede Tabelle mit ihrer
+  Spitzenlast und dem Programm, das sie setzt; eine Runde hält sie
+  aktuell und vergrößert eine Tabelle über 70 %, bevor sie voll läuft.
+  Jedes MiB der Tabellen ist ein MiB mehr bss im Kernel und in jedem
+  Host-Test, der den Kernel einbindet.
 - **Ein Bootstrap ist nötig**, wenn die Sprache oder einer der Assembler
   etwas lernt, das der laufende Kernel nicht kennt (neue Befehle,
   `domain`, eingefrorene Statics, `guest@`, `fxsave`, `sys_index` und

@@ -31,6 +31,8 @@ pub mod sema;
 #[cfg(test)]
 mod sema_tests;
 #[cfg(test)]
+mod small_ints_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod thread_tests;

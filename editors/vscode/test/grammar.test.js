@@ -149,6 +149,15 @@ test('inclusive ranges, by and reverse, and the words as names', () => {
   has(src, '3 ..= 5', 'keyword.operator.range.tamxl', 0, 2);
 });
 
+test('i8 and i16 are built-in types', () => {
+  const src = 'proc f(a: i8, q: @i16) -> i16 in any\n    var i9: u8 = 0\n    var x: i16 = q^ + a as i16\n    return x\nend\n';
+  has(src, 'i8,', 'support.type.primitive.tamxl');
+  has(src, 'i16)', 'support.type.primitive.tamxl');
+  has(src, 'i16 in', 'support.type.primitive.tamxl');
+  has(src, 'i16 =', 'support.type.primitive.tamxl');
+  lacks(src, 'i9', 'support.type.primitive.tamxl');
+});
+
 test('literals, comments and escapes', () => {
   const src = 'static com1 : port@u8 = 0x3F8   -- COM1\nconst M: u64 = 0b1010 + 1_000_000\nproc f() in any\n    shell_puts(s, "\\x1b[2J\\q")\n    c = \'\\n\'\n    x = 0X1F\n    a = b--c\nend\n';
   has(src, '0x3F8', 'constant.numeric.hex.tamxl');

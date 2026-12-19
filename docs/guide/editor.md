@@ -104,7 +104,7 @@ what their keys do.
 The colours are those of the VS Code theme "TamXOs Dark", from a copy
 of the compiler's lexer under `/lib/tamxl/lexer.tmxl`: keywords orange,
 comments green, strings and characters yellow, numbers, `true` and
-`false` blue, types light blue (`u8` to `u64`, `i32`, `i64`, `bool`,
+`false` blue, types light blue (`u8` to `u64`, `i8` to `i64`, `bool`,
 `str` and names in capitals with small letters, such as records), a
 name before `(` light orange, `sys`, `mem` and `cpu` grey, and what the
 compiler would refuse to read red. The body of an `asm` procedure is

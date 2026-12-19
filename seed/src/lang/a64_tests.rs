@@ -106,6 +106,17 @@ fn narrow_values_and_big_endian_storage() {
 }
 
 #[test]
+fn small_signed_values_load_and_extend() {
+    let out = a64("proc f(p: @i8, q: @i16, x: i64, g: f64) -> i64 in any\n    var l: i8 = p^\n    a = x as i8\n    b = x as i16\n    c = g as i8\n    return l as i64 + q^ as i64 + a as i64 + b as i64 + c as i64\nend\nproc kmain(u: u64) -> u64 in boot\n    return 0\nend\n");
+    has_run(&out, "f", &["ldrsb x0, [x0]", "str x0, [x29, #-8]"]);
+    has_run(&out, "f", &["ldr x0, [x29, #0x20]", "sxtb x0, w0"]);
+    has_run(&out, "f", &["ldr x0, [x29, #0x20]", "sxth x0, w0"]);
+    has_run(&out, "f", &["fcvtzs x0, d0", "mov x16, #0x7F", "cmp x0, x16", "csel x0, x0, x16, le", "mov x16, #-0x80", "cmp x0, x16", "csel x0, x0, x16, ge", "sxtb x0, w0"]);
+    has_run(&out, "f", &["ldrsb x0, [x29, #-8]", "ldr x1, [x29, #0x30]", "ldrsh x1, [x1]"]);
+    has_run(&out, "f", &["ldrsh x1, [x29, #-0x18]"]);
+}
+
+#[test]
 fn stepped_loops_and_value_matches() {
     let out = a64("proc f(n: u64) -> u64 in any\n    var s: u64 = 0\n    for i in 0 .. n by 3 reverse do\n        s += i\n    end\n    match s\n    case 7 then s <- 1\n    case 0x10000 ..= 0x10FFF, 5 then s <- 2\n    else\n    end\n    return s\nend\nproc kmain(u: u64) -> u64 in boot\n    return 0\nend\n");
     has_run(&out, "f", &["ldr x0, [x29, #-0x18]", "ldr x1, [x29, #-0x10]", "cmp x0, x1", "b.hs $+0", "sub x1, x1, #1", "str x1, [x29, #-0x10]"]);

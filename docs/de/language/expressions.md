@@ -46,14 +46,15 @@ Wo ein `secret T` erwartet wird, nimmt das Literal den einfachen Typ `T` an:
 Literale sind nie secret, und ein einfacher Wert darf an einen Secret-Ort.
 
 Das Literal muss in den erwarteten Typ passen: `u8` nimmt 0 bis 255, `u16` 0
-bis 65535, `u32` 0 bis 4294967295, `i32` 0 bis 2147483647, `u64` und `i64`
-jedes 64-Bit-Muster. Andernfalls ist es „literal 300 does not fit u8“.
+bis 65535, `u32` 0 bis 4294967295, `i8` 0 bis 127, `i16` 0 bis 32767, `i32`
+0 bis 2147483647, `u64` und `i64` jedes 64-Bit-Muster. Andernfalls ist es „literal 300 does not fit u8“.
 Negative Werte sind das unäre Minus, angewandt auf ein Literal des erwarteten
 Typs, was bei Typen ohne Vorzeichen überläuft:
 
 ```
 var b: u8 = -1                  -- 255
 var lim: i32 = -2147483647 - 1  -- the smallest i32; -2147483648 does not fit
+var low: i8 = -127 - 1          -- the smallest i8, likewise
 ```
 
 Wo ein Gleitkommatyp erwartet wird, wird ein Ganzzahl-Literal zum Wert
@@ -83,9 +84,9 @@ Prozedurtyp). Ein Static vom Typ `u16be` oder `u32be` wird als `u16` oder
 | Operator | Operanden | Ergebnis | Anmerkungen |
 | --- | --- | --- | --- |
 | `a + b`, `a - b`, `a * b` | zwei Ganzzahlen desselben Typs | dieser Typ | läuft an der Breite des Typs über |
-| `a / b`, `a % b` | zwei Ganzzahlen desselben Typs | dieser Typ | mit Vorzeichen für `i32`/`i64` (schneidet zur Null hin ab, der Rest hat das Vorzeichen des Dividenden), sonst ohne Vorzeichen |
+| `a / b`, `a % b` | zwei Ganzzahlen desselben Typs | dieser Typ | mit Vorzeichen für `i8` bis `i64` (schneidet zur Null hin ab, der Rest hat das Vorzeichen des Dividenden), sonst ohne Vorzeichen |
 | `a & b`, `a \| b`, `a xor b` | zwei Ganzzahlen desselben Typs | dieser Typ | |
-| `a << n`, `a >> n` | Ganzzahl `a`, Ganzzahl `n` beliebigen Typs | Typ von `a` | `>>` ist arithmetisch für `i32`/`i64`, sonst logisch |
+| `a << n`, `a >> n` | Ganzzahl `a`, Ganzzahl `n` beliebigen Typs | Typ von `a` | `>>` ist arithmetisch für `i8` bis `i64`, sonst logisch |
 | `-a` | Ganzzahl | gleicher Typ | Zweierkomplement; läuft bei Typen ohne Vorzeichen über |
 | `~a` | Ganzzahl | gleicher Typ | bitweises Komplement |
 | `a + b`, `a - b`, `a * b`, `a / b` | zwei `f32` oder zwei `f64` (oder derselbe benannte Gleitkommatyp) | dieser Typ | IEEE 754, in diesem Format zum nächsten Wert gerundet, bei Gleichstand zum geraden |
@@ -120,7 +121,7 @@ end
 
 | Operator | Operanden | Ergebnis |
 | --- | --- | --- |
-| `==` `!=` `<` `<=` `>` `>=` | zwei Ganzzahlen desselben Typs (vorzeichenbehafteter Vergleich für `i32`/`i64`) | `bool` |
+| `==` `!=` `<` `<=` `>` `>=` | zwei Ganzzahlen desselben Typs (vorzeichenbehafteter Vergleich für `i8` bis `i64`) | `bool` |
 | `==` `!=` `<` `<=` `>` `>=` | zwei Gleitkommawerte desselben Typs (IEEE 754: ein NaN ist ungleich allem, Ordnungsvergleiche mit ihm sind falsch, `-0.0 == 0.0`) | `bool` |
 | `==` `!=` | zwei `bool`s oder zwei Zeiger desselben Typs (auch `str`) | `bool` |
 | `a and b`, `a or b` | zwei `bool`s | `bool`, Kurzschlussauswertung |
@@ -266,6 +267,8 @@ vorzeichenerweitert:
 | `x as i32` mit `x: u64 = 0xFFFFFFFF` | -1 |
 | `m as u64` mit `m: i32 = -1` | 0xFFFFFFFFFFFFFFFF |
 | `m as u32` mit `m: i32 = -1` | 0xFFFFFFFF |
+| `m as i8` mit `m: i32 = 200` | -56 |
+| `b as i16` mit `b: i8 = -3` | -3 |
 | `true as u8` | 1 |
 | `(class_reg >> 24) as u8` | das oberste Byte eines `u32` |
 
@@ -289,6 +292,7 @@ Gleitkommatypen und aus ihnen (ADR 0111):
 | --- | --- |
 | `-2.75 as i64` | -2 |
 | `300.5 as u8` | 255 |
+| `-300.5 as i8` | -128 |
 | `-1.0 as u32` | 0 |
 | `1e19 as u64` | 10000000000000000000 |
 | `(0.0 / 0.0) as i32` | 0 |

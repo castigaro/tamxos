@@ -23,10 +23,11 @@ entry stubs, the image layout and the known issues.
   applies the instruction (`add`, `sub`, `imul`, `div`/`idiv`, `shl`,
   `shr`/`sar`, `and`, `or`, `xor`).
 - The result is then normalized to its type: `movzx eax, al` for `u8`,
-  `movzx eax, ax` for `u16`, `mov eax, eax` for `u32`, `movsxd rax, eax` for
-  `i32`; `u64`, `i64`, pointers and `bool` need nothing.
+  `movzx eax, ax` for `u16`, `mov eax, eax` for `u32`, `movsx rax, al` for
+  `i8`, `movsx rax, ax` for `i16`, `movsxd rax, eax` for `i32`; `u64`,
+  `i64`, pointers and `bool` need nothing.
 - Comparisons emit `cmp rax, rcx`, `setcc al` and `movzx eax, al`, with the
-  signed condition codes for `i32`/`i64` and the unsigned ones otherwise.
+  signed condition codes for `i8` to `i64` and the unsigned ones otherwise.
 - `and`/`or` test each operand with `test eax, eax` and jump; the result is
   materialized as 0 or 1.
 - Unsigned `/` and `%` clear `rdx` and use `div`; signed ones use `cqo` and
@@ -133,8 +134,10 @@ ret
   caller pushed it normalized. A read of a local loads with the local's
   type, in the forms of a load from memory: `movzx eax, byte [rbp + d]` for
   `u8` and `bool`, `movzx eax, word [rbp + d]` for `u16`,
-  `mov eax, dword [rbp + d]` for `u32`, `movsxd rax, dword [rbp + d]` for
-  `i32` and `mov rax, [rbp + d]` for everything else.
+  `mov eax, dword [rbp + d]` for `u32`, `movsx rax, byte [rbp + d]` for
+  `i8`, `movsx rax, word [rbp + d]` for `i16`,
+  `movsxd rax, dword [rbp + d]` for `i32` and `mov rax, [rbp + d]` for
+  everything else.
 - A store with `<-` to a local writes all 64 bits (`lea rax, [rbp + d]`,
   the value, `mov [rcx], rax`) whatever the local's type, so the slot holds
   the value normalized to its type. A store through a `frame@` pointer
@@ -159,6 +162,8 @@ the 8-byte store (see [Stack frames](#stack-frames)).
 | --- | --- | --- | --- |
 | `mem`, `mmio`, `frame`, arenas | `u8`, `bool` | `movzx eax, byte [rax]` | `mov [rcx], al` |
 | | `u16` | `movzx eax, word [rax]` | `mov [rcx], ax` |
+| | `i8` | `movsx rax, byte [rax]` | `mov [rcx], al` |
+| | `i16` | `movsx rax, word [rax]` | `mov [rcx], ax` |
 | | `u16be` | `movzx eax, word [rax]`, `xchg al, ah` | `xchg al, ah`, `mov [rcx], ax` |
 | | `u32` | `mov eax, [rax]` | `mov [rcx], eax` |
 | | `u32be` | `mov eax, [rax]`, `bswap eax` | `bswap eax`, `mov [rcx], eax` |
@@ -723,6 +728,8 @@ design page [m87-design.md](../kernel/m87-design.md#m87b--the-seeds-aarch64-emit
 - Floating point moves through d0 and d1 (s0 and s1); conversions into
   integers saturate and give 0 for NaN as on x86, and `float.flags` and
   `float.rounding` give MXCSR's numbers.
+- Loads sign-extend `i8`, `i16` and `i32` with `ldrsb`, `ldrsh` and
+  `ldrsw`, and the normalize is `sxtb`, `sxth` and `sxtw` (M107).
 - Between operations of straight-line code the emitter keeps the top of
   the machine in registers (M96b, ADR 0145): a push is held back while
   its value lies in x0 or x1, a left operand stays on the stack until

@@ -8,6 +8,8 @@ const BUILTIN_TYPES = {
   u16: 'Unsigned 16-bit integer; 2 bytes in memory.',
   u32: 'Unsigned 32-bit integer; 4 bytes in memory.',
   u64: 'Unsigned 64-bit integer; 8 bytes. The default for counts, sizes, indices and literals without an expected type.',
+  i8: "Signed 8-bit integer (two's complement), -128 to 127; 1 byte in memory, loads sign-extend.",
+  i16: "Signed 16-bit integer (two's complement), -32768 to 32767; 2 bytes in memory, loads sign-extend.",
   i32: "Signed 32-bit integer (two's complement); comparisons, `/`, `%` and `>>` are signed.",
   i64: "Signed 64-bit integer (two's complement); comparisons, `/`, `%` and `>>` are signed.",
   bool: 'One byte holding `false` (0) or `true` (1); the type of conditions.',

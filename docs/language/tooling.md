@@ -262,9 +262,11 @@ disk with `scp`, `sftp` or `write`.
   `checked:` line, the output and the result line, and no `bye` follows.
 
 The compiler's tables have fixed capacities, reported as errors when
-exceeded: among them 256 source files, 256 KiB of source per file, 131072
-tokens per file, 262144 syntax nodes, 16384 distinct names, 2 MiB of string
-data, and 4 MiB for the kernel blob and for the image.
+exceeded: among them 512 source files, 512 KiB of source per file, 131072
+tokens per file, 786432 syntax nodes, 32768 distinct names, 2 MiB of string
+data, 4 MiB for the kernel blob and 4 MiB and 128 KiB for the image. The
+design page of the compiler lists every table with its peak use
+([m6b-design.md](../kernel/m6b-design.md)).
 
 ## Host tests
 

@@ -474,17 +474,23 @@ Rules that a change in one place can break somewhere else:
   record is a multiple of 8 bytes long, padded at its end, since tables
   hold one entry after the other; `align_test` checks it (ADR 0136).
 - **Fixed tables of the self-hosted compiler** (`kernel/tamxl/strings.tmxl`
-  32768 names, `gen.tmxl` 32768 symbols, 8192 procedures and 131072
-  fixups, `check.tmxl`
-  8192 procedures and 131072 calls, `ast.tmxl` 524288 nodes, `asm.tmxl`
-  32769 name slots, `source.tmxl` 512 KiB per file): when a deploy
+  32768 names, `gen.tmxl` 32768 symbols, 16384 procedures, 8192
+  statics, 16384 blobs and 131072 fixups, `check.tmxl` the same
+  procedures, statics and blobs, 32768 parameters and 131072 calls,
+  `ast.tmxl` 786432 nodes, `asm.tmxl` 32769 name slots, `source.tmxl`
+  512 files per program and 512 KiB per file): when a deploy
   answers `too many …` or `file too large`, raise them and deploy with `-Bootstrap` from
   `scripts/bootstrap.ps1`, since the running kernel builds with its old
   limits. A symbol is a procedure, a static, an interrupt handler or a
   string literal, each literal one of its own and a string constant one
   for all its uses, so the host test with the most literals,
   `shell_test`, reaches the limit first; `dev-test` answered `too many
-  symbols` for it at 16384 (M103), which M106 doubled.
+  symbols` for it at 16384 (M103), which M106 doubled. The table of
+  capacities in [m6b-design.md](docs/kernel/m6b-design.md) holds every
+  table with its peak use and the program that sets it; a round keeps it
+  current and raises a table above 70 % before it runs full. Each MiB of
+  the tables is a MiB more bss in the kernel and in every host test that
+  includes the kernel.
 - **A bootstrap is needed** when the language or either assembler gains
   something the running kernel does not know (new instructions, `domain`,
   frozen statics, `guest@`, `fxsave`, `sys_index` and the like): deploy

@@ -3539,6 +3539,8 @@ fn convert_const(v: u64, from: &Type, to: &Type) -> u64 {
                 IntKind::U32 => x as u32 as u64,
                 IntKind::I32 => x as i32 as i64 as u64,
                 IntKind::I64 => x as i64 as u64,
+                IntKind::I8 => x as i8 as i64 as u64,
+                IntKind::I16 => x as i16 as i64 as u64,
                 _ => x as u64,
             },
             None => k.normalize(v),

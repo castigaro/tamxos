@@ -7,8 +7,8 @@ Merkmal vollständig, in beiden Compilern Byte für Byte gleich, ohne
 aufzugeben, was TamXL eigen ist: Spaces, Kontexte, `secret` und keine
 versteckte Speicheranforderung (ADR 0155). An ihrem Ende nennt
 „Zurückgestellt“ im Handbuch nur noch, was mit Absicht fehlt, mit Grund.
-Die Runden folgen auf M103; die Treiberrunde M104 aus
-[roadmap8.md](roadmap8.md) folgt auf M110.
+Die Runden folgen auf M103; ab M108 ruhen sie vorerst, zusammen mit
+der Treiberrunde M104 (siehe „Ruhend“).
 
 ## M105 – Zusammengesetzte Zuweisung und benannte Schleifen (erreicht)
 
@@ -34,13 +34,36 @@ wächst auf 32768 Einträge und sein Quellpuffer auf 512 KiB je Datei.
 
 Erreicht am 18.12.2026 (ADR 0156, [m106-design.md](kernel/m106-design.md)).
 
-## M107 – `i8` und `i16`
+## M107 – `i8` und `i16` (erreicht)
 
 Zwei vorzeichenbehaftete Typen mit allem, was `i32` hat: Literale,
 Division, Rest und Schieben mit Vorzeichen, Umlauf, Umwandlungen in alle
 Richtungen, benannte Typen, Felder, Arrays, Statics, Nutzlasten,
 Zeigerziele und Schleifenzähler. Die Encoder können die Ladebefehle
 schon; kein neuer Befehl.
+
+Erreicht am 19.12.2026 (ADR 0157, [m107-design.md](kernel/m107-design.md)).
+
+1.28.1: Der Compiler in TamXL bekommt Luft, bevor seine Tabellen voll
+laufen: 786432 Syntaxbaumknoten (`desktop_test` belegte 98,8 % von
+524288) und doppelt so viele Prozeduren, Statics, Blobs, Parameter und
+Quelldateien je Programm, rund 17 MiB mehr bss. Die Designseite führt
+jede Tabelle mit ihrer Spitzenlast ([m6b-design.md](kernel/m6b-design.md)).
+
+## Ruhend
+
+Die Meilensteine ab M108 ruhen vorerst, ebenso die Treiberrunde M104,
+mit der sich Treiber als Programme nachinstallieren lassen. Gestrichen
+sind sie nicht: Werden sie gebraucht, kommen sie in fünf Päckchen, von
+oben nach unten abgearbeitet, und jedes Päckchen braucht nur die darüber:
+
+1. Sicher und strukturiert: M108, M116, M115 und M122.
+2. Daten als Werte: M111, M112, M113, M114 und M119.
+3. Weniger doppelter Code: M117, M118, M120 und M121.
+4. Neue Hardware ohne neuen Kernel: M104.
+5. Tempo: M109, M110, M124 und M123.
+
+Die Abschnitte darunter beschreiben jeden Meilenstein, wie er geplant ist.
 
 ## M108 – Die Rückgabeprüfung
 
@@ -166,4 +189,6 @@ die Editoren und die Doku in beiden Sprachen. Jede Runde setzt mit einem
 Bootstrap ein, lässt die Stufen 1 und 2 und die ganze Suite laufen,
 veröffentlicht nach ihrem Merge ein neues Bootstrap-Release und geht auf
 den Lenovo und den Pi. Die Runden laufen nacheinander, weil alle dieselben
-Dateien beider Compiler ändern.
+Dateien beider Compiler ändern. Ein Päckchen der ruhenden Meilensteine
+arbeitet seine Meilensteine nacheinander auf einem Branch ab und kommt
+als eine Runde mit einer Version, die ganze Suite einmal an seinem Ende.

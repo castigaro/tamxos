@@ -283,9 +283,11 @@ gelangen mit `scp`, `sftp` oder `write` auf die Platte.
   kein `bye` folgt.
 
 Die Tabellen des Compilers haben feste Kapazitäten, deren Überschreitung als
-Fehler gemeldet wird: unter anderem 256 Quelldateien, 256 KiB Quelltext je
-Datei, 131072 Tokens je Datei, 262144 Syntaxknoten, 16384 verschiedene
-Namen, 2 MiB String-Daten und 4 MiB für den Kernel-Blob und für das Image.
+Fehler gemeldet wird: unter anderem 512 Quelldateien, 512 KiB Quelltext je
+Datei, 131072 Tokens je Datei, 786432 Syntaxknoten, 32768 verschiedene
+Namen, 2 MiB String-Daten, 4 MiB für den Kernel-Blob und 4 MiB und
+128 KiB für das Image. Die Designseite des Compilers führt jede Tabelle
+mit ihrer Spitzenlast ([m6b-design.md](../kernel/m6b-design.md)).
 
 ## Host-Tests
 

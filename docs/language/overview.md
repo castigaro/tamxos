@@ -196,7 +196,8 @@ types (M2), `frame@` pointers (M5), `secret` values (M8), tagged unions with
 the is-binding (M10, ADR 0015), the restricted mode and `sys.write` (M11,
 ADR 0016), arenas with lifetimes (M14, ADR 0020), compound assignment
 and labelled loops (M105, ADR 0155), `match` on integers and bools with
-ranges, `..=` and `for` with `by` and `reverse` (M106, ADR 0156). Still
+ranges, `..=` and `for` with `by` and `reverse` (M106, ADR 0156), the
+signed `i8` and `i16` (M107, ADR 0157). Still
 deferred, each with its round
 of [roadmap 9](../roadmap9.md) (ADR 0155):
 

@@ -23,9 +23,11 @@ in der TamXOs-Shell.
 | `i32` | 4 Bytes | -2147483648 bis 2147483647 |
 | `i64` | 8 Bytes | -9223372036854775808 bis 9223372036854775807 |
 
-Es gibt weder `i8` noch `i16`. Zahlen mit Nachkommastellen, `f64` und
-`f32`, kamen nach dem Kurs; das Sprachhandbuch beschreibt sie
-([types.md](../language/types.md#gleitkommazahlen)). `u64` ist der
+Die vorzeichenbehafteten `i8` und `i16` sowie Zahlen mit
+Nachkommastellen, `f64` und `f32`, kamen nach dem Kurs; das
+Sprachhandbuch beschreibt sie
+([types.md](../language/types.md#ganzzahlen),
+[types.md](../language/types.md#gleitkommazahlen)). `u64` ist der
 Alltagstyp für Anzahlen, Größen und Indizes; die schmalen Typen beschreiben
 Speicher wie Bytes in einem Puffer oder Felder eines Hardware-Registers.
 

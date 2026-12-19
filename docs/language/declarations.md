@@ -51,9 +51,9 @@ type Offset = i32
 
 - `type Name = Base` declares a distinct integer or floating-point type
   ([types.md](types.md#named-integer-types)). The base must be an integer
-  type name, `u8`, `u16`, `u32`, `u64`, `i32` or `i64`, or `f32` or
-  `f64` (`type Meter = f64`). `bool`, `str`, `u16be`, `u32be`, pointers,
-  arrays, procedure types, `secret` types, records, unions and other
+  type name, `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32` or `i64`, or
+  `f32` or `f64` (`type Meter = f64`). `bool`, `str`, `u16be`, `u32be`,
+  pointers, arrays, procedure types, `secret` types, records, unions and other
   named types are "a named type needs an integer or floating-point base
   type"; a `secret` label goes on the uses of a named integer type
   (`secret BlobIndex`).
@@ -88,7 +88,7 @@ end
 - `align N` on its own line moves the next field to a multiple of `N`, a
   power of two given as a constant expression.
 - Field names must be distinct within a record. Record names must not be a
-  built-in type name (`u8` ... `u64`, `i32`, `i64`, `u16be`, `u32be`, `bool`,
+  built-in type name (`u8` ... `u64`, `i8` ... `i64`, `u16be`, `u32be`, `bool`,
   `str`) or the name of another record, union or named type.
 
 The layout rules (no implicit padding, no tail padding) are in

@@ -44,14 +44,15 @@ Where a `secret T` is expected, the literal takes the plain type `T`:
 literals are never secret, and a plain value may go into a secret place.
 
 The literal must fit the expected type: `u8` takes 0 to 255, `u16` 0 to
-65535, `u32` 0 to 4294967295, `i32` 0 to 2147483647, `u64` and `i64` any
-64-bit pattern. Otherwise it is "literal 300 does not fit u8". Negative
+65535, `u32` 0 to 4294967295, `i8` 0 to 127, `i16` 0 to 32767, `i32` 0 to
+2147483647, `u64` and `i64` any 64-bit pattern. Otherwise it is "literal 300 does not fit u8". Negative
 values are the unary minus applied to a literal of the expected type, which
 wraps for unsigned types:
 
 ```
 var b: u8 = -1                  -- 255
 var lim: i32 = -2147483647 - 1  -- the smallest i32; -2147483648 does not fit
+var low: i8 = -127 - 1          -- the smallest i8, likewise
 ```
 
 Where a floating-point type is expected, an integer literal becomes that
@@ -78,9 +79,9 @@ or a procedure (its address, a value of procedure type). A static of type
 | Operator | Operands | Result | Notes |
 | --- | --- | --- | --- |
 | `a + b`, `a - b`, `a * b` | two integers of the same type | that type | wraps at the type's width |
-| `a / b`, `a % b` | two integers of the same type | that type | signed for `i32`/`i64` (truncates toward zero, remainder has the dividend's sign), unsigned otherwise |
+| `a / b`, `a % b` | two integers of the same type | that type | signed for `i8` to `i64` (truncates toward zero, remainder has the dividend's sign), unsigned otherwise |
 | `a & b`, `a \| b`, `a xor b` | two integers of the same type | that type | |
-| `a << n`, `a >> n` | integer `a`, integer `n` of any type | type of `a` | `>>` is arithmetic for `i32`/`i64`, logical otherwise |
+| `a << n`, `a >> n` | integer `a`, integer `n` of any type | type of `a` | `>>` is arithmetic for `i8` to `i64`, logical otherwise |
 | `-a` | integer | same type | two's complement; wraps for unsigned types |
 | `~a` | integer | same type | bitwise complement |
 | `a + b`, `a - b`, `a * b`, `a / b` | two `f32` or two `f64` (or the same named floating-point type) | that type | IEEE 754, rounded to nearest-even in that format |
@@ -112,7 +113,7 @@ end
 
 | Operator | Operands | Result |
 | --- | --- | --- |
-| `==` `!=` `<` `<=` `>` `>=` | two integers of the same type (signed comparison for `i32`/`i64`) | `bool` |
+| `==` `!=` `<` `<=` `>` `>=` | two integers of the same type (signed comparison for `i8` to `i64`) | `bool` |
 | `==` `!=` `<` `<=` `>` `>=` | two floating-point values of the same type (IEEE 754: a NaN is unequal to everything, ordered comparisons with it are false, `-0.0 == 0.0`) | `bool` |
 | `==` `!=` | two `bool`s, or two pointers of the same type (including `str`) | `bool` |
 | `a and b`, `a or b` | two `bool`s | `bool`, short-circuit |
@@ -249,6 +250,8 @@ to `T`:
 | `x as i32` with `x: u64 = 0xFFFFFFFF` | -1 |
 | `m as u64` with `m: i32 = -1` | 0xFFFFFFFFFFFFFFFF |
 | `m as u32` with `m: i32 = -1` | 0xFFFFFFFF |
+| `m as i8` with `m: i32 = 200` | -56 |
+| `b as i16` with `b: i8 = -3` | -3 |
 | `true as u8` | 1 |
 | `(class_reg >> 24) as u8` | the top byte of a `u32` |
 
@@ -272,6 +275,7 @@ types (ADR 0111):
 | --- | --- |
 | `-2.75 as i64` | -2 |
 | `300.5 as u8` | 255 |
+| `-300.5 as i8` | -128 |
 | `-1.0 as u32` | 0 |
 | `1e19 as u64` | 10000000000000000000 |
 | `(0.0 / 0.0) as i32` | 0 |

@@ -13,7 +13,7 @@ no build step. VS Code provides the `vscode` module at run time.
 - **Highlighting** (`syntaxes/tamxl.tmLanguage.json`, scope `source.tamxl`):
   the 39 keywords, the contexts after `in` (`boot`, `irq`, `thread`, `any`, `core`)
   and arena lifetimes, `at` in a `handler` header, the built-in types
-  (`u8` … `u64`, `i32`, `i64`, `bool`, `str`, `u16be`, `u32be`), pointer
+  (`u8` … `u64`, `i8` … `i64`, `bool`, `str`, `u16be`, `u32be`), pointer
   spaces (`mem@`, `port@`, `mmio@`, `phys@`, `frame@`, arena names before
   `@`), `secret`, `@` and `^`, `<-` and `->`, numbers (decimal, `0x`, `0b`,
   `_` separators; malformed ones such as `0X1F` are marked), strings and

@@ -50,7 +50,9 @@ assignment such as `+=` and labelled loops with `break name` and
 [statements.md](../language/statements.md#compound-assignment)), and
 `match` on integers and bools with values and ranges, `..=` and `for`
 with `by` and `reverse` (M106,
-[statements.md](../language/statements.md#match-on-integers-and-bools)).
+[statements.md](../language/statements.md#match-on-integers-and-bools)),
+and the signed `i8` and `i16` (M107,
+[types.md](../language/types.md#integers)).
 The rounds of [roadmap 9](../roadmap9.md) add the others.
 
 ## Exercises and solutions

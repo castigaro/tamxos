@@ -112,7 +112,7 @@ test('completion: intrinsics, contexts, lifetimes, types, union cases and keywor
   assert.deepEqual(ctx, ['boot', 'irq', 'thread', 'any', 'core', 'worker', 'work']);
   assert.deepEqual(labels(at('    atomic.|')), ['load', 'store', 'swap', 'add', 'cas']);
   const types = labels(at('    var x: |'));
-  for (const t of ['u8', 'u64', 'u16be', 'bool', 'str', 'Event', 'mem@', 'mmio@', 'scratch@', 'secret']) assert.ok(types.includes(t), t);
+  for (const t of ['u8', 'u64', 'i8', 'i16', 'u16be', 'bool', 'str', 'Event', 'mem@', 'mmio@', 'scratch@', 'secret']) assert.ok(types.includes(t), t);
   assert.deepEqual(labels(at('    log[0] <- Event.|')), ['Key', 'Click', 'Tick', 'Quit']);
   assert.deepEqual(labels(at('    if e is |')), ['Key', 'Click', 'Tick', 'Quit']);
   assert.deepEqual(labels(at('    match e\n    case |')), ['Key', 'Click', 'Tick', 'Quit']);

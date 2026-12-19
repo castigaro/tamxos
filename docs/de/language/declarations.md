@@ -58,8 +58,8 @@ type Offset = i32
 
 - `type Name = Base` deklariert einen eigenen Ganzzahl- oder
   Gleitkommatyp ([types.md](types.md#benannte-ganzzahltypen)). Die Basis
-  muss ein Ganzzahl-Typname sein, `u8`, `u16`, `u32`, `u64`, `i32` oder
-  `i64`, oder `f32` oder `f64` (`type Meter = f64`). `bool`, `str`,
+  muss ein Ganzzahl-Typname sein, `u8`, `u16`, `u32`, `u64`, `i8`, `i16`,
+  `i32` oder `i64`, oder `f32` oder `f64` (`type Meter = f64`). `bool`, `str`,
   `u16be`, `u32be`, Zeiger, Arrays, Prozedurtypen, `secret`-Typen,
   Records, Unions und andere benannte Typen sind „a named type needs an
   integer or floating-point base type“; ein `secret`-Label steht an den
@@ -96,7 +96,7 @@ end
 - `align N` in einer eigenen Zeile schiebt das nächste Feld auf ein
   Vielfaches von `N`, einer Zweierpotenz, angegeben als konstanter Ausdruck.
 - Feldnamen müssen innerhalb eines Records verschieden sein. Record-Namen
-  dürfen kein eingebauter Typname sein (`u8` ... `u64`, `i32`, `i64`,
+  dürfen kein eingebauter Typname sein (`u8` ... `u64`, `i8` ... `i64`,
   `u16be`, `u32be`, `bool`, `str`) und nicht der Name eines anderen Records,
   einer Union oder eines benannten Typs.
 

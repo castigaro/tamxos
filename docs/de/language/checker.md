@@ -282,7 +282,7 @@ nötig:
   des Subjekts, ein Bereich hält mindestens einen Wert, kein Wert wird
   zweimal getroffen, und ohne `else` ist jeder Wert des Typs gedeckt; mit
   `else` bleibt ihm mindestens ein Wert. Die Werte ordnen sich wie ihr
-  Typ, mit Vorzeichen bei `i32` und `i64`. Der Prüfer hält die Breite
+  Typ, mit Vorzeichen bei `i8` bis `i64`. Der Prüfer hält die Breite
   jedes Bereichs fest, 0 für einen Bereich über den ganzen Typ. Eine
   Bindung wird abgewiesen.
 - `is` ergibt ein `bool` und ist nie eine Konstante.
@@ -672,7 +672,7 @@ Allen Meldungen wird `file:N: ` vorangestellt, sofern nicht anders vermerkt.
 | --- | --- |
 | `'X' is already defined at file:N` | eine zweite Konstante, ein zweites Static, eine zweite Arena, eine zweite Lebensdauer oder eine zweite Prozedur namens `X` (Eingebaute melden `<builtin>:0`) |
 | `type 'R' is already defined` | ein benannter Typ, ein Record oder eine Union, die wie ein eingebauter Typ oder ein anderer benannter Typ, Record oder eine andere Union heißt |
-| `a named type needs an integer or floating-point base type` | `type B = T` mit einem `T`, das nicht `u8` ... `u64`, `i32`, `i64`, `f32` oder `f64` ist |
+| `a named type needs an integer or floating-point base type` | `type B = T` mit einem `T`, das nicht `u8` ... `u64`, `i8` ... `i64`, `f32` oder `f64` ist |
 | `duplicate field 'f' in record 'R'` | zwei Felder mit einem Namen |
 | `duplicate case 'A' in union 'U'` | zwei Fälle mit einem Namen (gemeldet in der Zeile der Union) |
 | `union payloads must be value types; use a pointer` | ein Record-, Array-, Union- oder Big-Endian-Payload (in der Zeile der Union) |

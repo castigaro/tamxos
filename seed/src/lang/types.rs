@@ -13,20 +13,22 @@ pub enum IntKind {
     /// Big-endian storage types; they read and write as u16 and u32.
     U16Be,
     U32Be,
+    I8,
+    I16,
 }
 
 impl IntKind {
     pub fn bytes(self) -> u64 {
         match self {
-            IntKind::U8 => 1,
-            IntKind::U16 | IntKind::U16Be => 2,
+            IntKind::U8 | IntKind::I8 => 1,
+            IntKind::U16 | IntKind::U16Be | IntKind::I16 => 2,
             IntKind::U32 | IntKind::I32 | IntKind::U32Be => 4,
             IntKind::U64 | IntKind::I64 => 8,
         }
     }
 
     pub fn signed(self) -> bool {
-        matches!(self, IntKind::I32 | IntKind::I64)
+        matches!(self, IntKind::I8 | IntKind::I16 | IntKind::I32 | IntKind::I64)
     }
 
     pub fn name(self) -> &'static str {
@@ -39,6 +41,8 @@ impl IntKind {
             IntKind::I64 => "i64",
             IntKind::U16Be => "u16be",
             IntKind::U32Be => "u32be",
+            IntKind::I8 => "i8",
+            IntKind::I16 => "i16",
         }
     }
 
@@ -65,6 +69,8 @@ impl IntKind {
             "i64" => Some(IntKind::I64),
             "u16be" => Some(IntKind::U16Be),
             "u32be" => Some(IntKind::U32Be),
+            "i8" => Some(IntKind::I8),
+            "i16" => Some(IntKind::I16),
             _ => None,
         }
     }
@@ -78,6 +84,8 @@ impl IntKind {
             IntKind::U64 => v,
             IntKind::I32 => (v as u32 as i32) as i64 as u64,
             IntKind::I64 => v,
+            IntKind::I8 => (v as u8 as i8) as i64 as u64,
+            IntKind::I16 => (v as u16 as i16) as i64 as u64,
         }
     }
 
@@ -90,6 +98,8 @@ impl IntKind {
             IntKind::U64 => true,
             IntKind::I32 => v <= i32::MAX as u64 || (v as i64) < 0 && (v as i64) >= i32::MIN as i64,
             IntKind::I64 => true,
+            IntKind::I8 => v <= i8::MAX as u64 || (v as i64) < 0 && (v as i64) >= i8::MIN as i64,
+            IntKind::I16 => v <= i16::MAX as u64 || (v as i64) < 0 && (v as i64) >= i16::MIN as i64,
         }
     }
 }
@@ -169,7 +179,7 @@ pub enum Type {
 }
 
 /// The plain integer types in `IntKind` order, so `plain()` can return a named type's base type by reference.
-static INT_TYPES: [Type; 8] = [
+static INT_TYPES: [Type; 10] = [
     Type::Int(IntKind::U8),
     Type::Int(IntKind::U16),
     Type::Int(IntKind::U32),
@@ -178,6 +188,8 @@ static INT_TYPES: [Type; 8] = [
     Type::Int(IntKind::I64),
     Type::Int(IntKind::U16Be),
     Type::Int(IntKind::U32Be),
+    Type::Int(IntKind::I8),
+    Type::Int(IntKind::I16),
 ];
 
 /// The floating-point types in `FloatKind` order, for `plain()`.

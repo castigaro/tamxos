@@ -73,7 +73,7 @@ identifiers to the lexer:
 
 | Word | Where it is special |
 | --- | --- |
-| `u8 u16 u32 u64 i32 i64 u16be u32be bool str` | type names; no record, union or named type may take these names |
+| `u8 u16 u32 u64 i8 i16 i32 i64 u16be u32be bool str` | type names; no record, union or named type may take these names |
 | `mem port mmio phys frame` | a built-in space when followed by `@` in a type; another name there is an arena |
 | `boot irq thread any` | a built-in context after `in`; another name there is a lifetime |
 | `at` | between the name and the vector of a `handler` |

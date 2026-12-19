@@ -80,7 +80,7 @@ Lexer aber gewöhnliche Bezeichner:
 
 | Wort | Wo es besonders ist |
 | --- | --- |
-| `u8 u16 u32 u64 i32 i64 u16be u32be bool str` | Typnamen; weder ein Record noch eine Union noch ein benannter Ganzzahltyp darf diese Namen tragen |
+| `u8 u16 u32 u64 i8 i16 i32 i64 u16be u32be bool str` | Typnamen; weder ein Record noch eine Union noch ein benannter Ganzzahltyp darf diese Namen tragen |
 | `mem port mmio phys frame` | ein eingebauter Space, wenn in einem Typ `@` folgt; ein anderer Name dort ist eine Arena |
 | `boot irq thread any` | ein eingebauter Kontext nach `in`; ein anderer Name dort ist eine Lebensdauer |
 | `at` | zwischen dem Namen und dem Vektor eines `handler` |

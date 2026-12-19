@@ -406,7 +406,8 @@ end
   durchläuft denselben Bereich von oben nach unten.
 - Der Bereich ist leer bei `a >= b` für `..` oder `a > b` für `..=`, also
   laufen `for i in 0 .. 0 reverse` und `for i in 1 ..= 0` nicht. Bei
-  `i32`- und `i64`-Zählern vergleichen die Tests mit Vorzeichen.
+  `i8`-, `i16`-, `i32`- und `i64`-Zählern vergleichen die Tests mit
+  Vorzeichen.
 - Der Zähler läuft nie über: Nach dem Rumpf endet die Schleife, wenn
   weniger als `s` Werte bis zum Ende des Bereichs übrig sind, also läuft
   `for c in 0 as u8 ..= 255` 256-mal, und eine `reverse`-Schleife endet

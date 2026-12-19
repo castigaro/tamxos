@@ -256,7 +256,7 @@ other type by the existing rules; nothing else is needed:
   constants of the subject's type, a range holds at least one value, no
   value is matched twice and, without `else`, every value of the type is
   covered; with `else`, at least one value is left to it. Values order
-  as the type orders them, signed for `i32` and `i64`. The checker
+  as the type orders them, signed for `i8` to `i64`. The checker
   records the width of each range, and 0 for a range of the whole type.
   A binding is refused.
 - `is` gives a `bool` and is never a constant.
@@ -625,7 +625,7 @@ All messages are prefixed with `file:N: ` unless noted.
 | --- | --- |
 | `'X' is already defined at file:N` | a second constant, static, arena, lifetime or procedure named `X` (built-ins report `<builtin>:0`) |
 | `type 'R' is already defined` | a named type, record or union named like a built-in type or another named type, record or union |
-| `a named type needs an integer or floating-point base type` | `type B = T` with a `T` that is not `u8` ... `u64`, `i32`, `i64`, `f32` or `f64` |
+| `a named type needs an integer or floating-point base type` | `type B = T` with a `T` that is not `u8` ... `u64`, `i8` ... `i64`, `f32` or `f64` |
 | `duplicate field 'f' in record 'R'` | two fields with one name |
 | `duplicate case 'A' in union 'U'` | two cases with one name (reported at the union's line) |
 | `union payloads must be value types; use a pointer` | a record, array, union or big-endian payload (at the union's line) |

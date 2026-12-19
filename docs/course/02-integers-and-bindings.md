@@ -21,9 +21,10 @@ the TamXOs shell.
 | `i32` | 4 bytes | -2147483648 to 2147483647 |
 | `i64` | 8 bytes | -9223372036854775808 to 9223372036854775807 |
 
-There is no `i8` and no `i16`. Numbers with a fraction, `f64` and `f32`,
+The signed `i8` and `i16` and numbers with a fraction, `f64` and `f32`,
 came after the course; the language manual describes them
-([types.md](../language/types.md#floating-point)). `u64` is the everyday type
+([types.md](../language/types.md#integers),
+[types.md](../language/types.md#floating-point)). `u64` is the everyday type
 for counts, sizes and indices; the narrow types describe storage such as
 bytes in a buffer or fields of a hardware register.
 

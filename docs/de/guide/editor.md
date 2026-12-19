@@ -108,7 +108,7 @@ Knöpfe der Werkzeugleiste tun, was ihre Tasten tun.
 Die Farben sind die des VS-Code-Themas „TamXOs Dark“, aus einer Kopie
 des Compiler-Lexers unter `/lib/tamxl/lexer.tmxl`: Schlüsselwörter
 orange, Kommentare grün, Strings und Zeichen gelb, Zahlen, `true` und
-`false` blau, Typen hellblau (`u8` bis `u64`, `i32`, `i64`, `bool`,
+`false` blau, Typen hellblau (`u8` bis `u64`, `i8` bis `i64`, `bool`,
 `str` und großgeschriebene Namen mit Kleinbuchstaben, etwa Records),
 ein Name vor `(` hellorange, `sys`, `mem` und `cpu` grau, und was der
 Compiler nicht lesen würde, rot. Der Rumpf einer `asm`-Prozedur ist

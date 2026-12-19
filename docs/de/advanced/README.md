@@ -55,7 +55,9 @@ zusammengesetzte Zuweisung wie `+=` und benannte Schleifen mit
 [statements.md](../language/statements.md#zusammengesetzte-zuweisung)),
 und `match` auf Ganzzahlen und Bools mit Werten und Bereichen, `..=`
 und `for` mit `by` und `reverse` (M106,
-[statements.md](../language/statements.md#match-auf-ganzzahlen-und-bools)).
+[statements.md](../language/statements.md#match-auf-ganzzahlen-und-bools)),
+und die vorzeichenbehafteten `i8` und `i16` (M107,
+[types.md](../language/types.md#ganzzahlen)).
 Die Runden von [Roadmap 9](../roadmap9.md) bringen die übrigen.
 
 ## Übungen und Lösungen

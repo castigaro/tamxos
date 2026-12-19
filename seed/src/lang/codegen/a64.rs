@@ -380,8 +380,14 @@ impl A64 {
         let (xr, wr) = (x(r), w(r));
         match (ty.width(), ty.plain()) {
             (_, Type::Union(_)) => return Err("internal error: a union loaded as a value".to_string()),
+            (1, Type::Int(IntKind::I8)) => {
+                self.ins(Mn::Ldrsb, &[xr, mem(m)])?;
+            }
             (1, _) => {
                 self.ins(Mn::Ldrb, &[wr, mem(m)])?;
+            }
+            (2, Type::Int(IntKind::I16)) => {
+                self.ins(Mn::Ldrsh, &[xr, mem(m)])?;
             }
             (2, Type::Int(IntKind::U16Be)) => {
                 self.ins(Mn::Ldrh, &[wr, mem(m)])?;
@@ -545,6 +551,12 @@ impl A64 {
             }
             Type::Int(IntKind::I32) => {
                 self.ins(Mn::Sxtw, &[xr, wr])?;
+            }
+            Type::Int(IntKind::I8) => {
+                self.ins(Mn::Sxtb, &[xr, wr])?;
+            }
+            Type::Int(IntKind::I16) => {
+                self.ins(Mn::Sxth, &[xr, wr])?;
             }
             _ => {}
         }
@@ -968,7 +980,7 @@ impl Emitter for A64 {
 
     /// Emits nothing, and leaves the registers alone, for types that need no truncation.
     fn normalize(&mut self, ty: &Type) -> R<()> {
-        if !matches!(ty.plain(), Type::Int(IntKind::U8 | IntKind::U16 | IntKind::U32 | IntKind::I32)) {
+        if !matches!(ty.plain(), Type::Int(IntKind::U8 | IntKind::U16 | IntKind::U32 | IntKind::I32 | IntKind::I8 | IntKind::I16)) {
             return Ok(());
         }
         let r = self.acc_x()?;
@@ -1122,7 +1134,7 @@ impl Emitter for A64 {
                     self.ins(Mn::Fmov, &[s(r), w(r)])?;
                     (r, s(r))
                 };
-                let signed = matches!(k, IntKind::I32 | IntKind::I64);
+                let signed = k.signed();
                 self.ins(if signed { Mn::Fcvtzs } else { Mn::Fcvtzu }, &[x(r), src])?;
                 self.acc = At::X(r);
                 match k {
@@ -1130,6 +1142,8 @@ impl Emitter for A64 {
                     IntKind::U16 => self.clamp(None, 65535, false, r)?,
                     IntKind::U32 => self.clamp(None, 0xFFFF_FFFF, false, r)?,
                     IntKind::I32 => self.clamp(Some(i32::MIN as i64), i32::MAX as u64, true, r)?,
+                    IntKind::I8 => self.clamp(Some(i8::MIN as i64), i8::MAX as u64, true, r)?,
+                    IntKind::I16 => self.clamp(Some(i16::MIN as i64), i16::MAX as u64, true, r)?,
                     _ => {}
                 }
                 self.normalize_reg(to, r)

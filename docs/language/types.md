@@ -15,7 +15,7 @@ and the machine code in [codegen.md](codegen.md).
 | Type | Size in memory | Value type | Notes |
 | --- | --- | --- | --- |
 | `u8` `u16` `u32` `u64` | 1, 2, 4, 8 | yes | unsigned integers |
-| `i32` `i64` | 4, 8 | yes | signed integers (two's complement) |
+| `i8` `i16` `i32` `i64` | 1, 2, 4, 8 | yes | signed integers (two's complement) |
 | `f32` `f64` | 4, 8 | yes | IEEE 754 binary32 and binary64 (ADR 0111); only in programs |
 | named type `N` | that of its base | yes | `type N = u64` or `type N = f64`: a type that does not mix with its base |
 | `bool` | 1 | yes | `false` = 0, `true` = 1 |
@@ -36,26 +36,31 @@ big-endian types exist only in memory (statics, locals of such a type, the
 targets of pointers) and are reached through places such as `r.f`, `a[i]`
 or `p^`.
 
-There is no `i8`, `i16` and no `void` type to write: a procedure
-without `-> T` returns nothing, and using such a call as a value is the
-error "a value is needed here, found unit".
+There is no `void` type to write: a procedure without `-> T` returns
+nothing, and using such a call as a value is the error "a value is
+needed here, found unit".
 
 ## Integers
 
 - A value of an integer type is kept normalized in its 64-bit word: `u8`,
-  `u16` and `u32` are zero-extended, `i32` is sign-extended, `u64` and `i64`
-  use all bits.
+  `u16` and `u32` are zero-extended, `i8`, `i16` and `i32` are
+  sign-extended, `u64` and `i64` use all bits.
 - Arithmetic is done in 64 bits and the result is normalized to the operand
   type, so every operation wraps: `200 + 100` as `u8` is 44.
 - Both operands of an arithmetic, bitwise or comparison operator must have
   the same type; there are no implicit widenings. Convert with `as`
   ([expressions.md](expressions.md#conversions-with-as)). Shifts are the
   exception: the shift count may have any integer type.
-- For `i32` and `i64`, comparisons, `/`, `%` and `>>` are signed; for the
-  unsigned types they are unsigned.
+- For `i8`, `i16`, `i32` and `i64`, comparisons, `/`, `%` and `>>` are
+  signed; for the unsigned types they are unsigned.
 - Literals have no type of their own; they take the type the context
   expects and must fit it ("literal 300 does not fit u8"). Without an
   expected type a literal is a `u64`.
+- `i8` holds -128 to 127 and `i16` -32768 to 32767 (M107, ADR 0157).
+  They take part in everything `i32` does: named types, `secret`, fields,
+  arrays, statics, union payloads, pointer targets other than `port@`,
+  `for` counters and `match`. An `i8` or `i16` index is checked, since
+  it may be negative.
 
 ## Floating point
 
@@ -127,8 +132,8 @@ proc demo(p: ProcIndex, b: BlobIndex) -> u64 in any
 end
 ```
 
-- The base is one of `u8`, `u16`, `u32`, `u64`, `i32` and `i64`, or `f32`
-  or `f64` for a named floating-point type
+- The base is one of `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32` and
+  `i64`, or `f32` or `f64` for a named floating-point type
   ([declarations.md](declarations.md#type)).
 - Operators work between two values of the same named type and between a
   named value and a literal; arithmetic, bitwise and shift results keep

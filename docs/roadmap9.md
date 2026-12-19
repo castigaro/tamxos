@@ -6,8 +6,8 @@ languages (C, Rust, Go, Zig) offer programs, each feature complete, in
 both compilers byte for byte the same, without giving up what is TamXL's
 own: spaces, contexts, `secret` and no hidden allocation (ADR 0155). At
 its end the manual's "Deferred" lists only what is left out on purpose,
-with the reason. The rounds come after M103; the driver round M104 of
-[roadmap8.md](roadmap8.md) follows M110.
+with the reason. The rounds come after M103; from M108 on they rest
+for now, together with the driver round M104 (see "Resting").
 
 ## M105 – Compound assignment and labelled loops (reached)
 
@@ -33,12 +33,35 @@ the compiler in TamXL grows to 32768 entries and its source buffer to
 
 Reached on 2026-12-18 (ADR 0156, [m106-design.md](kernel/m106-design.md)).
 
-## M107 – `i8` and `i16`
+## M107 – `i8` and `i16` (reached)
 
 Two signed types with everything `i32` has: literals, signed division,
 remainder and shift, wrap, conversions in all directions, named types,
 fields, arrays, statics, payloads, pointer targets and loop counters. The
 encoders know the loads already; no new instruction.
+
+Reached on 2026-12-19 (ADR 0157, [m107-design.md](kernel/m107-design.md)).
+
+1.28.1: the compiler in TamXL gets headroom before its tables run full:
+786432 syntax-tree nodes (`desktop_test` filled 98.8 % of 524288), and
+twice the procedures, statics, blobs, parameters and source files per
+program, about 17 MiB more bss. The design page lists every table with
+its peak use ([m6b-design.md](kernel/m6b-design.md)).
+
+## Resting
+
+The milestones from M108 on rest for now, and so does the driver round
+M104, which lets drivers be installed as programs. They are not dropped:
+when they are needed, they come in five packages, worked through from
+top to bottom, each package needing only the ones above it:
+
+1. Safe and structured: M108, M116, M115 and M122.
+2. Data as values: M111, M112, M113, M114 and M119.
+3. Less repeated code: M117, M118, M120 and M121.
+4. New hardware without a new kernel: M104.
+5. Speed: M109, M110, M124 and M123.
+
+The sections below describe each milestone as it is planned.
 
 ## M108 – The return check
 
@@ -157,4 +180,6 @@ bytes of the new snippets, the compiler in TamXL, a host test under
 round deploys with a bootstrap, runs tiers 1 and 2 and the whole suite,
 publishes a new bootstrap release after its merge and goes to the Lenovo
 and the Pi. The rounds run one after the other, since all of them change
-the same files of both compilers.
+the same files of both compilers. A package of the resting milestones
+runs its milestones one after the other on one branch and comes as one
+round with one version, the whole suite once at its end.
