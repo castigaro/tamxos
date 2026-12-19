@@ -169,6 +169,32 @@ the 8-byte store (see [Stack frames](#stack-frames)).
 | | `u32` | `mov dx, ax`, `in eax, dx` | `mov dx, cx`, `out dx, eax` |
 | `phys` | | rejected by the checker | rejected by the checker |
 
+A compound assignment `t op= e` (M105) needs no operation of its own:
+the address of `t`, its address check (not for a local or static named
+directly), `push rax`, the load of `t` (a local through its frame slot),
+`push rax`, the value of `e`, the pop of the left operand, the operator
+(`binary` or `float_binary`), the narrowing to the target's type, `pop
+rcx` and the store; a store to a local writes all 64 bits, as with `<-`.
+For `x += n` with `x` a `u8` local and `n` a `u8` parameter:
+
+```
+lea rax, [rbp - 8]         -- the address
+push rax
+movzx eax, byte [rbp - 8]  -- the value of x
+push rax
+mov rax, [rbp + 16]        -- n
+mov rcx, rax
+pop rax
+add rax, rcx
+movzx eax, al              -- narrowed to u8
+pop rcx
+mov [rcx], rax             -- the whole slot
+```
+
+So a `mmio@` place is loaded and stored once each, a `port@` place takes
+one `in` and one `out`, and a big-endian field swaps on both. On AArch64
+the same operations of the emitter run.
+
 Without an optimizer every load and store in the source is emitted once
 and in order, which is what `mmio@` requires; the space keeps that
 guarantee should an optimizer appear. A union is never loaded or stored as
@@ -340,11 +366,73 @@ All jumps are `jmp rel32` or `jcc rel32`; there are no short jumps.
   limit slot, then loops on `cmp rax, [limit]` with `jae` (unsigned) or
   `jge` (signed) to the exit and `inc qword [counter]` before the next test.
   `continue` jumps to the increment.
+- A `for` with `..=`, `by` or `reverse` (M106) tests the range once and
+  steps without overflow ([below](#stepped-and-reverse-for)).
 - `match` compares the tag arm by arm with `cmp` and `jne`, a multi-case
-  arm with one `cmp` and `je` per case ([Unions](#unions)).
-- `break` jumps to the loop exit, `return` to the epilogue.
+  arm with one `cmp` and `je` per case ([Unions](#unions)); a value
+  `match` compares the value ([below](#value-match)).
+- `break` jumps to the loop exit, `return` to the epilogue. A labelled
+  `break name` or `continue name` jumps to the exit or the continue
+  target of the enclosing loop of that name; the lowering keeps a label
+  with each loop it enters (M105).
 
 The intrinsics are expanded inline ([intrinsics.md](intrinsics.md)).
+
+### Stepped and reverse for
+
+Upwards the counter slot `C` gets the start and the limit slot `L` the
+end, reverse `L` gets the start and `C` the end. Then, with `low` and
+`high` the slots of the start and the end:
+
+```
+mov rax, [rbp-low]
+cmp rax, [rbp-high]
+jge end                   -- jae unsigned; with ..= jg or ja
+dec qword [rbp-high]      -- only for ..: high becomes the range's top
+top:
+...                       -- the body
+next:                     -- continue jumps here
+mov rax, [rbp-L]          -- up: the top minus the counter
+sub rax, [rbp-C]          -- reverse: mov rax, [rbp-C]; sub rax, [rbp-L]
+cmp rax, step             -- imm32, or mov rcx, imm64 and cmp rax, rcx
+jb end                    -- fewer than step values left: done
+add qword [rbp-C], step   -- reverse: sub
+jmp top
+end:
+```
+
+The distance is unsigned in 64 bits, so the counter never passes the
+end of the range, also at the largest value of its type. AArch64 does
+the same with x0 and x1 (`b.ge`, `b.hs`, `b.gt`, `b.hi`, `b.lo`).
+
+### Value match
+
+A `match` on an integer or a `bool` stores the value into its hidden slot
+`S` and compares it per arm; every item jumps into the arm's block:
+
+```
+...                       -- the subject's value into rax
+mov [rbp-S], rax
+-- for each arm in source order:
+mov rax, [rbp-S]
+cmp rax, v                -- a value: imm32 sign-extended, else mov rcx, imm64; cmp rax, rcx
+je body
+mov rcx, rax              -- a range lo .. hi or lo ..= hi of width w
+sub rcx, lo               -- omitted for lo = 0; rdx holds a 64-bit lo
+cmp rcx, w                -- rdx holds a w above 31 bits
+jb body
+jmp next
+body:
+...                       -- the arm's block
+jmp end
+next:
+-- after the arms: the else block, if any
+end:
+```
+
+A range of every value of the type is a plain `jmp body`. AArch64
+compares x0 with `#imm12` or through x17 and keeps the difference of a
+range in x16.
 
 ## Atomics
 
@@ -398,6 +486,7 @@ ja trap                    -- 0F 87 rel32
 | --- | --- | --- |
 | load of a field, an element or `p^` | after the address, before the load | the loaded type's width (1, 2, 4 or 8) |
 | `<-` to a field, an element or `p^` | after the address, before `push rax` | the stored type's width |
+| compound assignment to a field, an element or `p^` | after the address, before `push rax`, once for the load and the store | the place's width |
 | union literal to a field, an element or `p^` | after the address, before `push rax` | the union's size: 16, or 8 without payloads |
 | `match` or `is` on a field, an element, `p^` or a pointer to a union | after the address or pointer, before the first `cmp` | the union's size |
 | `mem.copy(dst, src, n)` | after `n`, on `[src, src + n)` and `[dst, dst + n)` | `n` |
@@ -642,6 +731,8 @@ design page [m87-design.md](../kernel/m87-design.md#m87b--the-seeds-aarch64-emit
   register across them.
 - Atomics are `ldar`, `stlr` and `ldxr`/`stlxr` loops with `dmb ish`
   and need their word on an 8-byte boundary.
+- The stepped `for` and the value `match` (M106) start from the plain
+  shape; their frame slots beyond ±256 bytes go through x16.
 - An `asm proc` body is assembled at its offset in the code, so `align`
   counts from the code's start (M88c, ADR 0134).
 

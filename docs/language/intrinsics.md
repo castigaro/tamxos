@@ -299,8 +299,9 @@ point is only for programs").
 ## Deferred
 
 `mul_wide` (the 128-bit product) and `add_carry` were planned with the
-cryptography of M3 and do not exist; new intrinsics enter the seed only
-when three call sites need them.
+cryptography of M3 and do not exist; the integer intrinsics `int.*` of
+M109 take their place, `int.mul_hi` and `int.carry` among them
+([roadmap9.md](../roadmap9.md), ADR 0155).
 
 See also: [codegen.md](codegen.md) · [expressions.md](expressions.md#calls) ·
 [asm.md](asm.md) · [checker.md](checker.md#restricted-mode) ·

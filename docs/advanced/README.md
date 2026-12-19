@@ -44,7 +44,14 @@ The series is complete. Later language features have no lesson of
 their own; the language manual specifies them, among them floating
 point, `f64` and `f32` with [`lib/math.tmxl`](../../lib/math.tmxl) (M80,
 [types.md](../language/types.md#floating-point),
-[intrinsics.md](../language/intrinsics.md#float)).
+[intrinsics.md](../language/intrinsics.md#float)), and compound
+assignment such as `+=` and labelled loops with `break name` and
+`continue name` (M105,
+[statements.md](../language/statements.md#compound-assignment)), and
+`match` on integers and bools with values and ranges, `..=` and `for`
+with `by` and `reverse` (M106,
+[statements.md](../language/statements.md#match-on-integers-and-bools)).
+The rounds of [roadmap 9](../roadmap9.md) add the others.
 
 ## Exercises and solutions
 

@@ -194,6 +194,9 @@ static ck_file : u64 in compile
 static ck_ctx : u64 in compile
 static ck_ret : TypeId in compile
 static ck_loop_depth : u64 in compile
+-- The labels of the enclosing loops by depth, a name id or 0 (M105); the generator refuses loops nested deeper anyway.
+const CK_LOOP_CAP: u64 = 64
+static ck_loop_label : [u32; 64] in compile
 static ck_in_proc : bool in compile
 static ck_param_base : u64 in compile
 static ck_param_len : u64 in compile
@@ -1816,14 +1819,16 @@ proc ck_check_stmt(s: u64) -> bool in compile
     if k == N_ASSIGN then return ck_stmt_assign(s) end
     if k == N_IF then return ck_stmt_if(s) end
     if k == N_WHILE then
+        if not ck_check_loop_label(ast_nodes[s].e as u64, ck_line(s)) then return false end
         if not ck_check_condition(ast_nodes[s].a as u64) then return false end
-        ck_loop_depth <- ck_loop_depth + 1
+        ck_enter_loop(ast_nodes[s].e as u64)
         ok = ck_check_block(ast_nodes[s].b as u64)
         ck_loop_depth <- ck_loop_depth - 1
         return ok
     end
     if k == N_LOOP then
-        ck_loop_depth <- ck_loop_depth + 1
+        if not ck_check_loop_label(ast_nodes[s].e as u64, ck_line(s)) then return false end
+        ck_enter_loop(ast_nodes[s].e as u64)
         ok = ck_check_block(ast_nodes[s].a as u64)
         ck_loop_depth <- ck_loop_depth - 1
         return ok
@@ -1831,10 +1836,24 @@ proc ck_check_stmt(s: u64) -> bool in compile
     if k == N_FOR then return ck_stmt_for(s) end
     if k == N_MATCH then return ck_stmt_match(s) end
     if k == N_BREAK or k == N_CONTINUE then
-        if ck_loop_depth == 0 then
+        -- The depth of the loop left: the innermost, or the one of that label.
+        label = ast_nodes[s].e as u64
+        var target: u64 = 0
+        if label != 0 then
+            target <- ck_find_loop_label(label)
+            if target == ck_loop_depth then
+                diag_begin(ck_file, ck_line(s))
+                diag_text("unknown loop label '")
+                diag_name(label)
+                diag_text("'")
+                return diag_end()
+            end
+        elif ck_loop_depth == 0 then
             return ck_fail(ck_line(s), "break and continue need an enclosing loop")
+        else
+            target <- ck_loop_depth - 1
         end
-        if ck_held_n > 0 and ck_held_depth[(ck_held_n - 1) % CK_HELD_MAX] == ck_loop_depth then
+        if ck_held_n > 0 and ck_held_depth[(ck_held_n - 1) % CK_HELD_MAX] > target then
             diag_begin(ck_file, ck_line(s))
             hd = ck_held_dom[(ck_held_n - 1) % CK_HELD_MAX] as u64
             if hd != 0 then
@@ -1874,6 +1893,36 @@ proc ck_check_stmt(s: u64) -> bool in compile
         return ck_check_expr(e, 0) != 0
     end
     return ck_fail(ck_line(s), "internal error: not a statement")
+end
+
+-- A loop's label may not repeat the label of a loop around it.
+proc ck_check_loop_label(label: u64, line: u64) -> bool in compile
+    if label == 0 then return true end
+    if ck_find_loop_label(label) == ck_loop_depth then return true end
+    diag_begin(ck_file, line)
+    diag_text("loop label '")
+    diag_name(label)
+    diag_text("' is already used by an enclosing loop")
+    return diag_end()
+end
+
+-- The depth of the innermost enclosing loop with the label, ck_loop_depth when there is none.
+proc ck_find_loop_label(label: u64) -> u64 in compile
+    var d = ck_loop_depth
+    while d > 0 do
+        d <- d - 1
+        if d < CK_LOOP_CAP and ck_loop_label[d] as u64 == label then
+            return d
+        end
+    end
+    return ck_loop_depth
+end
+
+proc ck_enter_loop(label: u64) in compile
+    if ck_loop_depth < CK_LOOP_CAP then
+        ck_loop_label[ck_loop_depth] <- label as u32
+    end
+    ck_loop_depth <- ck_loop_depth + 1
 end
 
 proc ck_stmt_bind(s: u64) -> bool in compile
@@ -1920,6 +1969,9 @@ end
 
 proc ck_stmt_assign(s: u64) -> bool in compile
     n = ast_node(s)
+    if n.val != 0 then
+        return ck_stmt_compound(s)
+    end
     line = n.line as u64
     target = n.a as u64
     value = n.b as u64
@@ -1964,6 +2016,35 @@ proc ck_stmt_assign(s: u64) -> bool in compile
         if not ck_guest_bind(ck_ref_index_of(target), line) then return false end
     end
     return ck_require_storable(tt, vt, ck_line(value))
+end
+
+-- target op= value (M105): the target follows the rules of <-, the operator those of target op value, and the place is read and written once.
+proc ck_stmt_compound(s: u64) -> bool in compile
+    n = ast_node(s)
+    line = n.line as u64
+    target = n.a as u64
+    value = n.b as u64
+    op = n.val
+    if ast_kind(target) == N_NAME then
+        ast_nodes[target].flags <- ast_nodes[target].flags | FLAG_GUEST_SKIP as u32
+    end
+    tt = ck_check_expr(target, 0)
+    if tt == 0 then return false end
+    if not ck_require_mutable_lvalue(target) then return false end
+    if not ty_is_value(tt) then
+        return ck_fail(line, "records and arrays cannot be assigned as a whole")
+    end
+    sp = ck_lvalue_space(target)
+    if sp != LV_NONE and not ck_check_access(sp, tt, ck_line(target)) then return false end
+    var hint = tt
+    if op == BIN_SHL or op == BIN_SHR then
+        hint <- 0
+    end
+    vt = ck_check_value(value, hint)
+    if vt == 0 then return false end
+    result = ck_binary_rule(op, tt, vt, line)
+    if result == 0 then return false end
+    return ck_require_storable(tt, result, ck_line(value))
 end
 
 proc ck_stmt_if(s: u64) -> bool in compile
@@ -2016,6 +2097,7 @@ proc ck_stmt_for(s: u64) -> bool in compile
     line = n.line as u64
     from = n.a as u64
     to = n.b as u64
+    if not ck_check_loop_label(n.e as u64, line) then return false end
     ft = ck_check_value(from, 0)
     if ft == 0 then return false end
     if not ty_is_int(ft) then
@@ -2030,6 +2112,17 @@ proc ck_stmt_for(s: u64) -> bool in compile
         return ck_fail(ck_line(to), "secret values cannot bound a loop")
     end
     if not ck_require_compatible(ft, tt, ck_line(to)) then return false end
+    step = n.cval
+    if step != 0 then
+        st = ck_check_value(step, ft)
+        if st == 0 then return false end
+        if not ck_require_compatible(ft, st, ck_line(step)) then return false end
+        v = ast_nodes[step].cval
+        if not ck_has_const(step) or v == 0 or (ik_signed(ty_int_kind(ft)) and v as i64 < 0) then
+            return ck_fail(ck_line(step), "for step must be a constant above 0")
+        end
+    end
+    inclusive = n.flags as u64 & FLAG_INCLUSIVE != 0
     limit_name = ck_limit_name(n.val)
     if limit_name == 0 then return false end
     saved_mark = ck_block_mark
@@ -2040,20 +2133,24 @@ proc ck_stmt_for(s: u64) -> bool in compile
     if not diag_ok() then return false end
     n.ref <- counter as u32
     n.d <- limit as u32
-    -- A counter that never goes below 0 and stops before a constant stays below it in the body.
+    -- A counter that never goes below 0 and stops before a constant stays below it in the body, or at it with ..=.
     from_ok = not ik_signed(ty_int_kind(ft)) or (ck_has_const(from) and ast_nodes[from].cval as i64 >= 0)
     saved_bounds = ck_bound_n
-    if from_ok and ck_has_const(to) then
+    hi = ast_nodes[to].cval
+    if from_ok and ck_has_const(to) and not (inclusive and hi == 0xFFFFFFFFFFFFFFFF) then
         if ck_bound_n >= CK_BOUNDS_CAP then return ck_fail(line, "too many nested for loops") end
         ck_bound_slot[ck_bound_n] <- counter
-        ck_bound_hi[ck_bound_n] <- ast_nodes[to].cval
+        ck_bound_hi[ck_bound_n] <- hi
+        if inclusive then
+            ck_bound_hi[ck_bound_n] <- hi + 1
+        end
         ck_bound_n <- ck_bound_n + 1
     end
     if ck_counter_n >= 256 then return ck_fail(line, "too many nested for loops") end
     ck_counter_slot[ck_counter_n] <- counter
     ck_counter_depth[ck_counter_n] <- ck_loop_depth
     ck_counter_n <- ck_counter_n + 1
-    ck_loop_depth <- ck_loop_depth + 1
+    ck_enter_loop(n.e as u64)
     ok = ck_check_block(n.c as u64)
     ck_loop_depth <- ck_loop_depth - 1
     ck_counter_n <- ck_counter_n - 1
@@ -2091,9 +2188,14 @@ end
 
 -- Checks the operand of match or is: a union place or a mem@/frame@ pointer to a union; returns the union index plus one, 0 after an error.
 proc ck_union_subject(subject: u64, what: str) -> u64 in compile
-    line = ck_line(subject)
     t = ck_check_expr(subject, 0)
     if t == 0 then return 0 end
+    return ck_union_of_subject(subject, t, what)
+end
+
+-- The union of a checked match or is operand of type t, plus one; 0 after an error.
+proc ck_union_of_subject(subject: u64, t: TypeId, what: str) -> u64 in compile
+    line = ck_line(subject)
     k = ty_kind(t)
     var u: u64 = 0
     var pointer = false
@@ -2108,7 +2210,12 @@ proc ck_union_subject(subject: u64, what: str) -> u64 in compile
     else
         diag_begin(ck_file, line)
         diag_text(what)
-        diag_text(" needs a union or a pointer to one, found ")
+        -- what is match or is; match names every subject it takes since M106.
+        if what.len == 5 then
+            diag_text(" needs a union, an integer, a bool or a pointer to a union, found ")
+        else
+            diag_text(" needs a union or a pointer to one, found ")
+        end
         diag_type(t)
         diag_end()
         return 0
@@ -2140,15 +2247,9 @@ proc ck_case_fail(line: u64, name: u64, s: str) -> bool in compile
     return diag_end()
 end
 
--- Whether one of the first count cases that arm a lists is this case; the first is val, the others are the N_NAME nodes in a.
+-- Whether one of the first count items of arm a, N_NAME nodes in a, names this case.
 proc ck_arm_lists(a: u64, name: u64, count: u64) -> bool in compile
-    if count == 0 then
-        return false
-    end
-    if ast_nodes[a].val == name then
-        return true
-    end
-    var k: u64 = 1
+    var k: u64 = 0
     var x = ast_nodes[a].a as u64
     while x != 0 and k < count do
         if ast_nodes[x].val == name then
@@ -2184,7 +2285,12 @@ end
 proc ck_stmt_match(s: u64) -> bool in compile
     n = ast_node(s)
     line = n.line as u64
-    u1 = ck_union_subject(n.a as u64, "match")
+    subject = n.a as u64
+    t = ck_check_expr(subject, 0)
+    if t == 0 then return false end
+    pk = ty_kind(ty_plain(t))
+    if pk == TY_INT or pk == TY_BOOL then return ck_value_match(s, t) end
+    u1 = ck_union_of_subject(subject, t, "match")
     if u1 == 0 then return false end
     u = u1 - 1
     if not ck_ensure_union(u) then return false end
@@ -2198,18 +2304,19 @@ proc ck_stmt_match(s: u64) -> bool in compile
     while arm != 0 do
         an = ast_node(arm)
         aline = an.line as u64
-        if not ck_arm_case(u, head, arm, 0, an.val, aline) then return false end
-        var k: u64 = 1
+        var k: u64 = 0
         var x = an.a as u64
         while x != 0 do
+            if ast_kind(x) != N_NAME then return ck_fail(aline, "expected a case name") end
             if not ck_arm_case(u, head, arm, k, ast_nodes[x].val, aline) then return false end
             k <- k + 1
             x <- ast_next(x)
         end
-        pt = un_case_ty(u, un_case_find(u, an.val) - 1)
+        first = ast_nodes[an.a].val
+        pt = un_case_ty(u, un_case_find(u, first) - 1)
         binds = an.flags as u64 & FLAG_BINDS != 0
         if binds and pt == 0 then
-            return ck_case_fail(aline, an.val, "' has no payload to bind")
+            return ck_case_fail(aline, first, "' has no payload to bind")
         end
         saved_mark = ck_block_mark
         ck_block_mark <- ck_scope_top
@@ -2243,6 +2350,257 @@ proc ck_stmt_match(s: u64) -> bool in compile
     end
     if missing == 0 then
         return ck_fail(line, "else is unreachable: every case is covered")
+    end
+    return ck_check_block(n.c as u64)
+end
+
+-- The key of a value of an integer or bool type t, which orders signed values as unsigned keys; it is its own inverse.
+proc ck_value_key(t: TypeId, v: u64) -> u64 in compile
+    if ty_kind(ty_plain(t)) == TY_INT and ik_signed(ty_int_kind(t)) then
+        return v xor 0x8000000000000000
+    end
+    return v
+end
+
+-- The largest value of an unsigned type of t's width, 1 for a bool.
+proc ck_value_max(t: TypeId) -> u64 in compile
+    if ty_kind(ty_plain(t)) != TY_INT then return 1 end
+    b = ik_bytes(ty_int_kind(t))
+    if b == 1 then return 0xFF end
+    if b == 2 then return 0xFFFF end
+    if b == 4 then return 0xFFFFFFFF end
+    return 0xFFFFFFFFFFFFFFFF
+end
+
+-- The smallest key of t's values.
+proc ck_key_min(t: TypeId) -> u64 in compile
+    if ty_kind(ty_plain(t)) == TY_INT and ik_signed(ty_int_kind(t)) then
+        return (0 - ((ck_value_max(t) >> 1) + 1)) xor 0x8000000000000000
+    end
+    return 0
+end
+
+-- The largest key of t's values.
+proc ck_key_max(t: TypeId) -> u64 in compile
+    if ty_kind(ty_plain(t)) == TY_INT and ik_signed(ty_int_kind(t)) then
+        return (ck_value_max(t) >> 1) xor 0x8000000000000000
+    end
+    return ck_value_max(t)
+end
+
+-- Writes a value of t into the message: true or false for a bool, signed for a signed type.
+proc ck_diag_value(t: TypeId, v: u64) in compile
+    if ty_kind(ty_plain(t)) != TY_INT then
+        if v == 0 then
+            diag_text("false")
+        else
+            diag_text("true")
+        end
+        return
+    end
+    if ik_signed(ty_int_kind(t)) and v as i64 < 0 then
+        diag_byte('-')
+        diag_dec(0 - v)
+        return
+    end
+    diag_dec(v)
+end
+
+-- An item constant of a value match: checked as a value of t, compatible with t and folded; returns false after an error.
+proc ck_case_value(e: u64, t: TypeId) -> bool in compile
+    vt = ck_check_value(e, t)
+    if vt == 0 then return false end
+    if not ck_require_compatible(t, vt, ck_line(e)) then return false end
+    if not ck_has_const(e) then
+        return ck_fail(ck_line(e), "expected a compile-time constant")
+    end
+    return true
+end
+
+-- The first key and the last key of an item of a checked value match.
+proc ck_item_lo(t: TypeId, item: u64) -> u64 in compile
+    if ast_kind(item) == N_RANGE then
+        return ck_value_key(t, ast_nodes[ast_nodes[item].a].cval)
+    end
+    return ck_value_key(t, ast_nodes[item].cval)
+end
+
+proc ck_item_hi(t: TypeId, item: u64) -> u64 in compile
+    if ast_kind(item) == N_RANGE then
+        hi = ck_value_key(t, ast_nodes[ast_nodes[item].b].cval)
+        if ast_nodes[item].flags as u64 & FLAG_INCLUSIVE != 0 then
+            return hi
+        end
+        return hi - 1
+    end
+    return ck_value_key(t, ast_nodes[item].cval)
+end
+
+-- Whether an item of any arm from head on covers the key k; the arm of the second one that does is left in ck_twice_arm.
+static ck_twice_arm : u64 in compile
+
+proc ck_items_cover(t: TypeId, head: u64, k: u64, nth: u64) -> bool in compile
+    var seen: u64 = 0
+    var arm = head
+    while arm != 0 do
+        var x = ast_nodes[arm].a as u64
+        while x != 0 do
+            if ck_item_lo(t, x) <= k and k <= ck_item_hi(t, x) then
+                seen <- seen + 1
+                if seen == nth then
+                    ck_twice_arm <- arm
+                    return true
+                end
+            end
+            x <- ast_next(x)
+        end
+        arm <- ast_next(arm)
+    end
+    return false
+end
+
+-- match on an integer or a bool (M106): every item a constant of the subject's type or a range of them, no value twice, every value covered unless else covers the rest.
+proc ck_value_match(s: u64, t: TypeId) -> bool in compile
+    n = ast_node(s)
+    line = n.line as u64
+    subject = n.a as u64
+    sk = ast_kind(subject)
+    if sk == N_FIELD or sk == N_INDEX or sk == N_DEREF then
+        sp = ck_lvalue_space(subject)
+        if sp != LV_NONE and not ck_check_access(sp, t, ck_line(subject)) then return false end
+    end
+    if ty_is_secret(t) then
+        return ck_fail(ck_line(subject), "secret values cannot steer control flow")
+    end
+    hidden = ck_match_name(s)
+    if hidden == 0 then return false end
+    slot = ck_declare_local(hidden, TY_ID_U64, false, line)
+    if not diag_ok() then return false end
+    n.ref <- slot as u32
+    kmin = ck_key_min(t)
+    kmax = ck_key_max(t)
+    head = n.b as u64
+    var arm = head
+    while arm != 0 do
+        an = ast_node(arm)
+        aline = an.line as u64
+        if an.flags as u64 & FLAG_BINDS != 0 then
+            return ck_fail(aline, "a binding needs a union case")
+        end
+        var x = an.a as u64
+        while x != 0 do
+            if ast_kind(x) == N_RANGE then
+                lo = ast_nodes[x].a as u64
+                hi = ast_nodes[x].b as u64
+                if not ck_case_value(lo, t) then return false end
+                if not ck_case_value(hi, t) then return false end
+                a = ck_value_key(t, ast_nodes[lo].cval)
+                b = ck_value_key(t, ast_nodes[hi].cval)
+                inclusive = ast_nodes[x].flags as u64 & FLAG_INCLUSIVE != 0
+                if a > b or (a == b and not inclusive) then
+                    diag_begin(ck_file, aline)
+                    diag_text("empty range ")
+                    ck_diag_value(t, ast_nodes[lo].cval)
+                    if inclusive then
+                        diag_text(" ..= ")
+                    else
+                        diag_text(" .. ")
+                    end
+                    ck_diag_value(t, ast_nodes[hi].cval)
+                    return diag_end()
+                end
+                var top = b
+                if not inclusive then
+                    top <- b - 1
+                end
+                -- The width of the range, or 0 when it holds every value of the type.
+                var width: u64 = 0
+                if not (a == kmin and top == kmax) then
+                    width <- top - a + 1
+                end
+                ast_nodes[x].cval <- width
+            elif not ck_case_value(x, t) then
+                return false
+            end
+            x <- ast_next(x)
+        end
+        if not ck_check_block(an.b as u64) then return false end
+        arm <- ast_next(arm)
+    end
+    -- The smallest value matched twice: the larger first key of two items that overlap.
+    var twice = false
+    var dup: u64 = 0
+    var p = head
+    while p != 0 do
+        var x = ast_nodes[p].a as u64
+        while x != 0 do
+            var q = p
+            var y = ast_next(x)
+            loop
+                while y == 0 and q != 0 do
+                    q <- ast_next(q)
+                    if q != 0 then
+                        y <- ast_nodes[q].a as u64
+                    end
+                end
+                if y == 0 then break end
+                var lo = ck_item_lo(t, x)
+                if ck_item_lo(t, y) > lo then
+                    lo <- ck_item_lo(t, y)
+                end
+                var hi = ck_item_hi(t, x)
+                if ck_item_hi(t, y) < hi then
+                    hi <- ck_item_hi(t, y)
+                end
+                if lo <= hi and (not twice or lo < dup) then
+                    twice <- true
+                    dup <- lo
+                end
+                y <- ast_next(y)
+            end
+            x <- ast_next(x)
+        end
+        p <- ast_next(p)
+    end
+    if twice then
+        ck_items_cover(t, head, dup, 2)
+        diag_begin(ck_file, ast_nodes[ck_twice_arm].line as u64)
+        diag_text("value ")
+        ck_diag_value(t, ck_value_key(t, dup))
+        diag_text(" is matched twice")
+        return diag_end()
+    end
+    -- The smallest value no item covers: the first key, or a key just after an item.
+    var missing = false
+    var m: u64 = 0
+    if not ck_items_cover(t, head, kmin, 1) then
+        missing <- true
+        m <- kmin
+    end
+    var r = head
+    while r != 0 do
+        var x = ast_nodes[r].a as u64
+        while x != 0 do
+            h = ck_item_hi(t, x)
+            if h < kmax and (not missing or h + 1 < m) and not ck_items_cover(t, head, h + 1, 1) then
+                missing <- true
+                m <- h + 1
+            end
+            x <- ast_next(x)
+        end
+        r <- ast_next(r)
+    end
+    if n.flags as u64 & FLAG_HAS_ELSE == 0 then
+        if missing then
+            diag_begin(ck_file, line)
+            diag_text("match does not cover ")
+            ck_diag_value(t, ck_value_key(t, m))
+            return diag_end()
+        end
+        return true
+    end
+    if not missing then
+        return ck_fail(line, "else is unreachable: every value is covered")
     end
     return ck_check_block(n.c as u64)
 end
@@ -3559,6 +3917,23 @@ proc ck_check_binary(e: u64, expected: TypeId) -> TypeId in compile
         rt <- ck_check_value(r, lt)
         if rt == 0 then return 0 end
     end
+    result = ck_binary_rule(op, lt, rt, line)
+    if result == 0 then return 0 end
+    if ck_has_const(l) and ck_has_const(r) then
+        fk = ty_float_kind(lt)
+        if fk != 0 then
+            ck_fold(e, ck_fold_float(op, fk, ast_nodes[l].cval, ast_nodes[r].cval))
+            return result
+        end
+        if not ck_fold_binary(e, op, lt, ast_nodes[l].cval, ast_nodes[r].cval, line) then return 0 end
+    end
+    return result
+end
+
+-- The operand rules of an arithmetic, bitwise, shift or comparison operator and the type of its result, 0 after an error.
+proc ck_binary_rule(op: u64, lt: TypeId, rt: TypeId, line: u64) -> TypeId in compile
+    is_shift = op == BIN_SHL or op == BIN_SHR
+    is_cmp = op >= BIN_EQ and op <= BIN_GE
     if is_shift then
         if not ty_is_int(lt) or not ty_is_int(rt) then
             ck_fail(line, "shifts need integer operands")
@@ -3606,17 +3981,7 @@ proc ck_check_binary(e: u64, expected: TypeId) -> TypeId in compile
     if is_cmp then
         plain <- TY_ID_BOOL
     end
-    result = ty_labeled(plain, sec)
-    if result == 0 then return 0 end
-    if ck_has_const(l) and ck_has_const(r) then
-        fk = ty_float_kind(lt)
-        if fk != 0 then
-            ck_fold(e, ck_fold_float(op, fk, ast_nodes[l].cval, ast_nodes[r].cval))
-            return result
-        end
-        if not ck_fold_binary(e, op, lt, ast_nodes[l].cval, ast_nodes[r].cval, line) then return 0 end
-    end
-    return result
+    return ty_labeled(plain, sec)
 end
 
 -- The sign bit of a floating-point pattern.

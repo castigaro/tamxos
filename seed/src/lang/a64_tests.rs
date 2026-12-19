@@ -105,6 +105,15 @@ fn narrow_values_and_big_endian_storage() {
     has_run(&out, "f", &["uxtb w0, w0"]);
 }
 
+#[test]
+fn stepped_loops_and_value_matches() {
+    let out = a64("proc f(n: u64) -> u64 in any\n    var s: u64 = 0\n    for i in 0 .. n by 3 reverse do\n        s += i\n    end\n    match s\n    case 7 then s <- 1\n    case 0x10000 ..= 0x10FFF, 5 then s <- 2\n    else\n    end\n    return s\nend\nproc kmain(u: u64) -> u64 in boot\n    return 0\nend\n");
+    has_run(&out, "f", &["ldr x0, [x29, #-0x18]", "ldr x1, [x29, #-0x10]", "cmp x0, x1", "b.hs $+0", "sub x1, x1, #1", "str x1, [x29, #-0x10]"]);
+    has_run(&out, "f", &["ldr x0, [x29, #-0x10]", "ldr x1, [x29, #-0x18]", "sub x1, x0, x1", "cmp x1, #3", "b.lo $+0", "sub x0, x0, #3", "str x0, [x29, #-0x10]", "b $+0"]);
+    has_run(&out, "f", &["ldr x0, [x29, #-0x20]", "cmp x0, #7", "b.eq $+0", "b $+0"]);
+    has_run(&out, "f", &["sub x16, x0, #0x10, lsl #12", "mov x17, #0x1000", "cmp x16, x17", "b.lo $+0", "cmp x0, #5", "b.eq $+0"]);
+}
+
 /// The top of the machine stays in registers (ADR 0145): an f64 in d registers, a left operand popped by the operator, a held-back push for a value that needs no push, and the stores, index checks and the union's words from the registers they lie in.
 #[test]
 fn the_top_of_the_machine_stays_in_registers() {

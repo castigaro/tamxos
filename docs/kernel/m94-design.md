@@ -51,7 +51,10 @@ gives the board's.
 `genet_start`, in this order:
 
 1. stop what the bootloader left running: the filters, receive, the
-   transmit DMA, 10 ms, the receive DMA, the transmitter;
+   transmit DMA, 10 ms, the receive DMA, the transmitter; receive and
+   the transmitter only when bit 1 of the RBUF flush is clear, since
+   after a start from the card the MAC is still held in reset and its
+   registers answer with a bus error (1.25.1);
 2. the MAC's reset pulse, the MAC held in reset, the counters, frames up
    to 1536 bytes, the status blocks, the interrupts masked, the filter
    blocks off;

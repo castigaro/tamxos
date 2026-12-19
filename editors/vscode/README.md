@@ -34,7 +34,8 @@ no build step. VS Code provides the `vscode` module at run time.
 - **Snippets**: `kmain` (a program), `test` (a host test as in
   `kernel/tests/`, returning the number of the first failed check), `proc`,
   `procv`, `asm`, `record`, `union`, `static`, `const`, `if`, `ifelse`,
-  `while`, `for`, `loop`, `match`.
+  `while`, `for`, `forr` (`..=`, `by` and `reverse`), `loop`, `match`,
+  `matchv` (a `match` on values and ranges).
 - **IntelliSense**, see below.
 - **Diagnostics** from `tamxlc check` on open and save, see below.
 - **Commands**: "TamXL: Check File with tamxlc" and "TamXL: Run File with

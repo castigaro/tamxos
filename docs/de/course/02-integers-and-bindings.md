@@ -40,7 +40,9 @@ etwas zu ändern:
   übernimmt den Typ vom Wert, `var name: T` beginnt bei null.
 - `target <- expr` **ändert** eine Variable (oder ein Static, ein Feld, ein
   Array-Element – spätere Lektionen). Es ist die einzige Anweisung, die
-  etwas ändert. Es gibt kein `+=` und kein `++`.
+  etwas ändert, auch als `x += 1` und seine Geschwister
+  ([statements.md](../language/statements.md#zusammengesetzte-zuweisung));
+  ein `++` gibt es nicht.
 
 ```
 -- Lesson 2: bindings with =, variables with var and the mutation <- (result: 55).

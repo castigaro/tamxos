@@ -29,7 +29,7 @@ const TCP_MSS: u64 = 1460
 const TCP_DEFAULT_MSS: u64 = 536
 const TCP_MIN_MSS: u64 = 64
 const TCP_MAX_CONNS: u64 = 16
-const TCP_MAX_LISTEN: u64 = 8
+const TCP_MAX_LISTEN: u64 = 16
 const TCP_RX_RING_SIZE: u64 = 16384
 const TCP_TX_RING_SIZE: u64 = 65536
 const TCP_DUP_ACKS: u64 = 3
@@ -53,6 +53,13 @@ const TCP_ECHO_PORT: u16 = 7
 -- The port the selftest listens on for a moment.
 const TCP_SELFTEST_PORT: u16 = 65000
 const TCP_ECHO_CHUNK: u64 = 512
+-- Programs' share (M103, ADR 0154): the slots all programs hold together, those waiting and closing included, and the connections one of their ports keeps waiting.
+const TCP_PROG_MAX: u64 = 6
+const TCP_PROG_BACKLOG: u64 = 1
+-- How tcp_listen_new ends: listening, the port 0 or listening already, no room in the table.
+const TCP_LISTEN_OK: u64 = 0
+const TCP_LISTEN_TAKEN: u64 = 1
+const TCP_LISTEN_FULL: u64 = 2
 
 record TcpHeader
     src_port : u16be
@@ -113,6 +120,7 @@ record TcpConn
     adv_rcv_nxt      : u32
     fin_seq          : u32
     fin_pending      : bool
+    prog             : bool
     ooo_count        : u64
     ooo_start        : [u32; TCP_OOO_MAX]
     ooo_end          : [u32; TCP_OOO_MAX]
@@ -124,6 +132,8 @@ static tcp_conns : [TcpConn; TCP_MAX_CONNS] in net
 -- Connections nobody accepted before the peer closed them are closed by tcp_tick.
 static tcp_orphans_closed : u64 in net
 static tcp_listen_ports : [u16; TCP_MAX_LISTEN] in net
+-- Whether the port at the same place belongs to a program, whose connections count to TCP_PROG_MAX.
+static tcp_listen_prog : [bool; TCP_MAX_LISTEN] in net
 static tcp_out_buf : [u8; TCP_OUT_MAX] in net
 static tcp_echo_buf : [u8; TCP_ECHO_CHUNK] in net
 static tcp_iss_next : u32 in net = 0x00010000
@@ -217,6 +227,7 @@ proc tcp_listen(port: u16) -> bool in net
     for i in 0 .. TCP_MAX_LISTEN do
         if tcp_listen_ports[i] == 0 then
             tcp_listen_ports[i] <- port
+            tcp_listen_prog[i] <- false
             return true
         end
     end
@@ -227,8 +238,33 @@ end
 proc tcp_unlisten(port: u16) in net
     if port == 0 then return end
     for i in 0 .. TCP_MAX_LISTEN do
-        if tcp_listen_ports[i] == port then tcp_listen_ports[i] <- 0 end
+        if tcp_listen_ports[i] == port then
+            tcp_listen_ports[i] <- 0
+            tcp_listen_prog[i] <- false
+        end
     end
+end
+
+-- Listens on a port nobody listens on yet, for a program when prog says so: TCP_LISTEN_OK, TCP_LISTEN_TAKEN for port 0 or one that listens, TCP_LISTEN_FULL without room.
+proc tcp_listen_new(port: u16, prog: bool) -> u64 in net
+    if port == 0 or tcp_listening(port) then return TCP_LISTEN_TAKEN end
+    for i in 0 .. TCP_MAX_LISTEN do
+        if tcp_listen_ports[i] == 0 then
+            tcp_listen_ports[i] <- port
+            tcp_listen_prog[i] <- prog
+            return TCP_LISTEN_OK
+        end
+    end
+    return TCP_LISTEN_FULL
+end
+
+-- True when a program listens on port.
+proc tcp_listen_is_prog(port: u16) -> bool in net
+    if port == 0 then return false end
+    for i in 0 .. TCP_MAX_LISTEN do
+        if tcp_listen_ports[i] == port then return tcp_listen_prog[i] end
+    end
+    return false
 end
 
 -- Returns the slot to the pool and bumps its generation, so handles to the old connection go stale.
@@ -581,6 +617,35 @@ proc tcp_abort(id: u64) in net
     tcp_free(id)
 end
 
+-- Stops listening on port and resets the connections on it that nobody accepted yet.
+proc tcp_unlisten_drop(port: u16) in net
+    tcp_unlisten(port)
+    if port == 0 then return end
+    for i in 0 .. TCP_MAX_CONNS do
+        c = &tcp_conns[i]
+        if c.used and not c.accepted and c.local_port == port then tcp_abort(i) end
+    end
+end
+
+-- The slots programs hold, waiting and closing connections included.
+proc tcp_prog_count() -> u64 in net
+    var n: u64 = 0
+    for i in 0 .. TCP_MAX_CONNS do
+        if tcp_conns[i].used and tcp_conns[i].prog then n <- n + 1 end
+    end
+    return n
+end
+
+-- The connections on port that wait to be accepted, the handshake's included.
+proc tcp_pending(port: u16) -> u64 in net
+    var n: u64 = 0
+    for i in 0 .. TCP_MAX_CONNS do
+        c = &tcp_conns[i]
+        if c.used and not c.accepted and c.local_port == port and (c.state == TCP_SYN_RECEIVED or c.state == TCP_ESTABLISHED or c.state == TCP_CLOSE_WAIT) then n <- n + 1 end
+    end
+    return n
+end
+
 -- Handles an expired retransmission timer: doubles the timeout, collapses the congestion window to one segment, halves ssthresh on the first expiry and resends from snd_una.
 proc tcp_timeout(c: @TcpConn) in net
     if c.retries == 0 then c.ssthresh <- tcp_loss_ssthresh(c) end
@@ -643,6 +708,14 @@ proc tcp_connect(ip: u32, port: u16) -> u64 in net
     tcp_arm(c)
     tcp_send_syn(c)
     return tcp_handle(id)
+end
+
+-- Opens a connection for a program, within the programs' share of the slots; TCP_NONE beyond it.
+proc tcp_connect_prog(ip: u32, port: u16) -> u64 in net
+    if tcp_prog_count() >= TCP_PROG_MAX then return TCP_NONE end
+    h = tcp_connect(ip, port)
+    if h != TCP_NONE then tcp_conns[h & 0xFF].prog <- true end
+    return h
 end
 
 -- Queues up to len bytes for sending and returns how many the send ring took.
@@ -709,6 +782,31 @@ proc tcp_peer_closed(conn: u64) -> bool in net
     slot = tcp_slot(conn)
     if slot == TCP_NONE then return false end
     return tcp_conns[slot].peer_closed
+end
+
+-- What a program learns of its connection (M103): the state, the ports, the peer's address, the bytes waiting to be read and those sent but not acknowledged.
+record TcpInfo
+    state       : u64
+    local_port  : u64
+    remote_ip   : u64
+    remote_port : u64
+    readable    : u64
+    queued      : u64
+end
+
+-- Fills out for the connection; false with the state TCP_CLOSED and the rest 0 for a handle that is stale.
+proc tcp_info(conn: u64, out: @TcpInfo) -> bool in net
+    mem.set(trust @u8 out, 0, sizeof(TcpInfo))
+    slot = tcp_slot(conn)
+    if slot == TCP_NONE then return false end
+    c = &tcp_conns[slot]
+    out.state <- c.state
+    out.local_port <- c.local_port as u64
+    out.remote_ip <- c.remote_ip as u64
+    out.remote_port <- c.remote_port as u64
+    out.readable <- c.rx_tail - c.rx_head
+    out.queued <- c.tx_tail - c.tx_head
+    return true
 end
 
 -- Hands out an established connection on port that the application has not seen yet, or TCP_NONE.
@@ -937,10 +1035,17 @@ proc tcp_reply_rst(src: u32, h: @TcpHeader, dlen: u64) in net
     tcp_emit(h.dst_port, src, h.src_port, 0, h.seq + span, TCP_RST | TCP_ACK, 0, 0, false)
 end
 
--- Segment without a connection: a SYN to a listening port opens one in SYN_RECEIVED, anything else gets RST.
+-- Segment without a connection: a SYN to a listening port opens one in SYN_RECEIVED unless a program's port is at its limits, anything else gets RST.
 proc tcp_input_closed(src: u32, h: @TcpHeader, seg: @u8, hlen: u64, len: u64) in net
     flags = h.flags
     if flags & TCP_SYN != 0 and flags & (TCP_ACK | TCP_RST | TCP_FIN) == 0 and tcp_listening(h.dst_port) then
+        -- A program's port keeps one connection waiting, and all programs together stay within their share.
+        prog = tcp_listen_is_prog(h.dst_port)
+        if prog and (tcp_pending(h.dst_port) >= TCP_PROG_BACKLOG or tcp_prog_count() >= TCP_PROG_MAX) then
+            tcp_drop_total <- tcp_drop_total + 1
+            tcp_reply_rst(src, h, len - hlen)
+            return
+        end
         id = tcp_alloc()
         if id == TCP_NONE then
             tcp_drop_total <- tcp_drop_total + 1
@@ -960,6 +1065,7 @@ proc tcp_input_closed(src: u32, h: @TcpHeader, seg: @u8, hlen: u64, len: u64) in
         c.snd_wnd <- h.window as u64
         c.mss <- tcp_parse_mss(seg, hlen)
         c.state <- TCP_SYN_RECEIVED
+        c.prog <- prog
         tcp_arm(c)
         tcp_send_syn(c)
         return

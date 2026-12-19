@@ -9,10 +9,14 @@ const KEYWORDS = [
 ];
 const KEYWORD_SET = new Set(KEYWORDS);
 
+// Longest first, as the seed matches them: the compound assignments and `..=` before the operators they start with.
 const PUNCTS = [
-  '->', '<-', '..', '==', '!=', '<=', '>=', '<<', '>>', '+', '-', '*', '/', '%', '&', '|', '~', '^', '@',
-  '(', ')', '[', ']', ',', ':', ';', '.', '=', '<', '>',
+  '<<=', '>>=', '..=', '->', '<-', '..', '==', '!=', '<=', '>=', '<<', '>>', '+=', '-=', '*=', '/=', '%=', '&=', '|=',
+  '+', '-', '*', '/', '%', '&', '|', '~', '^', '@', '(', ')', '[', ']', ',', ':', ';', '.', '=', '<', '>',
 ];
+
+// The compound assignments; `xor=` comes from the word `xor` followed directly by `=` and no second `=`.
+const COMPOUND = new Set(['+=', '-=', '*=', '/=', '%=', '&=', '|=', 'xor=', '<<=', '>>=']);
 
 // Keywords that start a top-level declaration when they are the first token of a line.
 const DECL_STARTS = new Set(['use', 'proc', 'asm', 'record', 'union', 'const', 'static', 'type', 'handler']);
@@ -150,6 +154,11 @@ function lex(text) {
     } else if (isAlpha(c)) {
       while (i < n && isAlnum(text[i])) i++;
       const word = text.slice(start, i);
+      if (word === 'xor' && text[i] === '=' && text[i + 1] !== '=') {
+        i++;
+        push({ t: 'punct', v: 'xor=', line, col, end: col + 4, off: start, endOff: i, bol });
+        continue;
+      }
       const kw = KEYWORD_SET.has(word);
       if (kw && bol) {
         if (DECL_STARTS.has(word) || (word === 'arena' && /^[ \t]+[A-Za-z_]/.test(text.slice(i, i + 64)))) depth = 0;
@@ -208,4 +217,4 @@ function dropInnerNewlines(toks) {
   return toks.filter((t) => t.t !== 'nl' || !t.depth);
 }
 
-module.exports = { lex, unescape, KEYWORDS, KEYWORD_SET, PUNCTS, DECL_STARTS, isAlpha, isAlnum, isDigit };
+module.exports = { lex, unescape, KEYWORDS, KEYWORD_SET, PUNCTS, COMPOUND, DECL_STARTS, isAlpha, isAlnum, isDigit };

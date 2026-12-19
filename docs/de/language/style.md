@@ -72,6 +72,13 @@ auseinander.
   `if shell_need_fs(s) then return end`.
 - Lange Ausdrücke werden innerhalb von Klammern umbrochen, dem einzigen Ort,
   an dem ein Zeilenumbruch die Anweisung nicht beendet.
+- Neuer Code ändert einen Wert an Ort und Stelle mit einer
+  zusammengesetzten Zuweisung, `n += 1` und `flags |= BIT`, statt mit
+  `n <- n + 1`; vorhandener Code behält seine Form, denn eine Runde
+  schreibt keinen Code auf ein neues Merkmal um (ADR 0155).
+- Ein Label benennt eine Schleife nur, wo `break` oder `continue` es
+  braucht, klein geschrieben wie eine lokale Variable:
+  `outer: for i in 0 .. n do`.
 
 ## Typen und Werte
 

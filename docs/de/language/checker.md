@@ -147,6 +147,28 @@ Diese Seite listet, was geprüft wird, was nicht, und jede Fehlermeldung.
 - Parameter sind unveränderlich.
 - Records, Arrays und Unions können nicht als Ganzes zugewiesen werden; ein
   Union-Place nimmt nur ein Union-Literal seiner eigenen Union.
+- Eine zusammengesetzte Zuweisung `t op= e` (M105) prüft ihr Ziel wie
+  `<-` und ihre Operanden wie `t op e`: die Meldungen des Ziels sind die
+  von `<-`, die des Operators die des binären Operators, in der Zeile der
+  Anweisung. Ein geheimes Ergebnis, das in einen gewöhnlichen Place geht,
+  zählt als geheimer Store, wie bei `t <- t op e`.
+
+## Schleifen-Labels
+
+- Ein Label benennt das `while`, `loop` oder `for`, vor dem es steht
+  (M105); Labels haben je Prozedur einen eigenen Namensraum.
+- Eine Schleife darf das Label einer Schleife um sie herum nicht
+  wiederholen; das Label wird vor der Bedingung oder dem Bereich der
+  Schleife geprüft.
+- Der Schritt von `for` hinter `by` (M106) ist eine Konstante zur
+  Übersetzungszeit vom Typ des Zählers über 0, geprüft nach dem Bereich.
+  Ein Zähler, der nie unter 0 fällt und mit `..=` bei einer Konstante `c`
+  endet, beweist einen Index unter `c + 1`, so wie einer, der mit `.. c`
+  endet, ihn unter `c` beweist.
+- `break name` und `continue name` brauchen eine umgebende Schleife
+  dieses Namens. `locked` oder `enter` zu verlassen wird abgelehnt, wenn
+  die benannte Schleife außerhalb davon liegt, mit den Meldungen eines
+  `break` ohne Label.
 
 ## Werttypen
 
@@ -237,8 +259,10 @@ nötig:
 - Das Subjekt von `match` und der Operand von `is` ist ein Union-Place oder
   ein `@U`-, `frame@U`- oder Arena-`A@U`-Zeiger. Ein Place, der über `port@`
   erreicht wird, scheitert an der Zugriffsregel; ein `phys@`-Zeiger kann nicht
-  dereferenziert werden; jeder andere Typ, darunter `mmio@U`, ist „match
-  needs a union or a pointer to one, found T“ (oder „is needs ...“).
+  dereferenziert werden; jeder andere Typ, darunter `mmio@U`, ist „is needs
+  a union or a pointer to one, found T“, und bei `match`, das auch
+  Ganzzahlen und Bools nimmt, „match needs a union, an integer, a bool or
+  a pointer to a union, found T“.
 - `match` deklariert ein verstecktes unveränderliches `u64`-Lokal `match.N`
   (N ist die Id der Anweisung), das die Adresse der Union hält und einen
   Slot bekommt. Ein Zweig benennt einen oder mehrere vorhandene Fälle, und
@@ -248,6 +272,19 @@ nötig:
   eigenen Geltungsbereich um den Block des Zweigs. Ohne `else` braucht jeder
   Fall einen Zweig; mit `else` muss mindestens ein Fall für ihn übrig
   bleiben. Jeder Fall, der in einem Mehrfach-Fall-Arm aufgeführt ist, zählt.
+  Ein Eintrag, der kein einfacher Fallname ist, ist „expected a case
+  name“.
+- `match` auf einer Ganzzahl, einem benannten Ganzzahltyp oder einem
+  `bool` (M106) prüft sein Subjekt als Wert (einen `port@`-Place nach der
+  Zugriffsregel) und weist ein geheimes ab. Es legt denselben
+  verborgenen Platz `match.N` an, der den Wert hält. Jeder Eintrag und
+  beide Enden eines Bereichs sind Konstanten zur Übersetzungszeit vom Typ
+  des Subjekts, ein Bereich hält mindestens einen Wert, kein Wert wird
+  zweimal getroffen, und ohne `else` ist jeder Wert des Typs gedeckt; mit
+  `else` bleibt ihm mindestens ein Wert. Die Werte ordnen sich wie ihr
+  Typ, mit Vorzeichen bei `i32` und `i64`. Der Prüfer hält die Breite
+  jedes Bereichs fest, 0 für einen Bereich über den ganzen Typ. Eine
+  Bindung wird abgewiesen.
 - `is` ergibt ein `bool` und ist nie eine Konstante.
 - `u is Case(x)` ist nur als gesamte Bedingung von `if` oder `elif` erlaubt;
   an jeder anderen Stelle (`while`, innerhalb von `and`, `or` oder `not`, eine
@@ -449,6 +486,7 @@ Zurückgewiesen, weil die Laufzeit des Codes vom Secret-Wert abhinge:
 | --- | --- |
 | Bedingung von `if`, `elif` oder `while` | `secret values cannot steer control flow` |
 | Operand von `and` oder `or` (sie verzweigen) | `secret values cannot steer control flow` |
+| Subjekt eines Wert-`match` (M106) | `secret values cannot steer control flow` |
 | Anfang oder Ende eines `for`-Bereichs | `secret values cannot bound a loop` |
 | Index von `a[i]` oder `p[i]` | `secret values cannot index memory` |
 | Dividend oder Divisor von `/` oder `%` | `division by or of a secret value is not constant-time` |
@@ -721,7 +759,7 @@ Allen Meldungen wird `file:N: ` vorangestellt, sofern nicht anders vermerkt.
 | `records and arrays cannot be assigned as a whole` | `a <- b` für Records, Arrays oder Unions |
 | `'x' was bound with '=' and cannot change; declare it with var` | `<-` auf eine `=`-Bindung, einen `for`-Zähler, eine `match`-Bindung oder eine `is`-Bindung (alle unveränderlich) |
 | `parameter 'a' cannot be assigned` | `<-` auf einen Parameter |
-| `'X' is not assignable` | `<-` auf eine Konstante oder Prozedur |
+| `'X' is not assignable` | `<-` oder eine zusammengesetzte Zuweisung auf eine Konstante oder Prozedur |
 | `locked needs a shared static of type u64, found 'x'` | `locked` über etwas anderem |
 | `lock 'm' is already held here` | `locked m` innerhalb von `locked m` |
 | `return cannot leave locked m; the lock would stay taken` | `return` innerhalb von `locked` |
@@ -734,20 +772,30 @@ Allen Meldungen wird `file:N: ` vorangestellt, sofern nicht anders vermerkt.
 | `return cannot leave enter fs; the domain would stay taken` | `return` innerhalb von `enter`; ebenso für `break` und `continue` |
 | `not an assignable place` | `<-` auf einen Ausdruck, der kein Place ist |
 | `condition must be bool, found u64` | `if`, `elif` oder `while` mit einer Bedingung, die nicht `bool` ist |
-| `secret values cannot steer control flow` | `if`, `elif` oder `while` mit einer Secret-Bedingung |
+| `secret values cannot steer control flow` | `if`, `elif` oder `while` mit einer Secret-Bedingung, oder ein Wert-`match` mit einem Secret-Subjekt |
 | `for ranges must be integers` | ein nicht ganzzahliger Bereichsanfang |
 | `secret values cannot bound a loop` | ein Secret-Anfang oder -Ende eines `for`-Bereichs |
+| `for step must be a constant above 0` | `by s` mit einem Schritt, der keine Konstante ist, 0 oder negativ (M106) |
 | `break and continue need an enclosing loop` | `break` oder `continue` außerhalb einer Schleife |
+| `unknown loop label 'x'` | `break x` oder `continue x` ohne umgebende Schleife dieses Labels (M105) |
+| `loop label 'x' is already used by an enclosing loop` | eine benannte Schleife in einer Schleife mit demselben Label (in der Zeile der inneren Schleife) |
 | `this procedure returns nothing` | `return x` ohne deklariertes Ergebnis |
 | `return needs a value here` | nacktes `return` bei deklariertem Ergebnis |
 | `only calls can stand alone as statements` | eine Ausdrucksanweisung, die kein Aufruf ist |
-| `match needs a union or a pointer to one, found u64` | ein `match`-Subjekt, das weder Union-Place noch `@U`, `frame@U` oder `A@U` ist |
+| `match needs a union, an integer, a bool or a pointer to a union, found f64` | ein `match`-Subjekt, das weder Union-Place noch `@U`, `frame@U` oder `A@U` ist, keine Ganzzahl und kein `bool` (M106) |
+| `expected a case name` | ein Eintrag eines Union-`match`, der kein einfacher Fallname ist, etwa eine Zahl oder ein Bereich (in der Zeile des Zweigs) |
 | `union 'Shape' has no case 'Square'` | ein `case`-Zweig (in dessen Zeile, auch für einen Fall eines Mehrfach-Fall-Arms), ein Literal oder ein `is`, das einen unbekannten Fall benennt |
 | `case 'Circle' is matched twice` | ein Fall, der in einem `match` ein zweites Mal genannt wird, in einem anderen oder im selben Zweig (in dessen Zeile) |
 | `case 'Empty' has no payload to bind` | `case Empty(e)` (in der Zeile des Zweigs) oder `if u is Empty(e)` (in der Zeile von `is`) für einen Fall ohne Payload |
 | `a binding on is is only allowed as the condition of if or elif` | `u is Case(x)` an jeder anderen Stelle als der gesamten Bedingung von `if` oder `elif` (in der Zeile von `is`) |
 | `match does not cover case 'Rect'` | ein `match` ohne `else`, dem ein Fall fehlt; der erste fehlende in Deklarationsreihenfolge wird genannt (in der `match`-Zeile) |
 | `else is unreachable: every case is covered` | ein `match`, dessen Zweige jeden Fall abdecken und das ein `else` hat (in der `match`-Zeile) |
+| `expected a compile-time constant` | ein Eintrag eines Wert-`match`, der keine Konstante ist, etwa ein Lokal |
+| `empty range 5 .. 5` | ein Bereich eines Wert-`match` ohne Wert, `5 .. 5` oder `6 ..= 5` (in der Zeile des Zweigs) |
+| `value 5 is matched twice` | ein Wert, den zwei Einträge eines Wert-`match` halten, der kleinste solche Wert (am Zweig des zweiten Eintrags) |
+| `match does not cover 7` | ein Wert-`match` ohne `else`, dem ein Wert fehlt; der kleinste fehlende, mit Vorzeichen bei einem vorzeichenbehafteten Typ, `true` oder `false` bei einem `bool` (in der `match`-Zeile) |
+| `else is unreachable: every value is covered` | ein Wert-`match`, dessen Einträge jeden Wert decken und das ein `else` hat (in der `match`-Zeile) |
+| `a binding needs a union case` | `case A(x)` in einem Wert-`match` (in der Zeile des Zweigs) |
 
 ### Ausdrücke und Typen
 

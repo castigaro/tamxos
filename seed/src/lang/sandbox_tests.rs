@@ -397,3 +397,48 @@ end
 ";
     assert_eq!(run_program(src), 0);
 }
+
+const COMPOUND: &str = "static s: u16
+static buf: [u8; 8]
+proc bump(q: @u32)
+    q^ += 5
+end
+proc own()
+    var x: u8 = 1
+    x += 2
+    s -= 1
+end
+proc kmain(u: u64) -> u64 in boot
+    var v: u32 = 7
+    bump(&v)
+    for i in 0 .. 8 do
+        buf[i] += i as u8
+        buf[i] *= 2
+    end
+    s <- 10
+    own()
+    return v as u64 * 1000 + buf[7] as u64 * 10 + s as u64
+end
+";
+
+#[test]
+fn a_compound_assignment_checks_its_place_once() {
+    let out = generate_mode(COMPOUND, true);
+    expect_proc(
+        &out,
+        "bump",
+        "own",
+        &[
+            B(PROLOGUE),
+            B(&[0x48, 0x8B, 0x45, 0x10]),
+            Check(4),
+            B(&[0x50, 0x8B, 0x00, 0x50, 0x48, 0xC7, 0xC0, 5, 0, 0, 0, 0x48, 0x89, 0xC1, 0x58, 0x48, 0x01, 0xC8, 0x89, 0xC0, 0x59, 0x89, 0x01]),
+            B(EPILOGUE),
+            Trap,
+        ],
+    );
+    let (start, end) = proc_span(&out, "own", "kmain");
+    assert!(!refers_to_sandbox_statics(&out, start, end), "a local and a static by name need no check");
+    assert_eq!(run_program(COMPOUND), 12 * 1000 + 140 + 9);
+    assert_eq!(host::run(&out).unwrap_or_else(|e| panic!("{}", e)), 12 * 1000 + 140 + 9);
+}

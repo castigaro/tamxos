@@ -1221,6 +1221,68 @@ impl Emitter for A64 {
         self.ins(Mn::Str, &[X0, mem(m)]).map(|_| ())
     }
 
+    /// `ldr x0, [low]; ldr x1, [high]; cmp x0, x1` and `b.ge`/`b.hs` to `end`, or `b.gt`/`b.hi` with `inclusive`; without it `sub x1, x1, #1` stored back to `high`.
+    fn for_range_test(&mut self, low: i64, high: i64, signed: bool, inclusive: bool, end: usize) -> R<()> {
+        self.plain()?;
+        let m = self.frame_mem(low)?;
+        self.ins(Mn::Ldr, &[X0, mem(m)])?;
+        let m = self.frame_mem(high)?;
+        self.ins(Mn::Ldr, &[X1, mem(m)])?;
+        self.ins(Mn::Cmp, &[X0, X1])?;
+        let c = match (signed, inclusive) {
+            (true, false) => Cond::GE,
+            (true, true) => Cond::GT,
+            (false, false) => Cond::HS,
+            (false, true) => Cond::HI,
+        };
+        self.bcond(c, end)?;
+        if !inclusive {
+            self.ins(Mn::Sub, &[X1, X1, imm(1)])?;
+            let m = self.frame_mem(high)?;
+            self.ins(Mn::Str, &[X1, mem(m)])?;
+        }
+        Ok(())
+    }
+
+    /// The counter in x0, the bound in x1, their distance in x1, `cmp` with the step and `b.lo` to `end`, then the counter moved by the step and stored back.
+    fn for_range_step(&mut self, counter: i64, bound: i64, step: u64, down: bool, end: usize) -> R<()> {
+        self.plain()?;
+        let m = self.frame_mem(counter)?;
+        self.ins(Mn::Ldr, &[X0, mem(m)])?;
+        let m = self.frame_mem(bound)?;
+        self.ins(Mn::Ldr, &[X1, mem(m)])?;
+        if down {
+            self.ins(Mn::Sub, &[X1, X0, X1])?;
+        } else {
+            self.ins(Mn::Sub, &[X1, X1, X0])?;
+        }
+        self.cmp_imm(X1, step)?;
+        self.bcond(Cond::LO, end)?;
+        let by = if down { (step as i64).wrapping_neg() } else { step as i64 };
+        self.add_const(X0, X0, by)?;
+        let m = self.frame_mem(counter)?;
+        self.ins(Mn::Str, &[X0, mem(m)]).map(|_| ())
+    }
+
+    fn case_eq(&mut self, v: u64, label: usize) -> R<()> {
+        self.plain()?;
+        self.cmp_imm(X0, v)?;
+        self.bcond(Cond::EQ, label)
+    }
+
+    /// x16 holds the accumulator minus `lo`, compared with `width`, and `b.lo`.
+    fn case_range(&mut self, lo: u64, width: u64, label: usize) -> R<()> {
+        self.plain()?;
+        let r = if lo == 0 {
+            X0
+        } else {
+            self.add_const(X16, X0, (lo as i64).wrapping_neg())?;
+            X16
+        };
+        self.cmp_imm(r, width)?;
+        self.bcond(Cond::LO, label)
+    }
+
     fn branch_tag(&mut self, tag: i64, equal: bool, label: usize) -> R<()> {
         self.plain()?;
         self.ins(Mn::Ldr, &[X16, mem(Mem::at(Reg::x(0)))])?;

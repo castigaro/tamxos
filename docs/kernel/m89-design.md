@@ -54,7 +54,7 @@ returns `handed`, and `kmain` halts at its magic.
 | `arch_boot_runtime` | nothing |
 | `arch_boot_interrupts` | the GIC, the timer, the UART's receive interrupt, `serterm_listen(a64_uart_read)`, then interrupts on |
 | `arch_boot_procs`, `arch_boot_pci`, `arch_boot_cores` | nothing before M89b, M90 and M89c |
-| `arch_selftest` | `vectors` (a `brk`), `nx`, `gic` and `timer` |
+| `arch_selftest` | `vectors` (a `brk`), `nx`, `gic`, `timer` and `serror` (1.25.1) |
 
 `arch_sleep` is `wfi` followed by `msr daifclr, #3`. The main loop masks
 interrupts before it checks for work, and `wfi` wakes on a pending
@@ -282,6 +282,13 @@ record the outcome and jump to the recovery path.
   a missing page of its window is filled.
 - An IRQ at EL1 goes to the GIC. When it was the timer, `a64_watchdog`
   (`proc_watchdog`) gets the frame too.
+- The kernel keeps SErrors masked, and a program runs with them
+  unmasked. A bus error that a driver's access left pending is taken
+  when the core next enters a program and halts the kernel there, far
+  from its cause. The selftest `serror` unmasks them on the first core
+  for a moment after a barrier: a pending one is counted, its syndrome
+  printed (`kernel: a bus error was pending, esr …`) and the check fails
+  (1.25.1).
 - The timer steps at 1 kHz, and every tenth step is a tick of
   `arch_ticks`, so a slice ends after its second step of 1 ms, as on
   x86. A step that comes late counts every deadline that passed.

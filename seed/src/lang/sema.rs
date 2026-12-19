@@ -141,6 +141,8 @@ pub struct Checked {
     pub for_slots: HashMap<ExprId, (usize, usize)>,
     /// The hidden local holding the subject's address, per `match` statement id.
     pub match_slots: HashMap<ExprId, usize>,
+    /// The width of a range item of a value `match` (M106), per expression id of its first constant; 0 when it holds every value.
+    pub case_widths: HashMap<ExprId, u64>,
     /// The local of a `case` binding, per arm id.
     pub arm_slots: HashMap<ExprId, usize>,
     /// The local of an `is Case(x)` binding, per expression id of the condition.
@@ -272,6 +274,8 @@ struct Checker {
     ctx: Ctx,
     ret: Type,
     loop_depth: usize,
+    /// The labels of the enclosing loops, outermost first; one entry per level of `loop_depth` (M105).
+    loop_labels: Vec<Option<String>>,
     in_proc: bool,
     /// Restricted mode of programs started by `run` (ADR 0016).
     restricted: bool,
@@ -399,6 +403,7 @@ fn check_all(prog: &Program, _embed_dir: &Path, require_entry: bool, restricted:
         ctx: Ctx::Any,
         ret: Type::Unit,
         loop_depth: 0,
+        loop_labels: Vec::new(),
         in_proc: false,
         restricted,
         no_float,
@@ -1431,6 +1436,7 @@ impl Checker {
         }
         self.ret = (*sig.ret).clone();
         self.loop_depth = 0;
+        self.loop_labels.clear();
         self.held.clear();
         self.guest_state.clear();
         self.for_depth.clear();
@@ -1718,7 +1724,8 @@ impl Checker {
                 self.out.bind_slots.insert(s.id, slot);
                 Ok(())
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::Assign { target, value, op: Some(op) } => self.check_compound(s, target, value, *op),
+            StmtKind::Assign { target, value, op: None } => {
                 if let ExprKind::Name(_) = target.kind {
                     self.guest_skip.insert(target.id);
                 }
@@ -1778,20 +1785,23 @@ impl Checker {
                 }
                 Ok(())
             }
-            StmtKind::While { cond, body } => {
+            StmtKind::While { cond, body, label } => {
+                self.check_loop_label(label, s.line)?;
                 self.check_condition(cond)?;
-                self.loop_depth += 1;
+                self.enter_loop(label);
                 let r = self.check_block(body);
-                self.loop_depth -= 1;
+                self.leave_loop();
                 r
             }
-            StmtKind::Loop { body } => {
-                self.loop_depth += 1;
+            StmtKind::Loop { body, label } => {
+                self.check_loop_label(label, s.line)?;
+                self.enter_loop(label);
                 let r = self.check_block(body);
-                self.loop_depth -= 1;
+                self.leave_loop();
                 r
             }
-            StmtKind::For { name, from, to, body } => {
+            StmtKind::For { name, from, to, inclusive, step, body, label, .. } => {
+                self.check_loop_label(label, s.line)?;
                 let ft = self.check_value(from, None)?;
                 if !ft.is_int() {
                     return self.fail(from.line, "for ranges must be integers");
@@ -1804,20 +1814,35 @@ impl Checker {
                     return self.fail(to.line, "secret values cannot bound a loop");
                 }
                 self.require_compatible(&ft, &tt, to.line)?;
+                if let Some(st) = step {
+                    let stt = self.check_value(st, Some(&ft))?;
+                    self.require_compatible(&ft, &stt, st.line)?;
+                    let signed = ft.int_kind().is_some_and(|k| k.signed());
+                    match self.out.consts.get(&st.id) {
+                        Some(&v) if v != 0 && !(signed && (v as i64) < 0) => {}
+                        _ => return self.fail(st.line, "for step must be a constant above 0"),
+                    }
+                }
                 self.scopes.push(HashMap::new());
                 let r = (|| {
                     let counter = self.declare_local(name, ft.clone(), false, s.line)?;
                     let limit = self.declare_local(&format!("{}.limit", name), ft.clone(), true, s.line)?;
                     self.out.for_slots.insert(s.id, (counter, limit));
-                    // A counter that never goes below 0 and stops before a constant stays below it in the body.
+                    // A counter that never goes below 0 and stops before a constant stays below it in the body, or at it with ..=.
                     let from_ok = !ft.int_kind().is_some_and(|k| k.signed()) || self.out.consts.get(&from.id).is_some_and(|&v| (v as i64) >= 0);
-                    if let (true, Some(&hi)) = (from_ok, self.out.consts.get(&to.id)) {
-                        self.loop_bounds.insert(counter, hi);
+                    match (from_ok, self.out.consts.get(&to.id).copied()) {
+                        (true, Some(hi)) if !*inclusive => {
+                            self.loop_bounds.insert(counter, hi);
+                        }
+                        (true, Some(hi)) if hi != u64::MAX => {
+                            self.loop_bounds.insert(counter, hi + 1);
+                        }
+                        _ => {}
                     }
                     self.for_depth.insert(counter, self.loop_depth);
-                    self.loop_depth += 1;
+                    self.enter_loop(label);
                     let r = self.check_block(body);
-                    self.loop_depth -= 1;
+                    self.leave_loop();
                     self.loop_bounds.remove(&counter);
                     self.for_depth.remove(&counter);
                     r
@@ -1825,12 +1850,18 @@ impl Checker {
                 self.scopes.pop();
                 r
             }
-            StmtKind::Break | StmtKind::Continue => {
-                if self.loop_depth == 0 {
-                    return self.fail(s.line, "break and continue need an enclosing loop");
-                }
+            StmtKind::Break(label) | StmtKind::Continue(label) => {
+                // The index of the loop left: the innermost, or the one of that label.
+                let target = match label {
+                    Some(name) => match self.loop_labels.iter().rposition(|l| l.as_deref() == Some(name.as_str())) {
+                        Some(k) => k,
+                        None => return self.fail(s.line, format!("unknown loop label '{}'", name)),
+                    },
+                    None if self.loop_depth == 0 => return self.fail(s.line, "break and continue need an enclosing loop"),
+                    None => self.loop_depth - 1,
+                };
                 if let Some(&(l, depth)) = self.held.last()
-                    && depth == self.loop_depth
+                    && depth > target
                 {
                     if let Some(&d) = self.lock_domain.get(&l) {
                         return self.fail(s.line, format!("break and continue cannot leave enter {}; the domain would stay taken", self.out.domains[d].name));
@@ -1896,15 +1927,62 @@ impl Checker {
         }
     }
 
+    /// A loop's label may not repeat the label of a loop around it.
+    fn check_loop_label(&self, label: &Option<String>, line: u32) -> R<()> {
+        match label {
+            Some(name) if self.loop_labels.iter().any(|l| l.as_deref() == Some(name.as_str())) => {
+                self.fail(line, format!("loop label '{}' is already used by an enclosing loop", name))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn enter_loop(&mut self, label: &Option<String>) {
+        self.loop_depth += 1;
+        self.loop_labels.push(label.clone());
+    }
+
+    fn leave_loop(&mut self) {
+        self.loop_depth -= 1;
+        self.loop_labels.pop();
+    }
+
+    /// `target op= value` (M105): the target follows the rules of `<-`, the operator those of `target op value`, and the place is read and written once.
+    fn check_compound(&mut self, s: &Stmt, target: &Expr, value: &Expr, op: BinOp) -> R<()> {
+        if let ExprKind::Name(_) = target.kind {
+            self.guest_skip.insert(target.id);
+        }
+        let tt = self.check_expr(target, None)?;
+        self.require_mutable_lvalue(target)?;
+        if !tt.is_value() {
+            return self.fail(s.line, "records and arrays cannot be assigned as a whole");
+        }
+        if let Some(space) = self.lvalue_space(target) {
+            self.check_access(space, &tt, target.line)?;
+        }
+        let hint = if matches!(op, BinOp::Shl | BinOp::Shr) { None } else { Some(&tt) };
+        let vt = self.check_value(value, hint)?;
+        let result = self.binary_rule(op, &tt, &vt, s.line)?;
+        self.require_storable(&tt, &result, value.line)
+    }
+
     fn check_match(&mut self, s: &Stmt, subject: &Expr, arms: &[MatchArm], otherwise: Option<&[Stmt]>) -> R<()> {
-        let u = self.union_subject(subject, "match")?;
+        let t = self.check_expr(subject, None)?;
+        if matches!(t.plain(), Type::Int(_) | Type::Bool) {
+            return self.check_value_match(s, subject, &t, arms, otherwise);
+        }
+        let u = self.union_of_subject(subject, &t, "match")?;
         let layout = self.union_layout(u, s.line)?;
         let hidden = self.declare_local(&format!("match.{}", s.id), Type::u64(), false, s.line)?;
         self.out.match_slots.insert(s.id, hidden);
         let mut covered = vec![false; layout.cases.len()];
         for arm in arms {
             let mut first = None;
-            for case in &arm.cases {
+            for item in &arm.items {
+                let case = match item {
+                    CaseItem { lo: Expr { kind: ExprKind::Name(n), .. }, hi: None, .. } => n,
+                    _ => return self.fail(arm.line, "expected a case name"),
+                };
                 let k = match layout.cases.iter().position(|(n, _)| n == case) {
                     Some(k) => k,
                     None => return self.fail(arm.line, format!("union '{}' has no case '{}'", layout.name, case)),
@@ -1939,6 +2017,86 @@ impl Checker {
         }
     }
 
+    /// `match` on an integer or a bool (M106): every item a constant of the subject's type or a range of them, no value twice, every value covered unless `else` covers the rest.
+    fn check_value_match(&mut self, s: &Stmt, subject: &Expr, t: &Type, arms: &[MatchArm], otherwise: Option<&[Stmt]>) -> R<()> {
+        if matches!(subject.kind, ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Deref(..)) {
+            if let Some(space) = self.lvalue_space(subject) {
+                self.check_access(space, t, subject.line)?;
+            }
+        }
+        if t.is_secret() {
+            return self.fail(subject.line, "secret values cannot steer control flow");
+        }
+        let hidden = self.declare_local(&format!("match.{}", s.id), Type::u64(), false, s.line)?;
+        self.out.match_slots.insert(s.id, hidden);
+        let (kmin, kmax) = value_keys(t);
+        // The items as ranges of keys, which order signed values like unsigned ones, with the line of their arm.
+        let mut items: Vec<(u64, u64, u32)> = Vec::new();
+        for arm in arms {
+            if arm.bind.is_some() {
+                return self.fail(arm.line, "a binding needs a union case");
+            }
+            for item in &arm.items {
+                let lo = self.case_value(&item.lo, t)?;
+                let (a, b) = match &item.hi {
+                    None => (value_key(t, lo), value_key(t, lo)),
+                    Some(e) => {
+                        let hi = self.case_value(e, t)?;
+                        let (a, b) = (value_key(t, lo), value_key(t, hi));
+                        if a > b || (a == b && !item.inclusive) {
+                            let op = if item.inclusive { "..=" } else { ".." };
+                            return self.fail(arm.line, format!("empty range {} {} {}", show_value(t, lo), op, show_value(t, hi)));
+                        }
+                        let b = if item.inclusive { b } else { b - 1 };
+                        // The width of the range, or 0 when it holds every value of the type.
+                        let width = if a == kmin && b == kmax { 0 } else { b.wrapping_sub(a).wrapping_add(1) };
+                        self.out.case_widths.insert(item.lo.id, width);
+                        (a, b)
+                    }
+                };
+                items.push((a, b, arm.line));
+            }
+            self.check_block(&arm.body)?;
+        }
+        let mut twice: Option<u64> = None;
+        for (i, x) in items.iter().enumerate() {
+            for y in &items[i + 1..] {
+                let lo = x.0.max(y.0);
+                if lo <= x.1.min(y.1) && twice.is_none_or(|d| lo < d) {
+                    twice = Some(lo);
+                }
+            }
+        }
+        if let Some(d) = twice {
+            // The line of the second item in source order that holds the value.
+            let line = items.iter().filter(|x| x.0 <= d && d <= x.1).nth(1).map_or(s.line, |x| x.2);
+            return self.fail(line, format!("value {} is matched twice", show_value(t, value_unkey(t, d))));
+        }
+        let covered = |v: u64| items.iter().any(|x| x.0 <= v && v <= x.1);
+        let mut missing = if covered(kmin) { None } else { Some(kmin) };
+        for x in &items {
+            if x.1 < kmax && missing.is_none_or(|m| x.1 + 1 < m) && !covered(x.1 + 1) {
+                missing = Some(x.1 + 1);
+            }
+        }
+        match (otherwise, missing) {
+            (None, Some(m)) => self.fail(s.line, format!("match does not cover {}", show_value(t, value_unkey(t, m)))),
+            (Some(_), None) => self.fail(s.line, "else is unreachable: every value is covered"),
+            (Some(b), Some(_)) => self.check_block(b),
+            (None, None) => Ok(()),
+        }
+    }
+
+    /// An item of a value `match`: a compile-time constant of the subject's type.
+    fn case_value(&mut self, e: &Expr, t: &Type) -> R<u64> {
+        let vt = self.check_value(e, Some(t))?;
+        self.require_compatible(t, &vt, e.line)?;
+        match self.out.consts.get(&e.id) {
+            Some(&v) => Ok(v),
+            None => self.fail(e.line, "expected a compile-time constant"),
+        }
+    }
+
     /// `if u is Case(x) then`: the case must carry a payload, which `x` holds as an immutable local of the body alone.
     fn check_is_bind(&mut self, cond: &Expr, subject: &Expr, case: &str, bound: &str, body: &[Stmt]) -> R<()> {
         let u = self.union_subject(subject, "is")?;
@@ -1965,6 +2123,12 @@ impl Checker {
     /// The operand of `match` or `is`: a union place, or a mem@ or frame@ pointer to a union; returns the union.
     fn union_subject(&mut self, e: &Expr, what: &str) -> R<usize> {
         let t = self.check_expr(e, None)?;
+        self.union_of_subject(e, &t, what)
+    }
+
+    /// The union of a checked `match` or `is` operand of type `t`.
+    fn union_of_subject(&mut self, e: &Expr, t: &Type, what: &str) -> R<usize> {
+        let t = t.clone();
         let (u, pointer) = match &t {
             Type::Union(u) => (*u, false),
             Type::Ptr(Space::Phys, _) => return self.fail(e.line, "phys@ addresses cannot be dereferenced; map them first"),
@@ -1972,6 +2136,9 @@ impl Checker {
                 Type::Union(u) => (*u, true),
                 _ => unreachable!(),
             },
+            _ if what == "match" => {
+                return self.fail(e.line, format!("match needs a union, an integer, a bool or a pointer to a union, found {}", self.show(&t)));
+            }
             _ => return self.fail(e.line, format!("{} needs a union or a pointer to one, found {}", what, self.show(&t))),
         };
         if !pointer || matches!(e.kind, ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Deref(..)) {
@@ -2725,9 +2892,20 @@ impl Checker {
             let rt = self.check_value(r, Some(&lt))?;
             (lt, rt)
         };
-        if is_shift {
+        let result = self.binary_rule(op, &lt, &rt, e.line)?;
+        if let (Some(f), Some(a), Some(b)) = (lt.float_kind(), self.out.consts.get(&l.id).copied(), self.out.consts.get(&r.id).copied()) {
+            self.fold(e, fold_float(op, f, a, b));
+            return Ok(result);
+        }
+        self.fold_binary(e, op, &lt, l, r)?;
+        Ok(result)
+    }
+
+    /// The operand rules of an arithmetic, bitwise, shift or comparison operator, and the type of its result.
+    fn binary_rule(&self, op: BinOp, lt: &Type, rt: &Type, line: u32) -> R<Type> {
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
             if !lt.is_int() || !rt.is_int() {
-                return self.fail(e.line, "shifts need integer operands");
+                return self.fail(line, "shifts need integer operands");
             }
         } else if op.is_comparison() {
             let ok = match (lt.unlabeled(), rt.unlabeled()) {
@@ -2738,31 +2916,31 @@ impl Checker {
                 _ => false,
             };
             if !ok {
-                return self.fail(e.line, format!("cannot compare {} with {}", self.show(&lt), self.show(&rt)));
+                return self.fail(line, format!("cannot compare {} with {}", self.show(lt), self.show(rt)));
             }
         } else if lt.is_float() && lt.unlabeled() == rt.unlabeled() {
             if op == BinOp::Rem {
-                return self.fail(e.line, "% needs integers; the remainder of floating-point values is math_fmod in /lib/math.tmxl");
+                return self.fail(line, "% needs integers; the remainder of floating-point values is math_fmod in /lib/math.tmxl");
             }
             if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
-                return self.fail(e.line, format!("{} needs integers, found {}", op.symbol(), self.show(&lt)));
+                return self.fail(line, format!("{} needs integers, found {}", op.symbol(), self.show(lt)));
             }
         } else if !(lt.is_int() && lt.unlabeled() == rt.unlabeled()) {
             return self.fail(
-                e.line,
-                format!("{} needs two integers of the same type, found {} and {}", op.symbol(), self.show(&lt), self.show(&rt)),
+                line,
+                format!("{} needs two integers of the same type, found {} and {}", op.symbol(), self.show(lt), self.show(rt)),
             );
         }
         let secret = lt.is_secret() || rt.is_secret();
         if secret && matches!(op, BinOp::Div | BinOp::Rem) {
-            return self.fail(e.line, "division by or of a secret value is not constant-time");
+            return self.fail(line, "division by or of a secret value is not constant-time");
         }
         let plain = if op.is_comparison() { Type::Bool } else { lt.unlabeled().clone() };
-        let result = Type::labeled(plain, secret);
-        if let (Some(f), Some(a), Some(b)) = (lt.float_kind(), self.out.consts.get(&l.id).copied(), self.out.consts.get(&r.id).copied()) {
-            self.fold(e, fold_float(op, f, a, b));
-            return Ok(result);
-        }
+        Ok(Type::labeled(plain, secret))
+    }
+
+    /// Folds an integer operator of two constant operands.
+    fn fold_binary(&mut self, e: &Expr, op: BinOp, lt: &Type, l: &Expr, r: &Expr) -> R<()> {
         if let (Some(a), Some(b)) = (self.out.consts.get(&l.id).copied(), self.out.consts.get(&r.id).copied()) {
             let k = lt.int_kind().unwrap_or(IntKind::U64);
             let signed = k.signed();
@@ -2801,7 +2979,7 @@ impl Checker {
             let v = if op.is_comparison() { v } else { k.normalize(v) };
             self.fold(e, v);
         }
-        Ok(result)
+        Ok(())
     }
 
     fn check_call(&mut self, e: &Expr, callee: &Expr, args: &[Expr]) -> R<Type> {
@@ -3226,7 +3404,7 @@ fn note_written_stmt(s: &Stmt, w: &mut HashSet<String>) {
                 note_written_expr(v, w);
             }
         }
-        StmtKind::Assign { target, value } => {
+        StmtKind::Assign { target, value, .. } => {
             let mut root = target;
             loop {
                 match &root.kind {
@@ -3249,20 +3427,29 @@ fn note_written_stmt(s: &Stmt, w: &mut HashSet<String>) {
                 block(b, w);
             }
         }
-        StmtKind::While { cond, body } => {
+        StmtKind::While { cond, body, .. } => {
             note_written_expr(cond, w);
             block(body, w);
         }
-        StmtKind::Loop { body } => block(body, w),
-        StmtKind::For { from, to, body, .. } => {
+        StmtKind::Loop { body, .. } => block(body, w),
+        StmtKind::For { from, to, step, body, .. } => {
             note_written_expr(from, w);
             note_written_expr(to, w);
+            if let Some(e) = step {
+                note_written_expr(e, w);
+            }
             block(body, w);
         }
         StmtKind::Return(Some(e)) | StmtKind::Expr(e) => note_written_expr(e, w),
         StmtKind::Match { subject, arms, otherwise } => {
             note_written_expr(subject, w);
             for a in arms {
+                for i in &a.items {
+                    note_written_expr(&i.lo, w);
+                    if let Some(e) = &i.hi {
+                        note_written_expr(e, w);
+                    }
+                }
                 block(&a.body, w);
             }
             if let Some(b) = otherwise {
@@ -3274,7 +3461,46 @@ fn note_written_stmt(s: &Stmt, w: &mut HashSet<String>) {
             note_written_expr(give, w);
             block(body, w);
         }
-        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+        StmtKind::Return(None) | StmtKind::Break(_) | StmtKind::Continue(_) => {}
+    }
+}
+
+/// The key of a value of an integer or bool type, which orders signed values as unsigned keys.
+fn value_key(t: &Type, v: u64) -> u64 {
+    if t.int_kind().is_some_and(|k| k.signed()) { v ^ (1 << 63) } else { v }
+}
+
+fn value_unkey(t: &Type, k: u64) -> u64 {
+    value_key(t, k)
+}
+
+/// The smallest and the largest key of the values of an integer or bool type.
+fn value_keys(t: &Type) -> (u64, u64) {
+    let max = match t.int_kind() {
+        None => 1,
+        Some(k) => match k.bytes() {
+            1 => 0xFF,
+            2 => 0xFFFF,
+            4 => 0xFFFF_FFFF,
+            _ => u64::MAX,
+        },
+    };
+    match t.int_kind() {
+        Some(k) if k.signed() => {
+            let half = max >> 1;
+            ((half + 1).wrapping_neg() ^ (1 << 63), half ^ (1 << 63))
+        }
+        _ => (0, max),
+    }
+}
+
+/// A value in a message: `true` or `false` for a bool, signed for a signed type.
+fn show_value(t: &Type, v: u64) -> String {
+    match t.int_kind() {
+        None if v == 0 => "false".to_string(),
+        None => "true".to_string(),
+        Some(k) if k.signed() => (v as i64).to_string(),
+        Some(_) => v.to_string(),
     }
 }
 

@@ -25,7 +25,7 @@ recht.
 | [grammar.md](grammar.md) | die gesamte Grammatik in EBNF, Operatorrangfolge, Parserfehler |
 | [types.md](types.md) | Ganzzahlen, benannte Ganzzahltypen, `bool`, Zeiger und Spaces, `frame@`, `str`, Records, getaggte Unions, Arrays, Prozedurtypen, Kontexte, Arenen und Lebensdauern, Big-Endian-Ablage, `secret`-Werte |
 | [declarations.md](declarations.md) | `use`, `type`, `record`, `union`, `const`, `static` und Initialisierer, Wurzeln, `arena`, `proc`, `kmain`, `asm proc`, `handler`, `handler_stubs`, `kernel_end`, `sys_services`, `sys_low`, `sys_high`, `sys_trap` |
-| [statements.md](statements.md) | `=` und `var`, Mutation mit `<-`, Aufrufe, `if` mit der is-Bindung, `match` mit Mehrfach-Fall-Armen, `while`, `loop`, `for`, `locked`, `enter`, `break`, `continue`, `return` |
+| [statements.md](statements.md) | `=` und `var`, Mutation mit `<-`, Aufrufe, `if` mit der is-Bindung, `match` mit Mehrfach-Fall-Armen und auf Ganzzahlen und Bools mit Bereichen, `while`, `loop`, `for` mit `..=`, `by` und `reverse`, `locked`, `enter`, `break`, `continue`, `return` |
 | [expressions.md](expressions.md) | Typisierung von Literalen, Operatoren, Places und `&`, Aufrufe, Union-Literale, `is`, `as`, `trust`, Fortpflanzung von Secret-Werten, `sizeof`, `embed`, Konstantenfaltung |
 | [checker.md](checker.md) | was der Checker erzwingt und was nicht, einschließlich des vollständigen `match`, der benannten Ganzzahltypen, der Arenen und Lebensdauern, der konstanten Indizes und des eingeschränkten Modus von Run-Programmen, mit jeder Fehlermeldung |
 | [codegen.md](codegen.md) | Aufrufkonvention, Stack-Frames, Loads und Stores je Space, Union-Layout, `match`, `is` und die is-Bindung, Arenen, der Aufruf `sys.write`, die Sandbox-Prüfungen von Run-Programmen, Einstiegs-Stubs, Image-Layout, bekannte Probleme |
@@ -110,7 +110,8 @@ und wird gezählt. Siehe [types.md](types.md#arenen-und-lebensdauern).
 
 Alles Übrige ist ein herkömmlicher Kern: `=` bindet einen Namen, `<-` ist
 die einzige Mutation, Records, Arrays und Unions liegen im Speicher und werden über
-Places und Zeiger erreicht, `match` liest eine Union und deckt jeden Fall ab,
+Places und Zeiger erreicht, `match` liest eine Union, eine Ganzzahl oder ein
+Bool und deckt jeden Fall oder Wert ab,
 und die Sprache allokiert nie von selbst – eine Arena gibt Speicher nur über
 `arena.new` aus.
 
@@ -203,16 +204,24 @@ Seit der ersten Version erledigt: Interrupt-Handler (M1), Big-Endian-Typen
 für die Ablage (M2), `frame@`-Zeiger (M5), `secret`-Werte (M8), getaggte Unions
 mit `match` und `is` (M9, ADR 0014), benannte Ganzzahltypen, Mehrfach-Fall-Arme
 und die is-Bindung (M10, ADR 0015), der eingeschränkte Modus und `sys.write`
-(M11, ADR 0016), Arenen mit Lebensdauern (M14, ADR 0020). Weiterhin
-zurückgestellt:
+(M11, ADR 0016), Arenen mit Lebensdauern (M14, ADR 0020),
+zusammengesetzte Zuweisung und benannte Schleifen (M105, ADR 0155),
+`match` auf Ganzzahlen und Bools mit Bereichen, `..=` und `for` mit `by`
+und `reverse` (M106, ADR 0156). Weiterhin zurückgestellt, jeweils mit
+seiner Runde von
+[Roadmap 9](../roadmap9.md) (ADR 0155):
 
-- verschachtelte Lebensdauern; eine Tabelle, die innerhalb einer Lebensdauer
-  geleert wird, bleibt ein einfaches Array mit Zähler (ADR 0020);
-- die Intrinsics `mul_wide` und `add_carry` (mit M3 geplant, nicht
-  implementiert);
-- Module mit eigenen Namensräumen, Slices als Werte, `defer`, Generics,
-  und Methoden (v1);
-- Closures und Operator-Überladung (nie im Seed).
+- verschachtelte Lebensdauern und Arenen mit Speicher zur Laufzeit
+  (M122); eine Tabelle, die innerhalb einer Lebensdauer geleert wird,
+  bleibt ein einfaches Array mit Zähler (ADR 0020);
+- die Ganzzahl-Intrinsics `int.*`, die an die Stelle der geplanten
+  `mul_wide` und `add_carry` treten (M109);
+- Module mit eigenen Namensräumen (M115), Slices (M113), `defer` (M116),
+  Generics (M117, M118) und Methoden (M114);
+- Closures nur als verschachtelte Prozeduren, die nicht entweichen
+  (M120), und Operatoren nur für Records und Unions (M121).
+
+Was die Sprache auf Dauer auslässt, steht mit Gründen in ADR 0155.
 
 Siehe auch: `docs/decisions/0001-language-direction.md` ·
 `docs/decisions/0002-codegen-strategy.md` ·
@@ -221,4 +230,6 @@ Siehe auch: `docs/decisions/0001-language-direction.md` ·
 `docs/decisions/0014-tagged-unions.md` ·
 `docs/decisions/0015-index-types-and-match-forms.md` ·
 `docs/decisions/0016-safe-run.md` · `docs/decisions/0020-arenas.md` ·
-`docs/de/roadmap.md`
+`docs/decisions/0155-the-language-grows-complete.md` ·
+`docs/decisions/0156-ranges-and-case-analysis.md` ·
+`docs/de/roadmap.md` · `docs/de/roadmap9.md`

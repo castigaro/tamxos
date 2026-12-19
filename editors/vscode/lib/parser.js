@@ -261,7 +261,7 @@ function parse(text, file) {
     const init = [];
     for (let k = cur.i + 3; k < toks.length; k++) {
       const t = toks[k];
-      if (t.t === 'nl' || t.t === 'eof' || (t.t === 'punct' && t.v === '..') || (t.t === 'kw' && t.v === 'do')) break;
+      if (t.t === 'nl' || t.t === 'eof' || (t.t === 'punct' && (t.v === '..' || t.v === '..=')) || (t.t === 'kw' && t.v === 'do')) break;
       init.push(t);
     }
     local(d, nt, 'for', { init });

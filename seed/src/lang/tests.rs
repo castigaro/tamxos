@@ -224,6 +224,14 @@ fn unions_parse() {
     assert!(matches!(&stmts[1].kind, StmtKind::Assign { value: Expr { kind: ExprKind::Field(_, c), .. }, .. } if c == "Empty"));
 }
 
+/// The case name of an item that is a plain name.
+fn item_name(i: &CaseItem) -> &str {
+    match (&i.lo.kind, &i.hi) {
+        (ExprKind::Name(n), None) => n,
+        other => panic!("expected a case name, found {:?}", other),
+    }
+}
+
 #[test]
 fn match_and_is_parse() {
     let p = parse_ok(UNIONS);
@@ -231,9 +239,8 @@ fn match_and_is_parse() {
     match &stmts[2].kind {
         StmtKind::Match { subject, arms, otherwise } => {
             assert!(matches!(&subject.kind, ExprKind::Name(n) if n == "s"));
-            assert!(arms.iter().all(|a| a.cases.len() == 1));
-            let cases: Vec<(&str, Option<&str>, usize)> =
-                arms.iter().map(|a| (a.cases[0].as_str(), a.bind.as_deref(), a.body.len())).collect();
+            assert!(arms.iter().all(|a| a.items.len() == 1));
+            let cases: Vec<(&str, Option<&str>, usize)> = arms.iter().map(|a| (item_name(&a.items[0]), a.bind.as_deref(), a.body.len())).collect();
             assert_eq!(cases, [("Circle", Some("r"), 1), ("Rect", Some("p"), 1), ("Empty", None, 0)]);
             assert_eq!(arms[0].line, 18);
             assert!(arms[0].id != arms[1].id && arms[1].id != arms[2].id && arms[0].id != stmts[2].id);
@@ -331,7 +338,7 @@ fn multi_case_arms_and_is_bindings_parse() {
     match &stmts[0].kind {
         StmtKind::Match { arms, otherwise, .. } => {
             let cases: Vec<(Vec<&str>, Option<&str>, u32)> =
-                arms.iter().map(|a| (a.cases.iter().map(|c| c.as_str()).collect(), a.bind.as_deref(), a.line)).collect();
+                arms.iter().map(|a| (a.items.iter().map(item_name).collect(), a.bind.as_deref(), a.line)).collect();
             assert_eq!(cases, [(vec!["Circle", "Rect"], None, 9), (vec!["Empty"], None, 11)]);
             assert!(otherwise.is_none());
         }
@@ -358,7 +365,9 @@ fn multi_case_arms_and_is_bindings_parse() {
     let e = arm("case A, B(x) then");
     assert!(e.contains("test.tmxl:3: a binding needs a single case"), "{}", e);
     let e = arm("case A, then");
-    assert!(e.contains("expected a name, found 'then'"), "{}", e);
+    assert!(e.contains("expected an expression, found 'then'"), "{}", e);
+    let e = arm("case A(x), B then");
+    assert!(e.contains("test.tmxl:3: a binding needs a single case"), "{}", e);
     let e = arm("case A B then");
     assert!(e.contains("expected 'then', found 'B'"), "{}", e);
     let cond = |text: &str| parse_err(&format!("proc f(s: @u8)\n    if {} then\n    end\nend\n", text));

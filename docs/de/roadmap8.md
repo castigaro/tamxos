@@ -292,9 +292,40 @@ das verschoben wird, wird an seiner neuen Stelle allein gezeichnet,
 sodass die Fenster darunter nicht mehr durchblitzen
 ([m101-design.md](kernel/m101-design.md)).
 
+## M103 – Netzwerk-Dienste für Programme (1.25.0)
+
+Programme erreichten das Netz nur über einen Linux-Gast, und TCP zur
+eigenen Adresse der Maschine ging auf die Karte und verlor sich. Ein
+Duell zweier Spiele auf zwei Rechnern und kleine Werkzeuge brauchen ein
+eigenes TCP.
+
+1.25.0 (ADR 0154, [m103-design.md](kernel/m103-design.md)): Neun
+Dienste, 64 bis 72, geben Programmen TCP über IPv4 – horchen ab Port
+1024, annehmen, verbinden, senden, empfangen, geordnet oder sofort
+schließen, Zustand und Angaben eines Sockets, die Adresse der Maschine –
+mit Handles des Programms, die sich an seinem Ende schließen. Nichts
+wartet. Alle Programme zusammen halten höchstens sechs der 16
+TCP-Plätze, und der Port eines Programms lässt eine Verbindung warten.
+Ein Paket an die eigene Adresse oder an 127.0.0.1 geht durch eine
+Warteschlange, die die Pumpe ausliefert, sodass zwei Prozesse auf einer
+Maschine miteinander reden. `net` zeigt die Schleife und jeden Socket
+eines Programms, `programs/pingpong.tmxl` ist das Beispiel, und die
+Container leiten TCP 7300 weiter.
+
+1.25.1: Das erste Programm des Pi hält den Kernel nicht mehr an. Nach
+einem Start von der Karte steht der MAC von GENET noch im Reset, und
+`genet_stop` las und schrieb sein Befehlsregister. Das ließ einen
+Busfehler anstehen, bis der erste Kern in ein Programm sprang. Der MAC im
+Reset bleibt jetzt unberührt, und der Selbsttest `serror` nimmt einen
+anstehenden Busfehler beim Start ab und meldet ihn
+([m94-design.md](kernel/m94-design.md),
+[m89-design.md](kernel/m89-design.md)).
+
 ## Wie die Runden laufen
 
 Wie in Roadmap 7: ein Meilenstein ist eine Runde und ein Pull Request,
 zuerst ADR und Designseite, Host-Tests und Skripte, die Tests der Stufe
 der Runde, die Doku in beiden Sprachen, dann der Merge und der Lenovo.
 Ab M91 geht eine fertige Runde auch auf den Pi.
+
+Die Sprachrunden M105 bis M124 folgen in [roadmap9.md](roadmap9.md).

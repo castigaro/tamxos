@@ -29,7 +29,7 @@ if [ "${TAMXOS_ARCH:-x86_64}" = "aarch64" ]; then
         -device ramfb -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 \
         -display none -monitor none -vnc :10 -qmp tcp:127.0.0.1:4444,server=on,wait=off \
         -chardev stdio,id=serial0,logfile=/tmp/serial.log -serial chardev:serial0 \
-        -netdev user,id=net0,hostfwd=tcp::22-:22,hostfwd=tcp::80-:80,hostfwd=tcp::443-:443,hostfwd=tcp::7-:7,hostfwd=udp::7-:7,hostfwd=tcp::5900-:5900 \
+        -netdev user,id=net0,hostfwd=tcp::22-:22,hostfwd=tcp::80-:80,hostfwd=tcp::443-:443,hostfwd=tcp::7-:7,hostfwd=udp::7-:7,hostfwd=tcp::5900-:5900,hostfwd=tcp::7300-:7300 \
         -device virtio-net-pci,netdev=net0 $FWCFG &
     QEMU_PID=$!
     trap 'kill -TERM "$QEMU_PID" 2>/dev/null || true' TERM INT
@@ -281,7 +281,7 @@ if [ "$STICK" = "1" ]; then
 fi
 # The machine's own screen is the VNC display :10 (port 5910), and the tests drive its keyboard and mouse through QMP on 4444; a reset or a power off ends QEMU and Docker restarts the container.
 # The virtio devices sit on the root bus, where q35 keeps them as integrated endpoints with the legacy interface.
-qemu-system-x86_64     -machine "$MACHINE$MACHINE_OPTS" $ACCEL $CPU $IOMMU_ARGS -m "$MEM" -smp "$SMP" $FIRMWARE_ARGS $DISK_ARGS $TEST_DISK_ARGS $USB_ARGS     $VGA_ARGS -display none -monitor none -no-reboot     -vnc :10 -qmp tcp:127.0.0.1:4444,server=on,wait=off     -chardev stdio,id=serial0,logfile=/tmp/serial.log     -serial chardev:serial0     -netdev user,id=net0,hostfwd=tcp::22-:22,hostfwd=tcp::80-:80,hostfwd=tcp::443-:443,hostfwd=tcp::7-:7,hostfwd=udp::7-:7,hostfwd=tcp::5900-:5900     -device $NIC,netdev=net0 $PASSNIC_ARGS $HDA_ARGS $USBAUDIO_ARGS     $FWCFG &
+qemu-system-x86_64     -machine "$MACHINE$MACHINE_OPTS" $ACCEL $CPU $IOMMU_ARGS -m "$MEM" -smp "$SMP" $FIRMWARE_ARGS $DISK_ARGS $TEST_DISK_ARGS $USB_ARGS     $VGA_ARGS -display none -monitor none -no-reboot     -vnc :10 -qmp tcp:127.0.0.1:4444,server=on,wait=off     -chardev stdio,id=serial0,logfile=/tmp/serial.log     -serial chardev:serial0     -netdev user,id=net0,hostfwd=tcp::22-:22,hostfwd=tcp::80-:80,hostfwd=tcp::443-:443,hostfwd=tcp::7-:7,hostfwd=udp::7-:7,hostfwd=tcp::5900-:5900,hostfwd=tcp::7300-:7300     -device $NIC,netdev=net0 $PASSNIC_ARGS $HDA_ARGS $USBAUDIO_ARGS     $FWCFG &
 QEMU_PID=$!
 # The shell stays PID 1 so that it can log how QEMU ended; docker stop reaches QEMU through this trap.
 trap 'kill -TERM "$QEMU_PID" 2>/dev/null || true' TERM INT

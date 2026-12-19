@@ -108,6 +108,10 @@ and a USB sound card. In short:
 - **Programs for games**: raw keys, the raw mouse and a sound kit in
   `lib/audio/` (a mixer and an FM synthesizer) let programs react to
   every key and play sound.
+- **Network for programs**: programs listen, connect and talk TCP over
+  IPv4 without waiting, two on one machine over 127.0.0.1, with sockets
+  of their own that close at their end
+  ([docs/guide/programs.md](docs/guide/programs.md)).
 - **Sound** through a driver of TamXOs' own for Intel HD Audio.
 - **A hypervisor of its own** on VT-x with EPT and the IOMMU: `vm` runs
   Linux guests with virtio disks, network and vsock, hands them real

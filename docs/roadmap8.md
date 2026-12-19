@@ -277,9 +277,37 @@ the sound in again, and a window that moves is drawn at its new place
 alone, so the windows below no longer flash through it
 ([m101-design.md](kernel/m101-design.md)).
 
+## M103 – Network services for programs (1.25.0)
+
+Programs reached the network only through a Linux guest, and TCP to
+the machine's own address went to the card and was lost. A duel of two
+games on two machines and small tools need TCP of their own.
+
+1.25.0 (ADR 0154, [m103-design.md](kernel/m103-design.md)): nine
+services, 64 to 72, give programs TCP over IPv4 – listen from port 1024
+on, accept, connect, send, receive, close in order or at once, a
+socket's state and details, the machine's address – with handles of
+the program that close at its end. Nothing waits. All programs hold at
+most six of the 16 TCP slots and a program's port keeps one connection
+waiting. A packet to the own address or to 127.0.0.1 goes through a
+loop queue that the pump delivers, so two processes on one machine
+talk. `net` shows the loop and every program's socket,
+`programs/pingpong.tmxl` is the example, and the containers forward
+TCP 7300.
+
+1.25.1: the Pi's first program no longer halts the kernel. After a start
+from the card GENET's MAC is still held in reset, and `genet_stop` read
+and wrote its command register, which left a bus error pending until the
+first core entered a program; the MAC in reset is now left alone, and
+the selftest `serror` takes a pending bus error at boot and reports it
+([m94-design.md](kernel/m94-design.md),
+[m89-design.md](kernel/m89-design.md)).
+
 ## How the rounds run
 
 As in roadmap 7: one milestone is one round and one pull request, with
 the ADR and the design page first, the host tests and the scripts, the
 tests of the round's tier, the docs in both languages, then the merge
 and the Lenovo. From M91 on a finished round also goes to the Pi.
+
+The language rounds M105 to M124 follow in [roadmap9.md](roadmap9.md).

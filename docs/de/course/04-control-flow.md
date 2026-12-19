@@ -43,7 +43,9 @@ verdeckt.
 | `for` | `for i in a .. b do ... end` | für `i = a, a + 1, ..., b - 1` |
 
 `break` verlässt die innerste Schleife, `continue` beginnt ihre nächste Runde
-(in einer `for`-Schleife rückt zuerst der Zähler vor). Es gibt keine Labels.
+(in einer `for`-Schleife rückt zuerst der Zähler vor). Ein Label vor einer
+Schleife lässt `break` und `continue` eine äußere nennen
+([statements.md](../language/statements.md#break-und-continue)).
 
 Zu `for`:
 
@@ -53,7 +55,9 @@ Zu `for`:
   einer `u32`-Grenze `n` schreiben Sie daher `for i in 0 as u32 .. n do`,
   sonst sagt der Compiler `expected u64, found u32`.
 - `a` und `b` werden einmal vor der ersten Runde ausgewertet. Der Zähler kann
-  im Rumpf nicht geändert werden, und die Schrittweite ist immer 1.
+  im Rumpf nicht geändert werden. Die Schrittweite ist 1; `..=`, `by` und
+  `reverse` geben ein inklusives Ende, einen anderen Schritt und den Weg
+  nach unten ([statements.md](../language/statements.md#for)).
 
 Dieses Beispiel berechnet dieselbe Summe dreimal:
 

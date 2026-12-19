@@ -4,6 +4,8 @@
 mod a64_tests;
 #[cfg(test)]
 mod arena_tests;
+#[cfg(test)]
+mod assign_tests;
 pub mod ast;
 #[cfg(test)]
 mod be_tests;
@@ -21,6 +23,8 @@ mod host_tests;
 #[cfg(test)]
 mod index_tests;
 pub mod parser;
+#[cfg(test)]
+mod range_tests;
 #[cfg(test)]
 mod sandbox_tests;
 pub mod sema;

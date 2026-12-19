@@ -182,3 +182,11 @@ es.
   (`t_main`); die Tests der Treiber prüfen den PCI-Teil einmal aus
   `kmain` und den Rest an einem Modellgerät `dev0` in der Domain
   (`t_probe`, `e1000_start`, `igb_forget`, `rtl_forget`).
+- M103 (ADR 0154, [m103-design.md](m103-design.md)): `sock_listen_prog`,
+  `sock_unlisten_prog`, `sock_connect_prog`, `sock_abort`, `sock_info`
+  und `sock_addr` bedienen die Sockets der Programme aus
+  `kernel/netsys.tmxl`; `sock_reserved` nennt die eigenen Ports von
+  TamXOs. `net_poll` liefert nach den Rahmen der Karte die Pakete an die
+  eigene Adresse aus der Warteschlange der Schleife im IP-Teil aus
+  (`ip_loop_poll`), und die Socket-Aufrufe wecken einen freien Kern,
+  solange welche warten (`net_loop_wait`, `sock_loop_wake`).

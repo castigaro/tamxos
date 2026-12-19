@@ -37,8 +37,10 @@ something:
 - `var name: T = expr` declares a **variable**. `var name = expr` takes the
   type from the value, `var name: T` starts at zero.
 - `target <- expr` **changes** a variable (or a static, a field, an array
-  element – later lessons). It is the only statement that changes anything.
-  There is no `+=` and no `++`.
+  element – later lessons). It is the only statement that changes anything,
+  also as `x += 1` and its siblings
+  ([statements.md](../language/statements.md#compound-assignment)); there is
+  no `++`.
 
 ```
 -- Lesson 2: bindings with =, variables with var and the mutation <- (result: 55).

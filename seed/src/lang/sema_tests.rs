@@ -446,10 +446,16 @@ fn match_covers_every_case() {
     let all = "    case Circle(r) then\n    case Rect(p) then\n    case Empty then\n";
     ok(&m("pp2^", all));
     ok(&m("mp^", all));
-    fails(&m("x", all), "match needs a union or a pointer to one, found u64");
-    fails(&m("pair", all), "match needs a union or a pointer to one, found Pair");
-    fails(&m("mp", all), "match needs a union or a pointer to one, found mmio@Shape");
-    fails(&m("pp2", all), "match needs a union or a pointer to one, found @@Shape");
+    fails(&m("x", all), "test.tmxl:23: a binding needs a union case");
+    fails(&m("pair", all), "match needs a union, an integer, a bool or a pointer to a union, found Pair");
+    fails(&m("mp", all), "match needs a union, an integer, a bool or a pointer to a union, found mmio@Shape");
+    fails(&m("pp2", all), "match needs a union, an integer, a bool or a pointer to a union, found @@Shape");
+    fails(&m("shape", "    case Circle, 5 then
+    else
+"), "test.tmxl:23: expected a case name");
+    fails(&m("shape", "    case Circle .. Rect then
+    else
+"), "test.tmxl:23: expected a case name");
     fails(&m("pp", all), "phys@ addresses cannot be dereferenced; map them first");
     fails(&m("port^", all), "port@ accesses must be u8, u16 or u32, found Shape");
     fails(&m("Shape.Empty", all), "a union value can only be assigned to a place of its type");

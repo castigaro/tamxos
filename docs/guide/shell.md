@@ -91,7 +91,7 @@ tamxos:/# help
   version                 show the kernel version
   uptime                  time since boot
   mem                     memory, the kernel's share and the reserve
-  net                     network stack counters
+  net                     network stack counters and programs' sockets
   netloss [n]             show the TCP loss switch, or drop n per mille (0 = off); admins
   pci                     list the PCI devices
   virt                    what the processor and the IOMMUs offer guests
@@ -369,7 +369,9 @@ ignored replies among them. `taps` (M60b) counts the network cards of
 running guests that share TamXOs' card and says whether the card was
 asked to be promiscuous (`taps 1 promisc on`), which it is while a guest
 runs (see `vm`); a virtio card without a control queue cannot do it, and
-a log line says so.
+a log line says so. `loop` (since 1.25.0) counts the packets to the
+machine's own address or to 127.0.0.1 that went through the loop queue
+and those it dropped when full ([m103-design.md](../kernel/m103-design.md)).
 A Realtek card adds a `nic` line with its
 good and errored received frames by error flag and the sent descriptors.
 An Intel e1000 card adds one too (since 0.33.3): the frames handed to
@@ -382,6 +384,10 @@ The boot log shows the same lines after the boot summary, and the first
 three DHCP messages of each kind (`net: dhcp discover sent (link up)`,
 `net: dhcp offer … from …`, `net: dhcp request sent for … to …`,
 `net: dhcp reply ignored: <reason>`).
+At the end comes a line for every socket of a program (since 1.25.0,
+[programs.md](programs.md)): the process id and name, then `listen`
+and the port of a listener, or the peer's address and port and the
+state `connecting`, `open`, `peer-closed` or `closed` of a connection.
 
 ```
 tamxos:/# net
@@ -390,8 +396,11 @@ eth rx 51234 ip rx 51200 icmp replies 0 udp echoes 0 tcp rx 48710 tx 50122 retra
 tcp timeouts 1 fast retransmits 2 probes 0 largest rto 400 ms
 tls sessions 14 failed 1
 taps 0 promisc off
+loop 0 dropped 0
 drops not-us 0 mcast 12 other-type 3 short 0 ip-sum 0 frag 0 ip-not-us 0 udp-sum 0 udp-port 1
 dhcp bound sent 2 rx 2 offers 1 acks 1 naks 0 ignored 0
+program 5 pingpong listen 7300
+program 5 pingpong 10.0.2.2:51234 open
 ```
 
 ### access [\<way\> on|off] – admins
@@ -409,7 +418,8 @@ a container set up from a `.env` and a system installed before M40 open
 SSH alone. An SSH
 session that closes SSH must say `access ssh off force`, since no new
 session could come in afterwards. Everybody may look; switching is for
-admins.
+admins. Programs listen on ports from 1024 on by themselves, without a
+way here (since 1.25.0); `net` shows their sockets.
 
 ```
 tamxos:/# access

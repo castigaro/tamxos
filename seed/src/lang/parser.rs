@@ -390,6 +390,17 @@ impl<'a> Parser<'a> {
     fn parse_stmt(&mut self) -> R<Stmt> {
         let line = self.line();
         let id = self.id();
+        // `name:` names the loop that follows (M105); a statement never started with a name and a colon before.
+        let label = if matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Punct(":")) {
+            let name = self.ident()?;
+            self.next();
+            if !matches!(self.peek(), Tok::Kw(Kw::While | Kw::Loop | Kw::For)) {
+                return Err("a label stands before while, loop or for".to_string());
+            }
+            Some(name)
+        } else {
+            None
+        };
         let kind = match self.peek().clone() {
             Tok::Kw(Kw::Var) => {
                 self.next();
@@ -435,27 +446,33 @@ impl<'a> Parser<'a> {
                 let body = self.parse_block()?;
                 self.expect_kw(Kw::End)?;
                 self.end_of_statement()?;
-                StmtKind::While { cond, body }
+                StmtKind::While { cond, body, label }
             }
             Tok::Kw(Kw::Loop) => {
                 self.next();
                 let body = self.parse_block()?;
                 self.expect_kw(Kw::End)?;
                 self.end_of_statement()?;
-                StmtKind::Loop { body }
+                StmtKind::Loop { body, label }
             }
             Tok::Kw(Kw::For) => {
                 self.next();
                 let name = self.ident()?;
                 self.expect_kw(Kw::In)?;
                 let from = self.parse_expr()?;
-                self.expect_punct("..")?;
+                let inclusive = self.eat_punct("..=");
+                if !inclusive {
+                    self.expect_punct("..")?;
+                }
                 let to = self.parse_expr()?;
+                // `by` and `reverse` are words after the end of the range, where the expression stopped before a name (M106).
+                let step = if self.eat_word("by") { Some(self.parse_expr()?) } else { None };
+                let reverse = self.eat_word("reverse");
                 self.expect_kw(Kw::Do)?;
                 let body = self.parse_block()?;
                 self.expect_kw(Kw::End)?;
                 self.end_of_statement()?;
-                StmtKind::For { name, from, to, body }
+                StmtKind::For { name, from, to, inclusive, step, reverse, body, label }
             }
             Tok::Kw(Kw::Match) => {
                 self.next();
@@ -466,23 +483,25 @@ impl<'a> Parser<'a> {
                     let arm_line = self.line();
                     self.expect_kw(Kw::Case)?;
                     let arm_id = self.id();
-                    let mut cases = vec![self.ident()?];
+                    let mut items = vec![self.case_item()?];
                     while self.eat_punct(",") {
-                        cases.push(self.ident()?);
+                        items.push(self.case_item()?);
                     }
-                    let bind = if self.eat_punct("(") {
-                        if cases.len() > 1 {
+                    // A single item `Case(name)` binds the payload of a union case.
+                    let mut bind = None;
+                    if items.iter().any(|i| binding_of(i).is_some()) {
+                        if items.len() > 1 {
                             return Err("a binding needs a single case".to_string());
                         }
-                        let b = self.ident()?;
-                        self.expect_punct(")")?;
-                        Some(b)
-                    } else {
-                        None
-                    };
+                        let item = items.pop().expect("item");
+                        let ExprKind::Call(callee, mut args) = item.lo.kind else { unreachable!() };
+                        let Some(Expr { kind: ExprKind::Name(b), .. }) = args.pop() else { unreachable!() };
+                        bind = Some(b);
+                        items.push(CaseItem { lo: *callee, hi: None, inclusive: false });
+                    }
                     self.expect_kw(Kw::Then)?;
                     let body = self.parse_block()?;
-                    arms.push(MatchArm { id: arm_id, cases, bind, body, line: arm_line });
+                    arms.push(MatchArm { id: arm_id, items, bind, body, line: arm_line });
                     if !self.is_kw(Kw::Case) {
                         break;
                     }
@@ -494,13 +513,15 @@ impl<'a> Parser<'a> {
             }
             Tok::Kw(Kw::Break) => {
                 self.next();
+                let target = self.loop_target()?;
                 self.end_of_statement()?;
-                StmtKind::Break
+                StmtKind::Break(target)
             }
             Tok::Kw(Kw::Continue) => {
                 self.next();
+                let target = self.loop_target()?;
                 self.end_of_statement()?;
-                StmtKind::Continue
+                StmtKind::Continue(target)
             }
             Tok::Kw(Kw::Return) => {
                 self.next();
@@ -548,7 +569,12 @@ impl<'a> Parser<'a> {
                 if self.eat_punct("<-") {
                     let value = self.parse_expr()?;
                     self.end_of_statement()?;
-                    StmtKind::Assign { target: e, value }
+                    StmtKind::Assign { target: e, value, op: None }
+                } else if let Some(op) = compound_op(self.peek()) {
+                    self.next();
+                    let value = self.parse_expr()?;
+                    self.end_of_statement()?;
+                    StmtKind::Assign { target: e, value, op: Some(op) }
                 } else {
                     self.end_of_statement()?;
                     StmtKind::Expr(e)
@@ -556,6 +582,29 @@ impl<'a> Parser<'a> {
             }
         };
         Ok(Stmt { id, line, kind })
+    }
+
+    /// One item of a `case`: an expression, and after `..` or `..=` the end of a range (M106).
+    fn case_item(&mut self) -> R<CaseItem> {
+        let lo = self.parse_expr()?;
+        let inclusive = self.eat_punct("..=");
+        let hi = if inclusive || self.eat_punct("..") { Some(self.parse_expr()?) } else { None };
+        Ok(CaseItem { lo, hi, inclusive })
+    }
+
+    /// Consumes the name `word` when it comes next.
+    fn eat_word(&mut self, word: &str) -> bool {
+        if matches!(self.peek(), Tok::Ident(w) if w == word) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The loop label a `break` or `continue` names, if a name follows it.
+    fn loop_target(&mut self) -> R<Option<String>> {
+        if matches!(self.peek(), Tok::Ident(_)) { Ok(Some(self.ident()?)) } else { Ok(None) }
     }
 
     /// `proc_name(&lock)` for a locked statement, with ids in the order the compiler in TamXL takes them: the call, the callee, the &, the name.
@@ -840,6 +889,34 @@ impl<'a> Parser<'a> {
             t => Err(format!("expected an expression, found {}", describe(&t))),
         }
     }
+}
+
+/// The operator of a compound assignment token such as `+=` (M105).
+/// The bound name of an item of the form `Case(name)`, which binds a union case's payload.
+fn binding_of(item: &CaseItem) -> Option<&str> {
+    match (&item.lo.kind, &item.hi) {
+        (ExprKind::Call(callee, args), None) => match (&callee.kind, args.as_slice()) {
+            (ExprKind::Name(_), [Expr { kind: ExprKind::Name(b), .. }]) => Some(b),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn compound_op(t: &Tok) -> Option<BinOp> {
+    Some(match t {
+        Tok::Punct("+=") => BinOp::Add,
+        Tok::Punct("-=") => BinOp::Sub,
+        Tok::Punct("*=") => BinOp::Mul,
+        Tok::Punct("/=") => BinOp::Div,
+        Tok::Punct("%=") => BinOp::Rem,
+        Tok::Punct("&=") => BinOp::BitAnd,
+        Tok::Punct("|=") => BinOp::BitOr,
+        Tok::Punct("xor=") => BinOp::BitXor,
+        Tok::Punct("<<=") => BinOp::Shl,
+        Tok::Punct(">>=") => BinOp::Shr,
+        _ => return None,
+    })
 }
 
 pub fn describe(t: &Tok) -> String {

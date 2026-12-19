@@ -100,14 +100,15 @@ sind über `next` verkettet; ein Knoten steht in höchstens einer Liste.
 | `N_EMBED` | `val` Pfad-Stringreferenz |
 | `N_ARRAYLIT` | `a` erstes Element |
 | `N_BIND` | `val` Namens-ID, `a` Typknoten oder 0, `b` Wert oder 0, `flags` `FLAG_MUTABLE` für `var` |
-| `N_ASSIGN` | `a` Ziel, `b` Wert |
+| `N_ASSIGN` | `a` Ziel, `b` Wert, `val` das `BIN_*` einer zusammengesetzten Zuweisung wie `+=`, 0 für `<-` (M105) |
 | `N_IF` | `a` erster `N_ARM`, `b` Kopf des else-Rumpfs, `flags` `FLAG_HAS_ELSE` |
 | `N_ARM` | `a` Bedingung, `b` Rumpfkopf |
-| `N_WHILE` | `a` Bedingung, `b` Rumpfkopf |
-| `N_LOOP` | `a` Rumpfkopf |
-| `N_FOR` | `val` Namens-ID, `a` von, `b` bis, `c` Rumpfkopf |
+| `N_WHILE` | `a` Bedingung, `b` Rumpfkopf, `e` die Namens-ID des Labels oder 0 (M105) |
+| `N_LOOP` | `a` Rumpfkopf, `e` die Namens-ID des Labels oder 0 |
+| `N_FOR` | `val` Namens-ID, `a` von, `b` bis, `c` Rumpfkopf, `e` die Namens-ID des Labels oder 0, `cval` der Knoten des Schritts oder 0, `flags` `FLAG_INCLUSIVE` und `FLAG_REVERSE` (M106) |
+| `N_RANGE` | ein Eintrag `lo .. hi` eines `case`: `a` lo, `b` hi, `flags` `FLAG_INCLUSIVE` für `..=`, `cval` die Breite, die der Prüfer berechnet (M106) |
 | `N_LOCKED` | `val` Namens-ID der Sperre, `a` der Aufruf `lock_take(&sperre)`, `b` Rumpfkopf, `c` der Aufruf `lock_give(&sperre)` (M51) |
-| `N_BREAK`, `N_CONTINUE` | – |
+| `N_BREAK`, `N_CONTINUE` | `e` die Namens-ID des Labels, das sie nennen, 0 für die innerste Schleife (M105) |
 | `N_RETURN` | `a` Ausdruck oder 0 |
 | `N_EXPR` | `a` Ausdruck |
 | `T_NAME` | `val` Namens-ID |
@@ -162,8 +163,9 @@ einschließlich der Anweisungstrennung durch Zeilenumbrüche und der
 ### Test (`kernel/tamxl/tests/front_test.tmxl`)
 
 Lexer: ein Schnipsel, das jede Token-Art abdeckt, Schlüsselwörter gegenüber
-Bezeichnern, alle 30 Satzzeichen (längsten Treffer für `->`, `<-`, `..`, `<<`,
-`<=` prüfen), Zahlen in allen Formen, Escapes `\n \r \t \0 \\ \' \" \xNN`, ein
+Bezeichnern, alle 40 Satzzeichen (längsten Treffer für `->`, `<-`, `..`, `<<`,
+`<=` und seit M105 `<<=`, `>>=`, die übrigen zusammengesetzten Zuweisungen
+und `xor=` prüfen), Zahlen in allen Formen, Escapes `\n \r \t \0 \\ \' \" \xNN`, ein
 Kommentar, ein asm-Prozedurrumpf, Zeilenumbrüche in Klammern und die
 Fehlerfälle. Parser: kleine Programme bauen und den Baum ablaufen (Arten,
 Operanden, Listenlängen, Rangfolge wie `a & m == 0` → `BIN_EQ(BIN_BITAND(a,
@@ -446,7 +448,7 @@ large“). Kein Listing.
 
 Kapazitäten: 65536 Fixups, 16384 Labels und 32768 Label-Verweise je Prozedur,
 4096 Lokal-Offsets, 64 verschachtelte Schleifen, 4096 Blob- und
-Static-Offsets, 65536 Relokationen, 8192 Symbole.
+Static-Offsets, 65536 Relokationen, 32768 Symbole (seit M106).
 
 ### Code-Generator-Test (`kernel/tamxl/tests/gen_test.tmxl`)
 

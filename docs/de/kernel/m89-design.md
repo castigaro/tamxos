@@ -56,7 +56,7 @@ aarch64 `handed` zurück, und `kmain` hält an seiner Magic an.
 | `arch_boot_runtime` | nichts |
 | `arch_boot_interrupts` | den GIC, den Timer, den Empfangsinterrupt des UART, `serterm_listen(a64_uart_read)`, dann Interrupts an |
 | `arch_boot_procs`, `arch_boot_pci`, `arch_boot_cores` | nichts vor M89b, M90 und M89c |
-| `arch_selftest` | `vectors` (ein `brk`), `nx`, `gic` und `timer` |
+| `arch_selftest` | `vectors` (ein `brk`), `nx`, `gic`, `timer` und `serror` (1.25.1) |
 
 `arch_sleep` ist `wfi`, gefolgt von `msr daifclr, #3`. Die Hauptschleife
 sperrt Interrupts, bevor sie nach Arbeit sieht, und `wfi` wacht bei
@@ -292,6 +292,14 @@ Erholung.
   Fensters wird gefüllt.
 - Ein IRQ in EL1 geht an den GIC. War es der Timer, bekommt
   `a64_watchdog` (`proc_watchdog`) den Rahmen auch.
+- Der Kernel hält SErrors maskiert, ein Programm läuft mit ihnen
+  unmaskiert. Ein Busfehler, den der Zugriff eines Treibers anstehen
+  ließ, wird genommen, wenn der Kern das nächste Mal in ein Programm
+  springt, und hält den Kernel dort an, fern von seiner Ursache. Der
+  Selbsttest `serror` gibt sie auf dem ersten Kern nach einer Barriere
+  kurz frei: Ein anstehender wird gezählt, sein Syndrom geschrieben
+  (`kernel: a bus error was pending, esr …`), und die Prüfung schlägt
+  fehl (1.25.1).
 - Der Timer schreitet mit 1 kHz, und jeder zehnte Schritt ist ein Takt
   von `arch_ticks`. Eine Zeitscheibe endet also nach ihrem zweiten
   Schritt von 1 ms, wie auf x86. Ein Schritt, der verspätet kommt, zählt

@@ -182,7 +182,7 @@ try {
         Check ($log -match "(?m)^kernel: root disk mmc0 \(mmc card, TamFS 1064960-4194303, boot partition 8192\+1048576\)$") "the card's marked partition, grown to the card's end, makes it the root $what" $log
         Check ($log -match "(?m)^kernel: setup block of the install found$" -and $log -match "(?m)^kernel: file system formatted$") "the first boot takes the setup block and formats TamFS $what" $log
         Check ($log -match "(?m)^esp: mounted, \d+ KiB free$") "the boot partition is mounted as /boot $what" $log
-        Check ($log -match "(?m)^SELFTEST OK \(16 checks, 4 skipped\)$" -and $log -match "(?m)^selftest: disk ok$" -and $log -match "(?m)^selftest: fs ok$") "every selftest passes or is skipped, the card's disk and file system too $what" $log
+        Check ($log -match "(?m)^SELFTEST OK \(17 checks, 4 skipped\)$" -and $log -match "(?m)^selftest: serror ok$" -and $log -match "(?m)^selftest: disk ok$" -and $log -match "(?m)^selftest: fs ok$") "every selftest passes or is skipped, the card's disk and file system too $what" $log
         Check ($log -match "(?m)^TamXOs $([regex]::Escape($version)) booted$") "TamXOs $version booted $what" $log
         Check (Enter-Login $s $password) "tam logs in with the password of the setup block $what" (Get-Since $s)
 

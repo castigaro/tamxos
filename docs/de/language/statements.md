@@ -4,8 +4,9 @@
 
 Ein Prozedurrumpf ist ein Block von Anweisungen, normalerweise eine pro
 Zeile. TamXL kennt zwei Wege, eine lokale Variable einzuführen (`=` und
-`var`), genau einen Weg, etwas zu ändern (`<-`), Aufrufe, `if`, `match`, drei
-Schleifen, `break`, `continue` und `return`. Diese Seite beschreibt jede
+`var`), einen Weg, etwas zu ändern (`<-`, auch als zusammengesetzte
+Zuweisung wie `+=`), Aufrufe, `if`, `match`, drei Schleifen, die ein
+Label tragen dürfen, `break`, `continue` und `return`. Diese Seite beschreibt jede
 Anweisung; die Syntax steht in [grammar.md](grammar.md#anweisungen).
 
 ## Blöcke und Geltungsbereiche
@@ -82,8 +83,9 @@ var i: u64 = 20
 
 ## Mutation mit <-
 
-`target <- expr` ist die einzige Anweisung, die Speicher verändert. Das Ziel
-muss ein Place sein:
+`target <- expr` und seine zusammengesetzten Formen
+([unten](#zusammengesetzte-zuweisung)) sind die einzigen Anweisungen, die
+Speicher verändern. Das Ziel muss ein Place sein:
 
 | Ziel | Beispiel |
 | --- | --- |
@@ -131,8 +133,45 @@ Regeln:
 - Zuerst wird die Adresse des Ziels berechnet, dann der Wert, dann findet der
   Store statt.
 
-Es gibt keine zusammengesetzten Zuweisungen (`+=`) und keine
-Inkrementoperatoren.
+## Zusammengesetzte Zuweisung
+
+`target op= expr` (M105, ADR 0155) wirkt wie `target <- target op expr`,
+nur wird der Place einmal ausgewertet: sein Index, ein Aufruf darin und
+der Zeiger, über den er geht, werden ein einziges Mal ausgewertet.
+
+| Operator | Bedeutung |
+| --- | --- |
+| `+=`, `-=`, `*=`, `/=`, `%=` | Arithmetik |
+| `&=`, `\|=`, `xor=` | bitweise |
+| `<<=`, `>>=` | Schieben |
+
+```
+x += 1
+table[next_index()] *= 3       -- next_index läuft einmal
+p.len |= 0x100                 -- ein Big-Endian-Feld: getauscht beim Laden und Speichern
+```
+
+- Die Reihenfolge ist: die Adresse des Ziels, das Laden des Ziels, der
+  Wert, der Operator, das Kürzen auf die Breite des Ziels, der Store.
+- Das Ziel folgt den Regeln von `<-`: eine `var`-Variable, ein Static
+  oder ein Place hinter einem Zeiger, eines Arrays oder eines
+  Record-Place; ein `guarded`-Static nur in `locked`, ein
+  `shared`-Static nie direkt. Die Meldungen sind die von `<-`.
+- Der Operator folgt den Regeln von `target op expr`: beide Seiten vom
+  selben Ganzzahltyp (ein Schieben nimmt rechts jeden Ganzzahltyp),
+  `+ - * /` auch auf `f32` und `f64`, eine `secret`-Seite macht das
+  Ergebnis geheim, und Division durch oder von einem geheimen Wert wird
+  abgelehnt. Ziele vom Typ `bool`, Zeiger, `str` und Aggregate bekommen
+  die Meldung des Operators („+ needs two integers of the same type,
+  found bool and bool“). Ein Literal rechts nimmt den Typ des Ziels an.
+- Auf einem `mmio@`-Place ist es ein Laden und ein Speichern in dieser
+  Reihenfolge, auf einem `port@`-Place ein `in` und ein `out`; ein
+  Big-Endian-Feld tauscht seine Bytes bei beidem. In einem run-Programm
+  wird die Adresse einmal geprüft.
+- Ein schmaler Wert läuft um wie beim Operator: ein `u8` mit 100 hält
+  nach `+= 200` den Wert 44.
+- `xor=` ist ein Token: das Wort `xor`, direkt gefolgt von `=` und keinem
+  zweiten `=` ([lexical.md](lexical.md#operatoren-und-satzzeichen)).
 
 ## Aufrufe
 
@@ -211,16 +250,21 @@ proc area(s: @Shape) -> u64 in any
 end
 ```
 
-`match` liest eine Union. Das Subjekt ist ein Union-Place (`shape`,
-`holder.kind`, `shapes[i]`, `p^`) oder ein `@U`-, `frame@U`- oder Arena-`A@U`-Zeiger;
-alles andere ist „match needs a union or a pointer to one, found u64“. Das Subjekt
-wird einmal ausgewertet. Dann werden die Zweige in Quelltextreihenfolge
+`match` liest eine Union oder eine Ganzzahl oder ein `bool`
+([unten](#match-auf-ganzzahlen-und-bools)). Das Subjekt eines
+Union-`match` ist ein Union-Place (`shape`, `holder.kind`, `shapes[i]`,
+`p^`) oder ein `@U`-, `frame@U`- oder Arena-`A@U`-Zeiger; was weder das
+noch eine Ganzzahl oder ein `bool` ist, ist „match needs a union, an
+integer, a bool or a pointer to a union, found f64“. Das Subjekt wird
+einmal ausgewertet. Dann werden die Zweige in Quelltextreihenfolge
 probiert, und der erste, dessen Fall dem Tag entspricht, läuft; es gibt kein
 Durchfallen.
 
 - Jedes `case` benennt einen oder mehrere Fälle der Union des Subjekts
   („union 'Shape' has no case 'Square'“), und jeder Fall kommt im ganzen
-  `match` höchstens einmal vor („case 'Circle' is matched twice“).
+  `match` höchstens einmal vor („case 'Circle' is matched twice“). Ein
+  Eintrag, der kein Fallname ist, etwa eine Zahl oder ein Bereich, ist
+  „expected a case name“.
 - `case Neg, Nop then` führt einen Zweig für mehrere Fälle aus. Jeder
   aufgeführte Fall zählt für die Regeln zu Duplikaten und Vollständigkeit,
   und ein solcher Zweig kann nichts binden („a binding needs a single case“,
@@ -242,13 +286,73 @@ Der Checker kann nicht erkennen, ob eine Prozedur aus jedem Zweig
 zurückkehrt, also endet eine Prozedur mit Ergebnis weiterhin mit einem
 `return` ([declarations.md](declarations.md#proc)).
 
+## match auf Ganzzahlen und Bools
+
+```
+proc classify(c: u8) -> u64 in any
+    match c
+    case 'a' ..= 'z', 'A' ..= 'Z' then return 1
+    case '0' ..= '9' then return 2
+    case ' ', '\t' then return 3
+    else return 0
+    end
+    return 0
+end
+```
+
+`match` auf einem Wert eines Ganzzahltyps, eines benannten Ganzzahltyps
+oder von `bool` (M106, ADR 0156) führt den ersten Zweig aus, von dessen
+Einträgen einer den Wert hält. Ein Eintrag ist eine Konstante, `lo .. hi`
+(von `lo` bis `hi - 1`) oder `lo ..= hi` (von `lo` bis `hi`); `..=` ist
+ein Token ([lexical.md](lexical.md#operatoren-und-satzzeichen)).
+
+- Das Subjekt wird einmal in einen verborgenen Platz des Rahmens
+  ausgewertet; ein Big-Endian-Feld liest sich als sein `u16`- oder
+  `u32`-Wert. Ein `secret`-Subjekt ist „secret values cannot steer
+  control flow“.
+- Jeder Eintrag und beide Enden eines Bereichs sind Konstanten zur
+  Übersetzungszeit („expected a compile-time constant“) vom Typ des
+  Subjekts; ein Literal nimmt diesen Typ an, eine Konstante eines
+  benannten Typs muss von diesem benannten Typ sein („expected Small,
+  found i32“).
+- Ein Bereich hält mindestens einen Wert: `5 .. 5` und `6 ..= 5` sind
+  „empty range 5 .. 5“ und „empty range 6 ..= 5“. Vorzeichenbehaftete
+  Typen ordnen ihre Werte mit Vorzeichen: `-5 ..= -1` hält fünf Werte.
+- Kein Wert darf zweimal getroffen werden, in einem Zweig oder in zweien
+  („value 5 is matched twice“, mit dem kleinsten solchen Wert am Zweig
+  seines zweiten Eintrags).
+- Ohne `else` muss jeder Wert des Typs von einem Eintrag gehalten werden
+  („match does not cover 7“, mit dem kleinsten fehlenden Wert, mit
+  Vorzeichen bei einem vorzeichenbehafteten Typ, `true` oder `false` bei
+  einem `bool`). Mit `else` läuft dessen Block für die Werte, die kein
+  Eintrag hält, und es ist „else is unreachable: every value is covered“,
+  wenn es keine gibt. So deckt `0 ..= 255` ein `u8` und decken `true`
+  und `false` ein `bool`; ein `match` auf einem breiteren Typ endet
+  meist mit `else`.
+- Ein Zweig kann nichts binden: `case Some(v)` in einem solchen `match`
+  ist „a binding needs a union case“.
+- Die Zweige werden in Quelltextreihenfolge probiert, keiner fällt durch;
+  die Einträge eines Zweigs werden in ihrer Reihenfolge verglichen. M110
+  macht aus dichten `match` Sprungtabellen.
+
+```
+match level
+case LOW ..= -1 then n <- 1          -- LOW: eine Konstante des benannten Typs Level
+case 0 then n <- 2
+case 1 ..= HIGH then n <- 3
+else n <- 4
+end
+```
+
 ## while
 
 ```
 while com1[5] & LSR_THR_EMPTY == 0 do cpu.pause() end
 ```
 
-Die Bedingung ist ein `bool` und wird vor jedem Durchlauf ausgewertet.
+Die Bedingung ist ein `bool` und wird vor jedem Durchlauf ausgewertet. Wie
+`loop` und `for` darf ein `while` ein Label tragen
+([break und continue](#break-und-continue)).
 
 ## loop
 
@@ -268,7 +372,27 @@ end
 ```
 
 `for i in a .. b do ... end` führt den Rumpf für `i = a, a + 1, ..., b - 1`
-aus (ein halboffener Bereich); bei `a >= b` läuft er überhaupt nicht.
+aus (ein halboffener Bereich); bei `a >= b` läuft er überhaupt nicht. Drei
+Zusätze ändern den Bereich und die Richtung (M106, ADR 0156):
+
+| Form | Werte von `i` |
+| --- | --- |
+| `for i in a .. b` | `a, a + 1, …, b - 1` |
+| `for i in a ..= b` | `a, a + 1, …, b` |
+| `for i in a .. b by s` | `a, a + s, …`, solange unter `b` |
+| `for i in a ..= b by s` | `a, a + s, …`, solange nicht über `b` |
+| `for i in a .. b reverse` | `b - 1, b - 2, …, a` |
+| `for i in a ..= b reverse` | `b, b - 1, …, a` |
+| `for i in a ..= b by s reverse` | `b, b - s, …`, solange nicht unter `a` |
+
+```
+for c in 0 as u8 ..= 255 do          -- 256-mal: der Zähler läuft nie über
+    table[c] <- c
+end
+for i in 0 ..= n by 2 reverse do     -- n, n - 2, ..., bis 0 oder 1
+    s += i
+end
+```
 
 - Der Typ des Zählers ist der Typ von `a`; `b` muss denselben Typ haben. Ein
   Literal `a` ist ein `u64`, bei einer `u32`-Grenze schreibt man den Bereich
@@ -277,9 +401,19 @@ aus (ein halboffener Bereich); bei `a >= b` läuft er überhaupt nicht.
   verändert, woraus `b` berechnet wurde, ändert sich die Zahl der Durchläufe
   nicht.
 - `i` ist im Rumpf unveränderlich und nur dort sichtbar.
-- Die Schrittweite ist immer 1; es gibt keine umgekehrte oder
-  schrittweise Form. Bei `i32`- und `i64`-Zählern ist der Endetest
-  vorzeichenbehaftet.
+- `by s` nimmt eine Konstante `s` über 0 vom Typ des Zählers („for step
+  must be a constant above 0“); ohne sie ist der Schritt 1. `reverse`
+  durchläuft denselben Bereich von oben nach unten.
+- Der Bereich ist leer bei `a >= b` für `..` oder `a > b` für `..=`, also
+  laufen `for i in 0 .. 0 reverse` und `for i in 1 ..= 0` nicht. Bei
+  `i32`- und `i64`-Zählern vergleichen die Tests mit Vorzeichen.
+- Der Zähler läuft nie über: Nach dem Rumpf endet die Schleife, wenn
+  weniger als `s` Werte bis zum Ende des Bereichs übrig sind, also läuft
+  `for c in 0 as u8 ..= 255` 256-mal, und eine `reverse`-Schleife endet
+  bei `a`, auch bei 0 oder beim kleinsten `i64`.
+- `by` und `reverse` sind nur hinter dem Ende des Bereichs Wörter; als
+  Namen bleiben sie frei, auch als Ende des Bereichs
+  (`for i in 0 .. by do`).
 
 ```
 proc sum_below(n: u32) -> u64 in any
@@ -363,9 +497,36 @@ deklarierte `var`-Lokale heraus.
 ## break und continue
 
 `break` verlässt die innerste umgebende Schleife, `continue` beginnt ihren
-nächsten Durchlauf (bei `for` wird zuerst der Zähler erhöht). Außerhalb einer
-Schleife sind beide „break and continue need an enclosing loop“. Es gibt
-keine Labels.
+nächsten Durchlauf (bei `for` rückt zuerst der Zähler um seinen Schritt
+weiter, und die Schleife endet, wenn der Bereich durchlaufen ist). Außerhalb einer
+Schleife sind beide „break and continue need an enclosing loop“.
+
+Ein Label vor `while`, `loop` oder `for` benennt die Schleife (M105);
+`break name` und `continue name` verlassen oder fortsetzen dann diese
+umgebende Schleife statt der innersten:
+
+```
+outer: for i in 0 .. rows do
+    for j in 0 .. cols do
+        if cell(i, j) == 0 then continue outer end
+        if cell(i, j) == 9 then break outer end
+    end
+end
+```
+
+- Ein Label ist `name:` direkt vor `while`, `loop` oder `for` in derselben
+  Zeile; vor etwas anderem ist es der Parserfehler „a label stands before
+  while, loop or for“.
+- Labels haben je Prozedur einen eigenen Namensraum: eine lokale
+  Variable, ein Parameter oder eine Prozedur darf denselben Namen tragen.
+- `break name` und `continue name` beziehen sich auf die umgebende
+  Schleife dieses Namens („unknown loop label 'x'“); eine Schleife darf
+  das Label einer Schleife um sie herum nicht wiederholen („loop label
+  'x' is already used by an enclosing loop“), eine spätere Schleife darf
+  das Label wieder nutzen.
+- `locked` oder `enter` über ein Label zu verlassen wird wie ohne Label
+  abgelehnt („break and continue cannot leave locked m; the lock would
+  stay taken“).
 
 ## return
 
@@ -386,8 +547,10 @@ keine Labels.
 
 ## Nicht in der Sprache
 
-`defer`, `goto`, beschriftete Schleifen, zusammengesetzte Zuweisung und `++`
-gibt es nicht; `defer` ist für v1 geplant.
+`goto`, `++` und `--` gibt es nicht: benannte Schleifen und später
+`defer` decken ab, wofür `goto` dient, `--` beginnt einen Kommentar, und
+`x += 1` ist derselbe Code wie ein Inkrement (ADR 0155). `defer` kommt mit
+Roadmap 9 ([roadmap9.md](../roadmap9.md)).
 
 Siehe auch: [grammar.md](grammar.md) · [expressions.md](expressions.md) ·
 [checker.md](checker.md) · [codegen.md](codegen.md)

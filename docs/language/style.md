@@ -67,6 +67,11 @@ keeps them apart.
   `if shell_need_fs(s) then return end`.
 - Long expressions are broken inside parentheses, the only place where a
   newline does not end the statement.
+- New code changes a value in place with a compound assignment, `n += 1`
+  and `flags |= BIT`, instead of `n <- n + 1`; existing code keeps its
+  form, since a round does not rewrite code for a new feature (ADR 0155).
+- A label names a loop only where `break` or `continue` needs it, in
+  lower case like a local: `outer: for i in 0 .. n do`.
 
 ## Types and values
 

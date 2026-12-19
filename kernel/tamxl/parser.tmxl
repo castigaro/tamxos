@@ -758,6 +758,15 @@ proc ps_stmt_loop(line: u64) -> u64 in compile
     return ps_node(N_LOOP, line, body, 0, 0, 0)
 end
 
+-- Consumes the name s when it comes next, a word such as by or reverse that stays free as a name (M106).
+proc ps_eat_word(s: str) -> bool in compile
+    if ps_kind() == TOK_IDENT and name_is(ps_val(), s) then
+        ps_next()
+        return true
+    end
+    return false
+end
+
 proc ps_stmt_for(line: u64) -> u64 in compile
     ps_next()
     name = ps_ident()
@@ -765,47 +774,94 @@ proc ps_stmt_for(line: u64) -> u64 in compile
     if not ps_expect_kw(KW_IN) then return 0 end
     from = parse_expr()
     if from == 0 then return 0 end
-    if not ps_expect_punct(P_RANGE) then return 0 end
+    var flags: u64 = 0
+    if ps_eat_punct(P_RANGE_INCL) then
+        flags <- FLAG_INCLUSIVE
+    elif not ps_expect_punct(P_RANGE) then
+        return 0
+    end
     to = parse_expr()
     if to == 0 then return 0 end
+    -- by and reverse are words after the end of the range, where the expression stopped before a name (M106).
+    var step: u64 = 0
+    if ps_eat_word("by") then
+        step <- parse_expr()
+        if step == 0 then return 0 end
+    end
+    if ps_eat_word("reverse") then
+        flags <- flags | FLAG_REVERSE
+    end
     if not ps_expect_kw(KW_DO) then return 0 end
     body = parse_block()
     if ps_failed then return 0 end
     if not ps_expect_kw(KW_END) then return 0 end
     if not ps_end_of_statement() then return 0 end
-    return ps_node(N_FOR, line, from, to, body, name)
+    s = ps_node(N_FOR, line, from, to, body, name)
+    if s == 0 then return 0 end
+    ast_nodes[s].cval <- step
+    ps_set_flags(s, flags)
+    return s
 end
 
--- One arm of a match: case Name {, Name} [(binding)] then block; the case keyword is consumed and the names after the first become N_NAME nodes in a.
+-- One item of a case: an expression, or after .. or ..= an N_RANGE of two (M106).
+proc ps_case_item() -> u64 in compile
+    line = ps_line()
+    lo = parse_expr()
+    if lo == 0 then return 0 end
+    var flags: u64 = 0
+    if ps_eat_punct(P_RANGE_INCL) then
+        flags <- FLAG_INCLUSIVE
+    elif not ps_eat_punct(P_RANGE) then
+        return lo
+    end
+    hi = parse_expr()
+    if hi == 0 then return 0 end
+    r = ps_node(N_RANGE, line, lo, hi, 0, 0)
+    if r == 0 then return 0 end
+    ps_set_flags(r, flags)
+    return r
+end
+
+-- Whether an item is Case(name), which binds a union case's payload.
+proc ps_binding_item(item: u64) -> bool in compile
+    if ast_kind(item) != N_CALL then return false end
+    arg = ast_nodes[item].b as u64
+    return ast_kind(ast_nodes[item].a as u64) == N_NAME and arg != 0 and ast_kind(arg) == N_NAME and ast_next(arg) == 0
+end
+
+-- One arm of a match: case item {, item} then block; the case keyword is consumed, the items are a list in a, and a single item Case(name) becomes the name with the binding in cval.
 proc ps_match_arm(line: u64) -> u64 in compile
-    case_name = ps_ident()
-    if case_name == 0 then return 0 end
-    var extra: AstList
-    ast_list_clear(&extra)
-    while ps_eat_punct(P_COMMA) do
-        nline = ps_line()
-        other = ps_ident()
-        if other == 0 then return 0 end
-        nn = ps_node(N_NAME, nline, 0, 0, 0, other)
-        if nn == 0 then return 0 end
-        ast_list_append(&extra, nn)
+    var items: AstList
+    ast_list_clear(&items)
+    var count: u64 = 0
+    var binding = false
+    loop
+        item = ps_case_item()
+        if item == 0 then return 0 end
+        if ps_binding_item(item) then
+            binding <- true
+        end
+        ast_list_append(&items, item)
+        count <- count + 1
+        if not ps_eat_punct(P_COMMA) then break end
     end
     var bind: u64 = 0
     var flags: u64 = 0
-    if ps_eat_punct(P_LPAREN) then
-        if extra.head != 0 then
+    if binding then
+        if count > 1 then
             ps_error("a binding needs a single case")
             return 0
         end
-        bind <- ps_ident()
-        if bind == 0 then return 0 end
-        if not ps_expect_punct(P_RPAREN) then return 0 end
+        call = items.head
+        bind <- ast_nodes[ast_nodes[call].b as u64].val
+        ast_list_clear(&items)
+        ast_list_append(&items, ast_nodes[call].a as u64)
         flags <- FLAG_BINDS
     end
     if not ps_expect_kw(KW_THEN) then return 0 end
     body = parse_block()
     if ps_failed then return 0 end
-    arm = ps_node(N_CASE, line, extra.head, body, 0, case_name)
+    arm = ps_node(N_CASE, line, items.head, body, 0, 0)
     if arm == 0 then return 0 end
     n = ast_node(arm)
     n.cval <- bind
@@ -874,8 +930,54 @@ proc ps_stmt_simple(line: u64) -> u64 in compile
         if not ps_end_of_statement() then return 0 end
         return ps_node(N_ASSIGN, line, e, value2, 0, 0)
     end
+    op = ps_compound_op()
+    if op != 0 then
+        ps_next()
+        value3 = parse_expr()
+        if value3 == 0 then return 0 end
+        if not ps_end_of_statement() then return 0 end
+        return ps_node(N_ASSIGN, line, e, value3, 0, op)
+    end
     if not ps_end_of_statement() then return 0 end
     return ps_node(N_EXPR, line, e, 0, 0, 0)
+end
+
+-- The BIN_* operator of a compound assignment token such as += at the cursor, 0 when there is none (M105).
+proc ps_compound_op() -> u64 in any
+    if ps_kind() != TOK_PUNCT then return 0 end
+    p = ps_val()
+    if p == P_ADD_ASSIGN then return BIN_ADD end
+    if p == P_SUB_ASSIGN then return BIN_SUB end
+    if p == P_MUL_ASSIGN then return BIN_MUL end
+    if p == P_DIV_ASSIGN then return BIN_DIV end
+    if p == P_REM_ASSIGN then return BIN_REM end
+    if p == P_AND_ASSIGN then return BIN_BITAND end
+    if p == P_OR_ASSIGN then return BIN_BITOR end
+    if p == P_XOR_ASSIGN then return BIN_BITXOR end
+    if p == P_SHL_ASSIGN then return BIN_SHL end
+    if p == P_SHR_ASSIGN then return BIN_SHR end
+    return 0
+end
+
+-- name: before while, loop or for names the loop (M105); the label's name id goes into e.
+proc ps_stmt_labelled(line: u64) -> u64 in compile
+    label = ps_val()
+    ps_next()
+    ps_next()
+    var s: u64 = 0
+    if ps_is_kw(KW_WHILE) then
+        s <- ps_stmt_while(line)
+    elif ps_is_kw(KW_LOOP) then
+        s <- ps_stmt_loop(line)
+    elif ps_is_kw(KW_FOR) then
+        s <- ps_stmt_for(line)
+    else
+        ps_error("a label stands before while, loop or for")
+        return 0
+    end
+    if s == 0 then return 0 end
+    ast_nodes[s].e <- label as u32
+    return s
 end
 
 -- The call proc_name(&lock) of a locked statement.
@@ -933,6 +1035,9 @@ end
 
 proc parse_stmt() -> u64 in compile
     line = ps_line()
+    if ps_kind() == TOK_IDENT and ps_kind_at(1) == TOK_PUNCT and ps_val_at(1) == P_COLON then
+        return ps_stmt_labelled(line)
+    end
     if ps_kind() == TOK_IDENT and ps_kind_at(1) == TOK_IDENT and name_is(ps_val(), "locked") then
         return ps_stmt_locked(line)
     end
@@ -949,11 +1054,21 @@ proc parse_stmt() -> u64 in compile
         if k == KW_MATCH then return ps_stmt_match(line) end
         if k == KW_BREAK or k == KW_CONTINUE then
             ps_next()
-            if not ps_end_of_statement() then return 0 end
-            if k == KW_BREAK then
-                return ps_node(N_BREAK, line, 0, 0, 0, 0)
+            -- A name after break or continue is the label of the loop it leaves (M105).
+            var label: u64 = 0
+            if ps_kind() == TOK_IDENT then
+                label <- ps_val()
+                ps_next()
             end
-            return ps_node(N_CONTINUE, line, 0, 0, 0, 0)
+            if not ps_end_of_statement() then return 0 end
+            var kind = N_CONTINUE
+            if k == KW_BREAK then
+                kind <- N_BREAK
+            end
+            s = ps_node(kind, line, 0, 0, 0, 0)
+            if s == 0 then return 0 end
+            ast_nodes[s].e <- label as u32
+            return s
         end
         if k == KW_RETURN then return ps_stmt_return(line) end
     end

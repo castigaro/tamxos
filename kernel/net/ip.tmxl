@@ -1,6 +1,7 @@
 -- IPv4 without options or fragmentation: validates and dispatches received packets, builds and routes outgoing ones.
 
 use "config.tmxl"
+use "link.tmxl"
 use "checksum.tmxl"
 use "eth.tmxl"
 use "arp.tmxl"
@@ -31,6 +32,9 @@ const IP_FLAG_DF: u16 = 0x4000
 -- More-fragments flag and fragment offset; any bit set marks a fragment.
 const IP_FRAG_MASK: u16 = 0x3FFF
 const IP_BROADCAST: u32 = 0xFFFFFFFF
+-- The loop queue (M103): packets to the own address, delivered by the pump at most IP_LOOP_BURST per round.
+const IP_LOOP_SLOTS: u64 = 32
+const IP_LOOP_BURST: u64 = 64
 
 static ip_tx_buffer : [u8; ETH_MTU] in net
 static ip_next_id : u16 in net = 1
@@ -47,6 +51,14 @@ static ip_stat_not_us : u64 in net
 static ip_stat_proto : u64 in net
 -- Set while DHCP has no lease: UDP to any destination is delivered, since a server may send its offer to the offered address.
 static ip_dhcp_open : bool in net
+-- Packets to the own address wait here until the pump delivers them, never from inside ip_send, since a delivery runs TCP again and would overwrite the buffers of the send that queued it.
+static ip_loop_buf : [u8; IP_LOOP_SLOTS * ETH_MTU] in net
+static ip_loop_len : [u64; IP_LOOP_SLOTS] in net
+static ip_loop_head : u64 in net
+static ip_loop_tail : u64 in net
+static ip_loop_rx : [u8; ETH_MTU] in net
+static ip_stat_loop : u64 in net
+static ip_stat_loop_drop : u64 in net
 
 -- Default TCP hook until net_init connects tcp_input; it only counts the segment.
 proc ip_tcp_unset(src: u32, dst: u32, seg: @u8, len: u64) in net
@@ -120,6 +132,7 @@ proc ip_send(dst: u32, proto: u8, payload: @u8, len: u64) -> bool in net
         ip_stat_dropped <- ip_stat_dropped + 1
         return false
     end
+    if net_ip != 0 and dst == net_ip then return ip_loop_put(proto, payload, len) end
     var hop = net_gateway
     if ip_in_subnet(dst) then hop <- dst end
     var mac: [u8; 6]
@@ -139,8 +152,8 @@ proc ip_send_broadcast(src: u32, proto: u8, payload: @u8, len: u64) -> bool in n
     return ip_send_frame(&mac_broadcast[0], src, IP_BROADCAST, proto, payload, len)
 end
 
--- Builds the IPv4 header around payload and sends the packet to the Ethernet address mac.
-proc ip_send_frame(mac: @u8, src: u32, dst: u32, proto: u8, payload: @u8, len: u64) -> bool in net
+-- Builds the IPv4 header from src to dst around payload in ip_tx_buffer and returns the packet's length.
+proc ip_build(src: u32, dst: u32, proto: u8, payload: @u8, len: u64) -> u64 in net
     h = trust @IpHeader &ip_tx_buffer[0]
     h.ver_ihl <- IP_VER_IHL
     h.tos <- 0
@@ -155,9 +168,51 @@ proc ip_send_frame(mac: @u8, src: u32, dst: u32, proto: u8, payload: @u8, len: u
     h.dst <- dst
     h.checksum <- checksum(&ip_tx_buffer[0], IP_HEADER_LEN)
     mem.copy(&ip_tx_buffer[IP_HEADER_LEN], payload, len)
-    ok = eth_send(mac, ETHERTYPE_IPV4, &ip_tx_buffer[0], IP_HEADER_LEN + len)
+    return IP_HEADER_LEN + len
+end
+
+-- Builds the IPv4 header around payload and sends the packet to the Ethernet address mac.
+proc ip_send_frame(mac: @u8, src: u32, dst: u32, proto: u8, payload: @u8, len: u64) -> bool in net
+    n = ip_build(src, dst, proto, payload, len)
+    ok = eth_send(mac, ETHERTYPE_IPV4, &ip_tx_buffer[0], n)
     if ok then ip_stat_tx <- ip_stat_tx + 1 end
     return ok
+end
+
+-- Queues a packet from and to the own address for the pump and kicks it; false when the queue is full.
+proc ip_loop_put(proto: u8, payload: @u8, len: u64) -> bool in net
+    if ip_loop_tail - ip_loop_head >= IP_LOOP_SLOTS then
+        ip_stat_loop_drop <- ip_stat_loop_drop + 1
+        return false
+    end
+    n = ip_build(net_ip, net_ip, proto, payload, len)
+    slot = ip_loop_tail % IP_LOOP_SLOTS
+    mem.copy(&ip_loop_buf[slot * ETH_MTU], &ip_tx_buffer[0], n)
+    ip_loop_len[slot] <- n
+    ip_loop_tail <- ip_loop_tail + 1
+    atomic.store(&net_loop_wait, 1)
+    atomic.store(&net_kick, 1)
+    return true
+end
+
+-- Delivers up to max queued packets to the own address through ip_input, also those the deliveries queue; leaves the pump kicked while some wait and returns how many it delivered.
+proc ip_loop_poll(max: u64) -> u64 in net
+    var done: u64 = 0
+    while ip_loop_head != ip_loop_tail and done < max do
+        slot = ip_loop_head % IP_LOOP_SLOTS
+        n = ip_loop_len[slot]
+        mem.copy(&ip_loop_rx[0], &ip_loop_buf[slot * ETH_MTU], n)
+        ip_loop_head <- ip_loop_head + 1
+        ip_stat_loop <- ip_stat_loop + 1
+        ip_input(&ip_loop_rx[0], n)
+        done <- done + 1
+    end
+    if ip_loop_head == ip_loop_tail then
+        atomic.store(&net_loop_wait, 0)
+    else
+        atomic.store(&net_kick, 1)
+    end
+    return done
 end
 
 -- Target of tcp_output: sends a finished TCP segment to dst.

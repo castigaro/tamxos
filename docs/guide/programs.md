@@ -212,6 +212,28 @@ the wheel of the fingers; the keybar stays. Another window on top
 gives the fingers back to the desktop. `programs/fingers.tmxl` draws a
 square under each finger and logs `fingers: <n> down|up <x> <y>`.
 
+Since 1.25.0 programs can use TCP (ADR 0154): `sys_net_listen` on a
+port from 1024 on, `sys_net_accept`, `sys_net_connect` to an IPv4
+address that `sys_ip_parse` reads from its dotted text, `sys_net_send`
+and `sys_net_recv` of up to 64 KiB, `sys_net_close` (the peer gets all
+that was sent, then the end) and `sys_net_abort` (a reset at once),
+`sys_net_state` (`NET_CONNECTING`, `NET_OPEN`, `NET_PEER_CLOSED`,
+`NET_CLOSED`, `NET_LISTENING`), `sys_net_info` and `sys_net_addr`.
+Nothing waits: a call takes or gives what it can and answers 0
+otherwise, so a game asks once a frame and a tool sleeps between its
+rounds. The sockets belong to the program and close at its end. A
+program holds four connections and two listeners, all programs together
+six connections and four listeners; TamXOs' own ports (22, 80, 443,
+5900, 7) and a port anyone listens on are refused with `SYS_E_PORT`,
+the limits with `SYS_E_LIMIT`, a machine without a network with
+`SYS_E_NO_NET`. 127.0.0.1 and the machine's own address reach a
+program on the same machine. `net` in the shell shows every program's
+socket. `programs/pingpong.tmxl` shows them all: `start
+/programs/pingpong.tmxl serve 7300` echoes, `ask <ip> 7300 200` times
+round trips, `bulk <ip> 7300 1024` sends a MiB through the echo. In
+the container only port 7300 is reached from outside, as 7300, 7301
+for `tamxos-next` and 7302 for `tamxos-arm` on the Docker host.
+
 The kernel always keeps a reserve for itself and a share for admins
 (`mem` in the shell shows both): when plain users' programs have taken
 what is left, an admin's shell, `kill` and a login still work. A program

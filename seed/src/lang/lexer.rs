@@ -113,9 +113,10 @@ pub struct Token {
     pub line: u32,
 }
 
-const PUNCTS: [&str; 30] = [
-    "->", "<-", "..", "==", "!=", "<=", ">=", "<<", ">>", "+", "-", "*", "/", "%", "&", "|", "~", "^", "@", "(", ")", "[",
-    "]", ",", ":", ";", ".", "=", "<", ">",
+/// Longest first: `<<=` before `<<` and `<=`, `..=` before `..`, `+=` before `+`; `xor=` comes from the word `xor`.
+const PUNCTS: [&str; 40] = [
+    "<<=", ">>=", "..=", "->", "<-", "..", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "+", "-", "*",
+    "/", "%", "&", "|", "~", "^", "@", "(", ")", "[", "]", ",", ":", ";", ".", "=", "<", ">",
 ];
 
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -198,6 +199,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             if let Some((_, kw)) = KEYWORDS.iter().find(|(n, _)| *n == word) {
                 if *kw == Kw::Asm && was_line_start {
                     asm_header = true;
+                }
+                // `xor=` is one token when `=` follows the word directly and starts no `==`.
+                if *kw == Kw::Xor && b.get(i) == Some(&b'=') && b.get(i + 1) != Some(&b'=') {
+                    toks.push(Token { tok: Tok::Punct("xor="), line });
+                    i += 1;
+                    continue;
                 }
                 toks.push(Token { tok: Tok::Kw(*kw), line });
             } else {

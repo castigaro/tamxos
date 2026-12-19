@@ -19,7 +19,9 @@ sequences for the new forms are fixed here.
   names; a binding `(x)` after the list is a parse error ("a binding
   needs a single case"). Seed: `MatchArm.cases: Vec<String>` replaces
   `case`; port: `N_CASE` gets the extra names as a list of `N_NAME`
-  nodes in `a` (first extra), `val` stays the first case.
+  nodes in `a` (first extra), `val` stays the first case. Since M106
+  every item, the first included, is in `a`
+  ([m106-design.md](m106-design.md#tokens-and-nodes)).
 - Is-binding: in `parse_cast`, `is Ident` may be followed by `( Ident )`;
   seed `ExprKind::IsBind(Box<Expr>, String, String)`, port `N_IS` with
   `cval` = bound name id and `flags` bit 8 (`FLAG_BINDS`) set.

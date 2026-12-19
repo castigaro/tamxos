@@ -51,7 +51,10 @@ des Boards.
 `genet_start` in dieser Reihenfolge:
 
 1. anhalten, was der Bootloader laufen ließ: die Filter, den Empfang,
-   die DMA des Sendens, 10 ms, die DMA des Empfangs, den Sender;
+   die DMA des Sendens, 10 ms, die DMA des Empfangs, den Sender; Empfang
+   und Sender nur, wenn Bit 1 der RBUF-Leerung frei ist, denn nach einem
+   Start von der Karte steht der MAC noch im Reset, und seine Register
+   antworten mit einem Busfehler (1.25.1);
 2. der Reset-Puls des MAC, der MAC im Reset gehalten, die Zähler,
    Rahmen bis 1536 Byte, die Statusblöcke, die Interrupts maskiert, die
    Filterblöcke aus;

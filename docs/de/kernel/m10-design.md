@@ -22,6 +22,8 @@ Formen werden hier festgelegt.
   binding needs a single case“). Seed: `MatchArm.cases: Vec<String>` ersetzt
   `case`; Port: `N_CASE` erhält die zusätzlichen Namen als Liste von
   `N_NAME`-Knoten in `a` (erster zusätzlicher), `val` bleibt der erste Fall.
+  Seit M106 steht jeder Eintrag, auch der erste, in `a`
+  ([m106-design.md](m106-design.md#token-und-knoten)).
 - Is-Bindung: In `parse_cast` darf auf `is Ident` ein `( Ident )` folgen;
   Seed `ExprKind::IsBind(Box<Expr>, String, String)`, Port `N_IS` mit `cval` =
   Id des gebundenen Namens und gesetztem Bit 8 in `flags` (`FLAG_BINDS`).

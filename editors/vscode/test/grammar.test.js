@@ -114,6 +114,41 @@ test('asm proc bodies: mnemonics, registers, labels, and TamXL again after end',
   has(sw, 'arch_gate_run_trap', 'entity.name.function.tamxl');
 });
 
+test('compound assignments and loop labels', () => {
+  const src = 'proc f(p: @u64) in any\n    outer: for i in 0 .. 9 do\n        x += 1\n        p^ <<= 2\n        a xor= b\n        c = a xor b\n        d = a xor==b\n        if x then break outer end\n        if y then continue end\n        if z then break end\n    end\n    spin: loop\n        continue spin\n    end\nend\n';
+  has(src, 'outer:', 'entity.name.label.tamxl');
+  has(src, 'outer:', 'punctuation.separator.label.tamxl', 0, 5);
+  lacks(src, 'for i', 'entity.name.type.tamxl');
+  has(src, 'for i', 'keyword.control.loop.tamxl');
+  has(src, '+=', 'keyword.operator.assignment.compound.tamxl');
+  has(src, '<<=', 'keyword.operator.assignment.compound.tamxl');
+  has(src, '<<=', 'keyword.operator.assignment.compound.tamxl', 0, 2);
+  has(src, 'xor=', 'keyword.operator.assignment.compound.tamxl');
+  has(src, 'xor b', 'keyword.operator.word.tamxl');
+  has(src, 'xor==', 'keyword.operator.word.tamxl');
+  has(src, 'xor==', 'keyword.operator.comparison.tamxl', 0, 3);
+  has(src, 'break outer', 'keyword.control.tamxl');
+  has(src, 'outer end', 'entity.name.label.tamxl');
+  has(src, 'outer end', 'keyword.control.tamxl', 0, 6);
+  has(src, 'break end', 'keyword.control.tamxl', 0, 6);
+  lacks(src, 'break end', 'entity.name.label.tamxl', 0, 6);
+  has(src, 'continue end', 'keyword.control.tamxl', 0, 9);
+  has(src, 'spin:', 'entity.name.label.tamxl');
+  has(src, 'continue spin', 'entity.name.label.tamxl', 0, 9);
+});
+
+test('inclusive ranges, by and reverse, and the words as names', () => {
+  const src = 'proc f(n: u64, by: u64) in any\n    for i in 0 ..= n by 2 reverse do\n    end\n    for j in 0 .. 9 reverse do\n    end\n    for k in 0 .. by do\n    end\n    dy = by - 1\n    match n\n    case 1, 3 ..= 5 then\n    end\nend\n';
+  has(src, '..=', 'keyword.operator.range.tamxl');
+  has(src, '..=', 'keyword.operator.range.tamxl', 0, 2);
+  has(src, 'by 2', 'keyword.control.loop.tamxl');
+  has(src, 'reverse do', 'keyword.control.loop.tamxl');
+  has(src, 'reverse do', 'keyword.control.loop.tamxl', 1);
+  lacks(src, 'by do', 'keyword.control.loop.tamxl');
+  lacks(src, 'by - 1', 'keyword.control.loop.tamxl');
+  has(src, '3 ..= 5', 'keyword.operator.range.tamxl', 0, 2);
+});
+
 test('literals, comments and escapes', () => {
   const src = 'static com1 : port@u8 = 0x3F8   -- COM1\nconst M: u64 = 0b1010 + 1_000_000\nproc f() in any\n    shell_puts(s, "\\x1b[2J\\q")\n    c = \'\\n\'\n    x = 0X1F\n    a = b--c\nend\n';
   has(src, '0x3F8', 'constant.numeric.hex.tamxl');

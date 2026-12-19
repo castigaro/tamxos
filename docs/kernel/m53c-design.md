@@ -177,3 +177,10 @@ Before M53c, under the same load: the echo answered in 3.1 ms against
   (`t_main`); the drivers' tests probe the PCI part once from `kmain`
   and the rest on a model device `dev0` in the domain (`t_probe`,
   `e1000_start`, `igb_forget`, `rtl_forget`).
+- M103 (ADR 0154, [m103-design.md](m103-design.md)): `sock_listen_prog`,
+  `sock_unlisten_prog`, `sock_connect_prog`, `sock_abort`, `sock_info`
+  and `sock_addr` serve the programs' sockets of `kernel/netsys.tmxl`;
+  `sock_reserved` names TamXOs' own ports. `net_poll` delivers the
+  packets to the own address from IP's loop queue after the card's
+  frames (`ip_loop_poll`), and the socket calls wake an idle core while
+  some wait (`net_loop_wait`, `sock_loop_wake`).

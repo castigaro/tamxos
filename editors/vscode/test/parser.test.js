@@ -150,6 +150,27 @@ test('the lexer counts lines after asm bodies correctly and drops newlines insid
   assert.deepEqual(decl(info, 'b').params.map((p) => p.name), ['x', 'y']);
 });
 
+test('the lexer takes compound assignments as one token, xor= from the word, and leaves labels to the parser', () => {
+  const src = 'a <<= b >>= c += d -= e *= f /= g %= h &= i |= j xor= k xor == l xor==m <- n << o <= p\nouter: loop break outer end\n';
+  const puncts = lex(src).toks.filter((t) => t.t === 'punct' || t.t === 'kw').map((t) => t.v);
+  assert.deepEqual(puncts, ['<<=', '>>=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', 'xor=', 'xor', '==', 'xor', '==', '<-', '<<', '<=', ':', 'loop', 'break', 'end']);
+  const x = lex('a xor= b').toks.find((t) => t.v === 'xor=');
+  assert.equal(x.col, 2);
+  assert.equal(x.end, 6);
+  const info = parse('proc f(n: u64) -> u64\n    var t: u64 = 0\n    outer: for i in 0 .. n do\n        t += i\n        if t > 9 then break outer end\n    end\n    return t\nend\nproc g()\nend\n', 'x.tmxl');
+  assert.equal(decl(info, 'f').endLine, 7);
+  assert.deepEqual(decl(info, 'f').locals.map((l) => l.name), ['t', 'i']);
+  assert.equal(decl(info, 'g').line, 8);
+});
+
+test('the lexer takes ..= as one token, and a for with by and reverse declares its counter', () => {
+  const puncts = lex('a ..= b .. =c ..==d 0..=5').toks.filter((t) => t.t === 'punct').map((t) => t.v);
+  assert.deepEqual(puncts, ['..=', '..', '=', '..=', '=', '..=']);
+  const info = parse('proc f(n: u64) -> u64\n    var t: u64 = 0\n    for i in 0 ..= n by 2 reverse do\n        t += i\n    end\n    match t\n    case 0, 1 .. 9 then\n    else\n    end\n    return t\nend\n', 'x.tmxl');
+  assert.equal(decl(info, 'f').endLine, 10);
+  assert.deepEqual(decl(info, 'f').locals.map((l) => l.name), ['t', 'i']);
+});
+
 test('broken code: an unclosed procedure ends before the next declaration', () => {
   const info = parse('proc a() in any\n    if x then\n\nproc b() in any\nend\n', 'x.tmxl');
   const a = decl(info, 'a');

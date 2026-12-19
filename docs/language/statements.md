@@ -1,8 +1,9 @@
 # Statements
 
 A procedure body is a block of statements, normally one per line. TamXL
-has two ways to introduce a local (`=` and `var`), exactly one way to change
-something (`<-`), calls, `if`, `match`, three loops, `break`, `continue` and
+has two ways to introduce a local (`=` and `var`), one way to change
+something (`<-`, also as a compound assignment such as `+=`), calls, `if`,
+`match`, three loops that may carry a label, `break`, `continue` and
 `return`. This page describes each statement; the syntax is in
 [grammar.md](grammar.md#statements).
 
@@ -79,8 +80,8 @@ var i: u64 = 20
 
 ## Mutation with <-
 
-`target <- expr` is the only statement that changes memory. The target must
-be a place:
+`target <- expr` and its compound forms ([below](#compound-assignment))
+are the only statements that change memory. The target must be a place:
 
 | Target | Example |
 | --- | --- |
@@ -127,7 +128,44 @@ Rules:
 - The target's address is computed first, then the value, then the store
   happens.
 
-There are no compound assignments (`+=`) and no increment operators.
+## Compound assignment
+
+`target op= expr` (M105, ADR 0155) works like `target <- target op expr`,
+but the place is evaluated once: its index, a call in it and the
+pointer it goes through are evaluated a single time.
+
+| Operator | Meaning |
+| --- | --- |
+| `+=`, `-=`, `*=`, `/=`, `%=` | arithmetic |
+| `&=`, `\|=`, `xor=` | bitwise |
+| `<<=`, `>>=` | shifts |
+
+```
+x += 1
+table[next_index()] *= 3       -- next_index runs once
+p.len |= 0x100                 -- a big-endian field: swapped on load and store
+```
+
+- The order is: the target's address, the load of the target, the value,
+  the operator, the narrowing to the target's width, the store.
+- The target follows the rules of `<-`: a `var` local, a static or a
+  place behind a pointer, of an array or of a record place; a `guarded`
+  static only inside `locked`, a `shared` static never directly. The
+  messages are those of `<-`.
+- The operator follows the rules of `target op expr`: both sides of the
+  same integer type (a shift takes any integer type on the right), `+ -
+  * /` also on `f32` and `f64`, a `secret` side makes the result secret,
+  and division by or of a secret value is refused. `bool`, pointer, `str`
+  and aggregate targets get the operator's message ("+ needs two integers
+  of the same type, found bool and bool"). A literal on the right takes
+  the target's type.
+- On a `mmio@` place it is one load and one store in this order, on a
+  `port@` place one `in` and one `out`; a big-endian field swaps its bytes
+  on both. In a run program the address is checked once.
+- A narrow value wraps like the operator does: a `u8` at 100 after
+  `+= 200` holds 44.
+- `xor=` is one token: the word `xor` followed directly by `=` and no
+  second `=` ([lexical.md](lexical.md#operators-and-punctuation)).
 
 ## Calls
 
@@ -205,15 +243,20 @@ proc area(s: @Shape) -> u64 in any
 end
 ```
 
-`match` reads a union. The subject is a union place (`shape`,
-`holder.kind`, `shapes[i]`, `p^`) or a `@U`, `frame@U` or arena `A@U`
-pointer; anything else is "match needs a union or a pointer to one,
-found u64". The subject is evaluated once. Then the arms are tried in source order and the first
-whose case equals the tag runs; there is no fall-through.
+`match` reads a union, or an integer or a `bool`
+([below](#match-on-integers-and-bools)). The subject of a union match is
+a union place (`shape`, `holder.kind`, `shapes[i]`, `p^`) or a `@U`,
+`frame@U` or arena `A@U` pointer; anything that is neither this nor an
+integer or a `bool` is "match needs a union, an integer, a bool or a
+pointer to a union, found f64". The subject is evaluated once. Then the
+arms are tried in source order and the first whose case equals the tag
+runs; there is no fall-through.
 
 - Each `case` names one or more cases of the subject's union ("union
   'Shape' has no case 'Square'"), and every case appears at most once in
-  the whole `match` ("case 'Circle' is matched twice").
+  the whole `match` ("case 'Circle' is matched twice"). An item that is
+  not a case name, such as a number or a range, is "expected a case
+  name".
 - `case Neg, Nop then` runs one arm for several cases. Each listed case
   counts for the duplicate and coverage rules, and such an arm cannot
   bind ("a binding needs a single case", a parse error).
@@ -234,13 +277,69 @@ The checker cannot tell whether a procedure returns from every arm, so a
 procedure with a result still ends with a `return`
 ([declarations.md](declarations.md#proc)).
 
+## match on integers and bools
+
+```
+proc classify(c: u8) -> u64 in any
+    match c
+    case 'a' ..= 'z', 'A' ..= 'Z' then return 1
+    case '0' ..= '9' then return 2
+    case ' ', '\t' then return 3
+    else return 0
+    end
+    return 0
+end
+```
+
+`match` on a value of an integer type, a named integer type or `bool`
+(M106, ADR 0156) runs the first arm one of whose items holds the value.
+An item is a constant, `lo .. hi` (from `lo` up to `hi - 1`) or `lo ..=
+hi` (from `lo` up to `hi`); `..=` is one token
+([lexical.md](lexical.md#operators-and-punctuation)).
+
+- The subject is evaluated once into a hidden slot of the frame; a
+  big-endian field reads as its `u16` or `u32` value. A `secret` subject
+  is "secret values cannot steer control flow".
+- Every item and both ends of a range are compile-time constants
+  ("expected a compile-time constant") of the subject's type; a literal
+  takes that type, a constant of a named type must be of that named type
+  ("expected Small, found i32").
+- A range holds at least one value: `5 .. 5` and `6 ..= 5` are "empty
+  range 5 .. 5" and "empty range 6 ..= 5". Signed types order their
+  values signed: `-5 ..= -1` holds five values.
+- No value may be matched twice, in one arm or in two ("value 5 is matched
+  twice", naming the smallest such value at the arm of its second item).
+- Without `else`, every value of the type must be held by an item
+  ("match does not cover 7", naming the smallest missing value, signed for
+  a signed type, `true` or `false` for a `bool`). With `else`, its block
+  runs for the values no item holds, and it is "else is unreachable:
+  every value is covered" when there are none. So `0 ..= 255` covers a
+  `u8` and `true` and `false` cover a `bool`; a match on a wider type
+  usually ends with `else`.
+- An arm cannot bind: `case Some(v)` in such a match is "a binding needs a
+  union case".
+- The arms are tried in source order and none falls through; the items
+  of an arm are compared in their order. M110 turns dense matches into
+  jump tables.
+
+```
+match level
+case LOW ..= -1 then n <- 1          -- LOW: a constant of the named type Level
+case 0 then n <- 2
+case 1 ..= HIGH then n <- 3
+else n <- 4
+end
+```
+
 ## while
 
 ```
 while com1[5] & LSR_THR_EMPTY == 0 do cpu.pause() end
 ```
 
-The condition is a `bool`, evaluated before each iteration.
+The condition is a `bool`, evaluated before each iteration. Like `loop`
+and `for`, a `while` may carry a label
+([break and continue](#break-and-continue)).
 
 ## loop
 
@@ -259,7 +358,27 @@ end
 ```
 
 `for i in a .. b do ... end` runs the body for `i = a, a + 1, ..., b - 1`
-(a half-open range); it does not run at all when `a >= b`.
+(a half-open range); it does not run at all when `a >= b`. Three
+additions change the range and the order (M106, ADR 0156):
+
+| Form | Values of `i` |
+| --- | --- |
+| `for i in a .. b` | `a, a + 1, …, b - 1` |
+| `for i in a ..= b` | `a, a + 1, …, b` |
+| `for i in a .. b by s` | `a, a + s, …` while below `b` |
+| `for i in a ..= b by s` | `a, a + s, …` while not above `b` |
+| `for i in a .. b reverse` | `b - 1, b - 2, …, a` |
+| `for i in a ..= b reverse` | `b, b - 1, …, a` |
+| `for i in a ..= b by s reverse` | `b, b - s, …` while not below `a` |
+
+```
+for c in 0 as u8 ..= 255 do          -- 256 times: the counter never wraps
+    table[c] <- c
+end
+for i in 0 ..= n by 2 reverse do     -- n, n - 2, ..., down to 0 or 1
+    s += i
+end
+```
 
 - The counter's type is the type of `a`; `b` must have the same type. A
   literal `a` is a `u64`, so with a `u32` limit the range is written
@@ -267,8 +386,18 @@ end
 - `a` and `b` are evaluated once, before the first iteration; changing what
   `b` was computed from does not change the number of iterations.
 - `i` is immutable inside the body and visible only there.
-- The step is always 1; there is no reverse or stepped form. For `i32` and
-  `i64` counters the end test is signed.
+- `by s` takes a constant `s` above 0 of the counter's type ("for step
+  must be a constant above 0"); without it the step is 1. `reverse` runs
+  the same range from its top down.
+- The range is empty when `a >= b` for `..` or `a > b` for `..=`, so
+  `for i in 0 .. 0 reverse` and `for i in 1 ..= 0` do not run. For `i32`
+  and `i64` counters the comparisons are signed.
+- The counter never wraps: after the body the loop ends when fewer than
+  `s` values are left to the end of the range, so `for c in 0 as u8 ..=
+  255` runs 256 times and a `reverse` loop ends at `a`, also at 0 or at
+  the smallest `i64`.
+- `by` and `reverse` are words only after the end of the range; they stay
+  free as names, also as the range's end (`for i in 0 .. by do`).
 
 ```
 proc sum_below(n: u32) -> u64 in any
@@ -348,8 +477,35 @@ usable; values come out through `var` locals declared before.
 ## break and continue
 
 `break` leaves the innermost enclosing loop, `continue` starts its next
-iteration (for `for`, the counter is incremented first). Outside a loop both
-are "break and continue need an enclosing loop". There are no labels.
+iteration (for `for`, the counter moves by its step first, and the loop
+ends when the range is done). Outside a loop both
+are "break and continue need an enclosing loop".
+
+A label before `while`, `loop` or `for` names the loop (M105); `break
+name` and `continue name` then leave or continue that enclosing loop
+instead of the innermost one:
+
+```
+outer: for i in 0 .. rows do
+    for j in 0 .. cols do
+        if cell(i, j) == 0 then continue outer end
+        if cell(i, j) == 9 then break outer end
+    end
+end
+```
+
+- A label is `name:` directly before `while`, `loop` or `for` on the same
+  line; before anything else it is the parser's "a label stands before
+  while, loop or for".
+- Labels have a name space of their own per procedure: a local, a
+  parameter or a procedure may carry the same name.
+- `break name` and `continue name` refer to the enclosing loop of that
+  name ("unknown loop label 'x'"); a loop cannot repeat the label of a
+  loop around it ("loop label 'x' is already used by an enclosing loop"),
+  but a loop after it may use the label again.
+- Leaving `locked` or `enter` through a label is refused as without one
+  ("break and continue cannot leave locked m; the lock would stay
+  taken").
 
 ## return
 
@@ -369,8 +525,10 @@ alone leaves a procedure without one.
 
 ## Not in the language
 
-`defer`, `goto`, labeled loops, compound assignment and `++` do not exist;
-`defer` is planned for v1.
+`goto`, `++` and `--` do not exist: labelled loops and, later, `defer`
+cover what `goto` is used for, `--` starts a comment, and `x += 1` is the
+same code as an increment (ADR 0155). `defer` comes with roadmap 9
+([roadmap9.md](../roadmap9.md)).
 
 See also: [grammar.md](grammar.md) · [expressions.md](expressions.md) ·
 [checker.md](checker.md) · [codegen.md](codegen.md)

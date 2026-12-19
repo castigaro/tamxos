@@ -1,4 +1,4 @@
--- The sockets of the domain net for code outside it (ADR 0071): SSH, the web desktop, the access switches and the shell reach TCP, UDP and TLS only through these procedures, each entering net for one call.
+-- The sockets of the domain net for code outside it (ADR 0071): SSH, the web desktop, the access switches, the shell and the programs' sockets (M103) reach TCP, UDP and TLS only through these procedures, each entering net for one call.
 
 use "net.tmxl"
 use "tlssock.tmxl"
@@ -39,7 +39,33 @@ proc net_sock_peer_closed(h: u64) -> bool in net
     return tcp_peer_closed(h)
 end
 
+-- Resets a TCP connection and frees its slot; a TLS socket is left alone.
+proc net_sock_abort(h: u64) in net
+    if h & TLSSOCK_FLAG != 0 and h != TCP_NONE then return end
+    slot = tcp_slot(h)
+    if slot != TCP_NONE then tcp_abort(slot) end
+end
+
+-- A TCP connection's details; false for a TLS socket and a stale handle.
+proc net_sock_info(h: u64, out: @TcpInfo) -> bool in net
+    if h & TLSSOCK_FLAG != 0 and h != TCP_NONE then
+        mem.set(trust @u8 out, 0, sizeof(TcpInfo))
+        return false
+    end
+    return tcp_info(h, out)
+end
+
 -- Outside net.
+
+-- TamXOs' own ports, which its services take connections on whatever access says: SSH, the web desktop, the native viewer and the echo; no program listens there and no guest gets them forwarded.
+proc sock_reserved(port: u64) -> bool in any
+    return port == 22 or port == 80 or port == 443 or port == 5900 or port == 7
+end
+
+-- Wakes a sleeping core to pump while packets wait in IP's loop queue, so a connection to the own address moves before the first core's next round.
+proc sock_loop_wake() in any
+    if atomic.load(&net_loop_wait) != 0 then net_send_wake() end
+end
 
 -- The next pending connection on port, SOCK_NONE when none waits.
 proc sock_accept(port: u16) -> u64 in any
@@ -64,6 +90,7 @@ proc sock_recv(h: u64, buf: @u8, max: u64) -> u64 in any
     enter net do
         n <- net_sock_recv(h, buf, max)
     end
+    sock_loop_wake()
     return n
 end
 
@@ -73,7 +100,11 @@ proc sock_send(h: u64, data: @u8, len: u64) -> u64 in any
     enter net do
         n <- net_sock_send(h, data, len)
     end
-    if n != 0 and h & TLSSOCK_FLAG != 0 then net_send_wake() end
+    if n != 0 and h & TLSSOCK_FLAG != 0 then
+        net_send_wake()
+    else
+        sock_loop_wake()
+    end
     return n
 end
 
@@ -90,6 +121,24 @@ proc sock_close(h: u64) in any
     enter net do
         net_sock_close(h)
     end
+    sock_loop_wake()
+end
+
+-- Resets a TCP connection at once and frees its slot (M103); nothing for a TLS socket.
+proc sock_abort(h: u64) in any
+    enter net do
+        net_sock_abort(h)
+    end
+    sock_loop_wake()
+end
+
+-- A TCP connection's details (M103); false with the state TCP_CLOSED for a stale handle.
+proc sock_info(h: u64, out: @TcpInfo) -> bool in any
+    var ok = false
+    enter net do
+        ok <- net_sock_info(h, out)
+    end
+    return ok
 end
 
 proc sock_state(h: u64) -> u64 in any
@@ -128,6 +177,37 @@ proc sock_listening(port: u16) -> bool in any
         on <- tcp_listening(port)
     end
     return on
+end
+
+-- Listens on port for a program (M103): TCP_LISTEN_OK, TCP_LISTEN_TAKEN while anyone listens there, TCP_LISTEN_FULL without room.
+proc sock_listen_prog(port: u16) -> u64 in any
+    var r = TCP_LISTEN_FULL
+    enter net do
+        r <- tcp_listen_new(port, true)
+    end
+    return r
+end
+
+-- Ends a program's listening on port and resets the connections there that nobody accepted.
+proc sock_unlisten_prog(port: u16) in any
+    enter net do
+        tcp_unlisten_drop(port)
+    end
+    sock_loop_wake()
+end
+
+-- Opens a connection for a program to ip:port, 127.0.0.0/8 meaning the own address; SOCK_NONE without a card or an address and beyond the programs' share of the slots.
+proc sock_connect_prog(ip: u32, port: u16) -> u64 in any
+    var h = SOCK_NONE
+    enter net do
+        if net_up and net_ip != 0 then
+            var to = ip
+            if ip >> 24 == 127 then to <- net_ip end
+            h <- tcp_connect_prog(to, port)
+        end
+    end
+    sock_loop_wake()
+    return h
 end
 
 -- Switches the UDP echo on port 7.
@@ -175,6 +255,15 @@ proc sock_ip() -> u32 in any
     var ip: u32 = 0
     enter net do
         ip <- net_ip
+    end
+    return ip
+end
+
+-- The address programs see (M103): the stack's while a card runs it, else 0.
+proc sock_addr() -> u32 in any
+    var ip: u32 = 0
+    enter net do
+        if net_up then ip <- net_ip end
     end
     return ip
 end

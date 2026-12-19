@@ -49,7 +49,14 @@ Die Reihe ist vollständig. Spätere Sprachmerkmale haben keine eigene
 Lektion; das Sprachhandbuch legt sie fest, darunter Gleitkommazahlen,
 `f64` und `f32` mit [`lib/math.tmxl`](../../../lib/math.tmxl) (M80,
 [types.md](../language/types.md#gleitkommazahlen),
-[intrinsics.md](../language/intrinsics.md#float)).
+[intrinsics.md](../language/intrinsics.md#float)), sowie die
+zusammengesetzte Zuweisung wie `+=` und benannte Schleifen mit
+`break name` und `continue name` (M105,
+[statements.md](../language/statements.md#zusammengesetzte-zuweisung)),
+und `match` auf Ganzzahlen und Bools mit Werten und Bereichen, `..=`
+und `for` mit `by` und `reverse` (M106,
+[statements.md](../language/statements.md#match-auf-ganzzahlen-und-bools)).
+Die Runden von [Roadmap 9](../roadmap9.md) bringen die übrigen.
 
 ## Übungen und Lösungen
 

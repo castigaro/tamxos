@@ -225,13 +225,16 @@ pub struct Stmt {
 #[derive(Clone, Debug)]
 pub enum StmtKind {
     Bind { name: String, ty: Option<TypeExpr>, value: Option<Expr>, mutable: bool },
-    Assign { target: Expr, value: Expr },
+    /// `target <- value`, or with `op` the compound `target op= value` (M105), which evaluates the place once.
+    Assign { target: Expr, value: Expr, op: Option<BinOp> },
     If { arms: Vec<(Expr, Vec<Stmt>)>, otherwise: Option<Vec<Stmt>> },
-    While { cond: Expr, body: Vec<Stmt> },
-    Loop { body: Vec<Stmt> },
-    For { name: String, from: Expr, to: Expr, body: Vec<Stmt> },
-    Break,
-    Continue,
+    /// A loop's `label` is the name written before it, which `break` and `continue` may name (M105).
+    While { cond: Expr, body: Vec<Stmt>, label: Option<String> },
+    Loop { body: Vec<Stmt>, label: Option<String> },
+    /// `for name in from .. to`, or with `inclusive` `from ..= to`, with an optional constant `step` after `by` and `reverse` running from the top down (M106).
+    For { name: String, from: Expr, to: Expr, inclusive: bool, step: Option<Expr>, reverse: bool, body: Vec<Stmt>, label: Option<String> },
+    Break(Option<String>),
+    Continue(Option<String>),
     Return(Option<Expr>),
     Expr(Expr),
     Match { subject: Expr, arms: Vec<MatchArm>, otherwise: Option<Vec<Stmt>> },
@@ -239,14 +242,22 @@ pub enum StmtKind {
     Locked { lock: String, take: Expr, give: Expr, body: Vec<Stmt>, domain: bool },
 }
 
-/// One `case` of a `match` with one or more case names; `id` keys the slot of its binding, which needs a single case.
+/// One `case` of a `match` with one or more items; `id` keys the slot of its binding, which needs a single case.
 #[derive(Clone, Debug)]
 pub struct MatchArm {
     pub id: ExprId,
-    pub cases: Vec<String>,
+    pub items: Vec<CaseItem>,
     pub bind: Option<String>,
     pub body: Vec<Stmt>,
     pub line: u32,
+}
+
+/// An item of a `case`: a case name of a union, or a constant with an optional end of a range, `lo .. hi` or with `inclusive` `lo ..= hi` (M106).
+#[derive(Clone, Debug)]
+pub struct CaseItem {
+    pub lo: Expr,
+    pub hi: Option<Expr>,
+    pub inclusive: bool,
 }
 
 #[derive(Clone, Debug)]

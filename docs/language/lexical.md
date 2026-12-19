@@ -95,6 +95,9 @@ There are 39 keywords. All are reserved everywhere.
 | Literals | `true` `false` |
 
 `in` serves both `for i in a .. b` and the context clause `proc f() in irq`.
+`by` and `reverse` after the range of a `for` (M106) are no keywords:
+they are words only there and stay free as names everywhere, like
+`locked`, `enter`, `shared` and `guarded`.
 `union`, `match`, `case` and `is` were added in M9 (keywords 34 to 37),
 `type` in M10 (keyword 38) and `arena` in M14 (keyword 39); code that
 used one of them as a name must rename it ("expected a name, found
@@ -213,7 +216,9 @@ The lexer matches the longest punctuation first:
 | --- | --- |
 | `->` | result type of a procedure or procedure type |
 | `<-` | mutation `target <- value` |
-| `..` | half-open range in `for` |
+| `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `<<=` `>>=` `xor=` | compound assignment `target += value` (M105) |
+| `..` | half-open range in `for` and in the items of `match` |
+| `..=` | inclusive range in `for` and in the items of `match` (M106) |
 | `==` `!=` `<` `<=` `>` `>=` | comparisons |
 | `<<` `>>` | shifts |
 | `+` `-` `*` `/` `%` | arithmetic (`-` is also unary minus) |
@@ -228,7 +233,14 @@ The lexer matches the longest punctuation first:
 | `(` `)` `[` `]` | grouping, calls, parameters; indexing, arrays |
 
 Because `<-` is matched before `<`, `a<-1` is the mutation `a <- 1`, not a
-comparison with `-1`; write `a < -1`. A lone `!` is not a token (`not` is
+comparison with `-1`; write `a < -1`. In the same way `<<=` and `>>=` are
+matched before `<<`, `<=`, `>>` and `>=`, `..=` before `..`, and `+=`
+before `+`, so `0..=5` is one range. `xor=` is
+one token when `=` follows the word `xor` directly and starts no `==`:
+`a xor= b` assigns, while in `a xor==b`, `a xor == b` and `a xor = b` the
+word stays the keyword `xor`.
+None of these marks was valid outside strings, comments and asm bodies
+before, so no program changes its meaning. A lone `!` is not a token (`not` is
 the logical negation), and `{ } $ # ?` do not occur in TamXL outside
 comments, strings and asm bodies.
 

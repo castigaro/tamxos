@@ -98,14 +98,15 @@ Lists are linked through `next`; a node is in at most one list.
 | `N_EMBED` | `val` path string reference |
 | `N_ARRAYLIT` | `a` first item |
 | `N_BIND` | `val` name id, `a` type node or 0, `b` value or 0, `flags` `FLAG_MUTABLE` for `var` |
-| `N_ASSIGN` | `a` target, `b` value |
+| `N_ASSIGN` | `a` target, `b` value, `val` the `BIN_*` of a compound assignment such as `+=`, 0 for `<-` (M105) |
 | `N_IF` | `a` first `N_ARM`, `b` else body head, `flags` `FLAG_HAS_ELSE` |
 | `N_ARM` | `a` condition, `b` body head |
-| `N_WHILE` | `a` condition, `b` body head |
-| `N_LOOP` | `a` body head |
-| `N_FOR` | `val` name id, `a` from, `b` to, `c` body head |
+| `N_WHILE` | `a` condition, `b` body head, `e` the label's name id or 0 (M105) |
+| `N_LOOP` | `a` body head, `e` the label's name id or 0 |
+| `N_FOR` | `val` name id, `a` from, `b` to, `c` body head, `e` the label's name id or 0, `cval` the step's node or 0, `flags` `FLAG_INCLUSIVE` and `FLAG_REVERSE` (M106) |
+| `N_RANGE` | an item `lo .. hi` of a `case`: `a` lo, `b` hi, `flags` `FLAG_INCLUSIVE` for `..=`, `cval` the width the checker computes (M106) |
 | `N_LOCKED` | `val` the lock's name id, `a` the call `lock_take(&lock)`, `b` body head, `c` the call `lock_give(&lock)` (M51) |
-| `N_BREAK`, `N_CONTINUE` | – |
+| `N_BREAK`, `N_CONTINUE` | `e` the name id of the label they name, 0 for the innermost loop (M105) |
 | `N_RETURN` | `a` expr or 0 |
 | `N_EXPR` | `a` expr |
 | `T_NAME` | `val` name id |
@@ -160,7 +161,8 @@ including statement separation by newlines and the `describe` texts in
 ### Test (`kernel/tamxl/tests/front_test.tmxl`)
 
 Lexer: a snippet covering every token kind, keywords versus identifiers,
-all 30 puncts (check longest match for `->`, `<-`, `..`, `<<`, `<=`),
+all 40 puncts (check longest match for `->`, `<-`, `..`, `<<`, `<=`, and
+since M105 `<<=`, `>>=`, the other compound assignments and `xor=`),
 numbers in all forms, escapes `\n \r \t \0 \\ \' \" \xNN`, a comment, an
 asm proc body, parenthesized newlines, and the error cases. Parser: build
 small programs and walk the tree (kinds, operands, list lengths,
@@ -437,7 +439,7 @@ with "32-bit absolute fixup out of range", `patch_entry_bss_count` with
 
 Capacities: 65536 fixups, 16384 labels and 32768 label references per
 procedure, 4096 local offsets, 64 nested loops, 4096 blob and static
-offsets, 65536 relocations, 8192 symbols.
+offsets, 65536 relocations, 32768 symbols (since M106).
 
 ### Code generator test (`kernel/tamxl/tests/gen_test.tmxl`)
 

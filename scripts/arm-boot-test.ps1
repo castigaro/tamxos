@@ -213,13 +213,14 @@ function Test-Boot([string]$log, $run, [string]$what) {
         foreach ($t in @("pci", "nic", "disk", "fs", "link", "icmp")) {
             Check ($log -match "(?m)^selftest: $t ok$") "the $t selftest passes $what" $log
         }
-        $summary = "20 checks"
+        $summary = "21 checks"
     } else {
         foreach ($t in @("pci", "nic", "disk", "fs")) {
             Check ($log -match "(?m)^selftest: $t skipped, no pci$") "the $t selftest is skipped without a PCI device $what" $log
         }
-        $summary = if ($run.Cpus -gt 1) { "14 checks, 6 skipped" } else { "13 checks, 7 skipped" }
+        $summary = if ($run.Cpus -gt 1) { "15 checks, 6 skipped" } else { "14 checks, 7 skipped" }
     }
+    Check ($log -match "(?m)^selftest: serror ok$") "no bus error is pending at boot $what" $log
     Check ($log -match "(?m)^SELFTEST OK \($summary\)$") "every selftest passes or is skipped $what" $log
     Check ($log -match "(?m)^TamXOs $([regex]::Escape($version)) booted$") "TamXOs $version booted $what" $log
     if ($run.Disk) {

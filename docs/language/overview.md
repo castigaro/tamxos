@@ -22,7 +22,7 @@ right.
 | [grammar.md](grammar.md) | the whole grammar in EBNF, operator precedence, parser errors |
 | [types.md](types.md) | integers, named integer types, `bool`, pointers and spaces, `frame@`, `str`, records, tagged unions, arrays, procedure types, contexts, arenas and lifetimes, big-endian storage, `secret` values |
 | [declarations.md](declarations.md) | `use`, `type`, `record`, `union`, `const`, `static` and initializers, roots, `arena`, `proc`, `kmain`, `asm proc`, `handler`, `handler_stubs`, `kernel_end`, `sys_services`, `sys_low`, `sys_high`, `sys_trap` |
-| [statements.md](statements.md) | `=` and `var`, mutation with `<-`, calls, `if` with the is-binding, `match` with multi-case arms, `while`, `loop`, `for`, `locked`, `enter`, `break`, `continue`, `return` |
+| [statements.md](statements.md) | `=` and `var`, mutation with `<-`, calls, `if` with the is-binding, `match` with multi-case arms and on integers and bools with ranges, `while`, `loop`, `for` with `..=`, `by` and `reverse`, `locked`, `enter`, `break`, `continue`, `return` |
 | [expressions.md](expressions.md) | literal typing, operators, places and `&`, calls, union literals, `is`, `as`, `trust`, secret propagation, `sizeof`, `embed`, constant folding |
 | [checker.md](checker.md) | what the checker enforces and what not, including exhaustive `match`, named integer types, arenas and lifetimes, constant indices and the restricted mode of run programs, with every error message |
 | [codegen.md](codegen.md) | calling convention, stack frames, loads and stores per space, union layout, `match`, `is` and the is-binding, arenas, the `sys.write` call, the sandbox checks of run programs, entry stubs, image layout, known issues |
@@ -104,7 +104,8 @@ allowed and counted. See [types.md](types.md#arenas-and-lifetimes).
 
 Everything else is a conventional core: `=` binds a name, `<-` is the only
 mutation, records, arrays and unions live in memory and are reached through
-places and pointers, `match` reads a union and covers every case, and the
+places and pointers, `match` reads a union, an integer or a bool and covers
+every case or value, and the
 language never allocates on its own – an arena hands out memory only
 through `arena.new`.
 
@@ -193,15 +194,24 @@ Done since the first version: interrupt handlers (M1), big-endian storage
 types (M2), `frame@` pointers (M5), `secret` values (M8), tagged unions with
 `match` and `is` (M9, ADR 0014), named integer types, multi-case arms and
 the is-binding (M10, ADR 0015), the restricted mode and `sys.write` (M11,
-ADR 0016), arenas with lifetimes (M14, ADR 0020). Still deferred:
+ADR 0016), arenas with lifetimes (M14, ADR 0020), compound assignment
+and labelled loops (M105, ADR 0155), `match` on integers and bools with
+ranges, `..=` and `for` with `by` and `reverse` (M106, ADR 0156). Still
+deferred, each with its round
+of [roadmap 9](../roadmap9.md) (ADR 0155):
 
-- nested lifetimes; a table emptied within one lifetime stays a plain
-  array with a counter (ADR 0020);
-- the intrinsics `mul_wide` and `add_carry` (planned with M3, not
-  implemented);
-- modules with their own namespaces, slices as values, `defer`, generics,
-  and methods (v1);
-- closures and operator overloading (never in the seed).
+- nested lifetimes and arenas with memory at run time (M122); a table
+  emptied within one lifetime stays a plain array with a counter
+  (ADR 0020);
+- the integer intrinsics `int.*`, which take the place of the planned
+  `mul_wide` and `add_carry` (M109);
+- modules with their own namespaces (M115), slices (M113), `defer`
+  (M116), generics (M117, M118) and methods (M114);
+- closures only as nested procedures that do not escape (M120), and
+  operators only for records and unions (M121).
+
+What the language leaves out for good, with the reasons, is in
+ADR 0155.
 
 See also: `docs/decisions/0001-language-direction.md` ·
 `docs/decisions/0002-codegen-strategy.md` ·
@@ -210,4 +220,6 @@ See also: `docs/decisions/0001-language-direction.md` ·
 `docs/decisions/0014-tagged-unions.md` ·
 `docs/decisions/0015-index-types-and-match-forms.md` ·
 `docs/decisions/0016-safe-run.md` · `docs/decisions/0020-arenas.md` ·
-`docs/roadmap.md`
+`docs/decisions/0155-the-language-grows-complete.md` ·
+`docs/decisions/0156-ranges-and-case-analysis.md` ·
+`docs/roadmap.md` · `docs/roadmap9.md`

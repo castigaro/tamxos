@@ -139,6 +139,25 @@ This page lists what is checked, what is not, and every error message.
 - Parameters are immutable.
 - Records, arrays and unions cannot be assigned as a whole; a union place
   takes only a union literal of its own union.
+- A compound assignment `t op= e` (M105) checks its target as `<-` does
+  and its operands as `t op e` does: the target's messages are those of
+  `<-`, the operator's those of the binary operator, at the statement's
+  line. A secret result stored into a plain place counts as a secret
+  store, as `t <- t op e` does.
+
+## Loop labels
+
+- A label names the `while`, `loop` or `for` it stands before (M105);
+  labels have their own name space per procedure.
+- A loop cannot repeat the label of a loop around it; the label is
+  checked before the loop's condition or range.
+- The step of `for` after `by` (M106) is a compile-time constant of the
+  counter's type above 0, checked after the range. A counter that never
+  goes below 0 and ends at a constant `c` with `..=` proves an index
+  below `c + 1`, as one ending with `.. c` proves it below `c`.
+- `break name` and `continue name` need an enclosing loop of that name.
+  Leaving `locked` or `enter` is refused when the loop they name lies
+  outside it, with the messages of an unlabelled `break`.
 
 ## Value types
 
@@ -217,8 +236,10 @@ other type by the existing rules; nothing else is needed:
 - The subject of `match` and the operand of `is` is a union place or a
   `@U`, `frame@U` or arena `A@U` pointer. A place reached through
   `port@` is rejected by the access rule; a `phys@` pointer cannot be
-  dereferenced; any other type, `mmio@U` among them, is "match needs a
-  union or a pointer to one, found T" (or "is needs ...").
+  dereferenced; any other type, `mmio@U` among them, is "is needs a union
+  or a pointer to one, found T", and for `match`, which also takes
+  integers and bools, "match needs a union, an integer, a bool or a
+  pointer to a union, found T".
 - `match` declares a hidden immutable `u64` local `match.N` (N is the
   statement's id) that holds the union's address and gets a slot. An arm
   names one or more existing cases, and each case appears in one arm at
@@ -226,7 +247,18 @@ other type by the existing rules; nothing else is needed:
   `case A, B(x)`), is an immutable local of the payload type in a scope of
   its own around the arm's block. Without `else` every case needs an arm;
   with `else` at least one case must be left to it. Every case listed on
-  a multi-case arm counts.
+  a multi-case arm counts. An item that is not a plain case name is
+  "expected a case name".
+- `match` on an integer, a named integer type or a `bool` (M106) checks
+  its subject as a value (a `port@` place by the access rule) and refuses
+  a secret one. It declares the same hidden `match.N` slot, which holds
+  the value. Every item and both ends of a range are compile-time
+  constants of the subject's type, a range holds at least one value, no
+  value is matched twice and, without `else`, every value of the type is
+  covered; with `else`, at least one value is left to it. Values order
+  as the type orders them, signed for `i32` and `i64`. The checker
+  records the width of each range, and 0 for a range of the whole type.
+  A binding is refused.
 - `is` gives a `bool` and is never a constant.
 - `u is Case(x)` is allowed only as the whole condition of `if` or
   `elif`; in every other position (`while`, inside `and`, `or` or `not`,
@@ -418,6 +450,7 @@ Rejected, because the time the code takes would depend on the secret:
 | --- | --- |
 | condition of `if`, `elif` or `while` | `secret values cannot steer control flow` |
 | operand of `and` or `or` (they branch) | `secret values cannot steer control flow` |
+| subject of a value `match` (M106) | `secret values cannot steer control flow` |
 | start or end of a `for` range | `secret values cannot bound a loop` |
 | index of `a[i]` or `p[i]` | `secret values cannot index memory` |
 | dividend or divisor of `/` or `%` | `division by or of a secret value is not constant-time` |
@@ -679,7 +712,7 @@ All messages are prefixed with `file:N: ` unless noted.
 | `records and arrays cannot be assigned as a whole` | `a <- b` for records, arrays or unions |
 | `'x' was bound with '=' and cannot change; declare it with var` | `<-` to an `=` binding, a `for` counter, a `match` binding or an `is` binding (all immutable) |
 | `parameter 'a' cannot be assigned` | `<-` to a parameter |
-| `'X' is not assignable` | `<-` to a constant or procedure |
+| `'X' is not assignable` | `<-` or a compound assignment to a constant or procedure |
 | `locked needs a shared static of type u64, found 'x'` | `locked` of anything else |
 | `lock 'm' is already held here` | `locked m` inside `locked m` |
 | `return cannot leave locked m; the lock would stay taken` | `return` inside `locked` |
@@ -692,20 +725,30 @@ All messages are prefixed with `file:N: ` unless noted.
 | `return cannot leave enter fs; the domain would stay taken` | `return` inside `enter`; the same for `break` and `continue` |
 | `not an assignable place` | `<-` to an expression that is not a place |
 | `condition must be bool, found u64` | `if`, `elif` or `while` with a non-`bool` condition |
-| `secret values cannot steer control flow` | `if`, `elif` or `while` with a secret condition |
+| `secret values cannot steer control flow` | `if`, `elif` or `while` with a secret condition, or a value `match` with a secret subject |
 | `for ranges must be integers` | a non-integer range start |
 | `secret values cannot bound a loop` | a secret start or end of a `for` range |
+| `for step must be a constant above 0` | `by s` with a step that is not a constant, 0, or negative (M106) |
 | `break and continue need an enclosing loop` | `break` or `continue` outside a loop |
+| `unknown loop label 'x'` | `break x` or `continue x` without an enclosing loop of that label (M105) |
+| `loop label 'x' is already used by an enclosing loop` | a labelled loop inside a loop of the same label (at the inner loop's line) |
 | `this procedure returns nothing` | `return x` without a declared result |
 | `return needs a value here` | bare `return` with a declared result |
 | `only calls can stand alone as statements` | an expression statement that is not a call |
-| `match needs a union or a pointer to one, found u64` | a `match` subject that is no union place, `@U`, `frame@U` or `A@U` |
+| `match needs a union, an integer, a bool or a pointer to a union, found f64` | a `match` subject that is no union place, `@U`, `frame@U` or `A@U`, no integer and no `bool` (M106) |
+| `expected a case name` | an item of a union `match` that is not a plain case name, such as a number or a range (at the arm's line) |
 | `union 'Shape' has no case 'Square'` | a `case` arm (at its line, also for one case of a multi-case arm), a literal or an `is` naming an unknown case |
 | `case 'Circle' is matched twice` | a case named a second time in one `match`, in another arm or in the same one (at its line) |
 | `case 'Empty' has no payload to bind` | `case Empty(e)` (at the arm's line) or `if u is Empty(e)` (at the line of `is`) for a case without payload |
 | `a binding on is is only allowed as the condition of if or elif` | `u is Case(x)` anywhere but as the whole condition of `if` or `elif` (at the line of `is`) |
 | `match does not cover case 'Rect'` | a `match` without `else` that misses a case; the first missing one in declaration order is named (at the `match` line) |
 | `else is unreachable: every case is covered` | a `match` whose arms cover every case and that has an `else` (at the `match` line) |
+| `expected a compile-time constant` | an item of a value `match` that is no constant, such as a local |
+| `empty range 5 .. 5` | a range of a value `match` without a value, `5 .. 5` or `6 ..= 5` (at the arm's line) |
+| `value 5 is matched twice` | a value held by two items of a value `match`, the smallest such value (at the arm of the second item) |
+| `match does not cover 7` | a value `match` without `else` that misses a value; the smallest missing one, signed for a signed type, `true` or `false` for a `bool` (at the `match` line) |
+| `else is unreachable: every value is covered` | a value `match` whose items cover every value and that has an `else` (at the `match` line) |
+| `a binding needs a union case` | `case A(x)` in a value `match` (at the arm's line) |
 
 ### Expressions and types
 

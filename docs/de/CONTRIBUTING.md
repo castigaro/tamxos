@@ -35,10 +35,20 @@ sie mit ihren Dateien und Tests.
   Undokumentierte Hardware eines Herstellers darf aus den Quellen von
   Linux verstanden, nie kopiert werden, und die Designseite nennt sie
   (ADR 0119).
-- **Neues gehört in den Typprüfer**, nie in den Codegenerator. Ein
-  Merkmal kommt erst in den Seed, wenn drei Aufrufstellen es brauchen,
-  und es kommt mit einem Test (M80 wich auf Entscheidung des Nutzers von
-  der Regel der drei Aufrufstellen ab, ADR 0111).
+- **Neues gehört in den Typprüfer**, nie in den Codegenerator: Ein
+  Sprachmerkmal ist eine Regel des Prüfers und eine Abbildung auf die
+  Operationen der Emitter (ADR 0129). Eine neue Emitter-Operation kommt
+  nur, wo sich ein Merkmal nicht auf die vorhandenen abbilden lässt, oder
+  mit dem Optimierer, und immer in beiden Emittern beider Compiler.
+- **Merkmale kommen vollständig.** Die Sprache wächst mit den Runden von
+  Roadmap 9 (ADR 0155), nicht nach gezählten Aufrufstellen: Ein Merkmal
+  kommt in einer Runde in beide Compiler, auf dem Stand der üblichen
+  Systemsprachen (C, Rust, Go, Zig), mit seinen Tests, seinen Bytes in
+  `gen_test` und `gen_a64_test` und seinen Seiten im Sprachhandbuch; was
+  es auslässt, nennt sein ADR mit Grund. Code, der ein neues Merkmal
+  nicht nutzt, ergibt dieselben Bytes wie vorher, die Runden des
+  Optimierers ausgenommen. Ein Merkmal außerhalb von Roadmap 9 kommt auf
+  Entscheidung des Nutzers.
 - **Keine versteckte Speicheranforderung.** Die Sprache fordert nie
   selbst Speicher an. Erzeugter Code nutzt SSE nur für `f64` und `f32`,
   nur `xmm0` und `xmm1` und nur innerhalb einer Operation, auf AArch64
@@ -160,7 +170,8 @@ sie mit ihren Dateien und Tests.
   `view/`, `calc/`, `clock/`, und auf einem Stick `install/` (der
   Installer) und `guests/` (Gast-Sätze vom Stick). Von der Platte
   gestartet: `hello`, `pixels`, `keys`, `fm`, `mouse`, `floats`, `par`,
-  `ask`, `stream`, `tone`, `fingers` und die Lastprogramme der Tests. Die
+  `ask`, `stream`, `tone`, `fingers`, `pingpong` (TCP zwischen
+  Programmen) und die Lastprogramme der Tests. Die
   Upload-Skripte kopieren jeden Ordner unter `programs/`, seine `*.tmxl`
   und die Bilder für Verknüpfungen (`*.ppm`). Spiele und Anwendungen
   über das System hinaus, etwa der Chat und der Videoplayer, liegen im
@@ -172,7 +183,8 @@ sie mit ihren Dateien und Tests.
   (`docs/decisions/`) und die Roadmaps (`docs/roadmap.md` bis M30,
   `roadmap2.md` M31 bis M37, `roadmap3.md` M38 bis M46, `roadmap4.md` M47
   bis M56, `roadmap5.md` M57 bis M66, `roadmap6.md` M67 bis M75,
-  `roadmap7.md` M76 bis M83, `roadmap8.md` ab M84).
+  `roadmap7.md` M76 bis M83, `roadmap8.md` M84 bis M104, `roadmap9.md`
+  ab M105).
 - `docker/` – der Container, der TamXOs ausführt (`Dockerfile`,
   `compose.yml`, `run-qemu.sh`), `guest/` (der kleine Linux-Gast `linux`
   und sein Daemon `tamxd`) und `dualboot/` (der Helfer, der Debian-ähnliche
@@ -260,11 +272,12 @@ sie mit ihren Dateien und Tests.
   (`scripts/sendtree.ps1`); wird diese Datei gelöscht, sendet der nächste
   Upload alles.
 - Zwei Instanzen: `tamxos` (Ports 2222→22, 8080→80, 8444→443, 5900→5900,
-  7007→7) und `tamxos-next` (2223, 8081, 8445, 5901, 7008;
+  7007→7, 7300→7300 für Programme) und `tamxos-next` (2223, 8081, 8445,
+  5901, 7008, 7301;
   `docker/instance-next.env`: 3 GiB, 4 Kerne, UEFI, die Testplatten).
   Jedes Skript zielt auf `tamxos-next`, solange es nicht `-Instance ""`
   bekommt.
-- Eine dritte, `tamxos-arm` (2224, 8082, 8446, 5902, 7009;
+- Eine dritte, `tamxos-arm` (2224, 8082, 8446, 5902, 7009, 7302;
   `docker/instance-arm.env`: `TAMXOS_ARCH=aarch64`, 2 GiB, 2 emulierte
   Kerne, kein Neustart), führt den ARM-Kernel des Seeds in
   `qemu-system-aarch64` mit eigener Platte nur aus, während Tests laufen:
@@ -347,7 +360,8 @@ Stufen:
    - Prozesse, Dienste, Threads, `lib/sys.tmxl`, `lib/thread.tmxl`,
      geteilter Speicher: `proc-test`, `smp-test`, `threads-test`,
      `run-safety-test`, `files-test`, `edit-test`, `apps-test`,
-     `share-test`, `guest-test`;
+     `share-test`, `guest-test` und `sockets-test` für die
+     Netzwerk-Dienste;
    - Desktop, Konsole, Eingabe, Zeichnen, Dialoge, `lib/ui`,
      `lib/audio`, `programs/`: `desktop-test`, `console-test`,
      `files-test`, `edit-test`, `apps-test`, `native-test`, `usb-test`,
@@ -361,7 +375,7 @@ Stufen:
      `users-test`, `console-test` und `installer-test` für den Installer;
    - Netzwerkstapel und Kartentreiber: `echo-test`, `ssh-test`,
      `sftp-test`, `net-load-test`, `tls-test`, `nic-test`, `native-test`,
-     `desktop-test`, `net-cores-test` und `vm-linux-test` für
+     `desktop-test`, `net-cores-test`, `sockets-test` und `vm-linux-test` für
      `nic_promisc` und `vmtap`; GENET des Pi und die Zeit über das Netz
      (`kernel/net/genet.tmxl`, `kernel/net/sntp.tmxl`): `pi-net-test`
      gegen den echten Pi (`TAMXOS_PI_HOST`) und der Selbstbau auf dem Pi
@@ -501,11 +515,19 @@ Regeln, die eine Änderung an einer Stelle anderswo brechen kann:
   an seinem Ende aufgefüllt, denn Tabellen halten einen Eintrag nach dem
   anderen; `align_test` prüft es (ADR 0136).
 - **Feste Tabellen des selbst gehosteten Compilers**
-  (`kernel/tamxl/strings.tmxl` 32768 Namen, `gen.tmxl` 16384 Symbole,
+  (`kernel/tamxl/strings.tmxl` 32768 Namen, `gen.tmxl` 32768 Symbole,
   8192 Prozeduren und 131072 Fixups, `check.tmxl` 8192 Prozeduren und 131072 Aufrufe,
-  `ast.tmxl` 524288 Knoten, `asm.tmxl` 32769 Namensplätze): Antwortet ein Deploy mit `too many …`, werden sie
+  `ast.tmxl` 524288 Knoten, `asm.tmxl` 32769 Namensplätze, `source.tmxl`
+  512 KiB je Datei): Antwortet ein Deploy mit `too many …` oder
+  `file too large`, werden sie
   vergrößert und mit `-Bootstrap` aus `scripts/bootstrap.ps1`
   ausgerollt, denn der laufende Kernel baut mit seinen alten Grenzen.
+  Ein Symbol ist eine Prozedur, ein Static, ein Interrupt-Handler oder
+  ein String-Literal, jedes Literal ein eigenes und eine String-Konstante
+  eines für alle ihre Verwendungen; der Host-Test mit den meisten
+  Literalen, `shell_test`, erreicht die Grenze also zuerst; `dev-test`
+  antwortete für ihn bei 16384 `too many symbols` (M103), was M106
+  verdoppelte.
 - **Ein Bootstrap ist nötig**, wenn die Sprache oder einer der Assembler
   etwas lernt, das der laufende Kernel nicht kennt (neue Befehle,
   `domain`, eingefrorene Statics, `guest@`, `fxsave`, `sys_index` und
@@ -681,7 +703,15 @@ Jede Regel erklärt die Designseite ihres Teilsystems.
   Puffer unter 4 KiB an (`kernel/virt/vmvsock.tmxl`).
 - **Weitergeleitete Ports:** Die eigenen Ports von TamXOs (22, 80, 443,
   5900, 7) werden nie in einen Gast weitergeleitet (`vmfwd_reserved` in
-  `kernel/virt/vmfwd.tmxl`).
+  `kernel/virt/vmfwd.tmxl`, das `sock_reserved` aus
+  `kernel/net/sock.tmxl` fragt).
+- **Sockets der Programme:** Ein Programm erreicht TCP nur über die
+  Dienste 64 bis 72 (`kernel/netsys.tmxl`) mit eigenen Handles, die sich
+  an seinem Ende schließen; es horcht ab Port 1024, nie auf den eigenen
+  Ports von TamXOs (`sock_reserved`), und alle Programme zusammen halten
+  höchstens `TCP_PROG_MAX` TCP-Plätze; ein Paket an die eigene Adresse
+  geht durch die Warteschlange der Schleife im IP-Teil und wird von der
+  Pumpe ausgeliefert, nie innerhalb von `ip_send` (`kernel/net/ip.tmxl`).
 - **Tasten:** Die Tastenkombinationen des Kernels (F12,
   Strg+Alt+Entf, Alt+Tab, Alt+F4, Strg+Alt+F9) werden vor
   `desktop_key_raw` genommen, und ein Fenster mit Rohtasten bekommt keine

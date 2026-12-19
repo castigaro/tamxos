@@ -1,0 +1,298 @@
+-- Host test of netsys.tmxl (M103): the sockets played by a model of ports and connections: the ports a program may listen on, the limits of a program and of all programs, handles that are not the caller's, connect's checks, 100 KiB in pieces both ways, the states a program sees, closing in order and at once, a program's end and the lines of net.
+
+use "../netsys.tmxl"
+use "../arch/x86/kernel.tmxl"
+
+const OWN_IP: u64 = 0x0A00020F
+const PEER_IP: u64 = 0x0A000202
+const PEER2_IP: u64 = 0x0A000203
+const BULK: u64 = 102400
+
+static t_procs : [Process; 3]
+-- The model: the ports listening, whether the table is full, the handle the next accept gives, whether connect refuses and the handles it gave, the state and peer info reports, the bytes sent and those to receive, how many one call moves at most, the closes, aborts and unlistens.
+static t_listening : [bool; 65536]
+static t_full : bool
+static t_accept_h : u64 = SOCK_NONE
+static t_refuse : bool
+static t_connects : u64
+static t_state : u64 = TCP_ESTABLISHED
+static t_info_ok : bool = true
+static t_info_ip : u64 = PEER_IP
+static t_info_port : u64 = 80
+static t_ip : u32
+static t_out : [u8; BULK]
+static t_out_n : u64
+static t_in : [u8; BULK]
+static t_in_at : u64
+static t_take : u64 = 65536
+static t_give : u64 = 65536
+static t_closes : u64
+static t_aborts : u64
+static t_unlistens : u64
+static t_last_h : u64
+static t_src : [u8; BULK]
+static t_back : [u8; BULK]
+static t_text : [u8; 1024]
+
+proc m_listen(port: u16) -> u64 in any
+    if t_listening[port] then return TCP_LISTEN_TAKEN end
+    if t_full then return TCP_LISTEN_FULL end
+    t_listening[port] <- true
+    return TCP_LISTEN_OK
+end
+
+proc m_unlisten(port: u16) in any
+    t_listening[port] <- false
+    t_unlistens <- t_unlistens + 1
+end
+
+proc m_accept(port: u16) -> u64 in any
+    h = t_accept_h
+    t_accept_h <- SOCK_NONE
+    return h
+end
+
+proc m_connect(ip: u32, port: u16) -> u64 in any
+    if t_refuse then return SOCK_NONE end
+    t_connects <- t_connects + 1
+    return 0x100 + t_connects
+end
+
+proc m_send(h: u64, data: @u8, len: u64) -> u64 in any
+    var n = len
+    if n > t_take then n <- t_take end
+    if n > BULK - t_out_n then n <- BULK - t_out_n end
+    if n > 0 then mem.copy(&t_out[t_out_n], data, n) end
+    t_out_n <- t_out_n + n
+    return n
+end
+
+proc m_recv(h: u64, buf: @u8, max: u64) -> u64 in any
+    var n = BULK - t_in_at
+    if n > max then n <- max end
+    if n > t_give then n <- t_give end
+    if n > 0 then mem.copy(buf, &t_in[t_in_at], n) end
+    t_in_at <- t_in_at + n
+    return n
+end
+
+proc m_close(h: u64) in any
+    t_closes <- t_closes + 1
+    t_last_h <- h
+end
+
+proc m_abort(h: u64) in any
+    t_aborts <- t_aborts + 1
+    t_last_h <- h
+end
+
+proc m_info(h: u64, out: @TcpInfo) -> bool in any
+    mem.set(trust @u8 out, 0, sizeof(TcpInfo))
+    if not t_info_ok then return false end
+    out.state <- t_state
+    out.local_port <- 49152
+    out.remote_ip <- t_info_ip
+    out.remote_port <- t_info_port
+    out.readable <- 17
+    out.queued <- 23
+    return true
+end
+
+proc m_ip() -> u32 in any
+    return t_ip
+end
+
+-- True when the call failed with the error code for program p.
+proc failed(r: u64, p: @Process, code: u64) -> bool in any
+    return r == PROC_SYS_FAIL and p.err == code
+end
+
+proc t_proc_init(i: u64, pid: u64, name: str) in any
+    p = &t_procs[i]
+    p.used <- true
+    p.pid <- pid
+    p.owner <- PROC_NONE
+    p.name_len <- name.len
+    mem.copy(&p.name[0], &name.bytes[0], name.len)
+end
+
+proc kmain(u: u64) -> u64 in boot
+    netsys_listen <- m_listen
+    netsys_unlisten <- m_unlisten
+    netsys_accept <- m_accept
+    netsys_connect <- m_connect
+    netsys_send <- m_send
+    netsys_recv <- m_recv
+    netsys_close <- m_close
+    netsys_abort <- m_abort
+    netsys_info <- m_info
+    netsys_ip <- m_ip
+    t_proc_init(0, 11, "alpha")
+    t_proc_init(1, 12, "beta")
+    t_proc_init(2, 13, "gamma")
+    procs <- &t_procs[0]
+    proc_slots <- 3
+    p1 = &t_procs[0]
+    p2 = &t_procs[1]
+    p3 = &t_procs[2]
+
+    -- 1: ports below 1024, TamXOs' own and no port at all are refused; 7300 listens, and a second program on it is refused.
+    for k in 0 .. 8 do
+        var bad: u64 = 0
+        if k == 1 then bad <- 7 end
+        if k == 2 then bad <- 22 end
+        if k == 3 then bad <- 80 end
+        if k == 4 then bad <- 443 end
+        if k == 5 then bad <- 1023 end
+        if k == 6 then bad <- 5900 end
+        if k == 7 then bad <- 65536 end
+        p1.err <- 0
+        if not failed(netsys_sys_listen(p1, bad), p1, PROC_E_PORT) then return 1 end
+    end
+    hl1 = netsys_sys_listen(p1, 7300)
+    if hl1 == PROC_SYS_FAIL or hl1 == 0 or not t_listening[7300] then return 1 end
+    if not failed(netsys_sys_listen(p2, 7300), p2, PROC_E_PORT) then return 1 end
+
+    -- 2: two listeners per program and four of all programs; the model's full table is a limit too.
+    hl2 = netsys_sys_listen(p1, 7301)
+    if hl2 == PROC_SYS_FAIL or not failed(netsys_sys_listen(p1, 7302), p1, PROC_E_LIMIT) or t_listening[7302] then return 2 end
+    hl3 = netsys_sys_listen(p2, 7303)
+    hl4 = netsys_sys_listen(p2, 7304)
+    if hl3 == PROC_SYS_FAIL or hl4 == PROC_SYS_FAIL then return 2 end
+    if not failed(netsys_sys_listen(p3, 7305), p3, PROC_E_LIMIT) or t_listening[7305] then return 2 end
+    if netsys_sys_close(p2, hl4, 0) != 0 or t_listening[7304] or t_unlistens != 1 or t_closes != 0 then return 2 end
+    t_full <- true
+    p3.err <- 0
+    if not failed(netsys_sys_listen(p3, 7305), p3, PROC_E_LIMIT) then return 2 end
+    t_full <- false
+
+    -- 3: a handle of another program, of an old generation and 0 are bad arguments; a listener's state is 5, and accept without a waiting connection gives 0.
+    if not failed(netsys_sys_state(p2, hl1), p2, PROC_E_ARG) then return 3 end
+    p1.err <- 0
+    if not failed(netsys_sys_state(p1, hl1 + 256), p1, PROC_E_ARG) then return 3 end
+    p1.err <- 0
+    if not failed(netsys_sys_state(p1, 0), p1, PROC_E_ARG) or not failed(netsys_sys_state(p2, hl4), p2, PROC_E_ARG) then return 3 end
+    if netsys_sys_state(p1, hl1) != NETSYS_LISTENING or netsys_sys_accept(p1, hl1) != 0 then return 3 end
+    p2.err <- 0
+    if not failed(netsys_sys_accept(p2, hl1), p2, PROC_E_ARG) then return 3 end
+
+    -- 4: connect refuses no address, the broadcast, multicast and a port that is none; without an address of our own NO_NET, a refusing stack LIMIT; four connections per program, accept beyond them leaves the waiting one waiting.
+    p1.err <- 0
+    if not failed(netsys_sys_connect(p1, 0, 80), p1, PROC_E_ARG) then return 4 end
+    p1.err <- 0
+    if not failed(netsys_sys_connect(p1, 0xFFFFFFFF, 80), p1, PROC_E_ARG) then return 4 end
+    p1.err <- 0
+    if not failed(netsys_sys_connect(p1, 0xE0000001, 80), p1, PROC_E_ARG) then return 4 end
+    p1.err <- 0
+    if not failed(netsys_sys_connect(p1, PEER_IP, 0), p1, PROC_E_ARG) then return 4 end
+    p1.err <- 0
+    if not failed(netsys_sys_connect(p1, PEER_IP, 65536), p1, PROC_E_ARG) or t_connects != 0 then return 4 end
+    if not failed(netsys_sys_connect(p1, PEER_IP, 80), p1, PROC_E_NO_NET) then return 4 end
+    t_ip <- OWN_IP as u32
+    if netsys_sys_addr() != OWN_IP then return 4 end
+    t_refuse <- true
+    if not failed(netsys_sys_connect(p1, PEER_IP, 80), p1, PROC_E_LIMIT) then return 4 end
+    t_refuse <- false
+    t_state <- TCP_SYN_SENT
+    hc1 = netsys_sys_connect(p1, PEER_IP, 80)
+    if hc1 == PROC_SYS_FAIL or netsys_sys_state(p1, hc1) != NETSYS_CONNECTING then return 4 end
+    t_accept_h <- 0x200
+    t_info_ip <- PEER2_IP
+    t_info_port <- 40000
+    ha = netsys_sys_accept(p1, hl1)
+    t_info_ip <- PEER_IP
+    t_info_port <- 80
+    if ha == PROC_SYS_FAIL or ha == 0 or t_accept_h != SOCK_NONE then return 4 end
+    hc3 = netsys_sys_connect(p1, PEER_IP, 81)
+    hc4 = netsys_sys_connect(p1, PEER_IP, 82)
+    if hc3 == PROC_SYS_FAIL or hc4 == PROC_SYS_FAIL or t_connects != 3 then return 4 end
+    if not failed(netsys_sys_connect(p1, PEER_IP, 83), p1, PROC_E_LIMIT) or t_connects != 3 then return 4 end
+    t_accept_h <- 0x201
+    p1.err <- 0
+    if not failed(netsys_sys_accept(p1, hl1), p1, PROC_E_LIMIT) or t_accept_h != 0x201 then return 4 end
+    t_accept_h <- SOCK_NONE
+
+    -- 5: 100 KiB through send and receive in pieces while the model takes and gives less than a piece; the bytes are right; a listener and another program's handle are bad arguments.
+    t_state <- TCP_ESTABLISHED
+    for i in 0 .. BULK do
+        t_src[i] <- (i * 7 + i / 300) as u8
+        t_in[i] <- (i * 11 + 3) as u8
+    end
+    t_take <- 3000
+    var sent: u64 = 0
+    var calls: u64 = 0
+    while sent < BULK and calls < 1000 do
+        var n = BULK - sent
+        if n > NETSYS_IO_MAX then n <- NETSYS_IO_MAX end
+        r = netsys_sys_send(p1, hc1, trust u64 &t_src[sent], n)
+        if r == PROC_SYS_FAIL or r > 3000 then return 5 end
+        sent <- sent + r
+        calls <- calls + 1
+    end
+    if sent != BULK or t_out_n != BULK then return 5 end
+    for i in 0 .. BULK do
+        if t_out[i] != t_src[i] then return 5 end
+    end
+    t_give <- 1000
+    var got: u64 = 0
+    calls <- 0
+    while got < BULK and calls < 1000 do
+        r = netsys_sys_recv(p1, ha, trust u64 &t_back[got], NETSYS_IO_MAX)
+        if r == PROC_SYS_FAIL or r > 1000 then return 5 end
+        got <- got + r
+        calls <- calls + 1
+    end
+    if got != BULK or netsys_sys_recv(p1, ha, trust u64 &t_back[0], 100) != 0 then return 5 end
+    for i in 0 .. BULK do
+        if t_back[i] != t_in[i] then return 5 end
+    end
+    t_out_n <- 0
+    t_take <- 65536
+    if netsys_sys_send(p1, hc1, trust u64 &t_src[0], NETSYS_IO_MAX) != NETSYS_IO_MAX then return 5 end
+    p1.err <- 0
+    if not failed(netsys_sys_send(p1, hl1, trust u64 &t_src[0], 10), p1, PROC_E_ARG) then return 5 end
+    if not failed(netsys_sys_recv(p2, ha, trust u64 &t_back[0], 10), p2, PROC_E_ARG) then return 5 end
+
+    -- 6: every TCP state gives its program state, a stale TCP handle reads closed; info fills a connection and a listener.
+    if netsys_state_from(TCP_SYN_RECEIVED) != NETSYS_CONNECTING or netsys_state_from(TCP_ESTABLISHED) != NETSYS_OPEN then return 6 end
+    if netsys_state_from(TCP_CLOSE_WAIT) != NETSYS_PEER_CLOSED or netsys_state_from(TCP_FIN_WAIT_1) != NETSYS_CLOSED then return 6 end
+    if netsys_state_from(TCP_LAST_ACK) != NETSYS_CLOSED or netsys_state_from(TCP_TIME_WAIT) != NETSYS_CLOSED or netsys_state_from(TCP_CLOSED) != NETSYS_CLOSED then return 6 end
+    t_state <- TCP_CLOSE_WAIT
+    if netsys_sys_state(p1, ha) != NETSYS_PEER_CLOSED then return 6 end
+    t_info_ok <- false
+    if netsys_sys_state(p1, ha) != NETSYS_CLOSED then return 6 end
+    t_info_ok <- true
+    t_state <- TCP_ESTABLISHED
+    var ni: ProcNetInfo
+    if netsys_sys_info(p1, hc1, &ni) != 0 or ni.state != NETSYS_OPEN or ni.local_port != 49152 or ni.remote_ip != PEER_IP then return 6 end
+    if ni.remote_port != 80 or ni.readable != 17 or ni.queued != 23 then return 6 end
+    if netsys_sys_info(p1, hl1, &ni) != 0 or ni.state != NETSYS_LISTENING or ni.local_port != 7300 or ni.remote_ip != 0 or ni.queued != 0 then return 6 end
+
+    -- 7: close 0 closes in order, 1 resets, 2 is a bad argument; a closed handle is stale.
+    if netsys_sys_close(p1, hc3, 0) != 0 or t_closes != 1 or t_aborts != 0 or t_last_h != 0x102 then return 7 end
+    if netsys_sys_close(p1, hc4, 1) != 0 or t_closes != 1 or t_aborts != 1 or t_last_h != 0x103 then return 7 end
+    p1.err <- 0
+    if not failed(netsys_sys_close(p1, hc1, 2), p1, PROC_E_ARG) then return 7 end
+    p1.err <- 0
+    if not failed(netsys_sys_close(p1, hc3, 0), p1, PROC_E_ARG) or t_closes != 1 then return 7 end
+
+    -- 8: a program's end closes only its own sockets: its listener at once, its connection in order.
+    hp2 = netsys_sys_connect(p2, PEER_IP, 90)
+    if hp2 == PROC_SYS_FAIL then return 8 end
+    netsys_end(12)
+    if t_unlistens != 2 or t_listening[7303] or t_closes != 2 or t_last_h != 0x104 then return 8 end
+    p2.err <- 0
+    if not failed(netsys_sys_state(p2, hp2), p2, PROC_E_ARG) or netsys_sys_state(p1, hl1) != NETSYS_LISTENING or not t_listening[7300] then return 8 end
+    if netsys_count(11, true) != 2 or netsys_count(11, false) != 2 or netsys_count(12, true) != 0 or netsys_count(12, false) != 0 then return 8 end
+
+    -- 9: net shows a line per socket with the program's id and name.
+    n9 = netsys_text(&t_text[0], 1024)
+    want = "program 11 alpha listen 7300\nprogram 11 alpha listen 7301\nprogram 11 alpha 10.0.2.2:80 open\nprogram 11 alpha 10.0.2.3:40000 open\n"
+    if n9 != want.len then return 9 end
+    for i in 0 .. n9 do
+        if t_text[i] != want.bytes[i] then return 9 end
+    end
+    netsys_end(11)
+    if netsys_text(&t_text[0], 1024) != 0 or t_listening[7300] or t_listening[7301] or t_closes != 4 then return 9 end
+    return 0
+end

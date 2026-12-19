@@ -102,7 +102,10 @@ Es gibt 39 Schlüsselwörter. Alle sind überall reserviert.
 | Literale | `true` `false` |
 
 `in` dient sowohl für `for i in a .. b` als auch für die Kontextklausel
-`proc f() in irq`.
+`proc f() in irq`. `by` und `reverse` hinter dem Bereich eines `for`
+(M106) sind keine Schlüsselwörter: Sie sind nur dort Wörter und bleiben
+überall sonst als Namen frei, wie `locked`, `enter`, `shared` und
+`guarded`.
 `union`, `match`, `case` und `is` kamen in M9 hinzu (Schlüsselwörter 34 bis
 37), `type` in M10 (Schlüsselwort 38) und `arena` in M14 (Schlüsselwort 39);
 Code, der eines davon als Namen verwendet hat, muss umbenannt werden
@@ -226,7 +229,9 @@ Der Lexer erkennt zuerst das längste Satzzeichen:
 | --- | --- |
 | `->` | Ergebnistyp einer Prozedur oder eines Prozedurtyps |
 | `<-` | Mutation `target <- value` |
-| `..` | halboffener Bereich in `for` |
+| `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `<<=` `>>=` `xor=` | zusammengesetzte Zuweisung `target += value` (M105) |
+| `..` | halboffener Bereich in `for` und in den Einträgen von `match` |
+| `..=` | inklusiver Bereich in `for` und in den Einträgen von `match` (M106) |
 | `==` `!=` `<` `<=` `>` `>=` | Vergleiche |
 | `<<` `>>` | Shifts |
 | `+` `-` `*` `/` `%` | Arithmetik (`-` ist auch unäres Minus) |
@@ -241,7 +246,14 @@ Der Lexer erkennt zuerst das längste Satzzeichen:
 | `(` `)` `[` `]` | Gruppierung, Aufrufe, Parameter; Indizierung, Arrays |
 
 Weil `<-` vor `<` erkannt wird, ist `a<-1` die Mutation `a <- 1` und kein
-Vergleich mit `-1`; man schreibt `a < -1`. Ein einzelnes `!` ist kein Token
+Vergleich mit `-1`; man schreibt `a < -1`. Ebenso werden `<<=` und `>>=`
+vor `<<`, `<=`, `>>` und `>=` erkannt, `..=` vor `..` und `+=` vor `+`,
+also ist `0..=5` ein Bereich. `xor=` ist ein
+Token, wenn `=` direkt auf das Wort `xor` folgt und kein `==` beginnt:
+`a xor= b` weist zu, in `a xor==b`, `a xor == b` und `a xor = b` bleibt
+das Wort das Schlüsselwort `xor`. Keine dieser Zeichenfolgen war zuvor außerhalb von
+Strings, Kommentaren und asm-Rümpfen gültig, also ändert kein Programm
+seine Bedeutung. Ein einzelnes `!` ist kein Token
 (`not` ist die logische Negation), und `{ } $ # ?` kommen in TamXL außerhalb
 von Kommentaren, Strings und asm-Rümpfen nicht vor.
 

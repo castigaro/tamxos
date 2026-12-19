@@ -1,0 +1,163 @@
+-- Host test of the loopback: a connection to the own address through IP's loop queue, the programs' share of TCP and the backlog of a program's port.
+
+use "../net.tmxl"
+use "../../arch/test/arch.tmxl"
+
+const PORT: u16 = 7300
+const PORT2: u16 = 7301
+const CLOSED_PORT: u16 = 9
+const T0: u64 = 1000
+const BULK: u64 = 102400
+const LOSSY: u64 = 65536
+const CHUNK: u64 = 4096
+
+-- Frames that reached the card, which must stay 0, the test's clock, and the bytes each side sent and received so far.
+static frames : u64 in net
+static now : u64 in net
+static sent_a : u64 in net
+static sent_b : u64 in net
+static got_a : u64 in net
+static got_b : u64 in net
+static chunk : [u8; CHUNK] in net
+
+proc count_frame(f: @u8, len: u64) in net
+    frames <- frames + 1
+end
+
+-- Byte i of the stream with salt, which tells the two directions apart.
+proc byte_at(i: u64, salt: u64) -> u8 in net
+    return (i * 13 + i / 251 + salt * 7) as u8
+end
+
+-- Delivers what waits in the loop queue, advances the clock by a tick and delivers what the timers sent; n rounds.
+proc pump(n: u64) in net
+    for k in 0 .. n do
+        ip_loop_poll(IP_LOOP_BURST)
+        now <- now + 1
+        tcp_tick(now)
+        ip_loop_poll(IP_LOOP_BURST)
+    end
+end
+
+-- Queues the next bytes of the stream with salt from off up to total on h; the bytes taken.
+proc send_some(h: u64, off: u64, total: u64, salt: u64) -> u64 in net
+    var n = total - off
+    if n > CHUNK then n <- CHUNK end
+    if n == 0 then return 0 end
+    for i in 0 .. n do chunk[i] <- byte_at(off + i, salt) end
+    return tcp_send(h, &chunk[0], n)
+end
+
+-- Reads what waits on h and checks it against the stream with salt from off; the bytes read, TCP_NONE at a wrong byte.
+proc recv_some(h: u64, off: u64, salt: u64) -> u64 in net
+    n = tcp_recv(h, &chunk[0], CHUNK)
+    for i in 0 .. n do
+        if chunk[i] != byte_at(off + i, salt) then return TCP_NONE end
+    end
+    return n
+end
+
+-- Sends total more bytes each way between a and b at once, reading both sides each round; false when a byte is wrong or they do not all arrive within max rounds.
+proc both_ways(a: u64, b: u64, total: u64, max: u64) -> bool in net
+    end_a = sent_a + total
+    end_b = sent_b + total
+    for r in 0 .. max do
+        sent_a <- sent_a + send_some(a, sent_a, end_a, 1)
+        sent_b <- sent_b + send_some(b, sent_b, end_b, 2)
+        pump(1)
+        ra = recv_some(b, got_b, 1)
+        if ra == TCP_NONE then return false end
+        got_b <- got_b + ra
+        rb = recv_some(a, got_a, 2)
+        if rb == TCP_NONE then return false end
+        got_a <- got_a + rb
+        if got_b == end_a and got_a == end_b then return true end
+    end
+    return false
+end
+
+proc t_main(u: u64) -> u64 in net
+    tcp_output <- net_tcp_output
+    ip_tcp_input <- net_tcp_input
+    link_send <- count_frame
+    now <- T0
+    tcp_tick(now)
+    if net_ip == 0 then return 1 end
+
+    -- 1: a program's port listens once; a second listener on it is refused.
+    if tcp_listen_new(PORT, true) != TCP_LISTEN_OK or tcp_listen_new(PORT, true) != TCP_LISTEN_TAKEN or not tcp_listen_is_prog(PORT) then return 1 end
+
+    -- 2: a connection to the own address: the SYN waits in the loop queue, the handshake completes within ten rounds of the pump, and the listener hands out the other side.
+    c = tcp_connect_prog(net_ip, PORT)
+    if c == TCP_NONE or tcp_state(c) != TCP_SYN_SENT or ip_loop_tail - ip_loop_head != 1 then return 2 end
+    var rounds: u64 = 0
+    while rounds < 10 and (tcp_state(c) != TCP_ESTABLISHED or tcp_pending(PORT) != 1) do
+        pump(1)
+        rounds <- rounds + 1
+    end
+    s = tcp_accept(PORT)
+    if tcp_state(c) != TCP_ESTABLISHED or s == TCP_NONE or tcp_state(s) != TCP_ESTABLISHED or tcp_prog_count() != 2 then return 2 end
+
+    -- 3: 100 KiB each way at once arrive intact, and nothing reaches the card.
+    if not both_ways(c, s, BULK, 2000) or frames != 0 then return 3 end
+
+    -- 4: the port keeps one connection waiting; a second one meanwhile gets RST and its handle reads closed.
+    c2 = tcp_connect_prog(net_ip, PORT)
+    pump(5)
+    if tcp_state(c2) != TCP_ESTABLISHED or tcp_pending(PORT) != 1 then return 4 end
+    drops = tcp_dropped()
+    c3 = tcp_connect_prog(net_ip, PORT)
+    pump(5)
+    if c3 == TCP_NONE or tcp_state(c3) != TCP_CLOSED or tcp_pending(PORT) != 1 or tcp_dropped() == drops then return 4 end
+
+    -- 5: the programs' share: six slots, the seventh connection is refused, and a SYN to a program's port at the limit gets RST.
+    if tcp_prog_count() != 4 then return 5 end
+    d1 = tcp_connect_prog(net_ip, CLOSED_PORT)
+    d2 = tcp_connect_prog(net_ip, CLOSED_PORT)
+    if d1 == TCP_NONE or d2 == TCP_NONE or tcp_prog_count() != TCP_PROG_MAX then return 5 end
+    if tcp_connect_prog(net_ip, CLOSED_PORT) != TCP_NONE then return 5 end
+    if tcp_listen_new(PORT2, true) != TCP_LISTEN_OK then return 5 end
+    sys4 = tcp_connect(net_ip, PORT2)
+    if sys4 == TCP_NONE then return 5 end
+    pump(5)
+    if tcp_state(sys4) != TCP_CLOSED or tcp_pending(PORT2) != 0 then return 5 end
+    if tcp_state(d1) != TCP_CLOSED or tcp_state(d2) != TCP_CLOSED or tcp_prog_count() != 4 then return 5 end
+
+    -- 6: unlistening resets the connection that waited; its other side reads closed.
+    tcp_unlisten_drop(PORT)
+    pump(5)
+    if tcp_listening(PORT) or tcp_state(c2) != TCP_CLOSED or tcp_pending(PORT) != 0 or tcp_prog_count() != 2 then return 6 end
+    tcp_unlisten_drop(PORT2)
+
+    -- 7: with every tenth segment lost on each side, 64 KiB each way still arrive intact.
+    net_loss_set(100)
+    ok7 = both_ways(c, s, LOSSY, 20000)
+    net_loss_set(0)
+    if not ok7 or net_loss_in + net_loss_out == 0 or tcp_retransmits() == 0 then return 7 end
+
+    -- 8: both sides close, the last resend of the lossy part included; after TIME_WAIT every slot is free, and nothing ever reached the card.
+    tcp_close(c)
+    var waited: u64 = 0
+    while waited < 2000 and tcp_state(s) != TCP_CLOSE_WAIT do
+        pump(1)
+        waited <- waited + 1
+    end
+    if tcp_state(s) != TCP_CLOSE_WAIT or not tcp_peer_closed(s) then return 8 end
+    tcp_close(s)
+    pump(5)
+    if tcp_state(s) != TCP_CLOSED or tcp_state(c) != TCP_TIME_WAIT then return 8 end
+    now <- now + TCP_TIME_WAIT_TICKS + 1
+    tcp_tick(now)
+    if tcp_free_slots() != TCP_MAX_CONNS or tcp_prog_count() != 0 or frames != 0 then return 8 end
+    if ip_loop_head != ip_loop_tail or atomic.load(&net_loop_wait) != 0 or ip_stat_loop == 0 or ip_stat_loop_drop != 0 then return 8 end
+    return 0
+end
+
+-- The test runs inside the domain net.
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter net do
+        r <- t_main(u)
+    end
+    return r
+end

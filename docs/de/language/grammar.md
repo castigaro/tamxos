@@ -101,14 +101,17 @@ block          = { newline | statement } ;
 statement      = var_stmt | bind_stmt | assign_stmt | expr_stmt
                | if_stmt | match_stmt | while_stmt | loop_stmt | for_stmt
                | locked_stmt | enter_stmt
-               | "break" eos | "continue" eos | return_stmt ;
+               | "break" [ ident ] eos | "continue" [ ident ] eos
+               | return_stmt ;
 
 var_stmt       = "var" ident [ ":" type ] [ "=" expr ] eos ;
                  (* at least one of type and value *)
 
 bind_stmt      = ident "=" expr eos ;
 
-assign_stmt    = expr "<-" expr eos ;
+assign_stmt    = expr ( "<-" | compound_op ) expr eos ;
+compound_op    = "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "xor="
+               | "<<=" | ">>=" ;
 
 expr_stmt      = expr eos ;
                  (* the checker accepts only calls here *)
@@ -119,17 +122,28 @@ if_stmt        = "if" expr "then" block
 
 match_stmt     = "match" expr { newline } match_arm { match_arm }
                  [ "else" block ] "end" eos ;
-match_arm      = "case" ident { "," ident } [ "(" ident ")" ] "then" block ;
-                 (* the subject normally ends its line; the parser skips
-                    newlines before the first "case" without requiring
-                    one; a binding after two or more cases is "a binding
-                    needs a single case" *)
+match_arm      = "case" case_item { "," case_item } "then" block ;
+case_item      = expr [ ( ".." | "..=" ) expr ] ;
+                 (* das Subjekt beendet normalerweise seine Zeile; der
+                    Parser überspringt Zeilenumbrüche vor dem ersten
+                    "case", ohne einen zu verlangen; ein einzelner Eintrag
+                    Name(name) bindet den Payload eines Union-Falls, neben
+                    anderen Einträgen ist er "a binding needs a single
+                    case" (M106) *)
 
-while_stmt     = "while" expr "do" block "end" eos ;
+while_stmt     = [ loop_label ] "while" expr "do" block "end" eos ;
 
-loop_stmt      = "loop" block "end" eos ;
+loop_stmt      = [ loop_label ] "loop" block "end" eos ;
 
-for_stmt       = "for" ident "in" expr ".." expr "do" block "end" eos ;
+for_stmt       = [ loop_label ] "for" ident "in" expr ( ".." | "..=" ) expr
+                 [ "by" expr ] [ "reverse" ] "do" block "end" eos ;
+                 (* by und reverse sind Wörter hinter dem Ende des
+                    Bereichs, wo der Ausdruck vor einem Namen endet (M106) *)
+
+loop_label     = ident ":" ;
+                 (* directly before while, loop or for; anything else after
+                    a name and a colon at the start of a statement is "a
+                    label stands before while, loop or for" *)
 
 locked_stmt    = "locked" ident "do" block "end" eos ;
                  (* locked ist ein Bezeichner, gefolgt von einem weiteren *)
@@ -144,9 +158,12 @@ return_stmt    = "return" [ expr ] eos ;
 
 Der Parser entscheidet anhand der ersten Token zwischen den
 Anweisungsformen: `var` und die Kontrollfluss-Schlüsselwörter beginnen ihre
-Anweisungen, ein Bezeichner, auf den unmittelbar `=` folgt, beginnt eine
+Anweisungen, ein Bezeichner, auf den unmittelbar `:` folgt, ist ein
+Schleifen-Label, ein Bezeichner, auf den unmittelbar `=` folgt, beginnt eine
 Bindung, und alles Übrige wird als Ausdruck geparst, der zu einer Zuweisung
-wird, wenn `<-` folgt.
+wird, wenn `<-` oder ein zusammengesetzter Operator folgt. Ein Name nach
+`break` oder `continue` in derselben Zeile ist das Label der Schleife, die
+es verlässt.
 
 ## Typen
 
@@ -279,7 +296,7 @@ Tokens ist, an dem das Parsen stehen blieb.
 | `unexpected X after statement` | weitere Token in der Zeile, z. B. `;` zwischen Anweisungen |
 | `expected an expression, found X` | ein Operand fehlt, z. B. ein Operator am Zeilenende oder `return else` |
 | `var needs a type or an initial value` | `var x` allein |
-| `a binding needs a single case` | `case A, B(x) then` |
+| `a binding needs a single case` | `case A, B(x) then` oder `case A(x), B then` |
 | `align must be followed by a field` | `align N` unmittelbar vor `end` |
 | `array types are written [T; N]` | `[T, N]` oder `[T]` |
 | `an arena is declared as: arena name : [T; N] in lifetime` | eine Arena, deren Typ nicht mit `[` beginnt |
@@ -289,6 +306,7 @@ Tokens ist, an dem das Parsen stehen blieb.
 | `expected the asm body, found X` | das Token nach einem `asm proc`-Kopf ist nicht der Rumpf |
 | `unexpected end of file inside a block` | ein fehlendes `end` |
 | `embed needs a file name string, found X` | `embed` ohne String |
+| `a label stands before while, loop or for` | `name:` vor einer anderen Anweisung |
 
 Seit M14 ist ein unbekannter Name vor `@` oder nach `in` kein Parserfehler
 mehr: Er kann eine irgendwo deklarierte Arena oder Lebensdauer sein, und der

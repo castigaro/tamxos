@@ -315,8 +315,9 @@ zurückgewiesen („floating point is only for programs“).
 ## Zurückgestellt
 
 `mul_wide` (das 128-Bit-Produkt) und `add_carry` waren mit der Kryptografie
-von M3 geplant und existieren nicht; neue Intrinsics kommen erst in den Seed,
-wenn drei Aufrufstellen sie brauchen.
+von M3 geplant und existieren nicht; an ihre Stelle treten die
+Ganzzahl-Intrinsics `int.*` von M109, darunter `int.mul_hi` und `int.carry`
+([roadmap9.md](../roadmap9.md), ADR 0155).
 
 Siehe auch: [codegen.md](codegen.md) · [expressions.md](expressions.md#aufrufe) ·
 [asm.md](asm.md) · [checker.md](checker.md#eingeschränkter-modus) ·

@@ -113,6 +113,10 @@ USB, Ethernet und einer USB-Soundkarte. In Kürze:
 - **Programme für Spiele**: Rohtasten, die rohe Maus und ein Baukasten
   für Klang in `lib/audio/` (ein Mischer und ein FM-Synthesizer) lassen
   Programme auf jede Taste reagieren und Klang spielen.
+- **Netzwerk für Programme**: Programme horchen, verbinden sich und reden
+  TCP über IPv4, ohne zu warten, zwei auf einer Maschine über 127.0.0.1,
+  mit eigenen Sockets, die sich an ihrem Ende schließen
+  ([docs/guide/programs.md](guide/programs.md)).
 - **Ton** über einen eigenen Treiber von TamXOs für Intel HD Audio.
 - **Ein eigener Hypervisor** auf VT-x mit EPT und der IOMMU: `vm`
   startet Linux-Gäste mit virtio-Platten, Netz und vsock, gibt ihnen

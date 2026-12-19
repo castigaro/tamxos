@@ -1,0 +1,407 @@
+-- Two programs talk TCP (M103): serve echoes what its clients send, ask measures round trips, hold keeps a connection open, bulk sends a block through the echo; each logs what it found.
+
+use "/lib/sys.tmxl"
+
+const CLIENTS: u64 = 4
+const BUF: u64 = 16384
+const RECORD: u64 = 16
+const ROUNDS_MAX: u64 = 2000
+const IDLE_ROUNDS: u64 = 50
+const IDLE_MS: u64 = 20
+const OPEN_MS: u64 = 5000
+const ECHO_MS: u64 = 5000
+const STALL_MS: u64 = 10000
+
+static args : [u8; 128]
+static args_n : u64
+static at : u64
+static word : [u8; 64]
+static word_n : u64
+static text : [u8; 16]
+static info : NetInfo
+-- The clients of serve: their handles (0 for none) and the bytes each has received and not yet echoed.
+static clients : [u64; CLIENTS]
+static pend : [u8; 65536]
+static pend_n : [u64; CLIENTS]
+static pend_at : [u64; CLIENTS]
+static rec : [u8; 16]
+static back : [u8; 16]
+static rtts : [u64; ROUNDS_MAX]
+static out : [u8; BUF]
+static inb : [u8; BUF]
+static idle : u64
+static moved_at : u64
+
+-- Takes the next word of the arguments into word; false when none is left.
+proc next_word() -> bool in any
+    while at < args_n and args[at] == ' ' do at <- at + 1 end
+    word_n <- 0
+    while at < args_n and args[at] != ' ' do
+        if word_n < 64 then
+            word[word_n] <- args[at]
+            word_n <- word_n + 1
+        end
+        at <- at + 1
+    end
+    return word_n > 0
+end
+
+-- The next word as a decimal number, SYS_FAIL when there is none or it is not one.
+proc next_number() -> u64 in any
+    if not next_word() then return SYS_FAIL end
+    var v: u64 = 0
+    for i in 0 .. word_n do
+        c = word[i]
+        if c < '0' or c > '9' or v > 100000000 then return SYS_FAIL end
+        v <- v * 10 + (c - '0') as u64
+    end
+    return v
+end
+
+proc word_is(s: str) -> bool in any
+    if word_n != s.len then return false end
+    for i in 0 .. word_n do
+        if word[i] != s.bytes[i] then return false end
+    end
+    return true
+end
+
+proc print_ip(ip: u64) in any
+    n = sys_ip_text(ip, &text[0])
+    sys.write(&text[0], n)
+end
+
+-- The text of the last error.
+proc error_text() -> str in any
+    return sys_error_text(sys_errno())
+end
+
+-- Yields while something moves and sleeps a tick once IDLE_ROUNDS empty rounds and IDLE_MS passed without a move, so a quiet program costs nothing and a busy one answers at once.
+proc pace(moved: bool) in any
+    now = sys_uptime_ms()
+    if moved then
+        idle <- 0
+        moved_at <- now
+        sys_yield()
+        return
+    end
+    idle <- idle + 1
+    if idle > IDLE_ROUNDS and now - moved_at > IDLE_MS then sys_sleep(1) else sys_yield() end
+end
+
+proc put_u64(p: @u8, v: u64) in any
+    for i in 0 .. 8 do p[i] <- (v >> (i * 8)) as u8 end
+end
+
+proc get_u64(p: @u8) -> u64 in any
+    var v: u64 = 0
+    for i in 0 .. 8 do v <- v | p[i] as u64 << (i * 8) end
+    return v
+end
+
+-- Byte i of the block bulk sends.
+proc bulk_byte(i: u64) -> u8 in any
+    return (i * 7 + i / 251) as u8
+end
+
+-- Connects to ip and port and waits up to OPEN_MS for the connection; its handle, or 0 after logging why not.
+proc open_to(ip: u64, port: u64) -> u64 in any
+    h = sys_net_connect(ip, port)
+    if h == SYS_FAIL then
+        sys_print("pingpong: refused ")
+        sys_print(error_text())
+        sys_print("\n")
+        return 0
+    end
+    t0 = sys_uptime_ms()
+    loop
+        st = sys_net_state(h)
+        if st == NET_OPEN then return h end
+        if st != NET_CONNECTING then
+            sys_net_close(h)
+            sys_print("pingpong: refused by peer\n")
+            return 0
+        end
+        if sys_uptime_ms() - t0 > OPEN_MS then
+            sys_net_abort(h)
+            sys_print("pingpong: no answer\n")
+            return 0
+        end
+        pace(false)
+    end
+    return 0
+end
+
+-- Sends all n bytes at p, waiting while the connection's buffer is full; false when it closed or nothing went out for STALL_MS.
+proc send_all(h: u64, p: @u8, n: u64) -> bool in any
+    var done: u64 = 0
+    var t0 = sys_uptime_ms()
+    while done < n do
+        r = sys_net_send(h, &p[done], n - done)
+        if r == SYS_FAIL then return false end
+        if r > 0 then
+            done <- done + r
+            t0 <- sys_uptime_ms()
+        elif sys_net_state(h) != NET_OPEN or sys_uptime_ms() - t0 > STALL_MS then
+            return false
+        end
+        pace(r > 0)
+    end
+    return true
+end
+
+-- Receives exactly n bytes into p within ECHO_MS; false when they do not come.
+proc recv_all(h: u64, p: @u8, n: u64) -> bool in any
+    var done: u64 = 0
+    t0 = sys_uptime_ms()
+    while done < n do
+        r = sys_net_recv(h, &p[done], n - done)
+        if r == SYS_FAIL then return false end
+        done <- done + r
+        if r == 0 then
+            st = sys_net_state(h)
+            if st == NET_CLOSED or st == NET_PEER_CLOSED or sys_uptime_ms() - t0 > ECHO_MS then return false end
+        end
+        pace(r > 0)
+    end
+    return true
+end
+
+-- serve <port> [seconds]: echoes every byte of up to CLIENTS clients, until the seconds pass or forever.
+proc serve() -> u64 in any
+    port = next_number()
+    if port == SYS_FAIL then return usage() end
+    var seconds = next_number()
+    if seconds == SYS_FAIL then seconds <- 0 end
+    l = sys_net_listen(port)
+    if l == SYS_FAIL then
+        sys_print("pingpong: listen ")
+        sys_print_dec(port)
+        sys_print(" refused ")
+        sys_print(error_text())
+        sys_print("\n")
+        return 1
+    end
+    sys_print("pingpong: serving ")
+    sys_print_dec(port)
+    sys_print("\n")
+    t0 = sys_uptime_ms()
+    loop
+        if seconds != 0 and sys_uptime_ms() - t0 >= seconds * 1000 then break end
+        var moved = false
+        for k in 0 .. CLIENTS do
+            if clients[k] == 0 then
+                c = sys_net_accept(l)
+                if c != 0 and c != SYS_FAIL then
+                    clients[k] <- c
+                    pend_n[k] <- 0
+                    pend_at[k] <- 0
+                    moved <- true
+                    sys_print("pingpong: client ")
+                    if sys_net_info(c, &info) then
+                        print_ip(info.remote_ip)
+                        sys_print(":")
+                        sys_print_dec(info.remote_port)
+                    end
+                    sys_print("\n")
+                end
+            end
+            c = clients[k]
+            if c != 0 then
+                b = &pend[k * BUF]
+                if pend_at[k] >= pend_n[k] then
+                    pend_n[k] <- 0
+                    pend_at[k] <- 0
+                    r = sys_net_recv(c, b, BUF)
+                    if r != SYS_FAIL and r > 0 then
+                        pend_n[k] <- r
+                        moved <- true
+                    end
+                end
+                if pend_at[k] < pend_n[k] then
+                    w = sys_net_send(c, &b[pend_at[k]], pend_n[k] - pend_at[k])
+                    if w != SYS_FAIL and w > 0 then
+                        pend_at[k] <- pend_at[k] + w
+                        moved <- true
+                    end
+                end
+                st = sys_net_state(c)
+                if st == NET_CLOSED or (st == NET_PEER_CLOSED and pend_at[k] >= pend_n[k] and sys_net_info(c, &info) and info.readable == 0) then
+                    sys_net_close(c)
+                    clients[k] <- 0
+                    moved <- true
+                    sys_print("pingpong: client gone\n")
+                end
+            end
+        end
+        pace(moved)
+    end
+    for k in 0 .. CLIENTS do
+        if clients[k] != 0 then sys_net_close(clients[k]) end
+    end
+    sys_net_close(l)
+    sys_print("pingpong: bye\n")
+    return 0
+end
+
+-- The address and port of ask, hold and bulk; false after the usage when they are missing.
+proc peer(ip: @u64, port: @u64) -> bool in any
+    if not next_word() then return false end
+    a = sys_ip_parse(&word[0], word_n)
+    p = next_number()
+    if a == SYS_FAIL or p == SYS_FAIL then return false end
+    ip^ <- a
+    port^ <- p
+    return true
+end
+
+-- ask <ip> <port> <count>: count records of 16 bytes (number and send time) one after the other through the echo, each timed.
+proc ask() -> u64 in any
+    var ip: u64 = 0
+    var port: u64 = 0
+    if not peer(&ip, &port) then return usage() end
+    var count = next_number()
+    if count == SYS_FAIL or count == 0 then return usage() end
+    if count > ROUNDS_MAX then count <- ROUNDS_MAX end
+    h = open_to(ip, port)
+    if h == 0 then return 1 end
+    t0 = sys_uptime_ms()
+    for n in 0 .. count do
+        sent = sys_uptime_ms()
+        put_u64(&rec[0], n)
+        put_u64(&rec[8], sent)
+        if not send_all(h, &rec[0], RECORD) or not recv_all(h, &back[0], RECORD) or get_u64(&back[0]) != n or get_u64(&back[8]) != sent then
+            sys_print("pingpong: bad echo at ")
+            sys_print_dec(n)
+            sys_print("\n")
+            sys_net_abort(h)
+            return 1
+        end
+        rtts[n] <- sys_uptime_ms() - sent
+    end
+    total = sys_uptime_ms() - t0
+    sys_net_close(h)
+    -- Sorted by insertion for the median and the largest.
+    for i in 1 .. count do
+        v = rtts[i]
+        var j = i
+        while j > 0 and rtts[j - 1] > v do
+            rtts[j] <- rtts[j - 1]
+            j <- j - 1
+        end
+        rtts[j] <- v
+    end
+    sys_print("pingpong: ok ")
+    sys_print_dec(count)
+    sys_print(" total ")
+    sys_print_dec(total)
+    sys_print(" median ")
+    sys_print_dec(rtts[count / 2])
+    sys_print(" max ")
+    sys_print_dec(rtts[count - 1])
+    sys_print(" mean ")
+    sys_print_dec(total * 1000 / count)
+    sys_print(" us\n")
+    return 0
+end
+
+-- hold <ip> <port> <seconds>: keeps a connection open for the seconds, or until the peer closes it.
+proc hold() -> u64 in any
+    var ip: u64 = 0
+    var port: u64 = 0
+    if not peer(&ip, &port) then return usage() end
+    seconds = next_number()
+    if seconds == SYS_FAIL then return usage() end
+    h = open_to(ip, port)
+    if h == 0 then return 1 end
+    sys_print("pingpong: holding\n")
+    t0 = sys_uptime_ms()
+    while sys_uptime_ms() - t0 < seconds * 1000 do
+        st = sys_net_state(h)
+        if st != NET_OPEN then
+            sys_net_close(h)
+            sys_print("pingpong: closed by peer\n")
+            return 0
+        end
+        sys_sleep(10)
+    end
+    sys_net_close(h)
+    sys_print("pingpong: released\n")
+    return 0
+end
+
+-- bulk <ip> <port> <KiB>: sends that many KiB through the echo while reading them back, and checks every byte.
+proc bulk() -> u64 in any
+    var ip: u64 = 0
+    var port: u64 = 0
+    if not peer(&ip, &port) then return usage() end
+    kib = next_number()
+    if kib == SYS_FAIL or kib == 0 then return usage() end
+    total = kib * 1024
+    h = open_to(ip, port)
+    if h == 0 then return 1 end
+    t0 = sys_uptime_ms()
+    var sent: u64 = 0
+    var got: u64 = 0
+    var last = t0
+    while got < total do
+        var moved = false
+        if sent < total then
+            var n = total - sent
+            if n > BUF then n <- BUF end
+            for i in 0 .. n do out[i] <- bulk_byte(sent + i) end
+            w = sys_net_send(h, &out[0], n)
+            if w != SYS_FAIL and w > 0 then
+                sent <- sent + w
+                moved <- true
+            end
+        end
+        r = sys_net_recv(h, &inb[0], BUF)
+        if r != SYS_FAIL and r > 0 then
+            for i in 0 .. r do
+                if inb[i] != bulk_byte(got + i) then
+                    sys_print("pingpong: bad echo at ")
+                    sys_print_dec(got + i)
+                    sys_print("\n")
+                    sys_net_abort(h)
+                    return 1
+                end
+            end
+            got <- got + r
+            moved <- true
+        end
+        if moved then
+            last <- sys_uptime_ms()
+        elif sys_net_state(h) != NET_OPEN or sys_uptime_ms() - last > STALL_MS then
+            sys_print("pingpong: bulk stalled at ")
+            sys_print_dec(got)
+            sys_print("\n")
+            sys_net_abort(h)
+            return 1
+        end
+        pace(moved)
+    end
+    ms = sys_uptime_ms() - t0
+    sys_net_close(h)
+    sys_print("pingpong: bulk ")
+    sys_print_dec(kib)
+    sys_print(" KiB in ")
+    sys_print_dec(ms)
+    sys_print(" ms\n")
+    return 0
+end
+
+proc usage() -> u64 in any
+    sys_print("usage: pingpong serve <port> [seconds] | ask <ip> <port> <count> | hold <ip> <port> <seconds> | bulk <ip> <port> <KiB>\n")
+    return 2
+end
+
+proc kmain(u: u64) -> u64 in boot
+    args_n <- sys_args(&args[0], 128)
+    if not next_word() then return usage() end
+    if word_is("serve") then return serve() end
+    if word_is("ask") then return ask() end
+    if word_is("hold") then return hold() end
+    if word_is("bulk") then return bulk() end
+    return usage()
+end

@@ -806,6 +806,71 @@ impl Emitter for X86 {
         self.emit(Mn::Inc, &[Operand::Mem(Mem::at_disp(RBP, counter).sized(Width::B64))]).map(|_| ())
     }
 
+    /// `mov rax, [low]; cmp rax, [high]` and `jge`/`jae` to `end`, or `jg`/`ja` with `inclusive`; without it `dec qword [high]`.
+    fn for_range_test(&mut self, low: i64, high: i64, signed: bool, inclusive: bool, end: usize) -> R<()> {
+        self.emit(Mn::Mov, &[Operand::Reg(RAX), Operand::Mem(Mem::at_disp(RBP, low))])?;
+        self.emit(Mn::Cmp, &[Operand::Reg(RAX), Operand::Mem(Mem::at_disp(RBP, high))])?;
+        let cc = match (signed, inclusive) {
+            (true, false) => Cc::Ge,
+            (true, true) => Cc::G,
+            (false, false) => Cc::Ae,
+            (false, true) => Cc::A,
+        };
+        self.jcc(cc, end)?;
+        if !inclusive {
+            self.emit(Mn::Dec, &[Operand::Mem(Mem::at_disp(RBP, high).sized(Width::B64))])?;
+        }
+        Ok(())
+    }
+
+    /// Up: `mov rax, [bound]; sub rax, [counter]`, down the other way round; `cmp rax, step; jb end` and `add` or `sub qword [counter], step`, through rcx when the step needs more than 31 bits.
+    fn for_range_step(&mut self, counter: i64, bound: i64, step: u64, down: bool, end: usize) -> R<()> {
+        let (from, minus) = if down { (counter, bound) } else { (bound, counter) };
+        self.emit(Mn::Mov, &[Operand::Reg(RAX), Operand::Mem(Mem::at_disp(RBP, from))])?;
+        self.emit(Mn::Sub, &[Operand::Reg(RAX), Operand::Mem(Mem::at_disp(RBP, minus))])?;
+        let by = if step <= 0x7FFF_FFFF {
+            Operand::imm(step as i64)
+        } else {
+            self.emit(Mn::Mov, &[Operand::Reg(RCX), Operand::imm_full(step as i64)])?;
+            Operand::Reg(RCX)
+        };
+        self.emit(Mn::Cmp, &[Operand::Reg(RAX), by])?;
+        self.jcc(Cc::B, end)?;
+        let mn = if down { Mn::Sub } else { Mn::Add };
+        self.emit(mn, &[Operand::Mem(Mem::at_disp(RBP, counter).sized(Width::B64)), by]).map(|_| ())
+    }
+
+    /// `cmp rax, imm32` sign-extended, or through rcx, and `je`.
+    fn case_eq(&mut self, v: u64, label: usize) -> R<()> {
+        if fits_i32(v) {
+            self.emit(Mn::Cmp, &[Operand::Reg(RAX), Operand::imm(v as i64)])?;
+        } else {
+            self.emit(Mn::Mov, &[Operand::Reg(RCX), Operand::imm_full(v as i64)])?;
+            self.emit(Mn::Cmp, &[Operand::Reg(RAX), Operand::Reg(RCX)])?;
+        }
+        self.jcc(Cc::E, label)
+    }
+
+    /// `mov rcx, rax; sub rcx, lo; cmp rcx, width; jb`, with rdx for an immediate that needs more than 32 bits.
+    fn case_range(&mut self, lo: u64, width: u64, label: usize) -> R<()> {
+        self.emit(Mn::Mov, &[Operand::Reg(RCX), Operand::Reg(RAX)])?;
+        if lo != 0 {
+            if fits_i32(lo) {
+                self.emit(Mn::Sub, &[Operand::Reg(RCX), Operand::imm(lo as i64)])?;
+            } else {
+                self.emit(Mn::Mov, &[Operand::Reg(RDX), Operand::imm_full(lo as i64)])?;
+                self.emit(Mn::Sub, &[Operand::Reg(RCX), Operand::Reg(RDX)])?;
+            }
+        }
+        if width <= 0x7FFF_FFFF {
+            self.emit(Mn::Cmp, &[Operand::Reg(RCX), Operand::imm(width as i64)])?;
+        } else {
+            self.emit(Mn::Mov, &[Operand::Reg(RDX), Operand::imm_full(width as i64)])?;
+            self.emit(Mn::Cmp, &[Operand::Reg(RCX), Operand::Reg(RDX)])?;
+        }
+        self.jcc(Cc::B, label)
+    }
+
     fn branch_tag(&mut self, tag: i64, equal: bool, label: usize) -> R<()> {
         self.emit(Mn::Cmp, &[Operand::Mem(Mem::at(RAX).sized(Width::B64)), Operand::imm_full(tag)])?;
         self.jcc(if equal { Cc::E } else { Cc::Ne }, label)
@@ -989,4 +1054,9 @@ impl Emitter for X86 {
     fn call_service(&mut self, slot: usize, args: usize) -> R<()> {
         self.call_slot(slot, 8 * args as i64)
     }
+}
+
+/// Whether a 64-bit pattern is an imm32 sign-extended.
+fn fits_i32(v: u64) -> bool {
+    (v as i64) >= i32::MIN as i64 && (v as i64) <= i32::MAX as i64
 }

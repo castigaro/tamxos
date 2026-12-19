@@ -1,0 +1,311 @@
+-- The network services of programs (M103, ADR 0154): sockets owned by a program, the rules for ports and limits, and the copy through a kernel buffer; proc.tmxl's proc_serve calls them after its range checks.
+
+use "proc.tmxl"
+use "net/sock.tmxl"
+
+-- The programs' sockets at a time, the connections and listeners one program holds, the listeners of all programs, the lowest port a program listens on, the piece of a copy and the most bytes one call moves.
+const NETSYS_SLOTS: u64 = 16
+const NETSYS_CONNS: u64 = 4
+const NETSYS_LISTENS: u64 = 2
+const NETSYS_LISTENS_ALL: u64 = 4
+const NETSYS_PORT_MIN: u64 = 1024
+const NETSYS_PIECE: u64 = 4096
+const NETSYS_IO_MAX: u64 = 65536
+const NETSYS_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+-- The states a program sees, lib/sys.tmxl's NET_*: on its way, open, the peer closed its side, gone, a listener.
+const NETSYS_CONNECTING: u64 = 1
+const NETSYS_OPEN: u64 = 2
+const NETSYS_PEER_CLOSED: u64 = 3
+const NETSYS_CLOSED: u64 = 4
+const NETSYS_LISTENING: u64 = 5
+
+-- A program's socket: the owning program's process id, the TCP handle of a connection, the port a listener listens on or a connection's peer's address and port, the generation that makes old handles stale, and whether it is a listener.
+record NetsysSock
+    pid      : u64
+    h        : u64
+    ip       : u64
+    port     : u64
+    gen      : u64
+    used     : bool
+    listener : bool
+end
+
+-- Only the first core touches the table, in proc_serve, proc_end and the shell.
+static netsys_socks : [NetsysSock; NETSYS_SLOTS]
+static netsys_piece : [u8; NETSYS_PIECE]
+
+-- The sockets behind hooks, so the host test plays the network.
+static netsys_listen : proc(u16) -> u64 in any = sock_listen_prog
+static netsys_unlisten : proc(u16) in any = sock_unlisten_prog
+static netsys_accept : proc(u16) -> u64 in any = sock_accept
+static netsys_connect : proc(u32, u16) -> u64 in any = sock_connect_prog
+static netsys_send : proc(u64, @u8, u64) -> u64 in any = sock_send
+static netsys_recv : proc(u64, @u8, u64) -> u64 in any = sock_recv
+static netsys_close : proc(u64) in any = sock_close
+static netsys_abort : proc(u64) in any = sock_abort
+static netsys_info : proc(u64, @TcpInfo) -> bool in any = sock_info
+static netsys_ip : proc() -> u32 in any = sock_addr
+
+-- The slot behind a program's handle (slot + 1) | gen << 8, NETSYS_NONE when it is not a live socket of the program pid.
+proc netsys_find(pid: u64, handle: u64) -> u64 in any
+    k = handle & 0xFF
+    if k == 0 or k > NETSYS_SLOTS then return NETSYS_NONE end
+    e = &netsys_socks[k - 1]
+    if not e.used or e.pid != pid or e.gen != handle >> 8 then return NETSYS_NONE end
+    return k - 1
+end
+
+-- The sockets of program pid, its listeners when listener says so and else its connections.
+proc netsys_count(pid: u64, listener: bool) -> u64 in any
+    var n: u64 = 0
+    for s in 0 .. NETSYS_SLOTS do
+        e = &netsys_socks[s]
+        if e.used and e.pid == pid and e.listener == listener then n <- n + 1 end
+    end
+    return n
+end
+
+-- The listeners of all programs.
+proc netsys_listeners() -> u64 in any
+    var n: u64 = 0
+    for s in 0 .. NETSYS_SLOTS do
+        if netsys_socks[s].used and netsys_socks[s].listener then n <- n + 1 end
+    end
+    return n
+end
+
+proc netsys_free_slot() -> u64 in any
+    for s in 0 .. NETSYS_SLOTS do
+        if not netsys_socks[s].used then return s end
+    end
+    return NETSYS_NONE
+end
+
+-- Fills slot s and returns the program's handle for it.
+proc netsys_take(s: u64, pid: u64, h: u64, ip: u64, port: u64, listener: bool) -> u64 in any
+    e = &netsys_socks[s]
+    e.used <- true
+    e.pid <- pid
+    e.h <- h
+    e.ip <- ip
+    e.port <- port
+    e.listener <- listener
+    return (s + 1) | (e.gen << 8)
+end
+
+-- Frees slot s; its generation goes up, so the program's handle goes stale.
+proc netsys_release(s: u64) in any
+    e = &netsys_socks[s]
+    e.used <- false
+    e.pid <- 0
+    e.h <- 0
+    e.ip <- 0
+    e.port <- 0
+    e.listener <- false
+    e.gen <- e.gen + 1
+end
+
+-- The program's state of a TCP state: the handshake, open, the peer closed its side, and gone for every other.
+proc netsys_state_from(st: u64) -> u64 in any
+    if st == TCP_SYN_SENT or st == TCP_SYN_RECEIVED then return NETSYS_CONNECTING end
+    if st == TCP_ESTABLISHED then return NETSYS_OPEN end
+    if st == TCP_CLOSE_WAIT then return NETSYS_PEER_CLOSED end
+    return NETSYS_CLOSED
+end
+
+-- Service 64: listens on port for program pr; the handle, PROC_E_PORT for a port below 1024, TamXOs' own or one anybody listens on, PROC_E_LIMIT beyond the limits.
+proc netsys_sys_listen(pr: @Process, port: u64) -> u64 in any
+    if port < NETSYS_PORT_MIN or port > 65535 or sock_reserved(port) then return proc_fail(pr, PROC_E_PORT) end
+    if netsys_count(pr.pid, true) >= NETSYS_LISTENS or netsys_listeners() >= NETSYS_LISTENS_ALL then return proc_fail(pr, PROC_E_LIMIT) end
+    s = netsys_free_slot()
+    if s == NETSYS_NONE then return proc_fail(pr, PROC_E_LIMIT) end
+    r = netsys_listen(port as u16)
+    if r == TCP_LISTEN_TAKEN then return proc_fail(pr, PROC_E_PORT) end
+    if r != TCP_LISTEN_OK then return proc_fail(pr, PROC_E_LIMIT) end
+    return netsys_take(s, pr.pid, 0, 0, port, true)
+end
+
+-- Service 65: the next connection waiting on the listener h as a handle of program pr, 0 when none waits; a waiting one stays while the program holds NETSYS_CONNS.
+proc netsys_sys_accept(pr: @Process, h: u64) -> u64 in any
+    s = netsys_find(pr.pid, h)
+    if s == NETSYS_NONE or not netsys_socks[s].listener then return proc_fail(pr, PROC_E_ARG) end
+    if netsys_count(pr.pid, false) >= NETSYS_CONNS then return proc_fail(pr, PROC_E_LIMIT) end
+    f = netsys_free_slot()
+    if f == NETSYS_NONE then return proc_fail(pr, PROC_E_LIMIT) end
+    t = netsys_accept(netsys_socks[s].port as u16)
+    if t == SOCK_NONE then return 0 end
+    var i: TcpInfo
+    netsys_info(t, &i)
+    return netsys_take(f, pr.pid, t, i.remote_ip, i.remote_port, false)
+end
+
+-- Service 66: opens a connection of program pr to ip:port; the handle, PROC_E_ARG for no address, a broadcast or multicast one and port 0, PROC_E_NO_NET without a card or an address of our own, PROC_E_LIMIT beyond the limits.
+proc netsys_sys_connect(pr: @Process, ip: u64, port: u64) -> u64 in any
+    if port == 0 or port > 65535 or ip == 0 or ip >= 0xFFFFFFFF or ip >> 28 == 0xE then return proc_fail(pr, PROC_E_ARG) end
+    if netsys_count(pr.pid, false) >= NETSYS_CONNS then return proc_fail(pr, PROC_E_LIMIT) end
+    if netsys_ip() == 0 then return proc_fail(pr, PROC_E_NO_NET) end
+    f = netsys_free_slot()
+    if f == NETSYS_NONE then return proc_fail(pr, PROC_E_LIMIT) end
+    t = netsys_connect(ip as u32, port as u16)
+    if t == SOCK_NONE then return proc_fail(pr, PROC_E_LIMIT) end
+    return netsys_take(f, pr.pid, t, ip, port, false)
+end
+
+-- The connection behind program pr's handle h, NETSYS_NONE for a listener or a handle not its own.
+proc netsys_conn(pr: @Process, h: u64) -> u64 in any
+    s = netsys_find(pr.pid, h)
+    if s == NETSYS_NONE or netsys_socks[s].listener then return NETSYS_NONE end
+    return s
+end
+
+-- Service 67: queues len bytes at addr, which proc_serve checked, in pieces through the kernel's buffer, until one is not taken whole; the bytes taken.
+proc netsys_sys_send(pr: @Process, h: u64, addr: u64, len: u64) -> u64 in any
+    s = netsys_conn(pr, h)
+    if s == NETSYS_NONE then return proc_fail(pr, PROC_E_ARG) end
+    t = netsys_socks[s].h
+    var done: u64 = 0
+    while done < len do
+        var n = len - done
+        if n > NETSYS_PIECE then n <- NETSYS_PIECE end
+        mem.copy(&netsys_piece[0], trust @u8 (addr + done), n)
+        got = netsys_send(t, &netsys_piece[0], n)
+        done <- done + got
+        if got < n then break end
+    end
+    return done
+end
+
+-- Service 68: copies up to cap received bytes to addr, which proc_serve checked, in pieces through the kernel's buffer, until one comes short; the bytes copied.
+proc netsys_sys_recv(pr: @Process, h: u64, addr: u64, cap: u64) -> u64 in any
+    s = netsys_conn(pr, h)
+    if s == NETSYS_NONE then return proc_fail(pr, PROC_E_ARG) end
+    t = netsys_socks[s].h
+    var done: u64 = 0
+    while done < cap do
+        var n = cap - done
+        if n > NETSYS_PIECE then n <- NETSYS_PIECE end
+        got = netsys_recv(t, &netsys_piece[0], n)
+        if got > 0 then mem.copy(trust @u8 (addr + done), &netsys_piece[0], got) end
+        done <- done + got
+        if got < n then break end
+    end
+    return done
+end
+
+-- Service 69: closes program pr's socket h: a listener with the connections waiting on it, a connection in order (how 0, its FIN after what it holds) or at once (how 1, a reset); 0.
+proc netsys_sys_close(pr: @Process, h: u64, how: u64) -> u64 in any
+    s = netsys_find(pr.pid, h)
+    if s == NETSYS_NONE or how > 1 then return proc_fail(pr, PROC_E_ARG) end
+    e = &netsys_socks[s]
+    if e.listener then
+        netsys_unlisten(e.port as u16)
+    elif how == 0 then
+        netsys_close(e.h)
+    else
+        netsys_abort(e.h)
+    end
+    netsys_release(s)
+    return 0
+end
+
+-- The state of the socket in slot s as a program sees it.
+proc netsys_state_of(s: u64) -> u64 in any
+    e = &netsys_socks[s]
+    if e.listener then return NETSYS_LISTENING end
+    var i: TcpInfo
+    if not netsys_info(e.h, &i) then return NETSYS_CLOSED end
+    return netsys_state_from(i.state)
+end
+
+-- Service 70: the state of program pr's socket h.
+proc netsys_sys_state(pr: @Process, h: u64) -> u64 in any
+    s = netsys_find(pr.pid, h)
+    if s == NETSYS_NONE then return proc_fail(pr, PROC_E_ARG) end
+    return netsys_state_of(s)
+end
+
+-- Service 71: fills out with the state, the ports, the peer's address and the bytes to read and unacknowledged of program pr's socket h; a listener's state and port alone; 0.
+proc netsys_sys_info(pr: @Process, h: u64, out: @ProcNetInfo) -> u64 in any
+    s = netsys_find(pr.pid, h)
+    if s == NETSYS_NONE then return proc_fail(pr, PROC_E_ARG) end
+    e = &netsys_socks[s]
+    mem.set(trust @u8 out, 0, sizeof(ProcNetInfo))
+    if e.listener then
+        out.state <- NETSYS_LISTENING
+        out.local_port <- e.port
+        return 0
+    end
+    var i: TcpInfo
+    if not netsys_info(e.h, &i) then
+        out.state <- NETSYS_CLOSED
+        return 0
+    end
+    out.state <- netsys_state_from(i.state)
+    out.local_port <- i.local_port
+    out.remote_ip <- i.remote_ip
+    out.remote_port <- i.remote_port
+    out.readable <- i.readable
+    out.queued <- i.queued
+    return 0
+end
+
+-- Service 72: the machine's IPv4 address, 0 without one.
+proc netsys_sys_addr() -> u64 in any
+    return netsys_ip() as u64
+end
+
+-- Closes every socket of the program pid when it ends: listeners at once with the connections waiting on them, connections in order.
+proc netsys_end(pid: u64) in any
+    for s in 0 .. NETSYS_SLOTS do
+        e = &netsys_socks[s]
+        if e.used and e.pid == pid then
+            if e.listener then netsys_unlisten(e.port as u16) else netsys_close(e.h) end
+            netsys_release(s)
+        end
+    end
+end
+
+-- The programs' sockets for the shell's net, a line each: program <pid> <name> listen <port>, or program <pid> <name> <a.b.c.d>:<port> and the state; the length written into buf.
+proc netsys_text(buf: @u8, cap: u64) -> u64 in any
+    var w: NetText
+    w.buf <- buf
+    w.cap <- cap
+    w.n <- 0
+    for s in 0 .. NETSYS_SLOTS do
+        e = &netsys_socks[s]
+        if e.used then
+            net_text_str(&w, "program ")
+            net_text_dec(&w, e.pid)
+            net_text_byte(&w, ' ')
+            i = proc_find(e.pid)
+            if i == PROC_NONE then
+                net_text_byte(&w, '?')
+            else
+                var nl = procs[i].name_len
+                if nl > PROC_NAME_MAX then nl <- PROC_NAME_MAX end
+                net_text_bytes(&w, &procs[i].name[0], nl)
+            end
+            if e.listener then
+                net_text_str(&w, " listen ")
+                net_text_dec(&w, e.port)
+            else
+                net_text_byte(&w, ' ')
+                net_text_ip(&w, e.ip as u32)
+                net_text_byte(&w, ':')
+                net_text_dec(&w, e.port)
+                st = netsys_state_of(s)
+                if st == NETSYS_CONNECTING then
+                    net_text_str(&w, " connecting")
+                elif st == NETSYS_OPEN then
+                    net_text_str(&w, " open")
+                elif st == NETSYS_PEER_CLOSED then
+                    net_text_str(&w, " peer-closed")
+                else
+                    net_text_str(&w, " closed")
+                end
+            end
+            net_text_byte(&w, 10)
+        end
+    end
+    return w.n
+end

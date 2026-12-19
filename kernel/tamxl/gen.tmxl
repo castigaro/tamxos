@@ -81,6 +81,8 @@ static g_local_off : [i64; 4096] in compile
 static g_param_count : u64 in compile
 static g_loop_end : [u64; 64] in compile
 static g_loop_next : [u64; 64] in compile
+-- The label of each enclosing loop, a name id or 0 (M105).
+static g_loop_label : [u64; 64] in compile
 static g_loop_depth : u64 in compile
 static g_epilogue : u64 in compile
 -- The label of the current procedure's trap block, GEN_NONE until its first sandbox check.
@@ -101,10 +103,10 @@ static g_stack_top : u64 in compile
 static g_bss_size : u64 in compile
 arena g_reloc_pos : [u64; 65536] in compile
 arena g_reloc_target : [u64; 65536] in compile
-arena g_sym_name : [u64; 16384] in compile
-arena g_sym_value : [u64; 16384] in compile
-static g_sym_tmp_name : [u64; 16384] in compile
-static g_sym_tmp_value : [u64; 16384] in compile
+arena g_sym_name : [u64; 32768] in compile
+arena g_sym_value : [u64; 32768] in compile
+static g_sym_tmp_name : [u64; 32768] in compile
+static g_sym_tmp_value : [u64; 32768] in compile
 
 -- The line table of the last program: the code offset where each statement's line begins, its file and line, with GEN_LINE_START on a procedure's first entry; it stops filling at GEN_LINES_CAP.
 const GEN_LINES_CAP: u64 = 32768
@@ -310,14 +312,29 @@ proc gen_block(head: u64) -> bool in compile
     return true
 end
 
-proc gen_push_loop(end_label: u64, next_label: u64) -> bool in any
+proc gen_push_loop(end_label: u64, next_label: u64, label: u64) -> bool in any
     if g_loop_depth >= GEN_LOOP_CAP then
         return diag_error(g_file, 0, "loops nested too deeply")
     end
     g_loop_end[g_loop_depth] <- end_label
     g_loop_next[g_loop_depth] <- next_label
+    g_loop_label[g_loop_depth] <- label
     g_loop_depth <- g_loop_depth + 1
     return true
+end
+
+-- The depth of the loop a break or continue leaves: the innermost, or the enclosing one of the label; GEN_NONE when there is none.
+proc gen_loop_target(label: u64) -> u64 in any
+    if label == 0 then
+        if g_loop_depth == 0 then return GEN_NONE end
+        return g_loop_depth - 1
+    end
+    var d = g_loop_depth
+    while d > 0 do
+        d <- d - 1
+        if g_loop_label[d] == label then return d end
+    end
+    return GEN_NONE
 end
 
 proc gen_stmt(s: u64) -> bool in compile
@@ -326,6 +343,7 @@ proc gen_stmt(s: u64) -> bool in compile
     line = n.line as u64
     gen_line_note(line, false)
     if k == N_BIND then return gen_stmt_bind(s) end
+    if k == N_ASSIGN and n.val != 0 then return gen_compound(s) end
     if k == N_ASSIGN then
         target = n.a as u64
         if ty_kind(ast_nodes[n.b].ty as TypeId) == TY_UNION then
@@ -355,7 +373,7 @@ proc gen_stmt(s: u64) -> bool in compile
         if not ge_join(top) then return false end
         if not gen_expr(n.a as u64) then return false end
         if not ge_branch_zero(end_l) then return false end
-        if not gen_push_loop(end_l, top) then return false end
+        if not gen_push_loop(end_l, top, n.e as u64) then return false end
         if not gen_block(n.b as u64) then return false end
         g_loop_depth <- g_loop_depth - 1
         if not ge_jump(top) then return false end
@@ -367,7 +385,7 @@ proc gen_stmt(s: u64) -> bool in compile
         end_l = gen_new_label()
         if end_l == GEN_NONE then return false end
         if not ge_join(top) then return false end
-        if not gen_push_loop(end_l, top) then return false end
+        if not gen_push_loop(end_l, top, n.e as u64) then return false end
         if not gen_block(n.a as u64) then return false end
         g_loop_depth <- g_loop_depth - 1
         if not ge_jump(top) then return false end
@@ -377,16 +395,18 @@ proc gen_stmt(s: u64) -> bool in compile
     if k == N_FOR then return gen_stmt_for(s) end
     if k == N_MATCH then return gen_stmt_match(s) end
     if k == N_BREAK then
-        if g_loop_depth == 0 then
+        d = gen_loop_target(n.e as u64)
+        if d == GEN_NONE then
             return diag_error(g_file, line, "internal error: break outside loop")
         end
-        return ge_jump(g_loop_end[g_loop_depth - 1])
+        return ge_jump(g_loop_end[d])
     end
     if k == N_CONTINUE then
-        if g_loop_depth == 0 then
+        d = gen_loop_target(n.e as u64)
+        if d == GEN_NONE then
             return diag_error(g_file, line, "internal error: continue outside loop")
         end
-        return ge_jump(g_loop_next[g_loop_depth - 1])
+        return ge_jump(g_loop_next[d])
     end
     if k == N_RETURN then
         if n.a != 0 then
@@ -403,6 +423,46 @@ proc gen_stmt(s: u64) -> bool in compile
         return gen_expr(n.c as u64)
     end
     return diag_error(g_file, line, "internal error: not a statement")
+end
+
+-- target op= value (M105): the place's address once, its value, the operand, the operator and its normalization, then the store; a local's store writes its whole slot as <- does.
+proc gen_compound(s: u64) -> bool in compile
+    n = ast_node(s)
+    target = n.a as u64
+    op = n.val
+    ty = ast_nodes[target].ty as TypeId
+    place = gen_storage_type(target)
+    space = gen_space_of(target)
+    tref = ast_nodes[target].ref as u64
+    local = ast_kind(target) == N_NAME and ref_kind(tref) == REF_LOCAL
+    if not gen_addr(target) then return false end
+    if ast_kind(target) != N_NAME then
+        if not ge_check_addr(ty_width(place)) then return false end
+    end
+    if not ge_push() then return false end
+    if local then
+        slot = ref_index(tref)
+        if not ge_load_frame(gen_local_disp(slot), gen_local_ty(slot)) then return false end
+    elif not ge_load(space, place) then
+        return false
+    end
+    if not ge_push() then return false end
+    if not gen_expr(n.b as u64) then return false end
+    if not ge_pop_left() then return false end
+    fk = ty_float_kind(ty)
+    if fk != 0 then
+        if not ge_float_binary(op, fk) then return false end
+    else
+        signed = ty_kind(ty_plain(ty)) == TY_INT and ik_signed(ty_int_kind(ty))
+        if not ge_binary(op, signed) then return false end
+        if not ge_normalize(ty) then return false end
+    end
+    if not ge_pop_second() then return false end
+    var store = place
+    if local then
+        store <- TY_ID_U64
+    end
+    return ge_store(space, store)
 end
 
 proc gen_stmt_bind(s: u64) -> bool in compile
@@ -454,8 +514,51 @@ proc gen_if_binding(cond: u64, next: u64) -> bool in compile
     return ge_store_frame(gen_local_disp(n.ref as u64))
 end
 
+-- for with ..=, by or reverse (M106): upwards the counter starts at from and the limit holds the top, reverse the counter starts at the top and the limit holds from.
+proc gen_stmt_range_for(s: u64) -> bool in compile
+    n = ast_node(s)
+    counter = n.ref as u64
+    limit = n.d as u64
+    ct = gen_local_ty(counter)
+    signed = ty_kind(ty_plain(ct)) == TY_INT and ik_signed(ty_int_kind(ct))
+    cdisp = gen_local_disp(counter)
+    ldisp = gen_local_disp(limit)
+    inclusive = n.flags as u64 & FLAG_INCLUSIVE != 0
+    reverse = n.flags as u64 & FLAG_REVERSE != 0
+    var by: u64 = 1
+    if n.cval != 0 then
+        by <- ast_nodes[n.cval].cval
+    end
+    var low = cdisp
+    var high = ldisp
+    if reverse then
+        low <- ldisp
+        high <- cdisp
+    end
+    if not gen_expr(n.a as u64) then return false end
+    if not ge_store_frame(low) then return false end
+    if not gen_expr(n.b as u64) then return false end
+    if not ge_store_frame(high) then return false end
+    top = gen_new_label()
+    next = gen_new_label()
+    end_l = gen_new_label()
+    if end_l == GEN_NONE then return false end
+    if not ge_for_range_test(low, high, signed, inclusive, end_l) then return false end
+    if not ge_join(top) then return false end
+    if not gen_push_loop(end_l, next, n.e as u64) then return false end
+    if not gen_block(n.c as u64) then return false end
+    g_loop_depth <- g_loop_depth - 1
+    if not ge_join(next) then return false end
+    if not ge_for_range_step(cdisp, ldisp, by, reverse, end_l) then return false end
+    if not ge_jump(top) then return false end
+    return ge_join(end_l)
+end
+
 proc gen_stmt_for(s: u64) -> bool in compile
     n = ast_node(s)
+    if n.flags as u64 & (FLAG_INCLUSIVE | FLAG_REVERSE) != 0 or n.cval != 0 then
+        return gen_stmt_range_for(s)
+    end
     counter = n.ref as u64
     limit = n.d as u64
     ct = gen_local_ty(counter)
@@ -472,7 +575,7 @@ proc gen_stmt_for(s: u64) -> bool in compile
     if end_l == GEN_NONE then return false end
     if not ge_join(top) then return false end
     if not ge_for_test(cdisp, ldisp, signed, end_l) then return false end
-    if not gen_push_loop(end_l, next) then return false end
+    if not gen_push_loop(end_l, next, n.e as u64) then return false end
     if not gen_block(n.c as u64) then return false end
     g_loop_depth <- g_loop_depth - 1
     if not ge_join(next) then return false end
@@ -532,8 +635,50 @@ proc gen_union_subject(subject: u64) -> u64 in compile
     return ty_rec(st)
 end
 
+-- match on an integer or a bool (M106): the subject once into its hidden slot, then per arm the subject, a jump into the body for each item and a jump to the next arm.
+proc gen_value_match(s: u64) -> bool in compile
+    n = ast_node(s)
+    if not gen_expr(n.a as u64) then return false end
+    sdisp = gen_local_disp(n.ref as u64)
+    if not ge_store_frame(sdisp) then return false end
+    end_l = gen_new_label()
+    if end_l == GEN_NONE then return false end
+    var arm = n.b as u64
+    while arm != 0 do
+        an = ast_node(arm)
+        next = gen_new_label()
+        if next == GEN_NONE then return false end
+        if not ge_load_frame(sdisp, TY_ID_U64) then return false end
+        body = gen_new_label()
+        if body == GEN_NONE then return false end
+        var x = an.a as u64
+        while x != 0 do
+            if ast_kind(x) != N_RANGE then
+                if not ge_case_eq(ast_nodes[x].cval, body) then return false end
+            elif ast_nodes[x].cval == 0 then
+                if not ge_jump(body) then return false end
+            elif not ge_case_range(ast_nodes[ast_nodes[x].a].cval, ast_nodes[x].cval, body) then
+                return false
+            end
+            x <- ast_next(x)
+        end
+        if not ge_jump(next) then return false end
+        if not ge_join(body) then return false end
+        if not gen_block(an.b as u64) then return false end
+        if not ge_jump(end_l) then return false end
+        if not ge_join(next) then return false end
+        arm <- ast_next(arm)
+    end
+    if n.flags as u64 & FLAG_HAS_ELSE != 0 then
+        if not gen_block(n.c as u64) then return false end
+    end
+    return ge_join(end_l)
+end
+
 proc gen_stmt_match(s: u64) -> bool in compile
     n = ast_node(s)
+    sk = ty_kind(ast_nodes[n.a].ty as TypeId)
+    if sk != TY_UNION and sk != TY_PTR then return gen_value_match(s) end
     u = gen_union_subject(n.a as u64)
     if u == GEN_NONE then return false end
     sdisp = gen_local_disp(n.ref as u64)
@@ -546,12 +691,12 @@ proc gen_stmt_match(s: u64) -> bool in compile
         next = gen_new_label()
         if next == GEN_NONE then return false end
         if not ge_load_frame(sdisp, TY_ID_U64) then return false end
-        if an.a != 0 then
+        first = an.a as u64
+        if ast_next(first) != 0 then
             -- Several cases: je into the body for each listed tag, else on to the next arm.
             body = gen_new_label()
             if body == GEN_NONE then return false end
-            if not ge_branch_tag(gen_case_tag(u, an.val), true, body) then return false end
-            var x = an.a as u64
+            var x = first
             while x != 0 do
                 if not ge_branch_tag(gen_case_tag(u, ast_nodes[x].val), true, body) then return false end
                 x <- ast_next(x)
@@ -559,7 +704,7 @@ proc gen_stmt_match(s: u64) -> bool in compile
             if not ge_jump(next) then return false end
             if not ge_join(body) then return false end
         else
-            if not ge_branch_tag(gen_case_tag(u, an.val), false, next) then return false end
+            if not ge_branch_tag(gen_case_tag(u, ast_nodes[first].val), false, next) then return false end
         end
         if an.flags as u64 & FLAG_BINDS != 0 then
             if not ge_load_payload() then return false end

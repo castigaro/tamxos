@@ -38,7 +38,9 @@ new `x` that hides the outer one until the branch ends.
 | `for` | `for i in a .. b do ... end` | for `i = a, a + 1, ..., b - 1` |
 
 `break` leaves the innermost loop, `continue` starts its next round (in a
-`for` loop the counter advances first). There are no labels.
+`for` loop the counter advances first). A label before a loop lets
+`break` and `continue` name an outer one
+([statements.md](../language/statements.md#break-and-continue)).
 
 About `for`:
 
@@ -48,7 +50,9 @@ About `for`:
   `u32` limit `n` you write `for i in 0 as u32 .. n do`; otherwise the
   compiler says `expected u64, found u32`.
 - `a` and `b` are evaluated once, before the first round. The counter
-  cannot be changed in the body, and the step is always 1.
+  cannot be changed in the body. The step is 1; `..=`, `by` and `reverse`
+  give an inclusive end, another step and the way down
+  ([statements.md](../language/statements.md#for)).
 
 This example computes the same sum three times:
 

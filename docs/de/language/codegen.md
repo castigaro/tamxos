@@ -181,6 +181,35 @@ benutzt immer das 8-Byte-Speichern (siehe [Stack-Frames](#stack-frames)).
 | | `u32` | `mov dx, ax`, `in eax, dx` | `mov dx, cx`, `out dx, eax` |
 | `phys` | | vom Checker zurückgewiesen | vom Checker zurückgewiesen |
 
+Eine zusammengesetzte Zuweisung `t op= e` (M105) braucht keine eigene
+Operation: die Adresse von `t`, ihre Adressprüfung (nicht für eine direkt
+genannte lokale Variable oder einen Static), `push rax`, das Laden von
+`t` (eine lokale Variable über ihren Rahmenplatz), `push rax`, der Wert
+von `e`, das Holen des linken Operanden, der Operator (`binary` oder
+`float_binary`), das Kürzen auf den Typ des Ziels, `pop rcx` und der
+Store; ein Store auf eine lokale Variable schreibt alle 64 Bit, wie bei
+`<-`. Für `x += n` mit `x` als lokaler `u8`-Variable und `n` als
+`u8`-Parameter:
+
+```
+lea rax, [rbp - 8]         -- die Adresse
+push rax
+movzx eax, byte [rbp - 8]  -- der Wert von x
+push rax
+mov rax, [rbp + 16]        -- n
+mov rcx, rax
+pop rax
+add rax, rcx
+movzx eax, al              -- auf u8 gekürzt
+pop rcx
+mov [rcx], rax             -- der ganze Platz
+```
+
+So wird ein `mmio@`-Place je einmal geladen und gespeichert, ein
+`port@`-Place nimmt ein `in` und ein `out`, und ein Big-Endian-Feld
+tauscht bei beidem. Auf AArch64 laufen dieselben Operationen des
+Emitters.
+
 Ohne Optimierer wird jedes Laden und Speichern im Quelltext genau einmal und
 in Reihenfolge ausgegeben, was `mmio@` verlangt; der Space behält diese
 Garantie bei, sollte ein Optimierer erscheinen. Eine Union wird nie als Wert
@@ -355,11 +384,75 @@ Sprünge.
   `jae` (vorzeichenlos) oder `jge` (vorzeichenbehaftet) zum Ausgang und
   `inc qword [counter]` vor dem nächsten Test. `continue` springt zum
   Inkrement.
+- Ein `for` mit `..=`, `by` oder `reverse` (M106) prüft den Bereich einmal
+  und schreitet ohne Überlauf fort ([unten](#for-mit-schritt-und-rückwärts)).
 - `match` vergleicht das Tag Zweig für Zweig mit `cmp` und `jne`, ein
-  Mehrfach-Fall-Arm mit je einem `cmp` und `je` pro Fall ([Unions](#unions)).
-- `break` springt zum Schleifenausgang, `return` zum Epilog.
+  Mehrfach-Fall-Arm mit je einem `cmp` und `je` pro Fall ([Unions](#unions));
+  ein Wert-`match` vergleicht den Wert ([unten](#wert-match)).
+- `break` springt zum Schleifenausgang, `return` zum Epilog. Ein `break
+  name` oder `continue name` mit Label springt zum Ausgang oder zum
+  continue-Ziel der umgebenden Schleife dieses Namens; die Abbildung
+  merkt sich zu jeder Schleife, die sie betritt, ihr Label (M105).
 
 Die Intrinsics werden inline expandiert ([intrinsics.md](intrinsics.md)).
+
+### for mit Schritt und rückwärts
+
+Aufwärts bekommt der Zähler-Slot `C` den Anfang und der Limit-Slot `L`
+das Ende, rückwärts bekommt `L` den Anfang und `C` das Ende. Dann, mit
+`low` und `high` als den Slots von Anfang und Ende:
+
+```
+mov rax, [rbp-low]
+cmp rax, [rbp-high]
+jge end                   -- vorzeichenlos jae; mit ..= jg oder ja
+dec qword [rbp-high]      -- nur bei ..: high wird zur Spitze des Bereichs
+top:
+...                       -- der Rumpf
+next:                     -- hierhin springt continue
+mov rax, [rbp-L]          -- aufwärts: die Spitze minus den Zähler
+sub rax, [rbp-C]          -- rückwärts: mov rax, [rbp-C]; sub rax, [rbp-L]
+cmp rax, step             -- imm32, oder mov rcx, imm64 und cmp rax, rcx
+jb end                    -- weniger als step Werte übrig: fertig
+add qword [rbp-C], step   -- rückwärts: sub
+jmp top
+end:
+```
+
+Der Abstand ist vorzeichenlos in 64 Bit, also läuft der Zähler nie über
+das Ende des Bereichs hinaus, auch beim größten Wert seines Typs.
+AArch64 macht dasselbe mit x0 und x1 (`b.ge`, `b.hs`, `b.gt`, `b.hi`,
+`b.lo`).
+
+### Wert-match
+
+Ein `match` auf einer Ganzzahl oder einem `bool` speichert den Wert in
+seinen verborgenen Slot `S` und vergleicht ihn je Zweig; jeder Eintrag
+springt in den Block des Zweigs:
+
+```
+...                       -- der Wert des Subjekts nach rax
+mov [rbp-S], rax
+-- für jeden Zweig in Quelltextreihenfolge:
+mov rax, [rbp-S]
+cmp rax, v                -- ein Wert: imm32 vorzeichenerweitert, sonst mov rcx, imm64; cmp rax, rcx
+je body
+mov rcx, rax              -- ein Bereich lo .. hi oder lo ..= hi der Breite w
+sub rcx, lo               -- entfällt bei lo = 0; rdx hält ein lo mit 64 Bit
+cmp rcx, w                -- rdx hält ein w über 31 Bit
+jb body
+jmp next
+body:
+...                       -- der Block des Zweigs
+jmp end
+next:
+-- nach den Zweigen: der else-Block, falls vorhanden
+end:
+```
+
+Ein Bereich über jeden Wert des Typs ist ein einfaches `jmp body`.
+AArch64 vergleicht x0 mit `#imm12` oder über x17 und hält die Differenz
+eines Bereichs in x16.
 
 ## Atomare Operationen
 
@@ -415,6 +508,7 @@ ja trap                    -- 0F 87 rel32
 | --- | --- | --- |
 | Laden eines Feldes, eines Elements oder von `p^` | nach der Adresse, vor dem Laden | die Breite des geladenen Typs (1, 2, 4 oder 8) |
 | `<-` auf ein Feld, ein Element oder `p^` | nach der Adresse, vor `push rax` | die Breite des gespeicherten Typs |
+| zusammengesetzte Zuweisung auf ein Feld, ein Element oder `p^` | nach der Adresse, vor `push rax`, einmal für Laden und Store | die Breite des Place |
 | Union-Literal auf ein Feld, ein Element oder `p^` | nach der Adresse, vor `push rax` | die Größe der Union: 16, oder 8 ohne Payloads |
 | `match` oder `is` auf ein Feld, ein Element, `p^` oder einen Zeiger auf eine Union | nach der Adresse oder dem Zeiger, vor dem ersten `cmp` | die Größe der Union |
 | `mem.copy(dst, src, n)` | nach `n`, auf `[src, src + n)` und `[dst, dst + n)` | `n` |
@@ -668,6 +762,9 @@ seine Tests stehen auf der Designseite
   einem Register liegt.
 - Atomics sind `ldar`, `stlr` und Schleifen aus `ldxr`/`stlxr` mit
   `dmb ish` und brauchen ihr Wort auf einer 8-Byte-Grenze.
+- Das `for` mit Schritt und das Wert-`match` (M106) beginnen in der
+  einfachen Form; ihre Rahmen-Slots jenseits von ±256 Bytes gehen über
+  x16.
 - Der Rumpf eines `asm proc` wird an seinem Versatz im Code assembliert,
   also zählt `align` vom Anfang des Codes (M88c, ADR 0134).
 

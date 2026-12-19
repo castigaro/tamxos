@@ -96,15 +96,17 @@ block          = { newline | statement } ;
 
 statement      = var_stmt | bind_stmt | assign_stmt | expr_stmt
                | if_stmt | match_stmt | while_stmt | loop_stmt | for_stmt
-               | locked_stmt | enter_stmt | "break" eos | "continue" eos
-               | return_stmt ;
+               | locked_stmt | enter_stmt | "break" [ ident ] eos
+               | "continue" [ ident ] eos | return_stmt ;
 
 var_stmt       = "var" ident [ ":" type ] [ "=" expr ] eos ;
                  (* at least one of type and value *)
 
 bind_stmt      = ident "=" expr eos ;
 
-assign_stmt    = expr "<-" expr eos ;
+assign_stmt    = expr ( "<-" | compound_op ) expr eos ;
+compound_op    = "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "xor="
+               | "<<=" | ">>=" ;
 
 expr_stmt      = expr eos ;
                  (* the checker accepts only calls here *)
@@ -115,17 +117,27 @@ if_stmt        = "if" expr "then" block
 
 match_stmt     = "match" expr { newline } match_arm { match_arm }
                  [ "else" block ] "end" eos ;
-match_arm      = "case" ident { "," ident } [ "(" ident ")" ] "then" block ;
+match_arm      = "case" case_item { "," case_item } "then" block ;
+case_item      = expr [ ( ".." | "..=" ) expr ] ;
                  (* the subject normally ends its line; the parser skips
                     newlines before the first "case" without requiring
-                    one; a binding after two or more cases is "a binding
-                    needs a single case" *)
+                    one; a single item Name(name) binds a union case's
+                    payload, and beside other items it is "a binding needs
+                    a single case" (M106) *)
 
-while_stmt     = "while" expr "do" block "end" eos ;
+while_stmt     = [ loop_label ] "while" expr "do" block "end" eos ;
 
-loop_stmt      = "loop" block "end" eos ;
+loop_stmt      = [ loop_label ] "loop" block "end" eos ;
 
-for_stmt       = "for" ident "in" expr ".." expr "do" block "end" eos ;
+for_stmt       = [ loop_label ] "for" ident "in" expr ( ".." | "..=" ) expr
+                 [ "by" expr ] [ "reverse" ] "do" block "end" eos ;
+                 (* by and reverse are words after the range's end, where
+                    the expression stops before a name (M106) *)
+
+loop_label     = ident ":" ;
+                 (* directly before while, loop or for; anything else after
+                    a name and a colon at the start of a statement is "a
+                    label stands before while, loop or for" *)
 
 locked_stmt    = "locked" ident "do" block "end" eos ;
                  (* locked is an identifier followed by another one *)
@@ -140,8 +152,10 @@ return_stmt    = "return" [ expr ] eos ;
 
 The parser decides between the statement forms by their first tokens: `var`
 and the control keywords start their statements, an identifier directly
-followed by `=` starts a binding, and everything else is parsed as an
-expression that becomes an assignment if `<-` follows.
+followed by `:` is a loop label, an identifier directly followed by `=`
+starts a binding, and everything else is parsed as an expression that
+becomes an assignment if `<-` or a compound operator follows. A name after
+`break` or `continue` on the same line is the label of the loop it leaves.
 
 ## Types
 
@@ -273,7 +287,7 @@ token at which parsing stopped.
 | `unexpected X after statement` | more tokens on the line, e.g. `;` between statements |
 | `expected an expression, found X` | an operand is missing, e.g. an operator at the end of a line, or `return else` |
 | `var needs a type or an initial value` | `var x` alone |
-| `a binding needs a single case` | `case A, B(x) then` |
+| `a binding needs a single case` | `case A, B(x) then` or `case A(x), B then` |
 | `align must be followed by a field` | `align N` directly before `end` |
 | `array types are written [T; N]` | `[T, N]` or `[T]` |
 | `an arena is declared as: arena name : [T; N] in lifetime` | an arena whose type does not start with `[` |
@@ -283,6 +297,7 @@ token at which parsing stopped.
 | `expected the asm body, found X` | the token after an `asm proc` header is not the body |
 | `unexpected end of file inside a block` | a missing `end` |
 | `embed needs a file name string, found X` | `embed` without a string |
+| `a label stands before while, loop or for` | `name:` before another statement |
 
 Since M14 an unknown name before `@` or after `in` is no longer a parser
 error: it may be an arena or a lifetime declared anywhere, and the

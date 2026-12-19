@@ -139,6 +139,14 @@ trait Emitter {
     /// Jumps to `end` unless the counter lies below the limit.
     fn for_test(&mut self, counter: i64, limit: i64, signed: bool, end: usize) -> R<()>;
     fn for_step(&mut self, counter: i64) -> R<()>;
+    /// The entry of a `for` with `..=`, `by` or `reverse` (M106): jumps to `end` when the range from the word at `low` to the one at `high` is empty, `high` included with `inclusive`; without it the word at `high` goes down by one to the range's top.
+    fn for_range_test(&mut self, low: i64, high: i64, signed: bool, inclusive: bool, end: usize) -> R<()>;
+    /// The step of such a `for`: jumps to `end` when the distance from the counter to the bound, unsigned, lies below `step`, else moves the counter by `step`, down with `down`.
+    fn for_range_step(&mut self, counter: i64, bound: i64, step: u64, down: bool, end: usize) -> R<()>;
+    /// Jumps when the accumulator is `v` (M106).
+    fn case_eq(&mut self, v: u64, label: usize) -> R<()>;
+    /// Jumps when the accumulator minus `lo`, unsigned, lies below `width`.
+    fn case_range(&mut self, lo: u64, width: u64, label: usize) -> R<()>;
     /// Compares the tag word at the accumulator's address and jumps when it is (or is not) `tag`.
     fn branch_tag(&mut self, tag: i64, equal: bool, label: usize) -> R<()>;
     fn is_tag(&mut self, tag: i64) -> R<()>;
@@ -173,7 +181,8 @@ struct Gen<'a, E: Emitter> {
     stub_offsets: Vec<Option<usize>>,
     local_offsets: Vec<i64>,
     param_count: usize,
-    loops: Vec<(usize, usize)>,
+    /// The enclosing loops: the label after the loop, the label `continue` jumps to, and the loop's name (M105).
+    loops: Vec<(usize, usize, Option<String>)>,
     epilogue: usize,
 }
 
@@ -310,7 +319,8 @@ impl<'a, E: Emitter> Gen<'a, E> {
                     }
                 }
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::Assign { target, value, op: Some(op) } => self.gen_compound(target, value, *op),
+            StmtKind::Assign { target, value, op: None } => {
                 if let Some(Type::Union(u)) = self.c.types.get(&value.id) {
                     return self.gen_union_lit(target, value, *u);
                 }
@@ -347,31 +357,56 @@ impl<'a, E: Emitter> Gen<'a, E> {
                 self.e.join(end)?;
                 Ok(())
             }
-            StmtKind::While { cond, body } => {
+            StmtKind::While { cond, body, label } => {
                 let top = self.e.new_label();
                 let end = self.e.new_label();
                 self.e.join(top)?;
                 self.gen_expr(cond)?;
                 self.e.branch_zero(end)?;
-                self.loops.push((end, top));
+                self.loops.push((end, top, label.clone()));
                 self.gen_block(body)?;
                 self.loops.pop();
                 self.e.jump(top)?;
                 self.e.join(end)?;
                 Ok(())
             }
-            StmtKind::Loop { body } => {
+            StmtKind::Loop { body, label } => {
                 let top = self.e.new_label();
                 let end = self.e.new_label();
                 self.e.join(top)?;
-                self.loops.push((end, top));
+                self.loops.push((end, top, label.clone()));
                 self.gen_block(body)?;
                 self.loops.pop();
                 self.e.jump(top)?;
                 self.e.join(end)?;
                 Ok(())
             }
-            StmtKind::For { from, to, body, .. } => {
+            StmtKind::For { from, to, inclusive, step, reverse, body, label, .. } if *inclusive || step.is_some() || *reverse => {
+                let (counter, limit) = self.c.for_slots[&s.id];
+                let signed = self.local_type(counter).int_kind().map(|k| k.signed()).unwrap_or(false);
+                let by = step.as_ref().map_or(1, |e| self.c.consts[&e.id]);
+                let (cd, ld) = (self.local_disp(counter), self.local_disp(limit));
+                // Upwards the counter starts at from and the limit holds the top; reverse the counter starts at the top and the limit holds from.
+                let (low, high) = if *reverse { (ld, cd) } else { (cd, ld) };
+                self.gen_expr(from)?;
+                self.e.store_frame(low)?;
+                self.gen_expr(to)?;
+                self.e.store_frame(high)?;
+                let top = self.e.new_label();
+                let next = self.e.new_label();
+                let end = self.e.new_label();
+                self.e.for_range_test(low, high, signed, *inclusive, end)?;
+                self.e.join(top)?;
+                self.loops.push((end, next, label.clone()));
+                self.gen_block(body)?;
+                self.loops.pop();
+                self.e.join(next)?;
+                self.e.for_range_step(cd, ld, by, *reverse, end)?;
+                self.e.jump(top)?;
+                self.e.join(end)?;
+                Ok(())
+            }
+            StmtKind::For { from, to, body, label, .. } => {
                 let (counter, limit) = self.c.for_slots[&s.id];
                 let signed = self.local_type(counter).int_kind().map(|k| k.signed()).unwrap_or(false);
                 self.gen_expr(from)?;
@@ -383,7 +418,7 @@ impl<'a, E: Emitter> Gen<'a, E> {
                 let end = self.e.new_label();
                 self.e.join(top)?;
                 self.e.for_test(self.local_disp(counter), self.local_disp(limit), signed, end)?;
-                self.loops.push((end, next));
+                self.loops.push((end, next, label.clone()));
                 self.gen_block(body)?;
                 self.loops.pop();
                 self.e.join(next)?;
@@ -392,12 +427,12 @@ impl<'a, E: Emitter> Gen<'a, E> {
                 self.e.join(end)?;
                 Ok(())
             }
-            StmtKind::Break => {
-                let (end, _) = *self.loops.last().ok_or("internal error: break outside loop")?;
+            StmtKind::Break(label) => {
+                let (end, _) = self.loop_target(label).ok_or("internal error: break outside loop")?;
                 self.e.jump(end)
             }
-            StmtKind::Continue => {
-                let (_, next) = *self.loops.last().ok_or("internal error: continue outside loop")?;
+            StmtKind::Continue(label) => {
+                let (_, next) = self.loop_target(label).ok_or("internal error: continue outside loop")?;
                 self.e.jump(next)
             }
             StmtKind::Return(value) => {
@@ -413,6 +448,9 @@ impl<'a, E: Emitter> Gen<'a, E> {
                 self.gen_block(body)?;
                 self.gen_expr(give)
             }
+            StmtKind::Match { subject, arms, otherwise } if !matches!(self.c.types[&subject.id], Type::Union(_) | Type::Ptr(..)) => {
+                self.gen_value_match(s, subject, arms, otherwise.as_deref())
+            }
             StmtKind::Match { subject, arms, otherwise } => {
                 let hidden = self.local_disp(self.c.match_slots[&s.id]);
                 let u = self.gen_union_subject(subject)?;
@@ -421,13 +459,13 @@ impl<'a, E: Emitter> Gen<'a, E> {
                 for arm in arms {
                     let next = self.e.new_label();
                     self.e.load_frame(hidden, &Type::u64())?;
-                    if let [case] = arm.cases.as_slice() {
-                        let tag = self.case_index(u, case)?;
+                    if let [item] = arm.items.as_slice() {
+                        let tag = self.case_index(u, case_name(item))?;
                         self.e.branch_tag(tag, false, next)?;
                     } else {
                         let body = self.e.new_label();
-                        for case in &arm.cases {
-                            let tag = self.case_index(u, case)?;
+                        for item in &arm.items {
+                            let tag = self.case_index(u, case_name(item))?;
                             self.e.branch_tag(tag, true, body)?;
                         }
                         self.e.jump(next)?;
@@ -449,6 +487,83 @@ impl<'a, E: Emitter> Gen<'a, E> {
                 Ok(())
             }
         }
+    }
+
+    /// `match` on an integer or a bool (M106): the subject once into its hidden slot, then per arm the subject, a jump into the body for each item and a jump to the next arm.
+    fn gen_value_match(&mut self, s: &Stmt, subject: &Expr, arms: &[MatchArm], otherwise: Option<&[Stmt]>) -> R<()> {
+        let hidden = self.local_disp(self.c.match_slots[&s.id]);
+        self.gen_expr(subject)?;
+        self.e.store_frame(hidden)?;
+        let end = self.e.new_label();
+        for arm in arms {
+            let next = self.e.new_label();
+            self.e.load_frame(hidden, &Type::u64())?;
+            let body = self.e.new_label();
+            for item in &arm.items {
+                let lo = self.c.consts[&item.lo.id];
+                match item.hi {
+                    None => self.e.case_eq(lo, body)?,
+                    Some(_) => match self.c.case_widths[&item.lo.id] {
+                        0 => self.e.jump(body)?,
+                        width => self.e.case_range(lo, width, body)?,
+                    },
+                }
+            }
+            self.e.jump(next)?;
+            self.e.join(body)?;
+            self.gen_block(&arm.body)?;
+            self.e.jump(end)?;
+            self.e.join(next)?;
+        }
+        if let Some(b) = otherwise {
+            self.gen_block(b)?;
+        }
+        self.e.join(end)
+    }
+
+    /// The end and continue labels of the innermost loop, or of the enclosing loop of that name.
+    fn loop_target(&self, label: &Option<String>) -> Option<(usize, usize)> {
+        let found = match label {
+            Some(name) => self.loops.iter().rev().find(|l| l.2.as_deref() == Some(name.as_str())),
+            None => self.loops.last(),
+        };
+        found.map(|l| (l.0, l.1))
+    }
+
+    /// `target op= value` (M105): the place's address once, its value, the operand, the operator and its normalization, then the store; a local's store writes its whole slot as `<-` does.
+    fn gen_compound(&mut self, target: &Expr, value: &Expr, op: BinOp) -> R<()> {
+        let local = match (&target.kind, self.c.names.get(&target.id)) {
+            (ExprKind::Name(_), Some(NameRef::Local(i))) => Some(*i),
+            _ => None,
+        };
+        let ty = self.c.types[&target.id].clone();
+        let place = self.storage_type(target);
+        let space = self.space_of(target);
+        self.gen_addr(target)?;
+        if !matches!(target.kind, ExprKind::Name(_)) {
+            self.e.check_addr(place.width())?;
+        }
+        self.e.push()?;
+        match local {
+            Some(i) => {
+                let lt = self.local_type(i).plain().clone();
+                self.e.load_frame(self.local_disp(i), &lt)?;
+            }
+            None => self.e.load(space, &place)?,
+        }
+        self.e.push()?;
+        self.gen_expr(value)?;
+        self.e.pop_left()?;
+        if let Some(f) = ty.float_kind() {
+            self.e.float_binary(op, f)?;
+        } else {
+            let signed = ty.int_kind().map(|k| k.signed()).unwrap_or(false);
+            self.e.binary(op, signed)?;
+            self.e.normalize(&ty)?;
+        }
+        self.e.pop_second()?;
+        let store = if local.is_some() { Type::u64() } else { place };
+        self.e.store(space, &store)
     }
 
     /// `if u is Case(x) then`: jumps to `next` unless the tag matches, else copies the payload word into the slot of `x`.
@@ -1027,4 +1142,12 @@ fn symbol_by_name(c: &Checked, name: &str) -> R<Sym> {
         return Ok(Sym::Static(i));
     }
     Err(format!("unknown symbol '{}' in asm proc", name))
+}
+
+/// The case name of an item of a union `match`, which the checker proved a name.
+fn case_name(item: &CaseItem) -> &str {
+    match &item.lo.kind {
+        ExprKind::Name(n) => n,
+        _ => "",
+    }
 }
