@@ -1,6 +1,7 @@
 //! Code generator: an accumulator-plus-stack lowering of the checked program onto one emitter per target (ADR 0129).
 
 mod a64;
+mod wasm;
 mod x86;
 
 use super::ast::*;
@@ -56,6 +57,9 @@ pub struct Output {
     /// Absolute 64-bit fields: (position in blob, target offset from the blob start).
     pub abs_relocs: Vec<(usize, u64)>,
     pub text_size: usize,
+    /// The offsets of the statics and of the blobs from the blob's start, by index.
+    pub static_offsets: Vec<u64>,
+    pub blob_offsets: Vec<u64>,
 }
 
 impl Output {
@@ -211,7 +215,24 @@ pub fn generate_for(c: &Checked, target: Target, load_address: u64, stack_size: 
             }
             lower(c, a64::A64::new(sandbox, index_slot), load_address, stack_size, entry)
         }
+        Target::Wasm32 => Err("internal error: a wasm32 module comes from generate_wasm".to_string()),
     }
+}
+
+/// A WebAssembly module of a program (ADR 0158) and the layout of its memory, whose blob is the memory's image from address 0 on.
+pub struct WasmOutput {
+    pub module: Vec<u8>,
+    pub layout: Output,
+}
+
+/// Generates a WebAssembly module with the host entry and a stack of `stack_size` bytes; with `sandbox`, every access through a place, `mem.copy` and `mem.set` is checked against the memory above the guard.
+pub fn generate_wasm(c: &Checked, stack_size: u64, sandbox: bool) -> R<WasmOutput> {
+    let slot = |name: &str| c.statics.iter().position(|s| s.name == name).ok_or(format!("internal error: no {}", name));
+    let shared = std::rc::Rc::new(std::cell::RefCell::new(wasm::WasmIr::default()));
+    let e = wasm::Wasm::new(shared.clone(), sandbox, slot("sys_services")?, slot("sys_call")?);
+    let layout = lower(c, e, 0, stack_size, EntryKind::Host)?;
+    let module = wasm::encode(c, &shared.borrow(), &layout, stack_size)?;
+    Ok(WasmOutput { module, layout })
 }
 
 fn lower<E: Emitter>(c: &Checked, e: E, load_address: u64, stack_size: u64, entry: EntryKind) -> R<Output> {
@@ -1130,7 +1151,9 @@ impl<'a, E: Emitter> Gen<'a, E> {
             self.e.patch_entry(&mut blob, bss_size)?;
         }
         symbols.sort_by_key(|(_, v)| *v);
-        Ok(Output { blob, bss_size, symbols, listing, abs_relocs, text_size })
+        let static_offsets = static_offsets.iter().map(|o| *o as u64).collect();
+        let blob_offsets = blob_offsets.iter().map(|o| *o as u64).collect();
+        Ok(Output { blob, bss_size, symbols, listing, abs_relocs, text_size, static_offsets, blob_offsets })
     }
 }
 

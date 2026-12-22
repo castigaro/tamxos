@@ -26,7 +26,8 @@ lists them with their files and tests.
   and `scripts/pi-eeprom.ps1` and never in the repository (ADR 0139,
   ADR 0141), though the Pi's downloadable card image carries the boot
   firmware with its licence (ADR 0147); foreign drivers run only inside
-  such guests.
+  such guests. Node runs the tests of the VS Code extension and of the
+  seed's `wasm32` target (ADR 0158).
   Undocumented hardware of a vendor may be learned from Linux's sources,
   never copied, and the design page names them (ADR 0119).
 - **Novelty lives in the type checker**, never in the code generator: a
@@ -101,8 +102,10 @@ lists them with their files and tests.
   code generator (a lowering and an emitter per target in
   `seed/src/lang/codegen/`, ADR 0129), image writer, the writers of
   the stick and of the Pi's SD card (`seed/src/stick.rs`,
-  `seed/src/sdcard.rs`), and the QEMU harness of `tamxlc run --target aarch64` (`seed/src/qemu.rs`). `cargo
-  test` runs everything without QEMU.
+  `seed/src/sdcard.rs`), the QEMU harness of `tamxlc run --target aarch64` (`seed/src/qemu.rs`), and
+  the WebAssembly emitter and module writer for programs in a browser
+  (`seed/src/lang/codegen/wasm.rs`, `seed/src/wasm/`, ADR 0158,
+  proposed). `cargo test` runs everything without QEMU.
 - `boot/` – stage 1 (MBR), stage 2 and the UEFI loader `uefi.asm` in the
   project's own assembler dialect, and the aarch64 loader `a64.asm` in
   its AArch64 dialect (M88a).
@@ -174,7 +177,8 @@ lists them with their files and tests.
   daemon `tamxd`) and `dualboot/` (the helper that builds Debian-like disks and
   the file-system fixtures).
 - `scripts/` – deploy, bootstrap, stick and test scripts (PowerShell 7);
-  `course-video/` turns the course into narrated videos.
+  `course-video/` turns the course into narrated videos; `wasm/` runs
+  programs as WebAssembly modules in Node.
 - `clients/` – the browser desktop client (`web/index.html`) and the
   native viewer (`native/`, Rust std only, `tamxos-view.exe`).
 - `tools/tamfs/` – the host tool `tamfs` (Rust std only): reads a TamFS
@@ -228,6 +232,14 @@ lists them with their files and tests.
 - `scripts/bootstrap.ps1` – the seed builds the bootstrap image and
   loader into `build/bootstrap/`; `-Publish` releases both on GitHub as
   `bootstrap-…`.
+- `tamxlc build --target wasm32 <file.tmxl> -o <file.wasm>`, run from
+  the repository root, writes a program's WebAssembly module, checked
+  and guarded as `start` runs it (the seed only, ADR 0158, proposed,
+  [wasm-design.md](docs/kernel/wasm-design.md));
+  `node scripts/wasm/run.mjs <file.tmxl>` runs a program or host test as
+  a module like `tamxlc run`, and `node --test scripts/wasm/run.test.mjs`
+  compares the two on small programs; both need the seed's release
+  build.
 - `clients/native` and `tools/tamfs`: `cargo build --release`, std only
   like the seed.
 

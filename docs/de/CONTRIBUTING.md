@@ -31,7 +31,8 @@ sie mit ihren Dateien und Tests.
   `scripts/pi-eeprom.ps1` und nie im Repository (ADR 0139, ADR 0141),
   wobei das herunterladbare Karten-Image des Pi die Boot-Firmware mit
   ihrer Lizenz enthält (ADR 0147); fremde Treiber laufen nur in solchen
-  Gästen.
+  Gästen. Node führt die Tests der VS-Code-Erweiterung und des Ziels
+  `wasm32` des Seeds aus (ADR 0158).
   Undokumentierte Hardware eines Herstellers darf aus den Quellen von
   Linux verstanden, nie kopiert werden, und die Designseite nennt sie
   (ADR 0119).
@@ -114,8 +115,10 @@ sie mit ihren Dateien und Tests.
   TamXL-Frontend, Codegenerator (eine Absenkung und ein Emitter je Ziel
   in `seed/src/lang/codegen/`, ADR 0129), Image-Schreiber, die
   Schreiber des Sticks und der SD-Karte des Pi (`seed/src/stick.rs`,
-  `seed/src/sdcard.rs`) und der QEMU-Rahmen von `tamxlc run --target aarch64` (`seed/src/qemu.rs`).
-  `cargo test` führt alles ohne QEMU aus.
+  `seed/src/sdcard.rs`), der QEMU-Rahmen von `tamxlc run --target aarch64` (`seed/src/qemu.rs`) und
+  der WebAssembly-Emitter mit dem Modulschreiber für Programme in einem
+  Browser (`seed/src/lang/codegen/wasm.rs`, `seed/src/wasm/`, ADR 0158,
+  vorgeschlagen). `cargo test` führt alles ohne QEMU aus.
 - `boot/` – Stufe 1 (MBR), Stufe 2 und der UEFI-Lader `uefi.asm` im
   eigenen Assembler-Dialekt des Projekts und der aarch64-Lader `a64.asm`
   in dessen AArch64-Dialekt (M88a).
@@ -191,7 +194,8 @@ sie mit ihren Dateien und Tests.
   Platten und die Testdaten der Dateisysteme baut).
 - `scripts/` – Skripte für Deploy, Bootstrap, Stick und Tests
   (PowerShell 7); `course-video/` macht aus dem Kurs Videos mit
-  Sprecherstimme.
+  Sprecherstimme; `wasm/` führt Programme als WebAssembly-Module in Node
+  aus.
 - `clients/` – der Desktop-Client im Browser (`web/index.html`) und der
   native Viewer (`native/`, Rust nur mit Standardbibliothek,
   `tamxos-view.exe`).
@@ -252,6 +256,15 @@ sie mit ihren Dateien und Tests.
 - `scripts/bootstrap.ps1` – der Seed baut Bootstrap-Image und Lader nach
   `build/bootstrap/`; `-Publish` veröffentlicht beide auf GitHub als
   `bootstrap-…`.
+- `tamxlc build --target wasm32 <datei.tmxl> -o <datei.wasm>`, gestartet
+  in der Wurzel des Repositorys, schreibt das WebAssembly-Modul eines
+  Programms, geprüft und geschützt, wie `start` es ausführt (nur der
+  Seed, ADR 0158, vorgeschlagen,
+  [wasm-design.md](kernel/wasm-design.md));
+  `node scripts/wasm/run.mjs <datei.tmxl>` führt ein Programm oder einen
+  Host-Test als Modul aus wie `tamxlc run`, und `node --test
+  scripts/wasm/run.test.mjs` vergleicht beides an kleinen Programmen;
+  beide brauchen den Release-Build des Seeds.
 - `clients/native` und `tools/tamfs`: `cargo build --release`, nur mit
   Standardbibliothek wie der Seed.
 

@@ -450,6 +450,11 @@ impl Checker {
         format!("{} x86-64 only; this build targets {}", what, self.target.name())
     }
 
+    /// The message for a feature a WebAssembly module cannot have (ADR 0158), `what` naming it with its verb.
+    fn not_on_wasm(&self, what: &str) -> String {
+        format!("{} not available on wasm32", what)
+    }
+
     fn fail<T>(&self, line: u32, msg: impl Into<String>) -> R<T> {
         err(&self.file, line, msg)
     }
@@ -1054,6 +1059,9 @@ impl Checker {
                 if self.target != Target::X86_64 && *space == Space::Guest {
                     return self.fail(line, self.x86_only("guest@ is"));
                 }
+                if self.target == Target::Wasm32 && matches!(space, Space::Mmio | Space::Phys) {
+                    return self.fail(line, self.not_on_wasm(&format!("{}@ is", space.name())));
+                }
                 let target = self.resolve_type(inner, line)?;
                 if is_guest(&target) {
                     return self.fail(line, GUEST_ONLY_LOCAL);
@@ -1357,6 +1365,9 @@ impl Checker {
             }
             if self.target != Target::X86_64 && p.vector.is_some() {
                 return self.fail(p.line, self.x86_only("handlers are"));
+            }
+            if self.target == Target::Wasm32 && matches!(p.body, ProcBody::Asm(_)) {
+                return self.fail(p.line, self.not_on_wasm("asm procedures are"));
             }
             let mut params = Vec::new();
             let mut names = Vec::new();
@@ -3011,6 +3022,9 @@ impl Checker {
                     if self.target != Target::X86_64 && ns == "cpu" && X86_ONLY_CPU.contains(&name.as_str()) {
                         return self.fail(e.line, self.x86_only(&format!("cpu.{} is", name)));
                     }
+                    if self.target == Target::Wasm32 && ns == "cpu" && name != "pause" {
+                        return self.fail(e.line, self.not_on_wasm(&format!("cpu.{} is", name)));
+                    }
                     if ns == "sys" {
                         if self.ctx == Ctx::Core {
                             return self.fail(e.line, format!("sys.{} cannot be used in context core", name));
@@ -3129,6 +3143,9 @@ impl Checker {
         let (iname, params, ret): (&'static str, Vec<Type>, Type) = match name {
             "from_bits" => ("from_bits", vec![Type::u64()], Type::Float(FloatKind::F64)),
             "from_bits32" => ("from_bits32", vec![Type::Int(IntKind::U32)], Type::Float(FloatKind::F32)),
+            "flags" | "clear_flags" if self.target == Target::Wasm32 => {
+                return self.fail(e.line, self.not_on_wasm(&format!("float.{} is", name)));
+            }
             "flags" => ("flags", vec![], Type::u64()),
             "clear_flags" => ("clear_flags", vec![], Type::Unit),
             "rounding" => ("rounding", vec![], Type::u64()),
@@ -3162,13 +3179,13 @@ impl Checker {
             Type::Ptr(Space::Mem | Space::Frame, t) if !t.is_secret() && t.int_kind().is_some_and(|k| k.bytes() == 8 && !k.is_big_endian()) => (**t).clone(),
             other => return self.fail(e.line, format!("atomic.{} needs a pointer to a 64-bit integer, found {}", name, self.show(other))),
         };
-        // AArch64's exclusive and ordered loads fault on a word off its 8-byte boundary; records have no padding (ADR 0130).
-        if self.target == Target::Aarch64
+        // AArch64's exclusive and ordered loads fault on a word off its 8-byte boundary, as WebAssembly's atomics trap; records have no padding (ADR 0130, ADR 0158).
+        if matches!(self.target, Target::Aarch64 | Target::Wasm32)
             && let ExprKind::AddrOf(place) = &args[0].kind
             && let Some(off) = self.word_offset(place)
             && off % 8 != 0
         {
-            return self.fail(e.line, format!("atomic.{} needs an 8-byte aligned word on aarch64; this one lies at byte {} of its record", name, off));
+            return self.fail(e.line, format!("atomic.{} needs an 8-byte aligned word on {}; this one lies at byte {} of its record", name, self.target.name(), off));
         }
         for a in &args[1..] {
             let at = self.check_value(a, Some(&elem))?;

@@ -13,6 +13,7 @@ pub mod stick;
 #[cfg(test)]
 mod split_tests;
 pub mod target;
+pub mod wasm;
 pub mod x86;
 
 pub use asm::lexer::parse_number as asm_number;

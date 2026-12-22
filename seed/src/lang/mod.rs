@@ -37,6 +37,8 @@ mod tests;
 #[cfg(test)]
 mod thread_tests;
 pub mod types;
+#[cfg(test)]
+mod wasm_tests;
 
 /// Parses one source text into a program; `next_id` threads expression ids across files.
 pub fn parse_source(src: &str, file: &str, next_id: &mut ast::ExprId) -> Result<ast::Program, String> {

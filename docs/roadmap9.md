@@ -48,6 +48,12 @@ twice the procedures, statics, blobs, parameters and source files per
 program, about 17 MiB more bss. The design page lists every table with
 its peak use ([m6b-design.md](kernel/m6b-design.md)).
 
+1.29.0: the seed gains the target `wasm32`. `tamxlc build --target
+wasm32` writes a program as a WebAssembly module for a browser runtime,
+the same TamXL and the same tests as on TamXOs; the target lives only in
+the seed, and Node runs its tests (ADR 0158,
+[wasm-design.md](kernel/wasm-design.md)).
+
 ## Resting
 
 The milestones from M108 on rest for now, and so does the driver round

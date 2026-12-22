@@ -50,6 +50,12 @@ laufen: 786432 Syntaxbaumknoten (`desktop_test` belegte 98,8 % von
 Quelldateien je Programm, rund 17 MiB mehr bss. Die Designseite führt
 jede Tabelle mit ihrer Spitzenlast ([m6b-design.md](kernel/m6b-design.md)).
 
+1.29.0: Der Seed bekommt das Ziel `wasm32`. `tamxlc build --target
+wasm32` schreibt ein Programm als WebAssembly-Modul für eine Laufzeit im
+Browser, mit derselben TamXL und denselben Tests wie auf TamXOs; das Ziel
+gibt es nur im Seed, und Node führt seine Tests aus (ADR 0158,
+[wasm-design.md](kernel/wasm-design.md)).
+
 ## Ruhend
 
 Die Meilensteine ab M108 ruhen vorerst, ebenso die Treiberrunde M104,

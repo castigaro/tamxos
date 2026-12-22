@@ -31,6 +31,7 @@ cargo run -q --release -- run ../kernel/tests/pci_test.tmxl
 | `tamxlc build <manifest.toml> [--out <dir>] [--no-kernel]` | assembles stage 1 and stage 2, writes the `[generated]` files, compiles the kernel with the boot entry stub and writes the disk image, the map and the listing into `<dir>` (default `build`); with an `[efi]` section also the UEFI loader |
 | `tamxlc check [--restricted] [--target <name>] <file.tmxl>...` | parses, checks and generates code with the host entry stub for the given root files and everything they use; does not run anything; `kmain` is optional |
 | `tamxlc run [--restricted] [--target <name>] <file.tmxl>...` | like `check`, then loads the code into executable memory of the `tamxlc` process, fills the built-in slots, calls `kmain(0)` on a stack of its own and prints `result: N`; for aarch64 it runs the code in QEMU |
+| `tamxlc build --target wasm32 <file.tmxl>... [-o <file.wasm>] [--unrestricted] [--stack <KiB>]` | checks a program for WebAssembly in the restricted mode of `start` and writes its module with the sandbox checks, by default `build/<file>.wasm` with a stack of 1024 KiB; `--unrestricted` checks and generates as `test` does (ADR 0158, proposed, [wasm-design.md](../kernel/wasm-design.md)) |
 
 - `--no-kernel` builds an image with the boot code alone ("note: building
   without a kernel"). The Docker build passes extra flags through the
@@ -46,6 +47,16 @@ cargo run -q --release -- run ../kernel/tests/pci_test.tmxl
   Windows, `C:\Program Files\qemu` is searched. A failed index check, a
   failed sandbox check, a division by zero and every other exception
   end the run with a fault message.
+- `--target wasm32` exists only in the seed (ADR 0158, proposed): `check`
+  generates the module and prints `checked for wasm32: …, module N
+  bytes`, `build` writes it, and `run` is refused, since a module runs in
+  a browser or in Node: `node scripts/wasm/run.mjs <file.tmxl>` builds it
+  unrestricted from the repository's root, answers every service with 0
+  as `run` does and prints `result: N`. The checker refuses for it what
+  a module cannot have, such as `asm proc`, `mmio@` and every `cpu`
+  intrinsic but `cpu.pause`; the design page
+  [wasm-design.md](../kernel/wasm-design.md) has the list and the
+  interface to the runtime.
 - `--restricted` checks in the restricted mode that `run` on TamXOs uses:
   no `trust`, no `port@`, `mmio@` or `phys@` types, no `asm proc`, no
   `handler`, no `cpu` intrinsic but `cpu.pause`, no use of the built-in

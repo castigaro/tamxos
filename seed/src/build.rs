@@ -52,6 +52,13 @@ pub struct Outputs {
 }
 
 pub fn run_build(args: &[String]) -> R<()> {
+    if let Some(i) = args.iter().position(|a| a == "--target") {
+        let target = Target::parse_cli(args.get(i + 1).ok_or("--target needs x86_64, aarch64 or wasm32")?)?;
+        if target == Target::Wasm32 {
+            return run_build_wasm(args);
+        }
+        return Err("build takes --target wasm32 for a program; a manifest names its machine in [kernel] target".to_string());
+    }
     let opts = parse_build_args(args)?;
     let m = Manifest::load(&opts.manifest)?;
     let out = produce(&m, opts.no_kernel)?;
@@ -82,6 +89,78 @@ pub fn run_build(args: &[String]) -> R<()> {
         summary.push_str(&format!(" and {} ({} bytes)", opts.out_dir.join(name).display(), bytes.len()));
     }
     println!("{}", summary);
+    Ok(())
+}
+
+/// The stack of a wasm32 module unless `--stack` names another: 1 MiB, as a program started on TamXOs has.
+const WASM_STACK_KIB: u64 = 1024;
+
+/// The options of `build --target wasm32`.
+struct WasmOptions {
+    files: Vec<PathBuf>,
+    out: PathBuf,
+    restricted: bool,
+    stack: u64,
+    listing: bool,
+}
+
+fn parse_wasm_args(args: &[String]) -> R<WasmOptions> {
+    let mut files = Vec::new();
+    let mut out = None;
+    let mut restricted = true;
+    let mut stack = WASM_STACK_KIB;
+    let mut listing = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => i += 1,
+            "-o" | "--out" => {
+                i += 1;
+                out = Some(PathBuf::from(args.get(i).ok_or("-o needs a file")?));
+            }
+            "--stack" => {
+                i += 1;
+                let v = args.get(i).ok_or("--stack needs a size in KiB")?;
+                stack = v.parse::<u64>().ok().filter(|k| (64..=262144).contains(k)).ok_or(format!("--stack takes 64 to 262144 KiB, not {}", v))?;
+            }
+            "--unrestricted" => restricted = false,
+            "--listing" => listing = true,
+            other if other.starts_with('-') => return Err(format!("unexpected argument {}", other)),
+            other => files.push(PathBuf::from(other)),
+        }
+        i += 1;
+    }
+    let first = files.first().ok_or("build --target wasm32 needs a .tmxl file")?;
+    let stem = first.file_stem().and_then(|s| s.to_str()).unwrap_or("program").to_string();
+    let out = out.unwrap_or_else(|| PathBuf::from("build").join(format!("{}.wasm", stem)));
+    Ok(WasmOptions { files, out, restricted, stack: stack * 1024, listing })
+}
+
+/// `build --target wasm32 <file.tmxl>... [-o <file.wasm>] [--unrestricted] [--stack <KiB>]`: checks the program for wasm32 in the restricted mode of `start` and writes its WebAssembly module with the sandbox checks, or without both as `test` runs a program (ADR 0158).
+fn run_build_wasm(args: &[String]) -> R<()> {
+    let opts = parse_wasm_args(args)?;
+    let embed_dir = opts.files[0].parent().map(Path::to_path_buf).unwrap_or_default();
+    let prog = load_program(&opts.files)?;
+    let checked = sema::check_for(&prog, &embed_dir, false, opts.restricted, Target::Wasm32)?;
+    let out = codegen::generate_wasm(&checked, opts.stack, opts.restricted)?;
+    if opts.listing {
+        eprintln!("{}", out.layout.listing);
+    }
+    if let Some(parent) = opts.out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+    }
+    write(&opts.out, &out.module)?;
+    let memory = out.layout.blob.len() as u64 + out.layout.bss_size;
+    println!(
+        "wrote {} ({} bytes: {} procedures, {} statics, memory {} bytes with a stack of {} KiB, heap from {:#x})",
+        opts.out.display(),
+        out.module.len(),
+        checked.procs.len(),
+        checked.statics.len(),
+        memory,
+        opts.stack / 1024,
+        memory
+    );
     Ok(())
 }
 
@@ -293,7 +372,7 @@ pub fn run_host(args: &[String], run: bool) -> R<i32> {
     while i < args.len() {
         if args[i] == "--target" {
             i += 1;
-            target = Target::parse(args.get(i).ok_or("--target needs x86_64 or aarch64")?)?;
+            target = Target::parse_cli(args.get(i).ok_or("--target needs x86_64, aarch64 or wasm32")?)?;
         } else if !args[i].starts_with("--") {
             files.push(PathBuf::from(&args[i]));
         }
@@ -306,6 +385,23 @@ pub fn run_host(args: &[String], run: bool) -> R<i32> {
     let embed_dir = files[0].parent().map(Path::to_path_buf).unwrap_or_default();
     let prog = load_program(&files)?;
     let checked = sema::check_for(&prog, &embed_dir, false, restricted, target)?;
+    if target == Target::Wasm32 {
+        let out = codegen::generate_wasm(&checked, WASM_STACK_KIB * 1024, restricted)?;
+        eprintln!(
+            "checked for wasm32: {} procedures, {} statics, module {} bytes, {} trust casts",
+            checked.procs.len(),
+            checked.statics.len(),
+            out.module.len(),
+            checked.trust_count
+        );
+        if args.iter().any(|a| a == "--listing") {
+            eprintln!("{}", out.layout.listing);
+        }
+        if run {
+            return Err("run takes x86_64 or aarch64; a wasm32 module runs with node scripts/wasm/run.mjs".to_string());
+        }
+        return Ok(0);
+    }
     if target == Target::Aarch64 {
         let out = codegen::generate_for(&checked, target, crate::qemu::PROG, 0, EntryKind::Host, restricted)?;
         eprintln!(
@@ -469,6 +565,35 @@ mod tests {
         );
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn a_program_builds_as_a_webassembly_module() {
+        let dir = scratch("wasm");
+        let src = dir.join("p.tmxl");
+        std::fs::write(&src, "static a: [u64; 4]\nproc kmain(u: u64) -> u64 in boot\n    p = &a[0]\n    return p[u] + 1\nend\n").unwrap();
+        let file = src.to_string_lossy().to_string();
+        let out = dir.join("out").join("p.wasm");
+        let args = |more: &[&str]| -> Vec<String> { ["--target", "wasm32", file.as_str()].iter().chain(more).map(|s| s.to_string()).collect() };
+        run_build(&args(&["-o", &out.to_string_lossy(), "--stack", "64"])).unwrap();
+        let module = std::fs::read(&out).unwrap();
+        assert_eq!(&module[..8], b"\0asm\x01\0\0\0");
+        run_build(&args(&["-o", &out.to_string_lossy(), "--unrestricted"])).unwrap();
+        assert!(std::fs::read(&out).unwrap().len() < module.len(), "without the sandbox checks");
+        std::fs::write(&src, "proc kmain(u: u64) -> u64 in boot\n    return trust u64 &u\nend\n").unwrap();
+        assert!(run_build(&args(&[])).err().unwrap_or_default().ends_with("p.tmxl:2: trust is not allowed in a run program"), "restricted as start");
+        run_build(&args(&["-o", &out.to_string_lossy(), "--unrestricted"])).unwrap();
+        assert_eq!(run_build(&args(&["--stack", "8"])).err().as_deref(), Some("--stack takes 64 to 262144 KiB, not 8"));
+        assert_eq!(run_build(&args(&["--frob"])).err().as_deref(), Some("unexpected argument --frob"));
+        let a64 = vec!["--target".to_string(), "aarch64".to_string(), file.clone()];
+        assert_eq!(run_build(&a64).err().as_deref(), Some("build takes --target wasm32 for a program; a manifest names its machine in [kernel] target"));
+        assert_eq!(run_host(&args(&[]), false), Ok(0));
+        assert_eq!(run_host(&args(&[]), true).err().as_deref(), Some("run takes x86_64 or aarch64; a wasm32 module runs with node scripts/wasm/run.mjs"));
+        let risc = vec!["--target".to_string(), "risc".to_string(), file.clone()];
+        assert_eq!(run_host(&risc, false).err().as_deref(), Some("unknown target 'risc'; use x86_64, aarch64 or wasm32"));
+        let m = Manifest::load(&target_manifest(&dir, "wasm32", "proc kmain(u: u64) in boot\nend\n")).unwrap();
+        assert_eq!(produce(&m, false).err().as_deref(), Some("unknown target 'wasm32'; use x86_64 or aarch64"), "a manifest builds no module");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
