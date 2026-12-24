@@ -1,0 +1,162 @@
+-- HID over L2CAP in the domain bt (M125, ADR 0162): the one place where a paired device's HID channels arrive, its control channel on PSM 0x11 and its interrupt channel on PSM 0x13. The link calls bt_hid_up once both are open, bt_hid_data with each payload, checked against the channel's MTU, and bt_hid_down when either closes; bt_hid_send in link.tmxl sends on them. A device that is a gamepad by its report descriptor, or a DualShock 4 by its Device ID or class without one, takes one of BT_PADS slots, and its input reports become a PadState for the first core.
+
+use "dev.tmxl"
+use "l2cap.tmxl"
+use "../hidpad.tmxl"
+
+-- The pads at once, and the bytes of a device's last report kept for bt hid.
+const BT_PADS: u64 = 4
+const BT_HID_LAST: u64 = 64
+-- HID's header of input data on the interrupt channel.
+const BT_HID_INPUT: u8 = 0xA1
+-- Sony's vendor ID in the Device ID, which the DualShock 4 and its clones give.
+const BT_SONY: u64 = 0x054C
+
+-- A pad's slot: whether it is taken, its paired device, how its reports read, its state, whether the first core has yet to take a change or its end, the reports read and not read.
+record BtPad
+    used    : bool
+    dev     : u64
+    map     : HpMap
+    st      : PadState
+    fresh   : bool
+    gone    : bool
+    read    : u64
+    unread  : u64
+end
+
+static bt_pads : [BtPad; 4] in bt
+-- Each paired device's last report, BT_HID_LAST bytes, with its whole length.
+static bt_hid_last_rep : [u8; 512] in bt
+static bt_hid_size : [u64; 8] in bt
+
+-- The pad slot of paired device dev, BT_NO_DEV for none.
+proc bt_pad_of(dev: u64) -> u64 in bt
+    for k in 0 .. BT_PADS do
+        if bt_pads[k].used and bt_pads[k].dev == dev then return k end
+    end
+    return BT_NO_DEV
+end
+
+-- How the reports of paired device dev read: by its report descriptor, as a DualShock 4's when that names no pad and the device is Sony's, or a gamepad or joystick by its class without a descriptor; false for a device that is no pad.
+proc bt_pad_map(dev: u64, m: @HpMap) -> bool in bt
+    b = &bt_bonds[dev]
+    var len: u64 = 0
+    desc = bt_hid_descriptor(dev, &len)
+    sony = b.vid == BT_SONY
+    if len > 0 and hp_parse(desc, len, m) then
+        m.ds4 <- sony or hp_ds4_like(m)
+        return true
+    end
+    kind = bt_class_kind(b.class)
+    if sony or (len == 0 and (bt_bytes_same(&kind.bytes[0], &"gamepad".bytes[0], kind.len) or bt_bytes_same(&kind.bytes[0], &"joystick".bytes[0], kind.len))) then
+        hp_use_ds4(m)
+        return true
+    end
+    return false
+end
+
+-- Both HID channels of paired device dev are open: a pad takes a slot, its old one when its end was not taken yet.
+proc bt_hid_up(dev: u64) in bt
+    if dev >= BT_BONDS then return end
+    bt_bonds[dev].reports <- 0
+    bt_hid_size[dev] <- 0
+    had = bt_pad_of(dev)
+    var k = had
+    if k == BT_NO_DEV then
+        for j in 0 .. BT_PADS do
+            if k == BT_NO_DEV and not bt_pads[j].used then k <- j end
+        end
+        if k == BT_NO_DEV then
+            bt_log(bt_text(0, "bt: a fifth gamepad is not read"))
+            return
+        end
+    end
+    p = &bt_pads[k]
+    -- A slot whose end the first core has yet to take stays until it does.
+    if not bt_pad_map(dev, &p.map) then
+        if had == BT_NO_DEV then p.used <- false end
+        return
+    end
+    p.used <- true
+    p.dev <- dev
+    p.gone <- false
+    p.fresh <- false
+    p.read <- 0
+    p.unread <- 0
+    pad_clear(&p.st)
+    var m = bt_text(0, "bt: a gamepad, read by ")
+    if p.map.kind == HP_KIND_DS4 then
+        m <- bt_text(m, "the DualShock 4's layout")
+    else
+        m <- bt_text(m, "its report descriptor")
+        if p.map.ds4 then m <- bt_text(m, " with the DualShock 4's buttons") end
+    end
+    bt_log(m)
+end
+
+-- A HID channel of paired device dev closed: its pad goes once the first core took that.
+proc bt_hid_down(dev: u64) in bt
+    k = bt_pad_of(dev)
+    if k == BT_NO_DEV then return end
+    bt_pads[k].gone <- true
+    bt_pads[k].fresh <- false
+end
+
+-- One payload of n bytes at p, n at most L2_MTU, on the interrupt channel (intr) or the control channel of paired device dev: counted and kept for bt hid, and an input report of a pad read into its state.
+proc bt_hid_data(dev: u64, intr: bool, p: @u8, n: u64) in bt
+    if dev >= BT_BONDS or n == 0 then return end
+    bt_bonds[dev].reports += 1
+    var m = n
+    if m > BT_HID_LAST then m <- BT_HID_LAST end
+    mem.copy(&bt_hid_last_rep[dev * BT_HID_LAST], p, m)
+    bt_hid_size[dev] <- n
+    k = bt_pad_of(dev)
+    if k == BT_NO_DEV or not intr or n < 2 or p[0] != BT_HID_INPUT then return end
+    pd = &bt_pads[k]
+    if pd.gone then return end
+    var st: PadState
+    if not hp_read(&pd.map, &p[1], n - 1, &st) then
+        pd.unread += 1
+        return
+    end
+    pd.read += 1
+    if pad_same(&st, &pd.st) then return end
+    pad_copy(&pd.st, &st)
+    pd.fresh <- true
+end
+
+-- True while a pad's change or end waits for the first core.
+proc bt_pads_waiting() -> bool in bt
+    for k in 0 .. BT_PADS do
+        if bt_pads[k].used and (bt_pads[k].fresh or bt_pads[k].gone) then return true end
+    end
+    return false
+end
+
+-- Takes pad slot k's change into st with there true, or its end with there false, which frees the slot; false when nothing waits.
+proc bt_pad_take(k: u64, st: @PadState, there: @bool) -> bool in bt
+    if k >= BT_PADS then return false end
+    p = &bt_pads[k]
+    if not p.used then return false end
+    if p.gone then
+        p.used <- false
+        p.gone <- false
+        p.fresh <- false
+        there^ <- false
+        pad_clear(st)
+        return true
+    end
+    if not p.fresh then return false end
+    p.fresh <- false
+    there^ <- true
+    pad_copy(st, &p.st)
+    return true
+end
+
+-- The report descriptor SDP found for paired device dev, its length in len, 0 when there is none.
+proc bt_hid_descriptor(dev: u64, len: @u64) -> @u8 in bt
+    len^ <- 0
+    if dev >= BT_BONDS or not bt_bonds[dev].used then return &bt_bond_hid[0] end
+    len^ <- bt_bonds[dev].hid_len
+    return &bt_bond_hid[dev * BT_HID_MAX]
+end

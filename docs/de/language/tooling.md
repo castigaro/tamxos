@@ -35,7 +35,7 @@ cargo run -q --release -- run ../kernel/tests/pci_test.tmxl
 | `tamxlc build <manifest.toml> [--out <dir>] [--no-kernel]` | assembliert Stage 1 und Stage 2, schreibt die `[generated]`-Dateien, übersetzt den Kernel mit dem Boot-Einstiegs-Stub und schreibt Disk-Image, Map und Listing nach `<dir>` (Standard `build`); mit einem Abschnitt `[efi]` auch den UEFI-Loader |
 | `tamxlc check [--restricted] [--target <name>] <file.tmxl>...` | parst, prüft und erzeugt Code mit dem Host-Einstiegs-Stub für die angegebenen Wurzeldateien und alles, was sie benutzen; führt nichts aus; `kmain` ist optional |
 | `tamxlc run [--restricted] [--target <name>] <file.tmxl>...` | wie `check`, lädt den Code danach in ausführbaren Speicher des `tamxlc`-Prozesses, füllt die eingebauten Slots, ruft `kmain(0)` auf einem eigenen Stack auf und gibt `result: N` aus; für aarch64 lässt es den Code in QEMU laufen |
-| `tamxlc build --target wasm32 <file.tmxl>... [-o <file.wasm>] [--unrestricted] [--stack <KiB>]` | prüft ein Programm für WebAssembly im eingeschränkten Modus von `start` und schreibt sein Modul mit den Sandbox-Prüfungen, standardmäßig `build/<file>.wasm` mit einem Stack von 1024 KiB; `--unrestricted` prüft und erzeugt wie `test` (ADR 0158, vorgeschlagen, [wasm-design.md](../kernel/wasm-design.md)) |
+| `tamxlc build --target wasm32 <file.tmxl>... [-o <file.wasm>] [--unrestricted] [--stack <KiB>]` | prüft ein Programm für WebAssembly im eingeschränkten Modus von `start` und schreibt sein Modul mit den Sandbox-Prüfungen, standardmäßig `build/<file>.wasm` mit einem Stack von 1024 KiB; `--unrestricted` prüft und erzeugt wie `test` (ADR 0158, [wasm-design.md](../kernel/wasm-design.md)) |
 
 - `--no-kernel` baut ein Image nur mit dem Boot-Code („note: building
   without a kernel“). Der Docker-Build reicht zusätzliche Flags über das
@@ -53,7 +53,7 @@ cargo run -q --release -- run ../kernel/tests/pci_test.tmxl
   `C:\Program Files\qemu` durchsucht. Eine gescheiterte Indexprüfung,
   eine gescheiterte Prüfung der Sandbox, eine Division durch null und
   jede andere Ausnahme beenden den Lauf mit einer Fehlermeldung.
-- `--target wasm32` gibt es nur im Seed (ADR 0158, vorgeschlagen): `check`
+- `--target wasm32` gibt es nur im Seed (ADR 0158): `check`
   erzeugt das Modul und gibt `checked for wasm32: …, module N bytes`
   aus, `build` schreibt es, und `run` wird abgelehnt, denn ein Modul läuft
   in einem Browser oder in Node: `node scripts/wasm/run.mjs <file.tmxl>`

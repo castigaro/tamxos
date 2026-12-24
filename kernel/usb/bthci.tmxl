@@ -1,0 +1,135 @@
+-- The class driver of a USB Bluetooth adapter (M125, ADR 0163): the interface of class e0, subclass 01, protocol 01 takes HCI commands on the control endpoint, sends events on its interrupt endpoint and ACL data both ways on its bulk endpoints (Bluetooth Core 5.4, Vol 4 Part B); each transfer from it goes as a record into the ring the domain bt drains, and the records the domain bt leaves go out from usb_poll. Learned from Linux's drivers/bluetooth/btusb.c, not copied (ADR 0119).
+
+use "usb.tmxl"
+use "../bt/usbring.tmxl"
+
+-- The class request that carries an HCI command, to the device with the interface in wIndex (Vol 4 Part B 2.2.1); CLEAR_FEATURE ENDPOINT_HALT to an endpoint.
+const BTH_RT_COMMAND: u8 = 0x20
+const BTH_RT_ENDPOINT: u8 = 0x02
+-- A bulk transfer's buffer, 1024 bytes, which ACL data in fills up to; after this many failures in a row the bulk endpoint in waits a second between tries.
+const BTH_BUF: u64 = 1024
+const BTH_TRIES: u64 = 3
+const BTH_REST: u64 = 100
+-- The records one pump sends at most.
+const BTH_SENDS: u64 = 16
+
+-- The adapter in use, USB_NONE for none, its bulk endpoints' DCIs, whether a transfer is under way on each and whether a halt waits to be cleared, the bulk endpoint in's failures in a row and the tick before which it rests.
+static bth_dev : u64 in usb = 0xFFFFFFFFFFFFFFFF
+static bth_in : u64 in usb
+static bth_out : u64 in usb
+static bth_in_busy : bool in usb
+static bth_out_busy : bool in usb
+static bth_in_halt : bool in usb
+static bth_out_halt : bool in usb
+static bth_fails : u64 in usb
+static bth_rest_until : u64 in usb
+-- Two buffers of BTH_BUF bytes from a start aligned to their size, so neither crosses a 64 KiB boundary or shares a cache line, for the bulk endpoints in and out; a record of the domain bt on its way out.
+static bth_area : [u8; 3072] in usb
+static bth_rec : [u8; 1028] in usb
+
+-- Buffer k of the bulk endpoints, 0 in and 1 out.
+proc bth_buf(k: u64) -> @u8 in usb
+    return trust @u8 (((trust u64 &bth_area[0] + BTH_BUF - 1) & ~(BTH_BUF - 1)) + k * BTH_BUF)
+end
+
+-- Sets up adapter i after SET_CONFIGURATION: its bulk endpoints, its interrupt endpoint as its interface's function with the first transfer in, and the adapter's identity for the domain bt; a second adapter is listed and left alone.
+proc bth_setup(i: u64) in usb
+    e = &usb_devs[i]
+    if bth_dev != USB_NONE then
+        usb_log_device(i, ", another adapter is used")
+        return
+    end
+    bth_in <- usb_xhci_open_bulk(e.ctrl, e.slot, e.bulk_in as u8, e.in_mps, e.speed, 0)
+    bth_out <- usb_xhci_open_bulk(e.ctrl, e.slot, e.bulk_out as u8, e.out_mps, e.speed, 0)
+    bth_dev <- i
+    bth_in_busy <- false
+    bth_out_busy <- false
+    bth_in_halt <- false
+    bth_out_halt <- false
+    bth_fails <- 0
+    bth_rest_until <- 0
+    if bth_in == 0 or bth_out == 0 or not usb_open_func(i, 0) then
+        bth_dev <- USB_NONE
+        e.dead <- true
+        usb_log_device(i, " stopped")
+        return
+    end
+    d = &btr_dev
+    atomic.store(&d.ids, e.vendor << 32 | e.product << 16 | e.bcd)
+    atomic.add(&d.gen, 1)
+    atomic.store(&d.there, 1)
+    usb_log_device(i, "")
+end
+
+-- The adapter left: the domain bt learns of it from btr_dev.
+proc bth_gone(i: u64) in usb
+    if i != bth_dev then return end
+    bth_dev <- USB_NONE
+    atomic.store(&btr_dev.there, 0)
+end
+
+-- Hands n bytes of a transfer from the adapter to the domain bt as a record of the kind, flagged when the transfer ended short; nothing while the domain does not take the adapter.
+proc bth_put(kind: u8, p: @u8, n: u64, short: bool) in usb
+    if atomic.load(&btr_dev.open) == 0 then return end
+    var flags: u8 = 0
+    if short then flags <- BTR_SHORT end
+    btr_put(&btr_rx, kind, flags, p, n)
+end
+
+-- A bulk transfer of the adapter ended: ACL data in goes to the domain bt, and the endpoint is free for usb_poll's next; a failure is counted and its endpoint's halt cleared there, since this runs inside the event ring's dispatch.
+proc bth_done(dci: u64, bytes: u64, ok: bool) in usb
+    if dci == bth_in then
+        bth_in_busy <- false
+        if ok then
+            bth_fails <- 0
+            bth_put(BTR_ACL, bth_buf(0), bytes, bytes < BTH_BUF)
+            return
+        end
+        bth_in_halt <- true
+        bth_fails += 1
+        if bth_fails >= BTH_TRIES then bth_rest_until <- usb_clock() + BTH_REST end
+    else
+        bth_out_busy <- false
+        if ok then return end
+        bth_out_halt <- true
+    end
+    atomic.add(&btr_dev.errors, 1)
+end
+
+-- Clears the halt of the adapter's endpoint at addr on the device's side; the controller's side is reset by the next transfer.
+proc bth_clear(i: u64, addr: u64) in usb
+    usb_request(i, BTH_RT_ENDPOINT, USB_REQ_CLEAR_FEATURE, 0, addr as u16)
+end
+
+-- From usb_poll: halts cleared, the next transfer in, and the records the domain bt left sent, a command on the control endpoint at once, ACL data on the bulk endpoint out one transfer at a time.
+proc bth_pump() in usb
+    i = bth_dev
+    if i == USB_NONE then return end
+    e = &usb_devs[i]
+    d = &btr_dev
+    if bth_in_halt then
+        bth_in_halt <- false
+        bth_clear(i, e.bulk_in)
+    end
+    if bth_out_halt then
+        bth_out_halt <- false
+        bth_clear(i, e.bulk_out)
+    end
+    if not bth_in_busy and usb_clock() >= bth_rest_until then
+        if usb_xhci_submit_bulk(e.ctrl, e.slot, bth_in, bth_buf(0), BTH_BUF) then bth_in_busy <- true end
+    end
+    var sends: u64 = 0
+    while not bth_out_busy and sends < BTH_SENDS do
+        var kind: u8 = 0
+        var flags: u8 = 0
+        n = btr_get(&btr_tx, &bth_rec[0], BTR_MAX, &kind, &flags)
+        if n == BTR_EMPTY then return end
+        sends += 1
+        if kind == BTR_COMMAND then
+            if usb_xhci_control(e.ctrl, e.slot, BTH_RT_COMMAND, 0, 0, e.iface as u16, &bth_rec[0], n) < 0 then atomic.add(&d.failed, 1) end
+        elif kind == BTR_ACL and n <= BTH_BUF then
+            mem.copy(bth_buf(1), &bth_rec[0], n)
+            if usb_xhci_submit_bulk(e.ctrl, e.slot, bth_out, bth_buf(1), n) then bth_out_busy <- true else atomic.add(&d.failed, 1) end
+        end
+    end
+end

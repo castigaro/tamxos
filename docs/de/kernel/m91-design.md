@@ -235,7 +235,7 @@ Dateien, die im Ordner fehlen (`recovery.elf`, `dt-blob.bin`,
 `pi-loop-test` schreibt den Ordner mit `tamxlc netboot`, startet den
 Server als Job an einem freien Port und liest über einen eigenen Client:
 - den Kernel hinter einer Seriennummer mit `blksize` 1468 und `tsize`;
-- ein Overlay ohne Optionen;
+- eine Datei ohne Optionen, bis M125 das Overlay, seitdem ein Bluetooth-Patch;
 - eine fehlende Datei und `../../secret.txt`, beide abgewiesen;
 - das Protokoll des Servers.
 
@@ -243,3 +243,11 @@ Es ruft `pi-eeprom.ps1 -TftpIp 192.0.2.1` auf und prüft die
 Konfiguration, dass sich nur Bytes ab Versatz 449792 bis zu den letzten
 4 KiB ändern, und die Signatur. `the_tree_holds_every_file_at_its_path`
 des Seeds prüft `write_tree`.
+
+## Notizen späterer Runden
+
+- M125 (1.30.0): `config.txt` hat kein `dtoverlay=disable-bt` und die
+  Karte kein Overlay; die PL011 geht an das Bluetooth des Funkchips, und
+  die serielle Konsole ist die Mini-UART, die `stdout-path` nennt, an
+  denselben Pins mit derselben Rate. Eine frühere `config.txt` einer
+  Karte wird bei ihrem Start ersetzt ([m125-design.md](m125-design.md)).

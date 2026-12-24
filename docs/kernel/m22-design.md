@@ -56,7 +56,7 @@ proc xhci_port_reset(c: u64, port: u64) -> u64 in any   -- resets a USB2 port (a
 proc xhci_port_changes(c: u64) -> u64 in any     -- bit (port - 1) for every root port of controller c (ports up to 64) whose connection changed since the last call
 proc xhci_slot_enable(c: u64) -> u64 in any     -- Enable Slot; the slot ID, 0 on failure
 proc xhci_slot_disable(c: u64, slot: u64) in any
-proc xhci_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slot: u64, tt_port: u64) -> bool in any
+proc xhci_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slot: u64, tt_port: u64, bsr: bool) -> bool in any   -- with bsr only the Default state (M125)
 proc xhci_set_mps0(c: u64, slot: u64, mps: u64) -> bool in any   -- Evaluate Context with endpoint 0's packet size
 proc xhci_set_hub(c: u64, slot: u64, ports: u64, mtt: bool, ttt: u64) -> bool in any
 proc xhci_control(c: u64, slot: u64, request_type: u8, request: u8, value: u16, index: u16, buf: @u8, len: u64) -> i64 in any
@@ -305,3 +305,73 @@ proc hid_pointer_report(layout: @HidLayout, report: @u8, len: u64, out: @HidPoin
   `kernel_no_disk_console` in `kernel/main.tmxl` opens the console's
   session without one and sets `shell_no_disk`, and every shell says
   why; the shell command `bootlog` prints the boot log from memory.
+- M125: on the Lenovo's Intel xHCI the setup of USB devices often
+  stopped at the address (`usb: xhci0 port N stopped at the address`),
+  for full-speed devices on a root port as behind a hub: a Bluetooth
+  stick came at the third try, another stick never, a mouse behind a
+  hub after replugging. The cause lay in the order of the setup, not in
+  the contexts, which match the xHCI specification (4.3, 6.2.2, 6.2.3):
+  a device plugged in, and one behind a hub whose ports had just been
+  powered, was reset the moment its connection showed, while USB 2.0
+  asks for a connection that has held for 100 ms first (the debounce of
+  7.1.7.3 and 9.1.2); a device still powering up or bouncing in its
+  socket missed the reset or the SET_ADDRESS that came first, and the
+  next connection change of the bounce reset it again at once: the log
+  showed the failures in bursts, one per connection change while a
+  stick went in, without a timed retry between them. Two more
+  steps fell short of USB 2.0: the first request followed SET_ADDRESS
+  without its 2 ms of recovery (9.2.6.3), and a hub port whose device
+  failed stayed enabled, so the device could still answer at address 0
+  beside the hub's next device (9.1.2: one device at the default address
+  at a time). Since then:
+  - a connection change of a root port (`usb_root_change`) or a hub
+    port (`usb_hub_change`) and the ports of a hub just powered (all at
+    once in `usb_setup_hub`) are reset only once their connections have
+    held for 100 ms, polled every 20 ms for at most 1.5 s, the event
+    rings drained meanwhile (`usb_debounce`, `usb_links`); the root
+    ports at boot have it from `xhci_settle`;
+  - a low-, full- or high-speed device is set up as Windows and Linux
+    do: Address Device with BSR (the slot in the Default state, no
+    SET_ADDRESS), the first 8 bytes of the device descriptor from
+    address 0, Address Device without BSR, Evaluate Context when
+    `bMaxPacketSize0` differs, the whole descriptor (xHCI 4.6.5 for
+    BSR, USB 2.0 5.5.3 for the 8 bytes); a SuperSpeed device and the
+    last two tries of a port address at once (`usb_old_way`), as Linux
+    tries both orders;
+  - `xhci_address` waits 10 ms after SET_ADDRESS (`XHCI_ADDRESS_MS`),
+    and the reset recovery is 50 ms on root ports (`XHCI_RECOVERY_MS`)
+    and hub ports (`USB_RECOVERY_TICKS`), the 2 and 10 ms of USB 2.0
+    9.2.6.3 and 9.2.6.2 with the margin Linux gives;
+  - a hub port whose device failed is disabled (CLEAR_FEATURE
+    PORT_ENABLE, USB 2.0 11.24.2.2) until its next reset;
+  - a failed Address Device logs its completion code
+    (`usb: xhci0 slot 3 address failed with code 4`, 4 being a USB
+    transaction error, `default address` for one with BSR), and the
+    steps a setup stops at are the default address, the first device
+    descriptor, the address, the packet size, the device descriptor,
+    the configuration and set configuration.
+
+  `xhci_test` checks the BSR flag, the Default and Addressed states,
+  the first 8 bytes read in the Default state, the waits after a port
+  reset and after SET_ADDRESS, the Context State Error of a second BSR
+  and a logged completion code; `usb_test` the order of the steps for
+  every speed and for the last tries, the debounce of a bouncing root
+  port, hub port and hub just powered, the recovery before the first
+  request behind a hub and the disabled port of a failed device.
+  Linux's `drivers/usb/core/hub.c` (the debounce of 100 ms in 25 ms
+  steps, the new and the old scheme of `hub_port_init`, 10 + 40 ms
+  after a reset, 10 ms after SET_ADDRESS) was read to learn, not
+  copied (ADR 0119). On the Lenovo a start with the change set up the
+  Bluetooth stick and the card reader at the first try, on the Pi 400
+  both hubs, the mouse behind them, both keyboards and the sound card.
+- M125: a Bluetooth adapter's interface of class e0, subclass 01,
+  protocol 01 is the kind `bluetooth` (`usb: bluetooth 0a12:0001 on
+  xhci0 port 3`), driven by the class driver `kernel/usb/bthci.tmxl`
+  ([m125-design.md](m125-design.md#bluetooth-over-usb), ADR 0163); its
+  interrupt endpoint is the interface's function, submitted with 64
+  bytes, and it rests after errors as a keyboard does. The device
+  table keeps each device's bcdDevice. `xhci_submit_bulk` queues a bulk
+  transfer straight from the caller's buffer and reports its end
+  through `xhci_done`, as `xhci_submit` does for interrupt endpoints, so
+  a bulk endpoint can wait for data without holding the main loop;
+  `xhci_bulk` refuses an endpoint with such a transfer pending.

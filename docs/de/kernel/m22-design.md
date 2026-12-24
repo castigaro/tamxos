@@ -60,7 +60,7 @@ proc xhci_port_reset(c: u64, port: u64) -> u64 in any   -- resets a USB2 port (a
 proc xhci_port_changes(c: u64) -> u64 in any     -- bit (port - 1) for every root port of controller c (ports up to 64) whose connection changed since the last call
 proc xhci_slot_enable(c: u64) -> u64 in any     -- Enable Slot; the slot ID, 0 on failure
 proc xhci_slot_disable(c: u64, slot: u64) in any
-proc xhci_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slot: u64, tt_port: u64) -> bool in any
+proc xhci_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slot: u64, tt_port: u64, bsr: bool) -> bool in any   -- with bsr only the Default state (M125)
 proc xhci_set_mps0(c: u64, slot: u64, mps: u64) -> bool in any   -- Evaluate Context with endpoint 0's packet size
 proc xhci_set_hub(c: u64, slot: u64, ports: u64, mtt: bool, ttt: u64) -> bool in any
 proc xhci_control(c: u64, slot: u64, request_type: u8, request: u8, value: u16, index: u16, buf: @u8, len: u64) -> i64 in any
@@ -319,3 +319,79 @@ proc hid_pointer_report(layout: @HidLayout, report: @u8, len: u64, out: @HidPoin
   `kernel_no_disk_console` in `kernel/main.tmxl` die Sitzung der Konsole
   ohne eines und setzt `shell_no_disk`, und jede Shell sagt, warum; der
   Shell-Befehl `bootlog` gibt das Startprotokoll aus dem Speicher aus.
+- M125: Am Intel-xHCI des Lenovo blieb das Einrichten von USB-Geräten
+  oft an der Adresse stehen (`usb: xhci0 port N stopped at the
+  address`), bei Full-Speed-Geräten am Root-Port wie hinter einem Hub:
+  ein Bluetooth-Stick kam im dritten Anlauf, ein anderer Stick nie, eine
+  Maus hinter einem Hub erst nach dem Umstecken. Die Ursache lag in der
+  Reihenfolge des Einrichtens, nicht in den Kontexten, die der
+  xHCI-Spezifikation entsprechen (4.3, 6.2.2, 6.2.3): Ein eingestecktes
+  Gerät und eines hinter einem Hub, dessen Ports gerade Strom bekamen,
+  wurde zurückgesetzt, sobald seine Verbindung erschien, während USB 2.0
+  zuerst eine Verbindung verlangt, die 100 ms gehalten hat (das Entprellen
+  aus 7.1.7.3 und 9.1.2); ein Gerät, das noch hochfuhr oder in der Buchse
+  prellte, verpasste den Reset oder das SET_ADDRESS, das als Erstes kam,
+  und die nächste Verbindungsänderung des Prellens setzte es sofort
+  wieder zurück: Das Log zeigte die Fehler in Schüben, einen je
+  Verbindungsänderung beim Einstecken eines Sticks, ohne einen
+  zeitgesteuerten Neuversuch dazwischen. Zwei weitere Schritte blieben hinter USB 2.0 zurück: Die
+  erste Anfrage folgte SET_ADDRESS ohne seine 2 ms Erholung (9.2.6.3),
+  und ein Hub-Port, dessen Gerät scheiterte, blieb freigegeben, sodass das
+  Gerät neben dem nächsten Gerät des Hubs noch an Adresse 0 antworten
+  konnte (9.1.2: immer nur ein Gerät an der Standardadresse). Seitdem:
+  - werden eine Verbindungsänderung eines Root-Ports (`usb_root_change`)
+    oder Hub-Ports (`usb_hub_change`) und die Ports eines Hubs, der gerade
+    Strom gab (alle zugleich in `usb_setup_hub`), erst zurückgesetzt,
+    wenn ihre Verbindungen 100 ms gehalten haben, alle 20 ms abgefragt,
+    höchstens 1,5 s lang, die Event-Ringe währenddessen geleert
+    (`usb_debounce`, `usb_links`); die Root-Ports beim Start haben das
+    aus `xhci_settle`;
+  - wird ein Low-, Full- oder High-Speed-Gerät eingerichtet, wie Windows
+    und Linux es tun: Address Device mit BSR (der Slot im Zustand
+    Default, kein SET_ADDRESS), die ersten 8 Byte des Gerätedeskriptors
+    von Adresse 0, Address Device ohne BSR, Evaluate Context, wenn
+    `bMaxPacketSize0` abweicht, der ganze Deskriptor (xHCI 4.6.5 für BSR,
+    USB 2.0 5.5.3 für die 8 Byte); ein SuperSpeed-Gerät und die letzten
+    beiden Versuche eines Ports adressieren sofort (`usb_old_way`), wie
+    Linux beide Reihenfolgen versucht;
+  - wartet `xhci_address` nach SET_ADDRESS 10 ms (`XHCI_ADDRESS_MS`),
+    und die Erholung nach einem Reset dauert an Root-Ports
+    (`XHCI_RECOVERY_MS`) und Hub-Ports (`USB_RECOVERY_TICKS`) 50 ms, die
+    2 und 10 ms aus USB 2.0 9.2.6.3 und 9.2.6.2 mit dem Spielraum, den
+    Linux gibt;
+  - wird ein Hub-Port, dessen Gerät scheiterte, bis zu seinem nächsten
+    Reset abgeschaltet (CLEAR_FEATURE PORT_ENABLE, USB 2.0 11.24.2.2);
+  - protokolliert ein gescheitertes Address Device seinen Abschlusscode
+    (`usb: xhci0 slot 3 address failed with code 4`, 4 ist ein
+    USB-Transaktionsfehler, `default address` für eines mit BSR), und die
+    Schritte, an denen ein Einrichten stehen bleibt, heißen the default
+    address, the first device descriptor, the address, the packet size,
+    the device descriptor, the configuration und set configuration.
+
+  `xhci_test` prüft das BSR-Flag, die Zustände Default und Addressed, die
+  ersten 8 Byte im Zustand Default, die Wartezeiten nach einem Port-Reset
+  und nach SET_ADDRESS, den Context State Error eines zweiten BSR und
+  einen protokollierten Abschlusscode; `usb_test` die Reihenfolge der
+  Schritte für jede Geschwindigkeit und für die letzten Versuche, das
+  Entprellen eines prellenden Root-Ports, Hub-Ports und eines Hubs, der
+  gerade Strom gab, die Erholung vor der ersten Anfrage hinter einem Hub
+  und den abgeschalteten Port eines gescheiterten Geräts. Linux'
+  `drivers/usb/core/hub.c` (das Entprellen von 100 ms in Schritten von
+  25 ms, das neue und das alte Schema von `hub_port_init`, 10 + 40 ms
+  nach einem Reset, 10 ms nach SET_ADDRESS) wurde zum Lernen gelesen,
+  nicht kopiert (ADR 0119). Am Lenovo richtete ein Start mit der
+  Änderung den Bluetooth-Stick und den Kartenleser beim ersten Mal ein,
+  am Pi 400 beide Hubs, die Maus dahinter, beide Tastaturen und die
+  Soundkarte.
+- M125: Das Interface eines Bluetooth-Adapters der Klasse e0,
+  Unterklasse 01, Protokoll 01 ist die Art `bluetooth` (`usb: bluetooth
+  0a12:0001 on xhci0 port 3`), getrieben vom Klassentreiber
+  `kernel/usb/bthci.tmxl` ([m125-design.md](m125-design.md#bluetooth-über-usb),
+  ADR 0163); sein Interrupt-Endpunkt ist die Funktion des Interfaces,
+  mit 64 Bytes gestellt, und er ruht nach Fehlern wie eine Tastatur. Die
+  Gerätetabelle behält das bcdDevice jedes Geräts. `xhci_submit_bulk`
+  stellt einen Bulk-Transfer direkt aus dem Puffer des Aufrufers ein und
+  meldet sein Ende über `xhci_done`, wie `xhci_submit` es für
+  Interrupt-Endpunkte tut, also kann ein Bulk-Endpunkt auf Daten warten,
+  ohne die Hauptschleife festzuhalten; `xhci_bulk` lehnt einen Endpunkt
+  mit einem solchen offenen Transfer ab.

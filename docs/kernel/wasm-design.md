@@ -284,6 +284,32 @@ game calls a service with a number computed at run time. `SYS_WRITE`,
 `SYS_REMOVE` and `SYS_RENAME` come from `sys_save`, the services 43 to
 47 from `par_for` and the threads of `lib/thread.tmxl`.
 
+### The gamepad
+
+No game asks for the gamepad yet; when one does, it calls `SYS_PAD` 73
+with `b` 1 (on) or 0 (off) after `SYS_WINDOW`, and the runtime answers
+0, or `SYS_FAIL` without a window, and delivers `EV_PAD` 15 through
+`SYS_EVENT` as TamXOs does (ADR 0162,
+[m125-design.md](m125-design.md#for-programs)). It builds the event's
+words from `navigator.getGamepads()`, for each pad `g` of the standard
+mapping (`g.mapping == "standard"`) whose index n is below 4:
+
+| Word | Bits | From |
+| --- | --- | --- |
+| `a` | 0 to 17 | bit k set when `g.buttons[k].pressed`, k from 0 to 17 |
+| `a` | 32 to 35 | the hat from the d-pad's buttons 12 to 15: 0 none, 1 up, 2 up and right, 3 right, 4 down and right, 5 down, 6 down and left, 7 left, 8 up and left; up and down together, or left and right, count as neither |
+| `a` | 40 to 47 | n |
+| `a` | 48 to 55 | 1 while the pad is connected; 2 once at `gamepaddisconnected`, every other bit of `a`, `b` and `c` 0 |
+| `b` | 0 to 15, 16 to 31, 32 to 47, 48 to 63 | `g.axes[0]` to `g.axes[3]` (left x, left y, right x, right y), each `round(v * 32767)` clamped to -32767 to 32767, as a 16-bit two's complement |
+| `c` | 0 to 15, 16 to 31 | `g.buttons[6].value` and `g.buttons[7].value` (L2, R2), each `round(v * 32767)` clamped to 0 to 32767 |
+
+The runtime sends an event only when a pad's words changed since the
+last one it sent, at most once per animation frame, and at `SYS_PAD` 73
+with `b` 1 the words of every pad connected, as TamXOs sends them when
+a program asks. A pad without the standard mapping is left out.
+`lib/sys.tmxl`'s `pad_axis` reads the halves; `scripts/wasm/run.mjs`
+answers `SYS_PAD`, like every service, with 0.
+
 ### Threads, a later step
 
 The first run has no threads: the runtime answers `SYS_CORES` with 1

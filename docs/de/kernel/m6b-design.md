@@ -249,43 +249,43 @@ wohl aber das bss des Kernels und jedes Host-Tests, der den Kernel
 einbindet. Die Spitze ist die größte Belegung über alle Host-Tests,
 Programme, Beispiele des Kurses und der Reihe, die Programme von
 `tamxos-apps` und die drei Manifeste, jedes für x86-64 und AArch64
-geprüft und erzeugt, normal und eingeschränkt (gemessen am 19.12.2026).
+geprüft und erzeugt, normal und eingeschränkt (gemessen am 23.12.2026).
 Eine Runde, die eine Tabelle über 70 % bringt, vergrößert sie, bevor sie
 voll läuft, und rollt mit einem Bootstrap aus (CONTRIBUTING, „Feste
 Tabellen des selbst gehosteten Compilers“).
 
 | Tabelle | Wo | Kapazität | Spitze | Gesetzt von |
 | --- | --- | --- | --- | --- |
-| Namen | `strings.tmxl` `name_table`; `ck_names` und `asm_name_sym` haben einen Platz je Name | 32768 | 18325 (56 %) | `tamxos.toml` |
-| String-Arena | `strings.tmxl` `str_arena` | 2 MiB | 410324 B (20 %) | `shell_test` |
-| Token je Datei | `token.tmxl` `tok_arena` | 131072 | 48569 (37 %) | `kernel/shell.tmxl` |
+| Namen | `strings.tmxl` `name_table`; `ck_names` und `asm_name_sym` haben einen Platz je Name | 32768 | 19455 (59 %) | `tamxos.toml` |
+| String-Arena | `strings.tmxl` `str_arena` | 2 MiB | 437359 B (21 %) | `shell_test` |
+| Token je Datei | `token.tmxl` `tok_arena` | 131072 | 48662 (37 %) | `kernel/shell.tmxl` |
 | Quellbytes je Datei | `source.tmxl` `src_buffer` | 512 KiB | 268723 B (51 %) | `check_test.tmxl` selbst |
-| Quelldateien je Programm | `source.tmxl` `src_files` | 512 | 235 (46 %) | `tamxos.toml` |
-| `use`-Zeilen je Datei, Dateien in der Warteschlange | `driver.tmxl` | 256, 512 | 39, 103 | `tamxos-arm.toml` |
-| Knoten, je 64 B | `ast.tmxl` `ast_nodes` | 786432 | 517854 (66 %) | `desktop_test` |
-| Typen, Typlisten | `types.tmxl` | 65536, 65536 | 2682, 1484 | `proc_test`, `fuzz_web_test` |
-| Records, Felder | `types.tmxl` | 1024, 16384 | 232, 2239 | `tamxos.toml` |
+| Quelldateien je Programm | `source.tmxl` `src_files` | 512 | 253 (49 %) | `tamxos.toml` |
+| `use`-Zeilen je Datei, Dateien in der Warteschlange | `driver.tmxl` | 256, 512 | 40, 106 | `tamxos-arm.toml` |
+| Knoten, je 64 B | `ast.tmxl` `ast_nodes` | 786432 | 548142 (69.7 %) | `desktop_test` |
+| Typen, Typlisten | `types.tmxl` | 65536, 65536 | 2881, 1586 | `proc_test`, `fuzz_web_test` |
+| Records, Felder | `types.tmxl` | 1024, 16384 | 254, 2460 | `tamxos.toml` |
 | Unions, Fälle, benannte Typen, Arenen, Lebensdauern | `types.tmxl` | 1024, 16384, 1024, 256, 64 | 5, 23, 4, 35, 1 | der Kurs |
-| Prozeduren | `check.tmxl` `ck_procs` und seine Tabellen je Prozedur, `gen.tmxl` `GEN_PROC_CAP` | 16384 | 6606 (40 %) | `tamxos.toml` |
-| Statics | `check.tmxl` `ck_statics`, `gen.tmxl` `GEN_STATIC_CAP` | 8192 | 2984 (36 %) | `tamxos.toml` |
-| Blobs | `check.tmxl` `ck_blob_off`, `gen.tmxl` `GEN_BLOB_CAP` | 16384 | 6809 (42 %) | `shell_test` |
-| Parameter | `check.tmxl` `ck_param_names` | 32768 | 11243 (34 %) | `proc_test` |
-| Lokale | `check.tmxl` `ck_locals` | 65536 | 15248 (23 %) | `desktop_test` |
-| Blob-Arena | `check.tmxl` `blob_arena` | 8 MiB | 3835216 B (46 %) | `ntfs_test` |
-| Aufrufe über Namen | `check.tmxl` `CK_CORE_EDGES` | 131072 | 29498 (23 %) | `shell_test` |
+| Prozeduren | `check.tmxl` `ck_procs` und seine Tabellen je Prozedur, `gen.tmxl` `GEN_PROC_CAP` | 16384 | 6966 (43 %) | `tamxos.toml` |
+| Statics | `check.tmxl` `ck_statics`, `gen.tmxl` `GEN_STATIC_CAP` | 8192 | 3155 (39 %) | `tamxos.toml` |
+| Blobs | `check.tmxl` `ck_blob_off`, `gen.tmxl` `GEN_BLOB_CAP` | 16384 | 7224 (44 %) | `shell_test` |
+| Parameter | `check.tmxl` `ck_param_names` | 32768 | 11958 (36 %) | `proc_test` |
+| Lokale | `check.tmxl` `ck_locals` | 65536 | 16066 (25 %) | `desktop_test` |
+| Blob-Arena | `check.tmxl` `blob_arena` | 8 MiB | 3835344 B (46 %) | `ntfs_test` |
+| Aufrufe über Namen | `check.tmxl` `CK_CORE_EDGES` | 131072 | 31027 (24 %) | `shell_test` |
 | Aufrufe aus `core`, aus `worker` | `check.tmxl` `CK_CORE_PENDING` | 4096 | 88, 20 | der Kurs, der Chat |
-| Einträge der Gültigkeitsbereiche | `check.tmxl` `CK_SCOPE_CAP` | 4096 | 105 | `desktop_test` |
+| Einträge der Gültigkeitsbereiche | `check.tmxl` `CK_SCOPE_CAP` | 4096 | 114 | `desktop_test` |
 | AArch64-Code einer asm-Prozedur | `check.tmxl` `CK_ASM_CAP` | 16 KiB | 4360 B | `tamxos-arm.toml` |
-| Fixups | `gen.tmxl` `g_fix` | 131072 | 79725 (61 %) | `tamxos-arm.toml` |
-| Relokationen | `gen.tmxl` `g_reloc_pos` | 65536 | 499 | `tamxos.toml` |
-| Symbole | `gen.tmxl` `g_sym_name` | 32768 | 16397 (50 %) | `shell_test` |
-| Zeileneinträge | `gen.tmxl` `GEN_LINES_CAP` | 32768 | 72699 gewünscht | `shell_test` |
-| Labels, Sprünge je Prozedur | `gen.tmxl` `GEN_LABEL_CAP`, `GEN_LREF_CAP` | 16384, 32768 | 2566, 3848 | `t_main` von `desktop_test` |
-| Indexprüfungen, Lokale je Prozedur | `gen.tmxl` `GEN_INDEX_CAP`, `GEN_LOCAL_CAP` | 4096, 4096 | 77, 179 | `t_main` von `desktop_test`, `kmain` von `math_test` |
+| Fixups | `gen.tmxl` `g_fix` | 131072 | 84390 (64 %) | `tamxos-arm.toml` |
+| Relokationen | `gen.tmxl` `g_reloc_pos` | 65536 | 513 | `tamxos.toml` |
+| Symbole | `gen.tmxl` `g_sym_name` | 32768 | 17386 (53 %) | `shell_test` |
+| Zeileneinträge | `gen.tmxl` `GEN_LINES_CAP` | 32768 | 77147 gewünscht | `shell_test` |
+| Labels, Sprünge je Prozedur | `gen.tmxl` `GEN_LABEL_CAP`, `GEN_LREF_CAP` | 16384, 32768 | 2641, 3963 | `t_main` von `desktop_test` |
+| Indexprüfungen, Lokale je Prozedur | `gen.tmxl` `GEN_INDEX_CAP`, `GEN_LOCAL_CAP` | 4096, 4096 | 89, 179 | `t_main` von `desktop_test`, `kmain` von `math_test` |
 | verschachtelte Schleifen | `gen.tmxl` `GEN_LOOP_CAP`, `check.tmxl` `CK_LOOP_CAP` | 64 | 4 | der Kurs |
 | Token, Zeilen, Symbole, Fixups eines asm-Rumpfs | `asm.tmxl` | 65536, 8192, 4096, 4096 | 6726, 1209, 289, 6 | `boot/uefi.asm` |
-| Kernel-Blob | `build.tmxl` `BUILD_KERNEL_CAP` | 4 MiB | 3659856 B (87 %) | `tamxos.toml` |
-| Image und `tamxos.efi` | `build.tmxl` `BUILD_IMAGE_CAP` | 4 MiB + 128 KiB | 3681792 B (85 %) | `tamxos.toml` |
+| Kernel-Blob | `build.tmxl` `BUILD_KERNEL_CAP` | 4 MiB | 3868720 B (92 %) | `tamxos.toml` |
+| Image und `tamxos.efi` | `build.tmxl` `BUILD_IMAGE_CAP` | 4 MiB + 128 KiB | 3890688 B (90 %) | `tamxos.toml` |
 | Stage 2, Lader | `build.tmxl` | 64 KiB, 64 KiB | 4096 B, 12288 B | `tamxos.toml`, `tamxos-arm.toml` |
 
 - Die Zeilentabelle ist die einzige weiche Grenze: `gen_line_note` hört
@@ -297,7 +297,7 @@ Tabellen des selbst gehosteten Compilers“).
 - Der x86-Kernel stößt vor dem Kernel-Puffer an die BIOS-Boot-Partition:
   In beiden Compilern enden Stage 2 und der Kernel vor der Marke in
   Sektor 8191, der Kernel darf also 8149 Sektoren belegen und belegt
-  7149. Der Puffer begrenzt nur den ARM-Kernel (3433568 Bytes).
+  7557. Der Puffer begrenzt nur den ARM-Kernel (3644624 Bytes).
 - Jedes MiB der Tabellen ist ein MiB bss in jedem Host-Test, der den
   Kernel einbindet: `proc_test` braucht 163 MiB der 256 MiB, die `test`
   zuerst nimmt (`RUN_TEST_MAX`), passt also nie in die 128 MiB des

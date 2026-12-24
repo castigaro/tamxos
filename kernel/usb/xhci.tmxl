@@ -109,6 +109,8 @@ const XHCI_TRB_SIA: u32 = 0x80000000
 const XHCI_TRB_ENABLE_SLOT: u32 = 9
 const XHCI_TRB_DISABLE_SLOT: u32 = 10
 const XHCI_TRB_ADDRESS: u32 = 11
+-- Block Set Address Request of Address Device: the slot enters the Default state and no SET_ADDRESS goes out.
+const XHCI_TRB_BSR: u32 = 0x200
 const XHCI_TRB_CONFIGURE: u32 = 12
 const XHCI_TRB_EVALUATE: u32 = 13
 const XHCI_TRB_RESET_EP: u32 = 14
@@ -179,7 +181,10 @@ const XHCI_PORT_MS: u64 = 500
 const XHCI_HALT_MS: u64 = 100
 const XHCI_RESET_MS: u64 = 1000
 const XHCI_BIOS_MS: u64 = 1000
-const XHCI_RECOVERY_MS: u64 = 10
+-- Reset recovery after a USB 2 port reset: the 10 ms of USB 2.0 9.2.6.2 and the margin Linux gives.
+const XHCI_RECOVERY_MS: u64 = 50
+-- SET_ADDRESS recovery after Address Device: the 2 ms of USB 2.0 9.2.6.3 and the margin Linux gives.
+const XHCI_ADDRESS_MS: u64 = 10
 -- Root ports settle after start: 100 ms after a power-on, then until the connected set has held for 100 ms and no USB 3 link still trains, an empty set for 500 ms, at most 1.5 s.
 const XHCI_SETTLE_POWER_MS: u64 = 100
 const XHCI_SETTLE_STABLE_MS: u64 = 100
@@ -620,7 +625,7 @@ proc xhci_transfer_event(x: @XhciCtrl, p: u64, status: u32, control: u32) in usb
         xhci_bulk_event(x, s, p, code, residual)
         return
     end
-    for r in 1 .. XHCI_RINGS_PER_SLOT do
+    for r in 1 .. XHCI_SLOT_RINGS do
         -- An event on an isochronous ring completes every TD up to the one it names, played or missed; a ring underrun says the controller holds none.
         if s.dci[r] == dci and s.iso[r] then
             ring = xhci_ring(x, slot, r)
@@ -642,7 +647,12 @@ proc xhci_transfer_event(x: @XhciCtrl, p: u64, status: u32, control: u32) in usb
             var bytes: u64 = 0
             if ok then
                 if residual < s.len[r] then bytes <- s.len[r] - residual end
-                mem.copy(trust @u8 s.buf[r], trust @u8 xhci_ibounce(x, slot, r), bytes)
+                -- A bulk ring's TD moved its bytes straight into the caller's buffer (xhci_submit_bulk).
+                if r < XHCI_BULK_RING then
+                    mem.copy(trust @u8 s.buf[r], trust @u8 xhci_ibounce(x, slot, r), bytes)
+                elif dci % 2 == 1 then
+                    xhci_dma_sync(s.buf[r], bytes)
+                end
             elif code != XHCI_CC_STOPPED and code != XHCI_CC_STOPPED_LEN then
                 s.halted[r] <- true
             end
@@ -889,8 +899,8 @@ proc xhci_slot_disable(c: u64, slot: u64) in usb
     dcbaa[slot] <- 0
 end
 
--- Address Device with a slot context and endpoint 0 sized by the speed; a TT only for a low- or full-speed device behind a high-speed hub.
-proc xhci_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slot: u64, tt_port: u64) -> bool in usb
+-- Address Device with a slot context and endpoint 0 sized by the speed, a TT only for a low- or full-speed device behind a high-speed hub; with bsr the slot only enters the Default state, else the device gets its SET_ADDRESS recovery before this returns.
+proc xhci_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slot: u64, tt_port: u64, bsr: bool) -> bool in usb
     s = xhci_slot_of(c, slot)
     if s == 0 or speed == 0 or speed > 15 then return false end
     x = &xhci_ctrls[c]
@@ -908,7 +918,24 @@ proc xhci_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_
     ep[2] <- ring as u32 | 1
     ep[3] <- (ring >> 32) as u32
     ep[4] <- 8
-    return xhci_command(x, x.area + XHCI_OFF_INPUT, XHCI_TRB_ADDRESS << 10 | (slot as u32) << 24)
+    var ctl = XHCI_TRB_ADDRESS << 10 | (slot as u32) << 24
+    if bsr then ctl <- ctl | XHCI_TRB_BSR end
+    if not xhci_command(x, x.area + XHCI_OFF_INPUT, ctl) then
+        if not x.failed then
+            xhci_msg_len <- 0
+            xhci_msg_str("usb: xhci")
+            xhci_msg_dec(x.index)
+            xhci_msg_str(" slot ")
+            xhci_msg_dec(slot)
+            if bsr then xhci_msg_str(" default") end
+            xhci_msg_str(" address failed with code ")
+            xhci_msg_dec(x.cmd_code as u64)
+            xhci_msg_end()
+        end
+        return false
+    end
+    if not bsr then xhci_delay(XHCI_ADDRESS_MS) end
+    return true
 end
 
 -- Evaluate Context with endpoint 0's new packet size.
@@ -1207,7 +1234,7 @@ proc xhci_bulk(c: u64, slot: u64, dci: u64, buf: @u8, len: u64) -> i64 in usb
     x = &xhci_ctrls[c]
     if x.blk_busy or x.ctl_busy or x.cmd_busy then return -1 end
     r = xhci_bulk_ring_of(s, dci)
-    if r == 0 then return -1 end
+    if r == 0 or s.busy[r] then return -1 end
     if s.halted[r] then
         if not xhci_ep_recover(x, s, slot, r, dci, false) then return -1 end
     end
@@ -1319,6 +1346,28 @@ proc xhci_submit(c: u64, slot: u64, dci: u64, buf: @u8, len: u64) -> bool in usb
     s.len[r] <- len
     s.busy[r] <- true
     xhci_ring_put(xhci_ring(x, slot, r), &s.enq[r], &s.cycle[r], bounce, len as u32, XHCI_TRB_NORMAL << 10 | XHCI_TRB_IOC | XHCI_TRB_ISP)
+    xhci_doorbell(x, slot, dci)
+    return true
+end
+
+-- Queues one Normal TRB of len bytes straight from buf on a bulk endpoint, which must not cross a 64 KiB boundary, with interrupt on completion; xhci_done reports it like an interrupt transfer (M125). One transfer per endpoint at a time.
+proc xhci_submit_bulk(c: u64, slot: u64, dci: u64, buf: @u8, len: u64) -> bool in usb
+    s = xhci_slot_of(c, slot)
+    start = trust u64 buf
+    if s == 0 or dci < 2 or len == 0 or (start & (XHCI_BULK_MAX - 1)) + len > XHCI_BULK_MAX then return false end
+    x = &xhci_ctrls[c]
+    r = xhci_bulk_ring_of(s, dci)
+    if r == 0 or s.busy[r] then return false end
+    if s.halted[r] then
+        if not xhci_ep_recover(x, s, slot, r, dci, false) then return false end
+    end
+    if not xhci_dma_sync(start, len) then return false end
+    var ctl = XHCI_TRB_NORMAL << 10 | XHCI_TRB_IOC
+    if dci % 2 == 1 then ctl <- ctl | XHCI_TRB_ISP end
+    s.buf[r] <- start
+    s.len[r] <- len
+    s.busy[r] <- true
+    xhci_ring_put(xhci_ring(x, slot, r), &s.enq[r], &s.cycle[r], start, len as u32, ctl)
     xhci_doorbell(x, slot, dci)
     return true
 end

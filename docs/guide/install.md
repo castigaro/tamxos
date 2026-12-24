@@ -31,8 +31,9 @@ anything on the PC ([stick.md](stick.md)).
 | disks | SATA through AHCI, NVMe, USB sticks with 512-byte blocks | a SATA SSD, USB sticks |
 | network card | Intel 8254x, 82574L, 82579, I217/I218/I219 (e1000); Intel 82575/82576 to I350, I210/I211, I225/I226 (igb); Realtek RTL8111/8168, RTL8125 (rtl) | Realtek RTL8168G; the Intel cards only as QEMU's models |
 | keyboard and mouse | PS/2, and USB through xHCI, also behind hubs | USB keyboards and mice |
+| Bluetooth | a USB adapter of the Bluetooth class (HCI over USB), one at a time, plugged in at the start or later; searching, pairing, game controllers as on the Pi ([pi.md](pi.md#bluetooth-devices), [shell.md](shell.md#bt-onoffscanlistpair-addressconnectdisconnectforgethid-address)) | a CSR8510 A10 stick (0a12:0001) |
 | sound | Intel HD Audio with every speaker, line out and headphone pin of its codec, a headphone or line-out jack that senses a plug muting the speaker; USB sound cards of the audio class ([shell.md](shell.md#snd)); the browser desktop and the viewer play it too ([login.md](login.md)) | the ThinkCentre's HD Audio (Realtek ALC662), locally and through the browser desktop; a USB sound card on the Pi 400 |
-| not supported | Wi-Fi, Bluetooth, graphics acceleration, USB 2-only controllers (EHCI), more than one network card at a time | |
+| not supported | Wi-Fi, Bluetooth built into the machine and adapters whose chips need their maker's firmware loaded (Intel, Realtek), graphics acceleration, USB 2-only controllers (EHCI), more than one network card at a time | |
 
 Without a supported network card TamXOs runs all the same, only without
 SSH and the browser desktop. The [shell guide](shell.md#network-cards)

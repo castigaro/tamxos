@@ -198,3 +198,5 @@ den Lenovo und den Pi. Die Runden laufen nacheinander, weil alle dieselben
 Dateien beider Compiler ändern. Ein Päckchen der ruhenden Meilensteine
 arbeitet seine Meilensteine nacheinander auf einem Branch ab und kommt
 als eine Runde mit einer Version, die ganze Suite einmal an seinem Ende.
+
+Bluetooth und Gamepads folgen in [roadmap10.md](roadmap10.md), ab M125.

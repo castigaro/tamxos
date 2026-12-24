@@ -1,0 +1,797 @@
+-- The desktop program Bluetooth (M125, ADR 0161): switches Bluetooth on and off, shows the paired devices with their state and, after a search, the devices found, and pairs, connects, disconnects and removes them, through the shell's bt in a hidden pane; mouse, keys and touch work it, in German or English as the keyboard's layout says.
+
+use "/lib/sys.tmxl"
+use "/lib/ui/widgets.tmxl"
+use "../install/probe.tmxl"
+use "text.tmxl"
+
+const BL_W: u64 = 560
+const BL_H: u64 = 440
+const BL_MIN_W: u64 = 300
+const BL_MIN_H: u64 = 300
+const BL_OUT: u64 = 65536
+const BL_PAD: u64 = 12
+const BL_DEVS: u64 = 8
+const BL_FOUND: u64 = 16
+-- The commands waiting: up to 4 lines of up to 64 bytes.
+const BL_QUEUE: u64 = 4
+-- How often the list is read anew while nothing else runs, in ms.
+const BL_REFRESH_MS: u64 = 3000
+-- The buttons: on or off, search, pair, connect, disconnect, remove.
+const B_POWER: u64 = 0
+const B_SEARCH: u64 = 1
+const B_PAIR: u64 = 2
+const B_CONNECT: u64 = 3
+const B_DISCONNECT: u64 = 4
+const B_REMOVE: u64 = 5
+const B_COUNT: u64 = 6
+-- What the running command is: none, the layout, the state, the list, a search, another.
+const T_NONE: u64 = 0
+const T_KEYMAP: u64 = 1
+const T_STATE: u64 = 2
+const T_LIST: u64 = 3
+const T_SCAN: u64 = 4
+const T_ACT: u64 = 5
+-- Hit areas: a button is its number, a row H_ROW plus its index.
+const H_ROW: u64 = 100
+const BL_HITS: u64 = 40
+-- The keyboard's place: the list, or a button.
+const F_LIST: u64 = 99
+
+static bl_pixels : @u32
+static bl_px_grant : UiPixels
+static bl_max_w : u64
+static bl_max_h : u64
+static bl_ui : Ui
+static bl_req : WinReq
+static bl_ev : Event
+static bl_keys : UiKeys
+static bl_key : UiKey
+static bl_quit : bool
+static bl_redraw : bool
+static bl_de : bool
+static bl_big : bool
+
+static bl_sh : ShellReq
+static bl_pane : u64 = PR_NONE
+static bl_out : [u8; 65536]
+static bl_n : u64
+static bl_parsed : u64
+static bl_step : u64
+static bl_line : [u8; 96]
+static bl_line_n : u64
+static bl_queue : [u8; 256]
+static bl_queue_n : [u64; 4]
+static bl_queue_t : [u64; 4]
+static bl_queued : u64
+static bl_last_ms : u64
+
+-- What the shell said: the radio, the window's seconds left when read and when, the paired and the found devices, the message of the last change.
+static bl_radio : u64 = BV_NONE
+static bl_window : u64
+static bl_window_at : u64
+static bl_devs : [BvDev; 8]
+static bl_ndevs : u64
+static bl_found : [BvDev; 16]
+static bl_nfound : u64
+static bl_searched : bool
+static bl_msg : [u8; 160]
+static bl_msg_n : u64
+static bl_msg_bad : bool
+
+-- The rows shown: paired devices first, then found ones not paired; the selected one and where the keyboard is.
+static bl_rows : [u64; 24]
+static bl_nrows : u64
+static bl_sel : u64
+static bl_focus : u64 = F_LIST
+static bl_click_row : u64 = PR_NONE
+static bl_click_ms : u64
+-- The second of the last picture while the window's seconds count down.
+static bl_drawn_s : u64
+
+static bl_hit_x : [u64; 40]
+static bl_hit_y : [u64; 40]
+static bl_hit_w : [u64; 40]
+static bl_hit_h : [u64; 40]
+static bl_hit_id : [u64; 40]
+static bl_hits : u64
+static bl_y : u64
+static bl_buf : [u8; 256]
+static bl_buf_n : u64
+
+proc pick(g: str, e: str) -> str in any
+    if bl_de then return g end
+    return e
+end
+
+proc b_reset() in any
+    bl_buf_n <- 0
+end
+
+proc b_bytes(p: @u8, n: u64) in any
+    for i in 0 .. n do
+        if bl_buf_n < 256 then
+            bl_buf[bl_buf_n] <- p[i]
+            bl_buf_n <- bl_buf_n + 1
+        end
+    end
+end
+
+proc b_str(s: str) in any
+    b_bytes(&s.bytes[0], s.len)
+end
+
+proc b_dec(v: u64) in any
+    var tmp: [u8; 24]
+    n = ui_put_dec(&tmp[0], 0, v)
+    b_bytes(&tmp[0], n)
+end
+
+-- The hidden shell
+
+proc bl_send(p: @u8, n: u64) in any
+    bl_sh.op <- SHELL_OP_INPUT
+    bl_sh.id <- bl_pane
+    bl_sh.data <- p
+    bl_sh.len <- n
+    sys_shell(&bl_sh)
+end
+
+-- Runs the command line of n bytes at p as step st.
+proc bl_run(st: u64, p: @u8, n: u64) in any
+    bl_step <- st
+    bl_n <- 0
+    bl_parsed <- 0
+    var m = n
+    if m > 94 then m <- 94 end
+    mem.copy(&bl_line[0], p, m)
+    bl_line[m] <- '\r'
+    bl_send(&bl_line[0], m + 1)
+    sys_print("bluetooth: ")
+    sys.write(&bl_line[0], m)
+    sys_print("\n")
+end
+
+-- Queues a command line of text s followed by the n bytes at p, a device's address or nothing, as step st; the first runs at once when the shell is idle.
+proc bl_queue_add(st: u64, s: str, p: @u8, n: u64) in any
+    if bl_queued >= BL_QUEUE then return end
+    at = bl_queued * 64
+    mem.copy(&bl_queue[at], &s.bytes[0], s.len)
+    if n > 0 then mem.copy(&bl_queue[at + s.len], p, n) end
+    bl_queue_n[bl_queued] <- s.len + n
+    bl_queue_t[bl_queued] <- st
+    bl_queued += 1
+    bl_next()
+end
+
+proc bl_queue_str(st: u64, s: str) in any
+    bl_queue_add(st, s, &s.bytes[0], 0)
+end
+
+-- Queues the command s for the device of the selected row.
+proc bl_queue_dev(s: str) in any
+    d = bl_row_dev(bl_sel)
+    bl_queue_add(T_ACT, s, &d.addr[0], 17)
+end
+
+-- Starts the next queued command once none runs.
+proc bl_next() in any
+    if bl_step != T_NONE or bl_queued == 0 then return end
+    var line: [u8; 64]
+    n = bl_queue_n[0]
+    st = bl_queue_t[0]
+    mem.copy(&line[0], &bl_queue[0], n)
+    for k in 1 .. bl_queued do
+        mem.copy(&bl_queue[(k - 1) * 64], &bl_queue[k * 64], 64)
+        bl_queue_n[k - 1] <- bl_queue_n[k]
+        bl_queue_t[k - 1] <- bl_queue_t[k]
+    end
+    bl_queued -= 1
+    bl_run(st, &line[0], n)
+end
+
+-- Reads the state and the list anew.
+proc bl_refresh() in any
+    bl_last_ms <- sys_uptime_ms()
+    bl_queue_str(T_STATE, "bt")
+    bl_queue_str(T_LIST, "bt list")
+end
+
+proc bl_read() in any
+    loop
+        if bl_n >= BL_OUT then bl_n <- 0 end
+        bl_sh.op <- SHELL_OP_READ
+        bl_sh.id <- bl_pane
+        bl_sh.data <- &bl_out[bl_n]
+        bl_sh.len <- BL_OUT - bl_n
+        got = sys_shell(&bl_sh)
+        if got == SYS_FAIL or got == 0 then return end
+        bl_n <- bl_n + got
+    end
+end
+
+-- Keeps the line p[a .. e) as the message, a failure when it says so.
+proc bl_message(a: u64, e: u64) in any
+    var m = e - a
+    if m > 160 then m <- 160 end
+    mem.copy(&bl_msg[0], &bl_out[a], m)
+    bl_msg_n <- m
+    bl_msg_bad <- pr_find(&bl_out[0], e, a, "failed") != PR_NONE or pr_find(&bl_out[0], e, a, "not ") != PR_NONE
+end
+
+-- Takes a found device unless it is paired or found already.
+proc bl_take_found(d: @BvDev) in any
+    for i in 0 .. bl_ndevs do
+        if ui_bytes_equal(&bl_devs[i].addr[0], 17, &d.addr[0], 17) then return end
+    end
+    for i in 0 .. bl_nfound do
+        if ui_bytes_equal(&bl_found[i].addr[0], 17, &d.addr[0], 17) then return end
+    end
+    if bl_nfound >= BL_FOUND then return end
+    f = &bl_found[bl_nfound]
+    mem.copy(&f.addr[0], &d.addr[0], 17)
+    mem.copy(&f.kind[0], &d.kind[0], 12)
+    f.kind_len <- d.kind_len
+    mem.copy(&f.name[0], &d.name[0], 48)
+    f.name_len <- d.name_len
+    f.link <- BV_DISCONNECTED
+    bl_nfound += 1
+end
+
+-- Reads the whole lines of the answer not read yet: the state, the window, the devices of the list or the search, the message of a change.
+proc bl_lines(st: u64) in any
+    p = &bl_out[0]
+    var pos = bl_parsed
+    while pos < bl_n do
+        e0 = pr_line_end(p, bl_n, pos)
+        if e0 >= bl_n then break end
+        e = pr_trim_end(p, pos, e0)
+        var d: BvDev
+        if st == T_STATE then
+            r = bv_radio(p, pos, e)
+            if r != BV_NONE then bl_radio <- r end
+            w = bv_window(p, pos, e)
+            if w != BV_NONE then
+                bl_window <- w
+                bl_window_at <- sys_uptime_ms()
+            end
+        elif st == T_LIST then
+            if bv_device(p, pos, e, true, &d) and bl_ndevs < BL_DEVS then
+                t = &bl_devs[bl_ndevs]
+                mem.copy(&t.addr[0], &d.addr[0], 17)
+                mem.copy(&t.kind[0], &d.kind[0], 12)
+                t.kind_len <- d.kind_len
+                mem.copy(&t.name[0], &d.name[0], 48)
+                t.name_len <- d.name_len
+                t.link <- d.link
+                bl_ndevs += 1
+            end
+        elif st == T_SCAN then
+            if bv_device(p, pos, e, false, &d) then
+                bl_take_found(&d)
+                bl_redraw <- true
+            elif pr_starts(&p[pos], e - pos, "bt: ") then
+                bl_message(pos, e)
+            end
+        elif st == T_ACT then
+            if pr_starts(&p[pos], e - pos, "bt: ") or pr_starts(&p[pos], e - pos, "usage") then
+                bl_message(pos, e)
+                bl_redraw <- true
+            end
+        end
+        pos <- e0 + 1
+    end
+    bl_parsed <- pos
+end
+
+-- The running command ended with the prompt.
+proc bl_done() in any
+    st = bl_step
+    p = &bl_out[0]
+    n = bl_n
+    bl_step <- T_NONE
+    if st == T_KEYMAP then
+        bl_de <- pr_has(p, n, "keymap de")
+    elif st == T_STATE then
+        if bl_radio != BV_READY then
+            bl_window <- 0
+            if bl_radio != BV_STARTING then bl_nfound <- 0 end
+        end
+        if not pr_has(p, n, "bt: visible for pairing") then bl_window <- 0 end
+    elif st == T_ACT or st == T_SCAN then
+        if bv_denied(p, n) then
+            m = pick("Nur Admins dürfen Bluetooth ändern.", "Only admins may change Bluetooth.")
+            bl_msg_n <- ui_copy_str(&bl_msg[0], 160, m)
+            bl_msg_bad <- true
+        end
+        bl_refresh()
+    end
+    bl_make_rows()
+    bl_redraw <- true
+    bl_next()
+end
+
+proc bl_shell_event() in any
+    bl_read()
+    if bl_step == T_NONE then return end
+    if bl_step == T_LIST and bl_parsed == 0 then bl_ndevs <- 0 end
+    if bl_step == T_STATE and bl_parsed == 0 then bl_window <- 0 end
+    bl_lines(bl_step)
+    if pr_prompt(&bl_out[0], bl_n) then bl_done() end
+end
+
+-- The rows: paired devices, then found devices; the selection stays on its device when it can.
+proc bl_make_rows() in any
+    var keep: [u8; 17]
+    var had = false
+    if bl_sel < bl_nrows then
+        d = bl_row_dev(bl_sel)
+        mem.copy(&keep[0], &d.addr[0], 17)
+        had <- true
+    end
+    bl_nrows <- 0
+    for i in 0 .. bl_ndevs do
+        bl_rows[bl_nrows] <- i
+        bl_nrows += 1
+    end
+    for i in 0 .. bl_nfound do
+        var paired = false
+        for j in 0 .. bl_ndevs do
+            if ui_bytes_equal(&bl_devs[j].addr[0], 17, &bl_found[i].addr[0], 17) then paired <- true end
+        end
+        if not paired and bl_nrows < 24 then
+            bl_rows[bl_nrows] <- BL_DEVS + i
+            bl_nrows += 1
+        end
+    end
+    if had then
+        for r in 0 .. bl_nrows do
+            rd = bl_row_dev(r)
+            if ui_bytes_equal(&rd.addr[0], 17, &keep[0], 17) then bl_sel <- r end
+        end
+    end
+    if bl_sel >= bl_nrows then
+        bl_sel <- 0
+        if bl_nrows > 0 then bl_sel <- bl_nrows - 1 end
+    end
+end
+
+-- The device of row r.
+proc bl_row_dev(r: u64) -> @BvDev in any
+    i = bl_rows[r]
+    if i < BL_DEVS then return &bl_devs[i] end
+    return &bl_found[i - BL_DEVS]
+end
+
+proc bl_row_link(r: u64) -> u64 in any
+    d = bl_row_dev(r)
+    return d.link
+end
+
+proc bl_row_paired(r: u64) -> bool in any
+    return r < bl_nrows and bl_rows[r] < BL_DEVS
+end
+
+-- Actions
+
+-- True when button b can be pressed now.
+proc bl_enabled(b: u64) -> bool in any
+    if bl_step == T_SCAN or bl_step == T_ACT then return false end
+    ready = bl_radio == BV_READY
+    if b == B_POWER then return bl_radio == BV_READY or bl_radio == BV_OFF or bl_radio == BV_FAILED or bl_radio == BV_STARTING end
+    if not ready then return false end
+    if b == B_SEARCH then return true end
+    if bl_sel >= bl_nrows then return false end
+    paired = bl_row_paired(bl_sel)
+    d = bl_row_dev(bl_sel)
+    if b == B_PAIR then return not paired end
+    if b == B_CONNECT then return paired and d.link == BV_DISCONNECTED end
+    if b == B_DISCONNECT then return paired and d.link != BV_DISCONNECTED end
+    if b == B_REMOVE then return paired end
+    return false
+end
+
+-- Presses button b.
+proc bl_press(b: u64) in any
+    if not bl_enabled(b) then return end
+    bl_msg_n <- 0
+    bl_msg_bad <- false
+    if b == B_POWER then
+        if bl_radio == BV_READY or bl_radio == BV_STARTING then bl_queue_str(T_ACT, "bt off") else bl_queue_str(T_ACT, "bt on") end
+        return
+    end
+    if b == B_SEARCH then
+        bl_nfound <- 0
+        bl_searched <- true
+        bl_make_rows()
+        bl_queue_str(T_SCAN, "bt scan")
+        return
+    end
+    if b == B_PAIR then
+        bl_queue_dev("bt pair ")
+    elif b == B_CONNECT then
+        bl_queue_dev("bt connect ")
+    elif b == B_DISCONNECT then
+        bl_queue_dev("bt disconnect ")
+    elif b == B_REMOVE then
+        bl_queue_dev("bt forget ")
+    end
+end
+
+-- The selected row's own action: pair a found device, connect a paired one that is not, disconnect one that is.
+proc bl_default() in any
+    if bl_sel >= bl_nrows then return end
+    if not bl_row_paired(bl_sel) then
+        bl_press(B_PAIR)
+    elif bl_row_link(bl_sel) == BV_DISCONNECTED then
+        bl_press(B_CONNECT)
+    else
+        bl_press(B_DISCONNECT)
+    end
+end
+
+-- Drawing
+
+proc bl_hit(x: u64, y: u64, w: u64, h: u64, id: u64) in any
+    if bl_hits >= BL_HITS then return end
+    bl_hit_x[bl_hits] <- x
+    bl_hit_y[bl_hits] <- y
+    bl_hit_w[bl_hits] <- w
+    bl_hit_h[bl_hits] <- h
+    bl_hit_id[bl_hits] <- id
+    bl_hits <- bl_hits + 1
+end
+
+-- Writes text in lines that fit the window, from bl_y on.
+proc bl_say_bytes(p: @u8, n: u64, fg: u32) in any
+    u = &bl_ui
+    cols = (u.width - 2 * BL_PAD) / UI_GLYPH_W
+    var pos: u64 = 0
+    while pos < n do
+        var e = pos
+        var count: u64 = 0
+        while e < n and count < cols and p[e] != '\n' do
+            e <- e + ui_utf8_len_at(p, n, e)
+            count <- count + 1
+        end
+        if e < n and p[e] != '\n' then
+            var b = e
+            while b > pos and p[b - 1] != ' ' do b <- b - 1 end
+            if b > pos then e <- b end
+        end
+        if bl_y + UI_GLYPH_H < u.height then ui_text(u, BL_PAD, bl_y, &p[pos], e - pos, fg, UI_BG) end
+        bl_y <- bl_y + 12
+        pos <- e
+        while pos < n and (p[pos] == ' ' or p[pos] == '\n') do pos <- pos + 1 end
+    end
+end
+
+proc bl_say(s: str, fg: u32) in any
+    bl_say_bytes(&s.bytes[0], s.len, fg)
+end
+
+-- The label of button b.
+proc bl_label(b: u64) -> str in any
+    if b == B_POWER then
+        if bl_radio == BV_READY or bl_radio == BV_STARTING then return pick("Ausschalten", "Turn off") end
+        return pick("Einschalten", "Turn on")
+    end
+    if b == B_SEARCH then return pick("Suchen", "Search") end
+    if b == B_PAIR then return pick("Koppeln", "Pair") end
+    if b == B_CONNECT then return pick("Verbinden", "Connect") end
+    if b == B_DISCONNECT then return pick("Trennen", "Disconnect") end
+    return pick("Entfernen", "Remove")
+end
+
+-- Draws button b at x, y of height h, its width from its label; the width.
+proc bl_button(b: u64, x: u64, y: u64, h: u64) -> u64 in any
+    u = &bl_ui
+    label = bl_label(b)
+    tw = ui_utf8_count(&label.bytes[0], label.len) * UI_GLYPH_W
+    var w = tw + 24
+    if w < 90 then w <- 90 end
+    on = bl_enabled(b)
+    var face = UI_PANEL_DIM
+    if on then face <- UI_SELECT end
+    ui_fill(u, x, y, w, h, face)
+    var edge = UI_BORDER
+    if bl_focus == b then edge <- UI_ACCENT end
+    ui_frame(u, x, y, w, h, edge)
+    var fg = UI_TEXT
+    if not on then fg <- UI_TEXT_DIM end
+    ui_str(u, x + (w - tw) / 2, y + (h - UI_GLYPH_H) / 2, label, fg, face)
+    if on then bl_hit(x, y, w, h, b) end
+    return w
+end
+
+-- The radio's line.
+proc bl_draw_radio() in any
+    r = bl_radio
+    if r == BV_NONE then
+        bl_say(pick("Frage den Funkchip ...", "Asking the radio ..."), UI_TEXT_DIM)
+    elif r == BV_NO_CHIP then
+        bl_say(pick("Dieser Rechner hat keinen Bluetooth-Chip.", "This machine has no Bluetooth chip."), UI_MARK)
+    elif r == BV_OFF then
+        bl_say(pick("Bluetooth ist aus.", "Bluetooth is off."), UI_TEXT)
+    elif r == BV_STARTING then
+        bl_say(pick("Bluetooth startet ...", "Bluetooth is starting ..."), UI_TEXT)
+    elif r == BV_READY then
+        bl_say(pick("Bluetooth ist an.", "Bluetooth is on."), UI_ACCENT)
+        if bl_window > 0 then
+            gone = (sys_uptime_ms() - bl_window_at) / 1000
+            if gone < bl_window then
+                b_reset()
+                b_str(pick("Sichtbar zum Koppeln, noch ", "Visible for pairing, "))
+                b_dec(bl_window - gone)
+                b_str(pick(" s", " s left"))
+                bl_say_bytes(&bl_buf[0], bl_buf_n, UI_TEXT)
+            end
+        end
+    elif r == BV_FAILED then
+        bl_say(pick("Der Funkchip startet nicht; 'bt' in einer Shell zeigt warum.", "The radio does not start; 'bt' in a shell shows why."), UI_MARK)
+    else
+        bl_say(pick("Bluetooth kommt nach dem nächsten Neustart.", "Bluetooth comes after the next restart."), UI_MARK)
+    end
+end
+
+-- Draws row r at y of height h.
+proc bl_draw_row(r: u64, y: u64, h: u64) in any
+    u = &bl_ui
+    w = u.width - 2 * BL_PAD
+    d = bl_row_dev(r)
+    var face = UI_PANEL
+    if r == bl_sel then face <- UI_SELECT end
+    ui_fill(u, BL_PAD, y, w, h, face)
+    var edge = UI_BORDER
+    if r == bl_sel and bl_focus == F_LIST then edge <- UI_ACCENT end
+    ui_frame(u, BL_PAD, y, w, h, edge)
+    b_reset()
+    if d.name_len > 0 then b_bytes(&d.name[0], d.name_len) else b_bytes(&d.addr[0], 17) end
+    b_str(" - ")
+    if bl_de then b_str(bv_kind_de(&d.kind[0], d.kind_len)) else b_bytes(&d.kind[0], d.kind_len) end
+    if bl_row_paired(r) then
+        b_str(", ")
+        if d.link == BV_CONNECTED then
+            b_str(pick("verbunden", "connected"))
+        elif d.link == BV_CONNECTING then
+            b_str(pick("verbindet ...", "connecting ..."))
+        else
+            b_str(pick("nicht verbunden", "not connected"))
+        end
+    end
+    var fg = UI_TEXT
+    if bl_row_paired(r) and d.link == BV_CONNECTED then fg <- UI_ACCENT end
+    ui_text_cols(u, BL_PAD + 8, y + (h - UI_GLYPH_H) / 2, &bl_buf[0], bl_buf_n, (w - 16) / UI_GLYPH_W, fg, face)
+    bl_hit(BL_PAD, y, w, h, H_ROW + r)
+end
+
+proc bl_draw() in any
+    u = &bl_ui
+    bl_hits <- 0
+    ui_fill(u, 0, 0, u.width, u.height, UI_BG)
+    var rh: u64 = 20
+    var bh: u64 = 26
+    if bl_big then
+        rh <- 32
+        bh <- 38
+    end
+    title = "Bluetooth"
+    ui_text_big(u, BL_PAD, BL_PAD, &title.bytes[0], title.len, 2, UI_TEXT, UI_BG)
+    pw = bl_label(B_POWER)
+    var bw = ui_utf8_count(&pw.bytes[0], pw.len) * UI_GLYPH_W + 24
+    if bw < 90 then bw <- 90 end
+    if u.width > bw + 2 * BL_PAD + 160 then bl_button(B_POWER, u.width - BL_PAD - bw, BL_PAD, bh) end
+    bl_y <- BL_PAD + bh + 8
+    if u.width <= bw + 2 * BL_PAD + 160 then
+        bl_button(B_POWER, BL_PAD, bl_y, bh)
+        bl_y <- bl_y + bh + 8
+    end
+    bl_draw_radio()
+    bl_y <- bl_y + 6
+    if bl_radio == BV_READY then
+        bl_say(pick("Gekoppelte Geräte", "Paired devices"), UI_TEXT)
+        if bl_ndevs == 0 then bl_say(pick("Noch keines.", "None yet."), UI_TEXT_DIM) end
+        var r: u64 = 0
+        while r < bl_nrows and bl_rows[r] < BL_DEVS do
+            if bl_y + rh < u.height then bl_draw_row(r, bl_y, rh) end
+            bl_y <- bl_y + rh + 2
+            r += 1
+        end
+        bl_y <- bl_y + 6
+        if bl_searched or bl_step == T_SCAN then
+            if bl_step == T_SCAN then bl_say(pick("Suche läuft ...", "Searching ..."), UI_ACCENT) else bl_say(pick("Gefundene Geräte", "Devices found"), UI_TEXT) end
+            if r == bl_nrows and bl_step != T_SCAN then bl_say(pick("Keine neuen.", "No new ones."), UI_TEXT_DIM) end
+            while r < bl_nrows do
+                if bl_y + rh < u.height then bl_draw_row(r, bl_y, rh) end
+                bl_y <- bl_y + rh + 2
+                r += 1
+            end
+        else
+            bl_say(pick("Gamepad koppeln: Share und PS halten, bis das Licht blinkt, dann Suchen und Koppeln.", "To pair a gamepad: hold Share and PS until its light flashes, then Search and Pair."), UI_TEXT_DIM)
+        end
+        bl_y <- bl_y + 6
+        var x = BL_PAD
+        for b in 1 .. B_COUNT do
+            label = bl_label(b)
+            var w = ui_utf8_count(&label.bytes[0], label.len) * UI_GLYPH_W + 24
+            if w < 90 then w <- 90 end
+            if x + w > u.width - BL_PAD and x > BL_PAD then
+                x <- BL_PAD
+                bl_y <- bl_y + bh + 6
+            end
+            if bl_y + bh < u.height then x <- x + bl_button(b, x, bl_y, bh) + 6 end
+        end
+        bl_y <- bl_y + bh + 8
+    end
+    if bl_step == T_ACT and bl_msg_n == 0 then bl_say(pick("Einen Moment ...", "One moment ..."), UI_ACCENT) end
+    if bl_msg_n > 0 then
+        var fg = UI_TEXT
+        if bl_msg_bad then fg <- UI_MARK end
+        bl_say_bytes(&bl_msg[0], bl_msg_n, fg)
+    end
+    ui_mark(u, 0, 0, u.width, u.height)
+end
+
+-- Input
+
+proc bl_click(x: u64, y: u64) in any
+    var id = PR_NONE
+    for i in 0 .. bl_hits do
+        if ui_hit(bl_hit_x[i], bl_hit_y[i], bl_hit_w[i], bl_hit_h[i], x, y) then id <- bl_hit_id[i] end
+    end
+    if id == PR_NONE then return end
+    if id >= H_ROW then
+        r = id - H_ROW
+        now = sys_uptime_ms()
+        twice = bl_click_row == r and now < bl_click_ms + UI_DOUBLE_MS
+        bl_sel <- r
+        bl_focus <- F_LIST
+        bl_click_row <- r
+        bl_click_ms <- now
+        if twice then
+            bl_click_row <- PR_NONE
+            bl_default()
+        end
+        return
+    end
+    bl_focus <- id
+    bl_press(id)
+end
+
+-- Moves the keyboard's place to the next button that can be pressed, or back to the list; back with shift.
+proc bl_tab(back: bool) in any
+    var order: [u64; 7]
+    order[0] <- F_LIST
+    for b in 0 .. B_COUNT do order[b + 1] <- b end
+    var at: u64 = 0
+    for k in 0 .. 7 do
+        if order[k] == bl_focus then at <- k end
+    end
+    for step in 1 .. 8 do
+        var k = (at + step) % 7
+        if back then k <- (at + 7 * 8 - step) % 7 end
+        if order[k] == F_LIST or bl_enabled(order[k]) then
+            bl_focus <- order[k]
+            return
+        end
+    end
+end
+
+proc bl_on_key(k: @UiKey) in any
+    if k.code == UI_KEY_ESC then
+        bl_quit <- true
+    elif k.code == UI_KEY_TAB then
+        bl_tab(k.shift)
+    elif k.code == UI_KEY_DOWN then
+        bl_focus <- F_LIST
+        if bl_sel + 1 < bl_nrows then bl_sel <- bl_sel + 1 end
+    elif k.code == UI_KEY_UP then
+        bl_focus <- F_LIST
+        if bl_sel > 0 then bl_sel <- bl_sel - 1 end
+    elif k.code == UI_KEY_ENTER or ui_key_is(k, ' ') then
+        if bl_focus == F_LIST then bl_default() else bl_press(bl_focus) end
+    elif k.code == UI_KEY_DELETE then
+        bl_press(B_REMOVE)
+    elif ui_key_is(k, 's') then
+        bl_press(B_SEARCH)
+    end
+end
+
+proc bl_resize(w: u64, h: u64) in any
+    if w < BL_MIN_W or h < BL_MIN_H or w > 4096 or h > 4096 or w * h > bl_max_w * bl_max_h then return end
+    bl_ui.width <- w
+    bl_ui.height <- h
+    bl_draw()
+    sys_resize(w, h)
+    ui_flush(&bl_ui)
+end
+
+proc bl_event(e: @Event) in any
+    if e.kind != EV_MOVE then bl_redraw <- true end
+    if e.kind == EV_KEY then
+        if ui_keys_feed(&bl_keys, e.a as u8, &bl_key) then bl_on_key(&bl_key) end
+    elif e.kind == EV_DOWN then
+        if e.c & 1 != 0 then bl_click(e.a, e.b) end
+    elif e.kind == EV_SHELL then
+        bl_shell_event()
+    elif e.kind == EV_RESIZE then
+        bl_resize(e.a, e.b)
+    elif e.kind == EV_CLOSE then
+        bl_quit <- true
+    end
+end
+
+proc kmain(u: u64) -> u64 in boot
+    title = "Bluetooth"
+    bl_big <- sys_place() & SYS_PLACE_PHONE != 0
+    area = ui_win_area(BL_W, BL_H)
+    bl_max_w <- area >> 32
+    bl_max_h <- area & 0xFFFFFFFF
+    bl_pixels <- ui_take_pixels(&bl_px_grant, bl_max_w, bl_max_h)
+    if bl_pixels == 0 then
+        sys_print("bluetooth: no memory for the window\n")
+        return 3
+    end
+    fit = ui_win_fit(BL_W, BL_H, BL_MIN_W, BL_MIN_H)
+    w = fit >> 32
+    h = fit & 0xFFFFFFFF
+    bl_req.pixels <- bl_pixels
+    bl_req.width <- w
+    bl_req.height <- h
+    bl_req.title <- &title.bytes[0]
+    bl_req.title_len <- title.len
+    if not sys_window(&bl_req) then
+        sys_print("bluetooth: no window; start it from a desktop session\n")
+        return 1
+    end
+    if not ui_init(&bl_ui, bl_pixels, w, h) then
+        sys_print("bluetooth: no font\n")
+        return 2
+    end
+    ui_keys_reset(&bl_keys)
+    sys_resizable(bl_max_w, bl_max_h)
+    bl_sh.op <- SHELL_OP_OPEN
+    bl_sh.cols <- 120
+    bl_sh.rows <- 40
+    id = sys_shell(&bl_sh)
+    if id == SYS_FAIL then
+        sys_print("bluetooth: no shell pane\n")
+        return 4
+    end
+    bl_pane <- id
+    bl_queue_str(T_KEYMAP, "keymap")
+    bl_refresh()
+    bl_draw()
+    ui_flush(&bl_ui)
+    sys_print("bluetooth: ready\n")
+    loop
+        var any = false
+        while sys_event(&bl_ev, false) do
+            bl_event(&bl_ev)
+            any <- true
+        end
+        if ui_keys_flush(&bl_keys, &bl_key) then
+            bl_on_key(&bl_key)
+            bl_redraw <- true
+        end
+        now = sys_uptime_ms()
+        if bl_step == T_NONE and bl_queued == 0 and now >= bl_last_ms + BL_REFRESH_MS then bl_refresh() end
+        if bl_window > 0 and now / 1000 != bl_drawn_s then
+            bl_drawn_s <- now / 1000
+            bl_redraw <- true
+        end
+        if bl_redraw then
+            bl_redraw <- false
+            bl_draw()
+            ui_flush(&bl_ui)
+        end
+        if bl_quit then
+            bl_sh.op <- SHELL_OP_CLOSE
+            bl_sh.id <- bl_pane
+            sys_shell(&bl_sh)
+            return 0
+        end
+        if not any then sys_sleep(50) end
+    end
+    return 0
+end

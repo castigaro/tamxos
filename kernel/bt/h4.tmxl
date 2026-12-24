@@ -1,0 +1,101 @@
+-- H4, the UART transport of HCI (M125, ADR 0159): a packet is its type byte, its header and its payload, cut from the byte stream by the length its header gives and kept only when it fits, since the radio's bytes are foreign input.
+
+-- The packet types: commands go to the controller, ACL and SCO data both ways, events come from it.
+const H4_COMMAND: u8 = 0x01
+const H4_ACL: u8 = 0x02
+const H4_SCO: u8 = 0x03
+const H4_EVENT: u8 = 0x04
+-- The most a packet keeps of header and payload: an ACL packet's 4 bytes of header and 1024 of data, more than an event's 2 and 255.
+const H4_MAX: u64 = 1028
+-- What h4_rx_byte says of a byte: nothing complete, a packet in the receiver, the last byte of a packet too long for it.
+const H4_MORE: u64 = 0
+const H4_PACKET: u64 = 1
+const H4_DROPPED: u64 = 2
+
+-- The receiver: the header's and the whole packet's length of the packet under way, the bytes so far, the bytes left of a packet too long, what it counted, the packet's type (0 while waiting for one) and whether the bytes hold a whole packet.
+record H4Rx
+    hdr     : u64
+    need    : u64
+    len     : u64
+    skip    : u64
+    junk    : u64
+    long    : u64
+    packets : u64
+    kind    : u8
+    done    : bool
+    buf     : [u8; 1028]
+end
+
+-- The header's length of a packet type the host receives; 0 for a command, which only the host sends, and for any other byte.
+proc h4_header(kind: u8) -> u64 in any
+    if kind == H4_EVENT then return 2 end
+    if kind == H4_ACL then return 4 end
+    if kind == H4_SCO then return 3 end
+    return 0
+end
+
+-- The payload's length a whole header of the type gives: an event's in its second byte, ACL data's in its last two, SCO data's in its last.
+proc h4_payload(kind: u8, hdr: @u8) -> u64 in any
+    if kind == H4_EVENT then return hdr[1] as u64 end
+    if kind == H4_ACL then return hdr[2] as u64 | (hdr[3] as u64) << 8 end
+    return hdr[2] as u64
+end
+
+-- Waits for the next packet's type byte; the counts stay.
+proc h4_rx_reset(r: @H4Rx) in any
+    r.kind <- 0
+    r.done <- false
+    r.hdr <- 0
+    r.need <- 0
+    r.len <- 0
+    r.skip <- 0
+end
+
+-- Takes one received byte. After H4_PACKET the receiver holds the packet's type in kind and its header and payload in the first len bytes of buf until the next byte; a byte that starts no packet counts as junk, and a packet longer than H4_MAX is skipped to its end by the length its header gives.
+proc h4_rx_byte(r: @H4Rx, c: u8) -> u64 in any
+    if r.done then h4_rx_reset(r) end
+    if r.skip > 0 then
+        r.skip -= 1
+        if r.skip == 0 then return H4_DROPPED end
+        return H4_MORE
+    end
+    if r.kind == 0 then
+        n = h4_header(c)
+        if n == 0 then
+            r.junk += 1
+            return H4_MORE
+        end
+        r.kind <- c
+        r.hdr <- n
+        r.need <- n
+        r.len <- 0
+        return H4_MORE
+    end
+    r.buf[r.len] <- c
+    r.len += 1
+    if r.len < r.need then return H4_MORE end
+    if r.len == r.hdr then
+        body = h4_payload(r.kind, &r.buf[0])
+        if r.hdr + body > H4_MAX then
+            r.long += 1
+            r.kind <- 0
+            r.skip <- body
+            return H4_MORE
+        end
+        if body > 0 then
+            r.need <- r.hdr + body
+            return H4_MORE
+        end
+    end
+    r.done <- true
+    r.packets += 1
+    return H4_PACKET
+end
+
+-- Writes a packet as H4 sends it, its type byte and its n bytes, into out of cap bytes; the number written, 0 when it does not fit.
+proc h4_put(out: @u8, cap: u64, kind: u8, p: @u8, n: u64) -> u64 in any
+    if n + 1 > cap then return 0 end
+    out[0] <- kind
+    if n > 0 then mem.copy(&out[1], p, n) end
+    return n + 1
+end

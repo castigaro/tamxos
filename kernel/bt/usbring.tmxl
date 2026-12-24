@@ -1,0 +1,81 @@
+-- Bluetooth over USB between the domains usb and bt (M125, ADR 0163): the adapter the class driver of kernel/usb/bthci.tmxl set up and the rings of records between it and the transport of kernel/bt/usb.tmxl; neither domain enters the other, so every word goes through atomics and a record's bytes are written before head moves past them.
+
+-- The records' kinds, H4's types: a command or ACL data to the adapter, an event or ACL data from it.
+const BTR_COMMAND: u8 = 0x01
+const BTR_ACL: u8 = 0x02
+const BTR_EVENT: u8 = 0x04
+-- A record's flag: its transfer ended with a short packet, so no packet goes on past it.
+const BTR_SHORT: u8 = 1
+-- A ring's bytes, a record's header (kind, flags, the length's two bytes), the most a record carries, and what btr_get says of an empty ring.
+const BTR_BYTES: u64 = 8192
+const BTR_HEAD: u64 = 4
+const BTR_MAX: u64 = 1028
+const BTR_EMPTY: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- A ring of records: the producer appends at head, the consumer takes at tail, both count bytes and the place is the count modulo BTR_BYTES; records without room are counted and dropped.
+record BtrRing
+    head : u64
+    tail : u64
+    lost : u64
+    data : [u8; 8192]
+end
+
+-- The adapter: its number, which changes with each adapter set up and is 0 before the first; whether it is set up now; whether the domain bt takes its packets; its vendor, product and bcdDevice; transfers that failed, commands its control endpoint did not take.
+record BtrDev
+    gen    : u64
+    there  : u64
+    open   : u64
+    ids    : u64
+    errors : u64
+    failed : u64
+end
+
+static btr_dev : BtrDev shared
+-- From the adapter to the domain bt, and back.
+static btr_rx : BtrRing shared
+static btr_tx : BtrRing shared
+
+-- Appends a record of the kind with its flags and n bytes at p; false, counted, when it does not fit.
+proc btr_put(r: @BtrRing, kind: u8, flags: u8, p: @u8, n: u64) -> bool in any
+    head = atomic.load(&r.head)
+    if n > BTR_MAX or head - atomic.load(&r.tail) + BTR_HEAD + n > BTR_BYTES then
+        atomic.add(&r.lost, 1)
+        return false
+    end
+    r.data[head % BTR_BYTES] <- kind
+    r.data[(head + 1) % BTR_BYTES] <- flags
+    r.data[(head + 2) % BTR_BYTES] <- (n & 0xFF) as u8
+    r.data[(head + 3) % BTR_BYTES] <- (n >> 8) as u8
+    for k in 0 .. n do r.data[(head + BTR_HEAD + k) % BTR_BYTES] <- p[k] end
+    atomic.store(&r.head, head + BTR_HEAD + n)
+    return true
+end
+
+-- Takes the next record into out of cap bytes, its kind and flags: its length, BTR_EMPTY for none; a record longer than cap or than the ring holds empties the ring.
+proc btr_get(r: @BtrRing, out: @u8, cap: u64, kind: @u8, flags: @u8) -> u64 in any
+    head = atomic.load(&r.head)
+    tail = atomic.load(&r.tail)
+    if head == tail then return BTR_EMPTY end
+    kind^ <- r.data[tail % BTR_BYTES]
+    flags^ <- r.data[(tail + 1) % BTR_BYTES]
+    n = r.data[(tail + 2) % BTR_BYTES] as u64 | (r.data[(tail + 3) % BTR_BYTES] as u64) << 8
+    if n > cap or head - tail < BTR_HEAD + n then
+        atomic.store(&r.tail, head)
+        return BTR_EMPTY
+    end
+    for k in 0 .. n do out[k] <- r.data[(tail + BTR_HEAD + k) % BTR_BYTES] end
+    atomic.store(&r.tail, tail + BTR_HEAD + n)
+    return n
+end
+
+-- Forgets every record, from the consumer's side.
+proc btr_drop(r: @BtrRing) in any
+    atomic.store(&r.tail, atomic.load(&r.head))
+end
+
+-- The number of the adapter set up now, 0 when none is.
+proc btr_now() -> u64 in any
+    d = &btr_dev
+    if atomic.load(&d.there) == 0 then return 0 end
+    return atomic.load(&d.gen)
+end

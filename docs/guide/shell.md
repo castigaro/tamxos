@@ -514,6 +514,124 @@ Errors: `usage: volume [0-100|up|down|mute|unmute]` for another word or
 a level above 100; `volume: cannot write /etc/volume, the volume holds
 until the next restart` without a disk.
 
+### bt [on|off|scan|list|pair [\<address\>]|connect|disconnect|forget|hid \<address\>]
+
+Shows the Bluetooth chip and its start (M125, ADR 0159): on, off or
+failed with the step and the reason, the chip's name, maker, versions
+and address, the patch of `/boot` it runs, whether the Pi is visible or
+connectable, each connected device, the state of `/boot/config.txt`,
+and the counts of what arrived. On the Raspberry Pi 400 the chip comes
+up at every start unless `/etc/bt` says off; `bt on` starts it again
+from its power, `bt off` switches its power off, both for admins, and
+`/etc/bt` keeps the choice. A machine without the chip says `bt: no
+Bluetooth chip`.
+
+On a PC a USB Bluetooth adapter takes the chip's place (ADR 0163): one
+plugged in at the start comes up with it, one plugged in later is taken
+when it comes, and one unplugged makes `bt` say `bt: no Bluetooth chip,
+the usb adapter was unplugged`. `bt` says `on, ready over USB` and
+names the adapter's IDs and release, and for CSR's IDs 0a12:0001
+whether it is a CSR chip or a clone under CSR's IDs, with the reason.
+Its power stays on: `bt off` resets it, which ends its connections and
+makes it invisible, and `bt on` starts it again from that reset. The
+counts add `cut off` (packets a USB transfer ended early) and `usb
+errors`.
+
+The other words work on devices (ADR 0161); the desktop program
+Bluetooth does the same with buttons ([pi.md](pi.md#bluetooth-devices)):
+
+- `bt scan` searches for 10 s and prints each device found with its
+  address, kind and name, then how many it found. q or Ctrl+C stops the
+  waiting.
+- `bt list` prints the paired devices with address, kind, link
+  (`connected`, `connecting` or `disconnected`) and name.
+- `bt pair` opens the pairing window for two minutes: the Pi is visible,
+  and a device may pair from its side. `bt pair <address>` also pairs
+  that device, which must be in its pairing mode: it connects, pairs by
+  Secure Simple Pairing without a PIN or, for a device without it, with
+  the PIN 0000, reads the device's services and opens a HID device's
+  channels, and the shell waits until that is done or failed. A device
+  paired before is paired anew.
+- `bt connect <address>` connects a paired device that waits for
+  connections; a game controller connects by itself when its PS button
+  is pressed.
+- `bt disconnect <address>` ends the connection and keeps the pairing;
+  `bt forget <address>` forgets the pairing with its key.
+- `bt hid <address>` prints a paired device's report descriptor and its
+  last report as hex, 32 bytes to a line, never its key (ADR 0162).
+
+A connected gamepad's line in `bt` names its number for programs, 0 to
+3, how its reports are read (`by its report descriptor`, with the
+DualShock 4's buttons for Sony's controllers and their clones, or `by
+the DualShock 4's layout`) and how many reports were read and not;
+programs take it with `sys_pad` ([programs.md](programs.md)).
+
+Every change is for admins. Outside the pairing window the Pi is
+connectable only for paired devices, and the chip refuses every other
+connection and every pairing. The paired devices with their keys stay
+in `/etc/bt-bonds`, which only the system and admins read. An address
+is written as `bt scan` and `bt list` show it, six pairs of hex digits
+with colons.
+
+```
+tamxos:/# bt
+bt: on, ready at 3000000 baud
+bt: chip BCM43456 37.4MHz Raspberry Pi BT, maker 15 (Broadcom), hci 9 revision 0x0454, lmp 9 subversion 0x6606
+bt: address aa:bb:cc:dd:ee:ff
+bt: patch /boot/BCM4345C5.hcd loaded, 235 records, revision 0x0000 before
+bt: connectable for 1 paired device
+bt: 11:22:33:44:55:66 connected, HID up, 1520 reports, gamepad 0 by its report descriptor with the DualShock 4's buttons, 1520 read, 0 not, report descriptor 442 bytes, device 054c:09cc
+bt: /boot/config.txt as tamxlc sdcard writes it
+bt: events 312, not waited for 0, broken 0, data 0, junk bytes 0, too long 0, lost 0, uart errors 0, not sent 0, flags 0x091
+tamxos:/# bt scan
+bt: searching for 10 s
+11:22:33:44:55:66  gamepad   Wireless Controller
+bt: 1 device found
+tamxos:/# bt pair 11:22:33:44:55:66
+bt: pairing 11:22:33:44:55:66, visible for pairing for 120 s
+bt: connected, securing the link
+bt: paired
+bt: reading its services
+bt: opening its HID channels
+bt: 11:22:33:44:55:66 paired and connected: Wireless Controller
+tamxos:/# bt list
+bt: 1 paired device
+11:22:33:44:55:66  gamepad   connected     Wireless Controller
+tamxos:/# bt hid 11:22:33:44:55:66
+bt: report descriptor 442 bytes
+bt: 05 01 09 05 a1 01 85 01 09 30 09 31 09 32 09 35 15 00 26 ff 00 75 08 95 04 81 02 09 39 15 00 25
+...
+bt: last report 11 bytes
+bt: a1 01 80 7f 81 80 08 00 00 00 00
+```
+
+On a PC with a CSR adapter:
+
+```
+tamxos:/# bt
+bt: on, ready over USB
+bt: chip CSR8510 A10, maker 10, hci 6 revision 0x22bb, lmp 6 subversion 0x22bb
+bt: address aa:bb:cc:dd:ee:ff
+bt: usb adapter 0a12:0001 release 8891, a CSR chip
+bt: not connectable, no device is paired
+```
+
+After an update from before 1.30.0, the first start replaces a
+`config.txt` that an earlier `tamxlc sdcard` wrote and keeps the old one
+as `config.bak`; until the next restart `bt` says `bt: comes after the
+next restart`. A `config.txt` changed by hand stays, and `bt` says to
+remove `dtoverlay=disable-bt`. Without the patch file the chip runs its
+ROM firmware: `bt: patch /boot/BCM4345C5.hcd is not on the card`.
+
+Errors: the usage for another word; `bt: permission denied: for admins
+only`; `bt: cannot write /etc/bt, the choice holds until the next
+restart` without a disk; `bt: an address is written as
+aa:bb:cc:dd:ee:ff, ...`; `bt: ... is not paired`, `is connected`, `is
+not connected`; `bt: busy with another search, pairing or connection`;
+`bt: 8 devices are paired; forget one first`; a pairing that fails says
+why, such as `the device does not answer; is it in pairing mode and not
+connected to another machine? (0x04)`.
+
 ### cores [fault \<n\>]
 
 Lists the cores (M37): `cpu0`, the first one, which keeps the kernel,
@@ -1232,15 +1350,16 @@ xhci0 port 7.1 mouse 0627:0001 full
 ```
 
 - The kinds are `keyboard`, `mouse`, `tablet`, `hub`, `audio` (a sound
-  card the speakers play through, M95) and `device`;
+  card the speakers play through, M95), `bluetooth` (a Bluetooth
+  adapter, which `bt` uses, M125) and `device`;
   a `device` (a USB stick, for example) is listed with its class but
   not used.
 - The speeds are `low`, `full`, `high`, `super` and `super+`.
 - A USB 3 controller numbers its USB 2 ports after its USB 3 ports, so
   a keyboard may sit on port 5 of a controller with four of each.
 - Without a controller the answer is `usb: no controller`.
-- A keyboard, mouse, tablet or hub that fails several transfers in a
-  row, as some do after a long idle time, rests and is tried again,
+- A keyboard, mouse, tablet, hub or Bluetooth adapter that fails
+  several transfers in a row, as some do after a long idle time, rests and is tried again,
   every few seconds at most, until it answers (M46); the line then adds
   `mouse rested 2` and, while it rests, `resting`. Other devices that
   fail show `stopped` until they are plugged in again.

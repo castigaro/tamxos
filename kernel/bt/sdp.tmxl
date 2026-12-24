@@ -1,0 +1,406 @@
+-- The SDP client in the domain bt (M125, ADR 0161): after a device's link is encrypted, one channel to its PSM 1 asks for its HID service with the name and the report descriptor, then for its Device ID with vendor and product, both by service search attribute requests with their continuations, and keeps what it finds with the paired device. SDP is big-endian; every data element is read only within its container.
+
+use "l2cap.tmxl"
+use "link.tmxl"
+use "dev.tmxl"
+
+-- The PDUs used, the services and attributes asked for.
+const SDP_ERROR: u8 = 0x01
+const SDP_SSA_REQ: u8 = 0x06
+const SDP_SSA_RSP: u8 = 0x07
+const SDP_UUID_HID: u64 = 0x1124
+const SDP_UUID_PNP: u64 = 0x1200
+const SDP_ATTR_NAME: u64 = 0x0100
+const SDP_ATTR_HID_LIST: u64 = 0x0206
+const SDP_ATTR_VENDOR: u64 = 0x0201
+const SDP_ATTR_PRODUCT: u64 = 0x0202
+-- A report descriptor in HID's descriptor list.
+const SDP_HID_REPORT: u64 = 0x22
+-- The data element types read.
+const SDP_DE_UINT: u64 = 1
+const SDP_DE_TEXT: u64 = 4
+const SDP_DE_SEQ: u64 = 6
+-- What does not parse; the bytes a whole answer may take; the attribute bytes each response may carry; the longest continuation state.
+const SDP_BAD: u64 = 0xFFFFFFFFFFFFFFFF
+const SDP_BUF: u64 = 2048
+const SDP_MAX_ATTR: u64 = 600
+const SDP_CONT_MAX: u64 = 16
+-- What sdp_response says of a PDU: an answer with its bytes, an error response, a broken one, one for another transaction.
+const SDP_RSP_OK: u64 = 0
+const SDP_RSP_ERROR: u64 = 1
+const SDP_RSP_BAD: u64 = 2
+const SDP_RSP_OTHER: u64 = 3
+-- The client: idle, opening the channel, asking for HID, for the Device ID, closing.
+const BT_SDP_IDLE: u64 = 0
+const BT_SDP_OPENING: u64 = 1
+const BT_SDP_HID: u64 = 2
+const BT_SDP_PNP: u64 = 3
+const BT_SDP_CLOSING: u64 = 4
+-- The ticks one query may take from opening to closing.
+const BT_SDP_TICKS: u64 = 1500
+
+-- A data element: its type, where its data starts and how long it is.
+record SdpDe
+    kind : u64
+    at   : u64
+    len  : u64
+end
+
+-- What the HID service's attributes held: the report descriptor and the service name as offsets and lengths in the answer.
+record SdpHid
+    desc_at  : u64
+    desc_len : u64
+    name_at  : u64
+    name_len : u64
+    has_desc : bool
+    has_name : bool
+end
+
+static bt_sdp_state : u64 in bt
+static bt_sdp_link : u64 in bt
+static bt_sdp_chan : u64 in bt
+static bt_sdp_tid : u64 in bt
+static bt_sdp_until : u64 in bt
+static bt_sdp_cont : [u8; 17] in bt
+static bt_sdp_cont_len : u64 in bt
+static bt_sdp_buf : [u8; 2048] in bt
+static bt_sdp_len : u64 in bt
+static bt_sdp_req : [u8; 64] in bt
+-- Queries that found a report descriptor, and ones that failed.
+static bt_sdp_found : u64 in bt
+static bt_sdp_failed : u64 in bt
+
+-- The big-endian value of len bytes at p, len at most 8.
+proc sdp_be(p: @u8, len: u64) -> u64 in any
+    var v: u64 = 0
+    for k in 0 .. len do v <- v << 8 | p[k] as u64 end
+    return v
+end
+
+-- Reads the data element at p[at] that must end by n into out: its header, a length of one, two or four bytes when its size index says so, and its data within n; the offset after it, SDP_BAD for a type or size the specification does not have, or one that runs past n.
+proc sdp_de(p: @u8, n: u64, at: u64, out: @SdpDe) -> u64 in any
+    if at >= n then return SDP_BAD end
+    h = p[at] as u64
+    kind = h >> 3
+    size = h & 7
+    var len: u64 = 0
+    var data = at + 1
+    if kind == 0 or kind == 5 then
+        if size != 0 then return SDP_BAD end
+        if kind == 5 then len <- 1 end
+    elif kind == 1 or kind == 2 or kind == 3 then
+        if size > 4 then return SDP_BAD end
+        if kind == 3 and size != 1 and size != 2 and size != 4 then return SDP_BAD end
+        len <- 1 << size
+    elif kind == 4 or kind == 6 or kind == 7 or kind == 8 then
+        if size < 5 then return SDP_BAD end
+        lb = 1 << (size - 5)
+        if data + lb > n then return SDP_BAD end
+        len <- sdp_be(&p[data], lb)
+        data += lb
+    else
+        return SDP_BAD
+    end
+    if data > n or len > n - data then return SDP_BAD end
+    out.kind <- kind
+    out.at <- data
+    out.len <- len
+    return data + len
+end
+
+-- The value of an unsigned element of up to 8 bytes, SDP_BAD for another type.
+proc sdp_uint(p: @u8, e: @SdpDe) -> u64 in any
+    if e.kind != SDP_DE_UINT or e.len > 8 then return SDP_BAD end
+    return sdp_be(&p[e.at], e.len)
+end
+
+-- Writes v as two big-endian bytes at p.
+proc sdp_put16(p: @u8, v: u64) in any
+    p[0] <- ((v >> 8) & 0xFF) as u8
+    p[1] <- (v & 0xFF) as u8
+end
+
+-- Writes a service search attribute request into out of 64 bytes: its transaction, a pattern of the one 16-bit UUID, at most SDP_MAX_ATTR attribute bytes, the attributes of the HID service (its name and descriptor list) or of the Device ID (vendor to product), and the continuation state of cont_len bytes; its length, 0 for a state too long.
+proc sdp_request(out: @u8, tid: u64, uuid: u64, pnp: bool, cont: @u8, cont_len: u64) -> u64 in any
+    if cont_len > SDP_CONT_MAX then return 0 end
+    out[0] <- SDP_SSA_REQ
+    sdp_put16(&out[1], tid)
+    var n: u64 = 5
+    out[n] <- 0x35
+    out[n + 1] <- 3
+    out[n + 2] <- 0x19
+    sdp_put16(&out[n + 3], uuid)
+    n += 5
+    sdp_put16(&out[n], SDP_MAX_ATTR)
+    n += 2
+    if pnp then
+        out[n] <- 0x35
+        out[n + 1] <- 5
+        out[n + 2] <- 0x0A
+        sdp_put16(&out[n + 3], SDP_ATTR_VENDOR)
+        sdp_put16(&out[n + 5], SDP_ATTR_PRODUCT)
+        n += 7
+    else
+        out[n] <- 0x35
+        out[n + 1] <- 6
+        out[n + 2] <- 0x09
+        sdp_put16(&out[n + 3], SDP_ATTR_NAME)
+        out[n + 5] <- 0x09
+        sdp_put16(&out[n + 6], SDP_ATTR_HID_LIST)
+        n += 8
+    end
+    out[n] <- cont_len as u8
+    if cont_len > 0 then mem.copy(&out[n + 1], cont, cont_len) end
+    n += 1 + cont_len
+    sdp_put16(&out[3], n - 5)
+    return n
+end
+
+-- Reads a PDU of n bytes at p that answers transaction tid: for a service search attribute response the offset and length of its attribute bytes and of its continuation state, every length checked against the parameter length and that against n.
+proc sdp_response(p: @u8, n: u64, tid: u64, bytes_at: @u64, bytes_len: @u64, cont_at: @u64, cont_len: @u64) -> u64 in any
+    bytes_at^ <- 0
+    bytes_len^ <- 0
+    cont_at^ <- 0
+    cont_len^ <- 0
+    if n < 5 then return SDP_RSP_BAD end
+    plen = sdp_be(&p[3], 2)
+    if plen != n - 5 then return SDP_RSP_BAD end
+    if sdp_be(&p[1], 2) != tid then return SDP_RSP_OTHER end
+    if p[0] == SDP_ERROR then return SDP_RSP_ERROR end
+    if p[0] != SDP_SSA_RSP or plen < 3 then return SDP_RSP_BAD end
+    count = sdp_be(&p[5], 2)
+    if 2 + count + 1 > plen then return SDP_RSP_BAD end
+    cl = p[7 + count] as u64
+    if cl > SDP_CONT_MAX or 2 + count + 1 + cl != plen then return SDP_RSP_BAD end
+    bytes_at^ <- 7
+    bytes_len^ <- count
+    cont_at^ <- 8 + count
+    cont_len^ <- cl
+    return SDP_RSP_OK
+end
+
+-- Reads the HID descriptor list, the element of the attribute 0x0206 at d within p, for its first report descriptor into h.
+proc sdp_hid_list(p: @u8, d: @SdpDe, h: @SdpHid) -> bool in any
+    if d.kind != SDP_DE_SEQ then return false end
+    e = d.at + d.len
+    var at = d.at
+    while at < e do
+        var item: SdpDe
+        next = sdp_de(p, e, at, &item)
+        if next == SDP_BAD or item.kind != SDP_DE_SEQ then return false end
+        var t: SdpDe
+        var s: SdpDe
+        ie = item.at + item.len
+        a = sdp_de(p, ie, item.at, &t)
+        if a == SDP_BAD then return false end
+        b = sdp_de(p, ie, a, &s)
+        if b == SDP_BAD then return false end
+        if sdp_uint(p, &t) == SDP_HID_REPORT and s.kind == SDP_DE_TEXT and not h.has_desc then
+            h.desc_at <- s.at
+            h.desc_len <- s.len
+            h.has_desc <- true
+        end
+        at <- next
+    end
+    return true
+end
+
+-- Reads the attribute lists of a whole answer, n bytes at p, for the HID service's report descriptor and name into h; false when the elements do not nest as an attribute list does.
+proc sdp_hid_record(p: @u8, n: u64, h: @SdpHid) -> bool in any
+    h.has_desc <- false
+    h.has_name <- false
+    var top: SdpDe
+    if sdp_de(p, n, 0, &top) != n or top.kind != SDP_DE_SEQ then return false end
+    e = top.at + top.len
+    var at = top.at
+    while at < e do
+        var rec: SdpDe
+        next = sdp_de(p, e, at, &rec)
+        if next == SDP_BAD or rec.kind != SDP_DE_SEQ then return false end
+        re = rec.at + rec.len
+        var a = rec.at
+        while a < re do
+            var id: SdpDe
+            var v: SdpDe
+            b = sdp_de(p, re, a, &id)
+            if b == SDP_BAD or id.kind != SDP_DE_UINT or id.len != 2 then return false end
+            c = sdp_de(p, re, b, &v)
+            if c == SDP_BAD then return false end
+            which = sdp_uint(p, &id)
+            if which == SDP_ATTR_HID_LIST then
+                if not sdp_hid_list(p, &v, h) then return false end
+            elif which == SDP_ATTR_NAME and v.kind == SDP_DE_TEXT and not h.has_name then
+                h.name_at <- v.at
+                h.name_len <- v.len
+                h.has_name <- true
+            end
+            a <- c
+        end
+        at <- next
+    end
+    return true
+end
+
+-- Reads the attribute lists of a whole answer for the Device ID's vendor and product into vid and pid, left as they are when absent; false when the elements do not nest.
+proc sdp_pnp_record(p: @u8, n: u64, vid: @u64, pid: @u64) -> bool in any
+    var top: SdpDe
+    if sdp_de(p, n, 0, &top) != n or top.kind != SDP_DE_SEQ then return false end
+    e = top.at + top.len
+    var at = top.at
+    while at < e do
+        var rec: SdpDe
+        next = sdp_de(p, e, at, &rec)
+        if next == SDP_BAD or rec.kind != SDP_DE_SEQ then return false end
+        re = rec.at + rec.len
+        var a = rec.at
+        while a < re do
+            var id: SdpDe
+            var v: SdpDe
+            b = sdp_de(p, re, a, &id)
+            if b == SDP_BAD or id.kind != SDP_DE_UINT or id.len != 2 then return false end
+            c = sdp_de(p, re, b, &v)
+            if c == SDP_BAD then return false end
+            which = sdp_uint(p, &id)
+            x = sdp_uint(p, &v)
+            if v.len == 2 and x != SDP_BAD then
+                if which == SDP_ATTR_VENDOR then vid^ <- x end
+                if which == SDP_ATTR_PRODUCT then pid^ <- x end
+            end
+            a <- c
+        end
+        at <- next
+    end
+    return true
+end
+
+-- Starts a query of the link's device: its channel to PSM 1 opens; false while another query runs or no channel is free.
+proc bt_sdp_start(li: u64) -> bool in bt
+    if bt_sdp_state != BT_SDP_IDLE then return false end
+    k = bt_l2_open(li, L2_PSM_SDP)
+    if k == BT_NO_DEV then return false end
+    bt_sdp_state <- BT_SDP_OPENING
+    bt_sdp_link <- li
+    bt_sdp_chan <- k
+    bt_sdp_until <- bt_now + BT_SDP_TICKS
+    return true
+end
+
+-- Sends the request of the query's step with the continuation state kept.
+proc bt_sdp_send() in bt
+    bt_sdp_tid <- (bt_sdp_tid + 1) & 0xFFFF
+    var uuid = SDP_UUID_HID
+    if bt_sdp_state == BT_SDP_PNP then uuid <- SDP_UUID_PNP end
+    n = sdp_request(&bt_sdp_req[0], bt_sdp_tid, uuid, bt_sdp_state == BT_SDP_PNP, &bt_sdp_cont[0], bt_sdp_cont_len)
+    if n == 0 or not bt_l2_send(bt_sdp_link, bt_sdp_chan, &bt_sdp_req[0], n) then bt_sdp_end() end
+end
+
+-- Begins a step of the query with an empty answer.
+proc bt_sdp_step(state: u64) in bt
+    bt_sdp_state <- state
+    bt_sdp_len <- 0
+    bt_sdp_cont_len <- 0
+    bt_sdp_send()
+end
+
+-- The query's channel is open: the HID service first.
+proc bt_sdp_opened(li: u64, k: u64) in bt
+    if bt_sdp_state != BT_SDP_OPENING or bt_sdp_link != li or bt_sdp_chan != k then return end
+    bt_sdp_step(BT_SDP_HID)
+end
+
+-- Ends the query: its channel closes, and the link goes on.
+proc bt_sdp_end() in bt
+    if bt_sdp_state == BT_SDP_IDLE or bt_sdp_state == BT_SDP_CLOSING then return end
+    bt_sdp_state <- BT_SDP_CLOSING
+    bt_l2_close(bt_sdp_link, bt_sdp_chan)
+    bt_sdp_finish()
+end
+
+-- The query is over; the link hears of it once.
+proc bt_sdp_finish() in bt
+    if bt_sdp_state == BT_SDP_IDLE then return end
+    li = bt_sdp_link
+    bt_sdp_state <- BT_SDP_IDLE
+    bt_sdp_done(li)
+end
+
+-- The query's channel closed.
+proc bt_sdp_closed(li: u64, k: u64) in bt
+    if bt_sdp_state == BT_SDP_IDLE or bt_sdp_link != li or bt_sdp_chan != k then return end
+    if bt_sdp_state != BT_SDP_CLOSING then bt_sdp_failed += 1 end
+    bt_sdp_finish()
+end
+
+-- Keeps the HID service's descriptor and, for a device without a name yet, its service name with the paired device of the link.
+proc bt_sdp_take_hid(li: u64) in bt
+    var h: SdpHid
+    if not sdp_hid_record(&bt_sdp_buf[0], bt_sdp_len, &h) then
+        bt_sdp_failed += 1
+        return
+    end
+    dev = bt_links[li].bond
+    if dev == BT_NO_DEV then return end
+    if h.has_desc then
+        bt_bond_set_hid(dev, &bt_sdp_buf[h.desc_at], h.desc_len)
+        bt_sdp_found += 1
+    end
+    if h.has_name and bt_bonds[dev].name_len == 0 then bt_bond_name(dev, &bt_sdp_buf[h.name_at], h.name_len) end
+end
+
+-- Keeps the Device ID's vendor and product with the paired device of the link.
+proc bt_sdp_take_pnp(li: u64) in bt
+    dev = bt_links[li].bond
+    if dev == BT_NO_DEV then return end
+    var vid = bt_bonds[dev].vid
+    var pid = bt_bonds[dev].pid
+    if sdp_pnp_record(&bt_sdp_buf[0], bt_sdp_len, &vid, &pid) and (vid != bt_bonds[dev].vid or pid != bt_bonds[dev].pid) then
+        bt_bonds[dev].vid <- vid
+        bt_bonds[dev].pid <- pid
+        bt_bonds_dirty <- true
+    end
+end
+
+-- A PDU on the query's channel, n bytes at p: a part of the answer is added, a continuation asks for the next, the whole answer is read and the next step begins; an error, a broken PDU or an answer larger than SDP_BUF ends the step, one for another transaction is dropped.
+proc bt_sdp_data(li: u64, k: u64, p: @u8, n: u64) in bt
+    if bt_sdp_link != li or bt_sdp_chan != k or (bt_sdp_state != BT_SDP_HID and bt_sdp_state != BT_SDP_PNP) then return end
+    var at: u64 = 0
+    var len: u64 = 0
+    var cat: u64 = 0
+    var cl: u64 = 0
+    r = sdp_response(p, n, bt_sdp_tid, &at, &len, &cat, &cl)
+    if r == SDP_RSP_OTHER then return end
+    var whole = false
+    if r == SDP_RSP_OK and bt_sdp_len + len <= SDP_BUF then
+        if len > 0 then mem.copy(&bt_sdp_buf[bt_sdp_len], &p[at], len) end
+        bt_sdp_len += len
+        if cl > 0 then
+            mem.copy(&bt_sdp_cont[0], &p[cat], cl)
+            bt_sdp_cont_len <- cl
+            bt_sdp_send()
+            return
+        end
+        whole <- true
+    else
+        bt_sdp_failed += 1
+    end
+    if bt_sdp_state == BT_SDP_HID then
+        if whole then bt_sdp_take_hid(li) end
+        bt_sdp_step(BT_SDP_PNP)
+        return
+    end
+    if whole then bt_sdp_take_pnp(li) end
+    bt_sdp_end()
+end
+
+-- Ends a query that took longer than BT_SDP_TICKS.
+proc bt_sdp_pump(now: u64) in bt
+    if bt_sdp_state != BT_SDP_IDLE and now >= bt_sdp_until then
+        bt_sdp_failed += 1
+        bt_sdp_end()
+    end
+end
+
+-- Forgets the query, the link being gone.
+proc bt_sdp_reset() in bt
+    bt_sdp_state <- BT_SDP_IDLE
+end

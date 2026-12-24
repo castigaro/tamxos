@@ -294,6 +294,34 @@ ruft einen Dienst mit einer zur Laufzeit berechneten Nummer. `SYS_WRITE`,
 `SYS_REMOVE` und `SYS_RENAME` kommen aus `sys_save`, die Dienste 43 bis
 47 aus `par_for` und den Threads von `lib/thread.tmxl`.
 
+### Das Gamepad
+
+Noch fragt kein Spiel nach dem Gamepad; tut es eines, ruft es nach
+`SYS_WINDOW` `SYS_PAD` 73 mit `b` 1 (an) oder 0 (aus) auf, und die
+Laufzeit antwortet 0, ohne Fenster `SYS_FAIL`, und liefert `EV_PAD` 15
+über `SYS_EVENT`, wie TamXOs es tut (ADR 0162,
+[m125-design.md](m125-design.md#für-programme)). Sie bildet die Wörter
+des Ereignisses aus `navigator.getGamepads()`, für jedes Pad `g` mit der
+Standardbelegung (`g.mapping == "standard"`), dessen Index n unter 4
+liegt:
+
+| Wort | Bits | Aus |
+| --- | --- | --- |
+| `a` | 0 bis 17 | Bit k gesetzt, wenn `g.buttons[k].pressed`, k von 0 bis 17 |
+| `a` | 32 bis 35 | der Hat aus den Knöpfen 12 bis 15 des Steuerkreuzes: 0 keiner, 1 hoch, 2 hoch und rechts, 3 rechts, 4 runter und rechts, 5 runter, 6 runter und links, 7 links, 8 hoch und links; hoch und runter zusammen oder links und rechts zählen als keins |
+| `a` | 40 bis 47 | n |
+| `a` | 48 bis 55 | 1, solange das Pad verbunden ist; 2 einmal bei `gamepaddisconnected`, jedes andere Bit von `a`, `b` und `c` 0 |
+| `b` | 0 bis 15, 16 bis 31, 32 bis 47, 48 bis 63 | `g.axes[0]` bis `g.axes[3]` (links x, links y, rechts x, rechts y), je `round(v * 32767)`, auf -32767 bis 32767 begrenzt, als 16-Bit-Zweierkomplement |
+| `c` | 0 bis 15, 16 bis 31 | `g.buttons[6].value` und `g.buttons[7].value` (L2, R2), je `round(v * 32767)`, auf 0 bis 32767 begrenzt |
+
+Die Laufzeit sendet ein Ereignis nur, wenn sich die Wörter eines Pads
+seit dem letzten gesendeten änderten, höchstens einmal je
+Animationsbild, und bei `SYS_PAD` 73 mit `b` 1 die Wörter jedes
+verbundenen Pads, wie TamXOs sie sendet, wenn ein Programm fragt. Ein
+Pad ohne Standardbelegung bleibt außen vor. `pad_axis` aus
+`lib/sys.tmxl` liest die Hälften; `scripts/wasm/run.mjs` beantwortet
+`SYS_PAD` wie jeden Dienst mit 0.
+
 ### Threads, ein späterer Schritt
 
 Der erste Lauf hat keine Threads: die Laufzeit beantwortet `SYS_CORES`

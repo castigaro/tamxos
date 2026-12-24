@@ -30,8 +30,10 @@ sie mit ihren Dateien und Tests.
   in fester Version, geholt von `scripts/pi-firmware.ps1` und
   `scripts/pi-eeprom.ps1` und nie im Repository (ADR 0139, ADR 0141),
   wobei das herunterladbare Karten-Image des Pi die Boot-Firmware mit
-  ihrer Lizenz enthält (ADR 0147); fremde Treiber laufen nur in solchen
-  Gästen. Node führt die Tests der VS-Code-Erweiterung und des Ziels
+  ihrer Lizenz enthält (ADR 0147), und der Patch des Bluetooth-Chips des
+  Pi in fester Version, geholt von `scripts/pi-firmware.ps1`, nie im
+  Repository, den die Karte mit seiner Lizenz für den Chip trägt, zu dem
+  er gehört (ADR 0160); fremde Treiber laufen nur in solchen Gästen. Node führt die Tests der VS-Code-Erweiterung und des Ziels
   `wasm32` des Seeds aus (ADR 0158).
   Undokumentierte Hardware eines Herstellers darf aus den Quellen von
   Linux verstanden, nie kopiert werden, und die Designseite nennt sie
@@ -117,8 +119,8 @@ sie mit ihren Dateien und Tests.
   Schreiber des Sticks und der SD-Karte des Pi (`seed/src/stick.rs`,
   `seed/src/sdcard.rs`), der QEMU-Rahmen von `tamxlc run --target aarch64` (`seed/src/qemu.rs`) und
   der WebAssembly-Emitter mit dem Modulschreiber für Programme in einem
-  Browser (`seed/src/lang/codegen/wasm.rs`, `seed/src/wasm/`, ADR 0158,
-  vorgeschlagen). `cargo test` führt alles ohne QEMU aus.
+  Browser (`seed/src/lang/codegen/wasm.rs`, `seed/src/wasm/`, ADR 0158).
+  `cargo test` führt alles ohne QEMU aus.
 - `boot/` – Stufe 1 (MBR), Stufe 2 und der UEFI-Lader `uefi.asm` im
   eigenen Assembler-Dialekt des Projekts und der aarch64-Lader `a64.asm`
   in dessen AArch64-Dialekt (M88a).
@@ -155,7 +157,15 @@ sie mit ihren Dateien und Tests.
   Maschine, die Records von `guest.tmxl`) mit seinen Shell-Befehlen `vm`,
   `virt` und `iommu`, seinem Lieferanten `hyp.tmxl`, `none.tmxl` für
   keinen Hypervisor und seinen Host-Tests in `tests/` (M85d, ADR 0125,
-  ADR 0126).
+  ADR 0126); `kernel/bt/` enthält die Domäne `bt`, den Stack von
+  Bluetooth hinter einem Transport, mit H4 über die PL011 des Pi oder
+  über die Transfers eines USB-Adapters (`usb.tmxl`, dessen
+  Klassentreiber `kernel/usb/bthci.tmxl` ist, die Ringe zwischen beiden
+  in `usbring.tmxl`), HCI, Koppeln, L2CAP, SDP und HID, und
+  `kernel/btcore.tmxl` ihren Teil auf dem ersten Kern; `kernel/pad.tmxl`
+  ist die Schicht der Gamepads für Programme und `kernel/hidpad.tmxl`
+  liest die HID-Berichte eines Gamepads, beide unabhängig von Bluetooth
+  (M125, ADR 0159, ADR 0161, ADR 0162, ADR 0163).
 - `lib/` – die Programmbibliothek, die der Kernel einbettet und an
   `use "/lib/..."` ausliefert, wenn die Platte keine Kopie hat:
   `sys.tmxl` (die Dienste hinter `sys.call`, M34), `ui/` (das Toolkit:
@@ -170,11 +180,12 @@ sie mit ihren Dateien und Tests.
   `tamxlc` im Arbeitsverzeichnis.
 - `programs/` – Programme für `start`. Im Kernel eingebettet und über
   Desktop-Icons gestartet: `files/` (Dateimanager), `edit/` (Editor),
-  `view/`, `calc/`, `clock/`, und auf einem Stick `install/` (der
-  Installer) und `guests/` (Gast-Sätze vom Stick). Von der Platte
+  `view/`, `calc/`, `clock/`, auf einem Stick `install/` (der
+  Installer) und `guests/` (Gast-Sätze vom Stick) und auf einer Platine
+  mit Bluetooth-Chip `bluetooth/`. Von der Platte
   gestartet: `hello`, `pixels`, `keys`, `fm`, `mouse`, `floats`, `par`,
-  `ask`, `stream`, `tone`, `fingers`, `pingpong` (TCP zwischen
-  Programmen) und die Lastprogramme der Tests. Die
+  `ask`, `stream`, `tone`, `fingers`, `pad` (Gamepads), `pingpong`
+  (TCP zwischen Programmen) und die Lastprogramme der Tests. Die
   Upload-Skripte kopieren jeden Ordner unter `programs/`, seine `*.tmxl`
   und die Bilder für Verknüpfungen (`*.ppm`). Spiele und Anwendungen
   über das System hinaus, etwa der Chat und der Videoplayer, liegen im
@@ -187,7 +198,7 @@ sie mit ihren Dateien und Tests.
   `roadmap2.md` M31 bis M37, `roadmap3.md` M38 bis M46, `roadmap4.md` M47
   bis M56, `roadmap5.md` M57 bis M66, `roadmap6.md` M67 bis M75,
   `roadmap7.md` M76 bis M83, `roadmap8.md` M84 bis M104, `roadmap9.md`
-  ab M105).
+  M105 bis M124, `roadmap10.md` ab M125).
 - `docker/` – der Container, der TamXOs ausführt (`Dockerfile`,
   `compose.yml`, `run-qemu.sh`), `guest/` (der kleine Linux-Gast `linux`
   und sein Daemon `tamxd`) und `dualboot/` (der Helfer, der Debian-ähnliche
@@ -259,7 +270,7 @@ sie mit ihren Dateien und Tests.
 - `tamxlc build --target wasm32 <datei.tmxl> -o <datei.wasm>`, gestartet
   in der Wurzel des Repositorys, schreibt das WebAssembly-Modul eines
   Programms, geprüft und geschützt, wie `start` es ausführt (nur der
-  Seed, ADR 0158, vorgeschlagen,
+  Seed, ADR 0158,
   [wasm-design.md](kernel/wasm-design.md));
   `node scripts/wasm/run.mjs <datei.tmxl>` führt ein Programm oder einen
   Host-Test als Modul aus wie `tamxlc run`, und `node --test
@@ -383,6 +394,15 @@ Stufen:
    - USB: `usb-test`, `stick-test`; die PCIe-Brücke des Pi und DMA ohne
      Kohärenz (`kernel/arch/a64/pcie.tmxl`, `pci_dma_*`): `pi-boot-test`
      und ein Start des echten Pi über das Netz;
+   - Bluetooth und Gamepads (`kernel/bt/`, `kernel/btcore.tmxl`,
+     `kernel/shellbt.tmxl`, `kernel/pad.tmxl`, `kernel/hidpad.tmxl`,
+     `a64_bt_boot`, `arch_fw_gpio`, `config.txt` und Patches der Karte):
+     `pi-boot-test`, `pi-loop-test`, wenn sich der Netzboot-Ordner
+     ändert, und der echte Pi 400 über `bt`, das Programm Bluetooth und
+     `programs/pad.tmxl`; für den USB-Transport und seinen
+     Klassentreiber (`kernel/bt/usb.tmxl`, `kernel/bt/usbring.tmxl`,
+     `kernel/usb/bthci.tmxl`, `xhci_submit_bulk`) `usb-test` und der
+     Lenovo mit seinem USB-Adapter über `usb` und `bt`;
    - der Live-Stick, der Setup-Block, Installationen vom Stick, Nutzer:
      `stick-test`, `dualboot-test`, `disk-test`, `install-test`,
      `users-test`, `console-test` und `installer-test` für den Installer;
@@ -746,6 +766,26 @@ Jede Regel erklärt die Designseite ihres Teilsystems.
   nichts teilt, abgeglichen mit `pci_dma_sync`; auch der Mailbox-Puffer
   der Firmware belegt ganze Zeilen (`kernel/pci.tmxl`,
   `kernel/arch/a64/mbox.tmxl`).
+- **Bluetooth:** Die Schichten über dem Transport erreichen den
+  Controller nur über `bt_tr_send` und `bt_packet`, nie über eine UART,
+  damit ein USB-Transport darunter passt; jedes Paket vom Funkchip wird
+  erst gelesen, wenn seine Längen übereinstimmen; RTS bleibt aus, während
+  der Chip hochfährt (`kernel/bt/bt.tmxl`, `kernel/bt/uart.tmxl`). Die
+  Domänen `usb` und `bt` treffen sich nur in den Ringen und den Wörtern
+  des Adapters von `kernel/bt/usbring.tmxl`, über Atomics, und keine
+  betritt die andere (ADR 0163). HCI-Befehle gehen durch die
+  Warteschlange (`bt_hcmd`); der Chip ist
+  nur im Kopplungsfenster sichtbar und beantwortet nur dort ein Koppeln;
+  ein HID-Kanal öffnet nur auf einer verschlüsselten Verbindung; Link
+  Keys gehen nur nach `/etc/bt-bonds`, das der erste Kern schreibt, nie
+  in ein Log (`kernel/bt/link.tmxl`, ADR 0161).
+- **Gamepads:** Die Wörter von `EV_PAD` behalten ihre Plätze, denn die
+  WebAssembly-Laufzeit des Portals bildet sie auch aus der Gamepad-API
+  des Browsers; ein Feld kommt nur in Bits hinzu, die heute 0 sind. Ein
+  Feld eines Berichts wird nur gelesen, wenn der Bericht alle seine Bits
+  hält, und ein Pad erreicht nur das Programm des obersten Fensters,
+  das mit `sys_pad` fragte (`kernel/pad.tmxl`, `kernel/hidpad.tmxl`, ADR
+  0162).
 - **Boot-Tags:** `screen_apply` und `bootmenu` suchen `TXSM` und `TXBM`
   nur in den ersten 42 Sektoren und den ersten 64 KiB des Laders, denn
   auch der Kernel trägt die Tags (`kernel/install.tmxl`).

@@ -231,7 +231,7 @@ which the server refuses.
 `pi-loop-test` writes the folder with `tamxlc netboot`, starts the
 server as a job on a free port and reads through a client of its own:
 - the kernel behind a serial number with `blksize` 1468 and `tsize`;
-- an overlay without options;
+- a file without options, until M125 the overlay, since then a Bluetooth patch;
 - a missing file and `../../secret.txt`, both refused;
 - the server's log.
 
@@ -239,3 +239,11 @@ It runs `pi-eeprom.ps1 -TftpIp 192.0.2.1` and checks the configuration,
 that only bytes from offset 449792 to the last 4 KiB change, and the
 signature. The seed's `the_tree_holds_every_file_at_its_path` checks
 `write_tree`.
+
+## Notes from later rounds
+
+- M125 (1.30.0): `config.txt` has no `dtoverlay=disable-bt` and the
+  card no overlay; the PL011 goes to the radio's Bluetooth, and the
+  serial console is the mini UART that `stdout-path` names, on the same
+  pins at the same rate. A card's earlier `config.txt` is replaced at its
+  start ([m125-design.md](m125-design.md)).

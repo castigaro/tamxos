@@ -48,7 +48,10 @@ Ein Doppelklick auf `Files` startet den Dateimanager
 ([filemanager.md](filemanager.md)), einer auf `Edit` den Editor
 ([editor.md](editor.md)), und die auf `View`, `Calc` und `Clock` den
 Betrachter, den Rechner und die Uhr ([programs.md](programs.md)),
-jeweils als Nutzer der Sitzung. Ihre eigenen Verknüpfungen folgen
+jeweils als Nutzer der Sitzung. Auf einer Platine mit Bluetooth-Chip,
+dem Raspberry Pi, und an einem PC mit einem USB-Bluetooth-Adapter, der
+bei seinem Start steckt, folgt das Symbol `Blue-tooth` und startet das
+Programm Bluetooth ([pi.md](pi.md#bluetooth-geräte), M125). Ihre eigenen Verknüpfungen folgen
 darauf (M65b): `shortcut add Hello start /programs/hello.tmxl` in
 einer Shell setzt ein Symbol `Hello` mit einem `H` auf den Desktop, und
 ein Doppelklick darauf startet das Programm wie die festen Symbole.

@@ -1,0 +1,586 @@
+-- Bluetooth on the first core (M125, ADR 0159, ADR 0163): what the architecture found in the device tree or the USB scan, the boot step that checks /boot/config.txt and takes the choice of /etc/bt, a USB adapter taken when it comes and let go when it leaves, the main loop's pump of the domain bt and what the domain asks for, the line BT_ON through the firmware, the patch file from /boot and the gamepads' changes for the pad layer, and the switch of the shell's bt on and bt off.
+
+use "bt/bt.tmxl"
+use "bt/uart.tmxl"
+use "bt/usb.tmxl"
+use "usb/usb.tmxl"
+use "bt/piconf.tmxl"
+use "etc.tmxl"
+use "vfs.tmxl"
+use "serial.tmxl"
+use "pmm.tmxl"
+use "fwstatus.tmxl"
+use "pad.tmxl"
+
+-- What the device tree says of the radio: no Bluetooth node, one the tree keeps off, one on a PL011 of its own; or a USB adapter, plugged in now or before.
+const BTC_NODE_NONE: u64 = 0
+const BTC_NODE_OFF: u64 = 1
+const BTC_NODE_ON: u64 = 2
+const BTC_NODE_USB: u64 = 3
+-- What the boot found of /boot/config.txt: not looked at, the current text, an earlier one replaced, an earlier one kept since config.bak holds something else, one that could not be written, one changed by hand, none.
+const BTC_CONFIG_UNKNOWN: u64 = 0
+const BTC_CONFIG_CURRENT: u64 = 1
+const BTC_CONFIG_REPLACED: u64 = 2
+const BTC_CONFIG_KEPT: u64 = 3
+const BTC_CONFIG_FAILED: u64 = 4
+const BTC_CONFIG_HAND: u64 = 5
+const BTC_CONFIG_MISSING: u64 = 6
+const BTC_CONFIG_PATH: str = "/boot/config.txt"
+const BTC_BACKUP_PATH: str = "/boot/config.bak"
+-- The choice of on or off, kept across restarts, readable by every session.
+const BTC_CHOICE_PATH: str = "/etc/bt"
+const BTC_CHOICE_MODE_64: u64 = 6 * 8 + 4
+-- The paired devices with their link keys (ADR 0161), owned by the system and readable by nobody else, as the host key is; the most bytes the file takes.
+const BTC_BONDS_PATH: str = "/etc/bt-bonds"
+const BTC_BONDS_MAX: u64 = 24576
+-- The longest the boot waits for the chip's start, in ticks of 10 ms.
+const BTC_BOOT_TICKS: u64 = 500
+
+-- What the architecture found: the node's state, the chip's PL011, the GPIO block, the UART's clock, the rate the node allows, the firmware's line BT_ON, the interrupt, the address the firmware gave the board.
+static btc_node : u64
+static btc_uart : u64
+static btc_gpio : u64
+static btc_clock : u64
+static btc_rate : u64
+static btc_line : u64
+static btc_irq : u64
+static btc_addr : [u8; 8]
+static btc_has_addr : bool
+-- Set once the domain has the chip and its transport started.
+static btc_present : bool
+static btc_booted : bool
+-- The USB adapter's number the domain took, 0 for none; set once the boot step ran on a board without a Bluetooth node, from when a USB adapter is taken as it comes.
+static btc_usb_gen : u64
+static btc_usb_boot : bool
+static btc_config : u64
+-- The patch file's frames while the domain sends it.
+static btc_patch_mem : u64
+static btc_patch_frames : u64
+-- config.txt as read, the text that replaces it, its check after the write.
+static btc_text : [u8; 4096]
+static btc_new : [u8; 512]
+static btc_check : [u8; 4096]
+-- /etc/bt-bonds on its way in or out, cleared after each use since it holds the keys; set once the file was read, so no write replaces a file not read yet.
+static btc_bonds : [u8; 24576]
+static btc_bonds_loaded : bool
+-- A paired device's report descriptor and last report for bt hid.
+static btc_hid : [u8; 1024]
+static btc_hid_rep : [u8; 64]
+
+-- The architecture found a Bluetooth node that the device tree keeps off.
+proc bt_offer_off() in boot
+    btc_node <- BTC_NODE_OFF
+end
+
+-- The architecture found the chip on a PL011 of its own: its registers, the GPIO block, the UART's clock in Hz, the rate the node allows, the firmware's line BT_ON, its interrupt and the address the firmware wrote into the node, 6 bytes least significant first, or 0.
+proc bt_offer(uart: u64, gpio: u64, clock: u64, rate: u64, line: u64, irq: u64, addr: @u8) in boot
+    btc_node <- BTC_NODE_ON
+    btc_uart <- uart
+    btc_gpio <- gpio
+    btc_clock <- clock
+    btc_rate <- rate
+    btc_line <- line
+    btc_irq <- irq
+    btc_has_addr <- addr != 0
+    if addr != 0 then mem.copy(&btc_addr[0], addr, 6) end
+end
+
+-- True on a board with a Bluetooth node, or once a USB adapter was there.
+proc bt_board() -> bool in any
+    return btc_node != BTC_NODE_NONE
+end
+
+-- Reads the file at path under /boot into buf of cap bytes inside the domain fs: its length, FAT_NONE when it is missing, cap + 1 when it is larger.
+proc btc_read_boot(path: str, buf: @u8, cap: u64) -> u64 in any
+    var got = FAT_NONE
+    p = &path.bytes[0]
+    enter fs do
+        size = boot_size(p, path.len)
+        if size == FAT_NONE then
+            got <- FAT_NONE
+        elif size > cap then
+            got <- cap + 1
+        elif boot_read(p, path.len, 0, buf, size) == size then
+            got <- size
+        end
+    end
+    return got
+end
+
+-- Writes n bytes as the file at path under /boot.
+proc btc_write_boot(path: str, data: @u8, n: u64) -> bool in any
+    var ok = false
+    p = &path.bytes[0]
+    enter fs do
+        ok <- boot_write_file(p, path.len, data, n)
+    end
+    return ok
+end
+
+proc btc_same(a: @u8, b: @u8, n: u64) -> bool in any
+    for i in 0 .. n do
+        if a[i] != b[i] then return false end
+    end
+    return true
+end
+
+-- Checks /boot/config.txt once: word for word an earlier tamxlc sdcard's, it becomes the current text, the old one kept as /boot/config.bak unless that file already holds something else, and the new one read back; a file changed by hand stays.
+proc btc_config_check() in boot
+    var n = btc_read_boot(BTC_CONFIG_PATH, &btc_text[0], PICONF_MAX)
+    if n == FAT_NONE then n <- PICONF_ABSENT end
+    var bak = btc_read_boot(BTC_BACKUP_PATH, &btc_check[0], PICONF_MAX)
+    if bak == FAT_NONE then bak <- PICONF_ABSENT end
+    var at: u64 = 0
+    var len: u64 = 0
+    plan = piconf_plan(&btc_text[0], n, &btc_check[0], bak, &at, &len)
+    if plan == PICONF_PLAN_MISSING then
+        btc_config <- BTC_CONFIG_MISSING
+        serial_line("bt: no /boot/config.txt")
+        return
+    end
+    if plan == PICONF_PLAN_NONE then
+        btc_config <- BTC_CONFIG_CURRENT
+        return
+    end
+    if plan == PICONF_PLAN_HAND then
+        btc_config <- BTC_CONFIG_HAND
+        serial_line("bt: /boot/config.txt was changed by hand and stays as it is")
+        return
+    end
+    if plan == PICONF_PLAN_KEEP then
+        btc_config <- BTC_CONFIG_KEPT
+        serial_line("bt: /boot/config.txt is an earlier tamxlc sdcard's, but /boot/config.bak holds something else; both stay")
+        return
+    end
+    m = piconf_text(PICONF_CURRENT, &btc_text[at], len, &btc_new[0])
+    var ok = m != 0 and btc_write_boot(BTC_BACKUP_PATH, &btc_text[0], n) and btc_write_boot(BTC_CONFIG_PATH, &btc_new[0], m)
+    if ok then
+        back = btc_read_boot(BTC_CONFIG_PATH, &btc_check[0], PICONF_MAX)
+        ok <- back == m and btc_same(&btc_check[0], &btc_new[0], m)
+    end
+    if not ok then
+        btc_config <- BTC_CONFIG_FAILED
+        serial_line("bt: /boot/config.txt could not be replaced")
+        return
+    end
+    btc_config <- BTC_CONFIG_REPLACED
+    serial_line("bt: /boot/config.txt was an earlier tamxlc sdcard's and now gives the PL011 to the radio, the old one is /boot/config.bak; Bluetooth comes after the next restart")
+end
+
+-- True unless /etc/bt says off; on by default.
+proc btc_choice_on() -> bool in any
+    var buf: [u8; 8]
+    n = etc_read_full(BTC_CHOICE_PATH, &buf[0], 8)
+    if n == FS_NONE or n < 3 then return true end
+    return not (buf[0] == 'o' and buf[1] == 'f' and buf[2] == 'f')
+end
+
+-- Sets BT_ON through the firmware; false when it does not answer. A USB adapter has no such line.
+proc btc_power(on: bool) -> bool in any
+    if btc_node == BTC_NODE_USB then return true end
+    var state: u64 = 0
+    if on then state <- 1 end
+    return arch_fw_gpio(btc_line, state) == state
+end
+
+-- The boot step, after /boot and /etc are mounted, and again after an unlock: the check of config.txt, then the chip started in the domain, or kept off by /etc/bt or by the device tree; without a Bluetooth node a USB adapter the scan found is taken. The second call only takes /etc/bt's off.
+proc bt_boot() in boot
+    if btc_node == BTC_NODE_NONE or btc_node == BTC_NODE_USB then
+        if btc_usb_boot then
+            btc_bonds_load()
+            if btc_present and not btc_choice_on() then bt_switch(false, false) end
+            return
+        end
+        btc_usb_boot <- true
+        btc_usb_watch()
+        if btc_present then btc_settle() end
+        return
+    end
+    if btc_config == BTC_CONFIG_UNKNOWN then btc_config_check() end
+    if btc_node == BTC_NODE_OFF then
+        restart = btc_config == BTC_CONFIG_REPLACED
+        enter bt do
+            bt_hold(restart)
+        end
+        if not restart then serial_line("bt: the device tree keeps the radio off: remove dtoverlay=disable-bt from /boot/config.txt and restart") end
+        return
+    end
+    on = btc_choice_on()
+    if btc_booted then
+        btc_bonds_load()
+        if not on then bt_switch(false, false) end
+        return
+    end
+    btc_booted <- true
+    uart = btc_uart
+    gpio = btc_gpio
+    clock = btc_clock
+    rate = btc_rate
+    addr = &btc_addr[0]
+    has = btc_has_addr
+    var ok = false
+    enter bt do
+        btu_set(uart, gpio, clock)
+        ok <- btu_start(BCM_START_RATE)
+        if ok then bt_attach(rate, addr, has) end
+    end
+    if not ok then
+        serial_line("bt: the radio's uart does not start")
+        return
+    end
+    btc_present <- true
+    btc_bonds_load()
+    if on then
+        bt_switch(true, false)
+        btc_settle()
+    else
+        btc_power(false)
+        serial_line("bt: off, as /etc/bt says")
+    end
+end
+
+-- Reads /etc/bt-bonds once its file system is there, into the domain's table; the buffer is cleared afterwards.
+proc btc_bonds_load() in any
+    if btc_bonds_loaded or not etc_mounted() then return end
+    btc_bonds_loaded <- true
+    p = &btc_bonds[0]
+    n = etc_read_full(BTC_BONDS_PATH, p, BTC_BONDS_MAX)
+    if n == FS_NONE then return end
+    enter bt do
+        taken = bt_bonds_take(p, n)
+        var m = bt_text(0, "bt: ")
+        m <- bt_text_dec(m, taken)
+        m <- bt_text(m, " paired devices from /etc/bt-bonds")
+        if bt_bonds_skipped > 0 then
+            m <- bt_text(m, ", ")
+            m <- bt_text_dec(m, bt_bonds_skipped)
+            m <- bt_text(m, " lines not taken")
+        end
+        bt_log(m)
+        bt_scan_update()
+    end
+    mem.set(p, 0, n)
+end
+
+-- Writes the domain's table as /etc/bt-bonds, owned by the system with the bits 60; a file system that is not there yet, a file not read yet or a failed write leaves the table to be written later. The buffer is cleared afterwards.
+proc btc_bonds_write(now: u64) in any
+    p = &btc_bonds[0]
+    if not btc_bonds_loaded or not etc_mounted() then
+        enter bt do
+            bt_bonds_unsaved(now)
+        end
+        return
+    end
+    var n: u64 = 0
+    enter bt do
+        n <- bt_bonds_save(p, BTC_BONDS_MAX)
+    end
+    ok = n != 0 and etc_write(BTC_BONDS_PATH, p, n, KEYS_MODE_60)
+    mem.set(p, 0, BTC_BONDS_MAX)
+    if ok then return end
+    enter bt do
+        bt_bonds_unsaved(now)
+        bt_log(bt_text(0, "bt: /etc/bt-bonds could not be written, tried again in 30 s"))
+    end
+end
+
+-- Pumps the start until it ends or BTC_BOOT_TICKS passed, so its lines reach the boot log before the console's login, a USB adapter's transfers with it; the main loop goes on from there.
+proc btc_settle() in boot
+    deadline = arch_ticks() + BTC_BOOT_TICKS
+    loop
+        if btc_node == BTC_NODE_USB then
+            enter usb do
+                usb_poll()
+            end
+        end
+        bt_poll_first()
+        if klog_pending() then serial_flush_log() end
+        var st: u64 = 0
+        enter bt do
+            st <- bt_state
+        end
+        if st != BT_STARTING or arch_ticks() >= deadline then break end
+        cpu.hlt()
+    end
+end
+
+-- Switches the chip on, starting it from power on, or off; keep writes the choice to /etc/bt. False without a chip or when /etc/bt cannot be written.
+proc bt_switch(on: bool, keep: bool) -> bool in any
+    if not btc_present then return false end
+    now = arch_ticks()
+    if on then
+        enter bt do
+            bt_start(now)
+        end
+    else
+        btc_power(false)
+        enter bt do
+            bt_stop()
+        end
+    end
+    if not keep then return true end
+    if on then
+        t = "on\n"
+        return etc_write(BTC_CHOICE_PATH, &t.bytes[0], t.len, BTC_CHOICE_MODE_64)
+    end
+    t = "off\n"
+    return etc_write(BTC_CHOICE_PATH, &t.bytes[0], t.len, BTC_CHOICE_MODE_64)
+end
+
+-- Reads the patch file name names from /boot into frames of its own: found false when it is missing; the frames stay until the domain gives them back.
+proc btc_patch_read(name: str, mem_out: @u64, n_out: @u64) -> bool in any
+    var path: [u8; 80]
+    b = "/boot/"
+    if name.len == 0 or b.len + name.len > 80 then return false end
+    mem.copy(&path[0], &b.bytes[0], b.len)
+    mem.copy(&path[b.len], &name.bytes[0], name.len)
+    plen = b.len + name.len
+    p = &path[0]
+    var size = FAT_NONE
+    enter fs do
+        size <- boot_size(p, plen)
+    end
+    mem_out^ <- 0
+    n_out^ <- 0
+    if size == FAT_NONE then return false end
+    n_out^ <- size
+    if size == 0 or size > BCM_HCD_MAX then return true end
+    frames = (size + FRAME_SIZE - 1) / FRAME_SIZE
+    at = pmm_alloc_contiguous_as(frames, PMM_OWN_KERNEL)
+    if at == 0 then return true end
+    var got: u64 = 0
+    enter fs do
+        got <- boot_read(p, plen, 0, trust @u8 at, size)
+    end
+    btc_patch_mem <- at
+    btc_patch_frames <- frames
+    if got == size then mem_out^ <- at end
+    return true
+end
+
+-- Gives the patch's frames back.
+proc btc_patch_free() in any
+    if btc_patch_mem == 0 then return end
+    for k in 0 .. btc_patch_frames do pmm_free_as(btc_patch_mem + k * FRAME_SIZE, PMM_OWN_KERNEL) end
+    btc_patch_mem <- 0
+    btc_patch_frames <- 0
+end
+
+-- Takes a USB adapter that came and lets go of one that left, once the boot step ran: the domain's transport, the paired devices, then the chip started or reset as /etc/bt says. A pad of the adapter that left ends for the pad layer.
+proc btc_usb_watch() in any
+    if not btc_usb_boot then return end
+    g = btr_now()
+    if g == btc_usb_gen then return end
+    if btc_present then
+        enter bt do
+            bt_detach()
+            bt_log(bt_text(0, "bt: the usb adapter is gone"))
+        end
+        btc_pads()
+        btc_present <- false
+    end
+    btc_usb_gen <- g
+    if g == 0 then return end
+    var ok = false
+    enter bt do
+        ok <- btx_take(g)
+        if ok then bt_attach(0, 0, false) end
+    end
+    if not ok then return end
+    btc_node <- BTC_NODE_USB
+    btc_present <- true
+    btc_bonds_load()
+    if btc_choice_on() then
+        bt_switch(true, false)
+        return
+    end
+    bt_switch(false, false)
+    enter bt do
+        bt_log(bt_text(0, "bt: off, as /etc/bt says"))
+    end
+end
+
+-- The main loop's part: a USB adapter that came or left, the domain pumped and what it left for a USB adapter sent at once, then what it asks for done and answered.
+proc bt_poll_first() in any
+    btc_usb_watch()
+    if not btc_present then return end
+    now = arch_ticks()
+    var want: u64 = 0
+    enter bt do
+        want <- bt_pump(now)
+    end
+    if btc_node == BTC_NODE_USB then
+        enter usb do
+            bth_pump()
+        end
+    end
+    if want == 0 then return end
+    if want & BT_WANT_FREE != 0 then
+        btc_patch_free()
+        enter bt do
+            bt_patch_freed()
+        end
+    end
+    if want & BT_WANT_LOW != 0 then
+        ok = btc_power(false)
+        enter bt do
+            bt_powered(false, ok, now)
+        end
+    end
+    if want & BT_WANT_HIGH != 0 then
+        ok = btc_power(true)
+        enter bt do
+            bt_powered(true, ok, now)
+        end
+    end
+    if want & BT_WANT_SAVE != 0 then btc_bonds_write(now) end
+    if want & BT_WANT_PAD != 0 then btc_pads() end
+    if want & BT_WANT_PATCH != 0 then
+        var name: str = ""
+        enter bt do
+            name <- bt_patch_name
+        end
+        var at: u64 = 0
+        var n: u64 = 0
+        found = btc_patch_read(name, &at, &n)
+        if found and at == 0 then btc_patch_free() end
+        enter bt do
+            bt_patch_give(found, at, n, now)
+        end
+    end
+end
+
+-- Hands each pad's change and end to the pad layer, which numbers the pads and tells the desktop.
+proc btc_pads() in any
+    var st: PadState
+    for k in 0 .. BT_PADS do
+        var got = false
+        var there = false
+        enter bt do
+            got <- bt_pad_take(k, &st, &there)
+        end
+        if got then pad_post(PAD_SRC_BT, k, &st, there) end
+    end
+end
+
+-- The state for the shell, with what the first core knows: the node, config.txt and the transport's counts.
+proc bt_status(out: @BtInfo, node: @u64, config: @u64) in any
+    node^ <- btc_node
+    config^ <- btc_config
+    out.state <- BT_NONE
+    if not btc_present then
+        if btc_node == BTC_NODE_OFF then
+            enter bt do
+                bt_info(out)
+            end
+        end
+        return
+    end
+    on_usb = btc_node == BTC_NODE_USB
+    enter bt do
+        bt_info(out)
+        if on_usb then btx_info(out) else btu_info(out) end
+    end
+end
+
+-- The shell's operations, each inside the domain at the tick now: what the start answers, BT_GO_NOT_READY without a chip.
+proc bt_go_scan() -> u64 in any
+    if not btc_present then return BT_GO_NOT_READY end
+    now = arch_ticks()
+    var r = BT_GO_NOT_READY
+    enter bt do
+        bt_now <- now
+        r <- bt_scan_start()
+    end
+    return r
+end
+
+proc bt_go_pair(a: @u8, has_addr: bool) -> u64 in any
+    if not btc_present then return BT_GO_NOT_READY end
+    now = arch_ticks()
+    var r = BT_GO_NOT_READY
+    enter bt do
+        bt_now <- now
+        r <- bt_pair(a, has_addr)
+    end
+    return r
+end
+
+proc bt_go_connect(a: @u8) -> u64 in any
+    if not btc_present then return BT_GO_NOT_READY end
+    now = arch_ticks()
+    var r = BT_GO_NOT_READY
+    enter bt do
+        bt_now <- now
+        r <- bt_connect(a)
+    end
+    return r
+end
+
+proc bt_go_disconnect(a: @u8) -> u64 in any
+    if not btc_present then return BT_GO_NOT_READY end
+    now = arch_ticks()
+    var r = BT_GO_NOT_READY
+    enter bt do
+        bt_now <- now
+        r <- bt_disconnect(a)
+    end
+    return r
+end
+
+proc bt_go_forget(a: @u8) -> u64 in any
+    if not btc_present then return BT_GO_NOT_READY end
+    now = arch_ticks()
+    var r = BT_GO_NOT_READY
+    enter bt do
+        bt_now <- now
+        r <- bt_forget(a)
+    end
+    return r
+end
+
+-- Copies paired device i for the shell; false for an empty entry or without a chip.
+proc bt_get_dev(i: u64, out: @BtDevInfo) -> bool in any
+    if not btc_present then return false end
+    var ok = false
+    enter bt do
+        ok <- bt_dev_info(i, out)
+    end
+    return ok
+end
+
+-- Copies paired device i's report descriptor and last report for bt hid into btc_hid and btc_hid_rep, their lengths in dn and rn; false for an empty entry or without a chip.
+proc bt_get_hid(i: u64, dn: @u64, rn: @u64) -> bool in any
+    if not btc_present then return false end
+    d = &btc_hid[0]
+    r = &btc_hid_rep[0]
+    var ok = false
+    enter bt do
+        ok <- bt_hid_copy(i, d, dn, r, rn)
+    end
+    return ok
+end
+
+-- Copies found device i for the shell; false beyond the devices found or without a chip.
+proc bt_get_found(i: u64, out: @BtDevInfo) -> bool in any
+    if not btc_present then return false end
+    var ok = false
+    enter bt do
+        ok <- bt_found_info(i, out)
+    end
+    return ok
+end
+
+-- Copies the operation and the radio's state for the shell; without a chip both are empty.
+proc bt_get_state(op: @BtOpInfo, radio: @BtRadio) in any
+    op.op <- BT_OP_NONE
+    radio.inquiry <- BT_INQ_NONE
+    radio.scan <- BT_NO_DEV
+    if not btc_present then return end
+    now = arch_ticks()
+    enter bt do
+        bt_now <- now
+        bt_op_info(op)
+        bt_radio_info(radio)
+    end
+end

@@ -1,0 +1,624 @@
+-- The shell command bt (M125, ADR 0159, ADR 0161, ADR 0162, ADR 0163): the Bluetooth chip's state, its version, maker and address, its patch or what a USB adapter is, the check of /boot/config.txt, the pairing window, the connected devices and gamepads and what arrived; bt on and bt off switch it for admins, kept in /etc/bt; bt scan searches, bt list shows the paired devices, bt hid a device's report descriptor and last report, and bt pair, connect, disconnect and forget work on them for admins. A search, a pairing and a connection wait in the shell's mode SHELL_INPUT_BT until they end; q or Ctrl+C stops the waiting.
+
+use "btcore.tmxl"
+
+-- What the shell waits for in SHELL_INPUT_BT: a search, a pairing or a connection.
+const SHELL_BT_SCAN: u64 = 1
+const SHELL_BT_OP: u64 = 2
+-- The longest a search and a pairing are waited for, in ticks; the operation itself has its own deadline in the domain.
+const SHELL_BT_SCAN_TICKS: u64 = 4000
+const SHELL_BT_OP_TICKS: u64 = 6500
+const SHELL_BT_USAGE: str = "usage: bt [on|off|scan|list|pair [<address>]|connect <address>|disconnect <address>|forget <address>|hid <address>]"
+
+-- Writes the address of 6 bytes, least significant first, most significant first with colons.
+proc shell_bt_addr(s: @Shell, a: @u8) in any
+    var t: [u8; 17]
+    bt_addr_text(&t[0], a)
+    shell_emit(s, &t[0], 17)
+end
+
+-- Writes text padded with spaces to width.
+proc shell_bt_pad(s: @Shell, text: str, width: u64) in any
+    shell_puts(s, text)
+    for k in text.len .. width do shell_putc(s, ' ') end
+end
+
+-- The word of a paired device's link: 2 connected, 1 under way, 0 none.
+proc shell_bt_link_word(state: u64) -> str in any
+    if state == 2 then return "connected" end
+    if state == 1 then return "connecting" end
+    return "disconnected"
+end
+
+-- Writes a device's name, or (no name) without one.
+proc shell_bt_name(s: @Shell, d: @BtDevInfo) in any
+    if d.name_len > 0 then shell_emit(s, &d.name[0], d.name_len) else shell_puts(s, "(no name)") end
+end
+
+-- A device's line as bt list and bt scan print it: the address, the kind, for a paired device its link's word, then the name.
+proc shell_bt_device(s: @Shell, d: @BtDevInfo, paired: bool) in any
+    shell_bt_addr(s, &d.addr[0])
+    shell_puts(s, "  ")
+    shell_bt_pad(s, bt_class_kind(d.class), 10)
+    if paired then shell_bt_pad(s, shell_bt_link_word(d.state), 14) end
+    shell_bt_name(s, d)
+    shell_newline(s)
+end
+
+-- The line of the state.
+proc shell_bt_state(s: @Shell, b: @BtInfo, node: u64) in any
+    st = b.state
+    if st == BT_NONE then
+        if node == BTC_NODE_NONE then
+            shell_line(s, "bt: no Bluetooth chip")
+        elif node == BTC_NODE_USB then
+            shell_line(s, "bt: no Bluetooth chip, the usb adapter was unplugged")
+        else
+            shell_line(s, "bt: the radio's uart did not start, see the boot log")
+        end
+    elif st == BT_OFF then
+        shell_line(s, "bt: off")
+    elif st == BT_STARTING then
+        shell_puts(s, "bt: on, starting: ")
+        shell_puts(s, bt_step_name(b.step))
+        if b.step == BT_STEP_RECORD then
+            shell_putc(s, ' ')
+            shell_put_dec(s, b.sent)
+            shell_puts(s, " of ")
+            shell_put_dec(s, b.records)
+        end
+        shell_newline(s)
+    elif st == BT_READY and b.tr == BT_TR_USB then
+        shell_line(s, "bt: on, ready over USB")
+    elif st == BT_READY then
+        shell_puts(s, "bt: on, ready at ")
+        shell_put_dec(s, b.rate)
+        shell_line(s, " baud")
+    elif st == BT_FAILED then
+        shell_puts(s, "bt: on, failed at ")
+        shell_puts(s, bt_step_name(b.step))
+        shell_puts(s, ": ")
+        shell_puts(s, b.why)
+        if b.why_code != BT_NO_CODE then
+            shell_puts(s, " 0x")
+            shell_put_hex_bytes(s, b.why_code, 2)
+        end
+        shell_newline(s)
+    elif st == BT_RESTART then
+        shell_line(s, "bt: comes after the next restart: /boot/config.txt now gives the PL011 to the radio, the old one is /boot/config.bak")
+    elif st == BT_CONFIG_OFF then
+        shell_line(s, "bt: off in the device tree: remove dtoverlay=disable-bt from /boot/config.txt, then restart")
+    end
+end
+
+-- The chip's lines: its version and maker, its address, its patch.
+proc shell_bt_chip(s: @Shell, b: @BtInfo) in any
+    if b.has_ver then
+        shell_puts(s, "bt: chip ")
+        if b.name_len > 0 then
+            shell_emit(s, &b.name[0], b.name_len)
+            shell_puts(s, ", ")
+        end
+        shell_puts(s, "maker ")
+        shell_put_dec(s, b.maker)
+        m = bcm_maker_name(b.maker)
+        if m.len > 0 then
+            shell_puts(s, " (")
+            shell_puts(s, m)
+            shell_putc(s, ')')
+        end
+        shell_puts(s, ", hci ")
+        shell_put_dec(s, b.hci)
+        shell_puts(s, " revision 0x")
+        shell_put_hex_bytes(s, b.rev, 4)
+        shell_puts(s, ", lmp ")
+        shell_put_dec(s, b.lmp)
+        shell_puts(s, " subversion 0x")
+        shell_put_hex_bytes(s, b.subver, 4)
+        shell_newline(s)
+    end
+    if b.has_addr then
+        shell_puts(s, "bt: address ")
+        shell_bt_addr(s, &b.addr[0])
+        shell_newline(s)
+    end
+    if b.tr == BT_TR_USB then
+        shell_puts(s, "bt: usb adapter ")
+        shell_put_hex_bytes(s, b.usb_ids >> 32, 4)
+        shell_putc(s, ':')
+        shell_put_hex_bytes(s, (b.usb_ids >> 16) & 0xFFFF, 4)
+        shell_puts(s, " release ")
+        shell_put_hex_bytes(s, b.usb_ids & 0xFFFF, 4)
+        if b.has_ver then shell_puts(s, btx_clone_text(b.clone)) end
+        shell_newline(s)
+        return
+    end
+    p = b.patch
+    if p == BT_PATCH_NONE then
+        shell_line(s, "bt: no patch known for this chip, it runs its ROM firmware")
+        return
+    end
+    if p == BT_PATCH_UNKNOWN then return end
+    shell_puts(s, "bt: patch /boot/")
+    shell_puts(s, b.patch_name)
+    if p == BT_PATCH_MISSING then
+        shell_line(s, " is not on the card, the chip runs its ROM firmware")
+    elif p == BT_PATCH_BAD then
+        shell_line(s, " is damaged, the chip runs its ROM firmware")
+    elif p == BT_PATCH_LOADED then
+        shell_puts(s, " loaded, ")
+        shell_put_dec(s, b.records)
+        shell_puts(s, " records, revision 0x")
+        shell_put_hex_bytes(s, b.rom_rev, 4)
+        shell_puts(s, " before")
+        shell_newline(s)
+    else
+        shell_puts(s, " stopped after ")
+        shell_put_dec(s, b.sent)
+        shell_puts(s, " of ")
+        shell_put_dec(s, b.records)
+        shell_line(s, " records")
+    end
+end
+
+-- The radio's lines while the chip is ready: visible in the pairing window, connectable for paired devices or not at all, and each connected device with its HID state.
+proc shell_bt_radio(s: @Shell) in any
+    var op: BtOpInfo
+    var r: BtRadio
+    bt_get_state(&op, &r)
+    if r.window > 0 then
+        shell_puts(s, "bt: visible for pairing for ")
+        shell_put_dec(s, r.window)
+        shell_line(s, " s more")
+    elif r.scan == BT_SCAN_PAGE then
+        shell_puts(s, "bt: connectable for ")
+        shell_put_dec(s, r.bonds)
+        if r.bonds == 1 then shell_line(s, " paired device") else shell_line(s, " paired devices") end
+    elif r.scan == BT_SCAN_NONE then
+        shell_line(s, "bt: not connectable, no device is paired")
+    end
+    var d: BtDevInfo
+    for i in 0 .. BT_BONDS do
+        if bt_get_dev(i, &d) and d.state == 2 then
+            shell_puts(s, "bt: ")
+            shell_bt_addr(s, &d.addr[0])
+            shell_puts(s, " connected")
+            if d.hid_up then
+                shell_puts(s, ", HID up, ")
+                shell_put_dec(s, d.reports)
+                shell_puts(s, " reports")
+            end
+            if d.pad != BT_NO_DEV then shell_bt_pad_line(s, &d) end
+            if d.hid_len > 0 then
+                shell_puts(s, ", report descriptor ")
+                shell_put_dec(s, d.hid_len)
+                shell_puts(s, " bytes")
+            end
+            if d.vid != BT_NO_DEV and d.pid != BT_NO_DEV then
+                shell_puts(s, ", device ")
+                shell_put_hex_bytes(s, d.vid, 4)
+                shell_putc(s, ':')
+                shell_put_hex_bytes(s, d.pid, 4)
+            end
+            shell_newline(s)
+        end
+    end
+    if r.lost + r.refused + r.skipped > 0 then
+        shell_puts(s, "bt: commands without room or answer ")
+        shell_put_dec(s, r.lost)
+        shell_puts(s, ", connections refused ")
+        shell_put_dec(s, r.refused)
+        shell_puts(s, ", lines of /etc/bt-bonds not taken ")
+        shell_put_dec(s, r.skipped)
+        shell_newline(s)
+    end
+end
+
+-- A gamepad's part of its line: its number for programs, how its reports read, the ones read and not read.
+proc shell_bt_pad_line(s: @Shell, d: @BtDevInfo) in any
+    n = pad_number(PAD_SRC_BT, d.pad)
+    shell_puts(s, ", gamepad")
+    if n != PAD_MAX then
+        shell_putc(s, ' ')
+        shell_put_dec(s, n)
+    end
+    if d.pad_kind == HP_KIND_DS4 then
+        shell_puts(s, " by the DualShock 4's layout")
+    else
+        shell_puts(s, " by its report descriptor")
+        if d.pad_ds4 then shell_puts(s, " with the DualShock 4's buttons") end
+    end
+    shell_puts(s, ", ")
+    shell_put_dec(s, d.pad_read)
+    shell_puts(s, " read, ")
+    shell_put_dec(s, d.pad_unread)
+    shell_puts(s, " not")
+end
+
+-- Writes n bytes as hex, 32 to a line, each line starting with bt:.
+proc shell_bt_hex(s: @Shell, p: @u8, n: u64) in any
+    for k in 0 .. n do
+        if k % 32 == 0 then shell_puts(s, "bt:") end
+        shell_putc(s, ' ')
+        shell_put_hex_bytes(s, p[k] as u64, 2)
+        if k % 32 == 31 or k + 1 == n then shell_newline(s) end
+    end
+end
+
+-- bt hid <address>: a paired device's report descriptor and its last report as hex, never its key.
+proc shell_bt_hid(s: @Shell, w: u64) in any
+    we = shell_word_end(s, w)
+    if not shell_bt_arg_addr(s, w, we, &s.bt_addr[0]) then return end
+    var d: BtDevInfo
+    var dn: u64 = 0
+    var rn: u64 = 0
+    for i in 0 .. BT_BONDS do
+        if bt_get_dev(i, &d) and bt_addr_same(&d.addr[0], &s.bt_addr[0]) and bt_get_hid(i, &dn, &rn) then
+            shell_puts(s, "bt: report descriptor ")
+            shell_put_dec(s, dn)
+            shell_line(s, " bytes")
+            shell_bt_hex(s, &btc_hid[0], dn)
+            if rn == 0 then
+                shell_line(s, "bt: no report since it came up")
+            else
+                shell_puts(s, "bt: last report ")
+                shell_put_dec(s, rn)
+                shell_line(s, " bytes")
+                var m = rn
+                if m > BT_HID_LAST then m <- BT_HID_LAST end
+                shell_bt_hex(s, &btc_hid_rep[0], m)
+            end
+            return
+        end
+    end
+    shell_bt_go_fail(s, BT_GO_NOT_PAIRED, &s.bt_addr[0])
+end
+
+-- The line of /boot/config.txt.
+proc shell_bt_config(s: @Shell, config: u64) in any
+    if config == BTC_CONFIG_CURRENT then
+        shell_line(s, "bt: /boot/config.txt as tamxlc sdcard writes it")
+    elif config == BTC_CONFIG_REPLACED then
+        shell_line(s, "bt: /boot/config.txt replaced at this start")
+    elif config == BTC_CONFIG_KEPT then
+        shell_line(s, "bt: /boot/config.txt is an earlier tamxlc sdcard's, but /boot/config.bak holds something else; both stay")
+    elif config == BTC_CONFIG_FAILED then
+        shell_line(s, "bt: /boot/config.txt could not be replaced")
+    elif config == BTC_CONFIG_HAND then
+        shell_line(s, "bt: /boot/config.txt was changed by hand and stays as it is")
+    elif config == BTC_CONFIG_MISSING then
+        shell_line(s, "bt: no /boot/config.txt")
+    end
+end
+
+-- Says why an operation could not start.
+proc shell_bt_go_fail(s: @Shell, r: u64, a: @u8) in any
+    if r == BT_GO_NOT_READY then
+        var b: BtInfo
+        var node: u64 = 0
+        var config: u64 = 0
+        bt_status(&b, &node, &config)
+        if node == BTC_NODE_NONE then shell_line(s, "bt: no Bluetooth chip") else shell_line(s, "bt: the chip is not ready; bt shows why") end
+        return
+    end
+    if r == BT_GO_BUSY then
+        shell_line(s, "bt: busy with another search, pairing or connection")
+        return
+    end
+    if r == BT_GO_FULL then
+        shell_line(s, "bt: 8 devices are paired; forget one first")
+        return
+    end
+    if r == BT_GO_NO_LINK then
+        shell_line(s, "bt: no room for another connection")
+        return
+    end
+    shell_puts(s, "bt: ")
+    shell_bt_addr(s, a)
+    if r == BT_GO_NOT_PAIRED then
+        shell_line(s, " is not paired; bt pair pairs it")
+    elif r == BT_GO_CONNECTED then
+        shell_line(s, " is connected; bt disconnect ends that")
+    elif r == BT_GO_NOT_CONNECTED then
+        shell_line(s, " is not connected")
+    else
+        shell_line(s, ": failed")
+    end
+end
+
+-- Reads the address of the word [w, we) into a; false with the usage's hint for anything else.
+proc shell_bt_arg_addr(s: @Shell, w: u64, we: u64, a: @u8) -> bool in any
+    if w < s.arg_end and bt_addr_parse(&s.line[w], we - w, a) and shell_next_word(s, we) >= s.arg_end then return true end
+    shell_line(s, "bt: an address is written as aa:bb:cc:dd:ee:ff, as bt scan and bt list show it")
+    return false
+end
+
+-- Waits in SHELL_INPUT_BT for what until the ticks passed.
+proc shell_bt_wait(s: @Shell, what: u64, ticks: u64) in any
+    s.bt_what <- what
+    s.bt_until <- arch_ticks() + ticks
+    s.bt_shown <- 0
+    var op: BtOpInfo
+    var r: BtRadio
+    bt_get_state(&op, &r)
+    s.bt_seq <- op.seq
+    s.input <- SHELL_INPUT_BT
+end
+
+-- bt scan: an inquiry of 10 s with the devices' names, printed as they come.
+proc shell_bt_scan(s: @Shell) in any
+    var a: [u8; 6]
+    r = bt_go_scan()
+    if r != BT_GO_OK then
+        shell_bt_go_fail(s, r, &a[0])
+        return
+    end
+    shell_line(s, "bt: searching for 10 s")
+    shell_bt_wait(s, SHELL_BT_SCAN, SHELL_BT_SCAN_TICKS)
+end
+
+-- bt pair [<address>]: the pairing window for two minutes and, with an address, that device paired, waited for until it is done.
+proc shell_bt_pair(s: @Shell, w: u64) in any
+    if shell_need_admin(s) then return end
+    if w >= s.arg_end then
+        var none: [u8; 6]
+        r = bt_go_pair(&none[0], false)
+        if r != BT_GO_OK then
+            shell_bt_go_fail(s, r, &none[0])
+            return
+        end
+        shell_line(s, "bt: visible for pairing for 120 s; pair the device from its side, or name it: bt pair <address>")
+        return
+    end
+    we = shell_word_end(s, w)
+    if not shell_bt_arg_addr(s, w, we, &s.bt_addr[0]) then return end
+    r = bt_go_pair(&s.bt_addr[0], true)
+    if r != BT_GO_OK then
+        shell_bt_go_fail(s, r, &s.bt_addr[0])
+        return
+    end
+    shell_puts(s, "bt: pairing ")
+    shell_bt_addr(s, &s.bt_addr[0])
+    shell_line(s, ", visible for pairing for 120 s")
+    shell_bt_wait(s, SHELL_BT_OP, SHELL_BT_OP_TICKS)
+end
+
+-- bt connect, disconnect and forget <address>.
+proc shell_bt_on_device(s: @Shell, what: u64, w: u64) in any
+    if shell_need_admin(s) then return end
+    we = shell_word_end(s, w)
+    if not shell_bt_arg_addr(s, w, we, &s.bt_addr[0]) then return end
+    a = &s.bt_addr[0]
+    var r = BT_GO_NOT_READY
+    if what == 1 then
+        r <- bt_go_connect(a)
+    elif what == 2 then
+        r <- bt_go_disconnect(a)
+    else
+        r <- bt_go_forget(a)
+    end
+    if r != BT_GO_OK then
+        shell_bt_go_fail(s, r, a)
+        return
+    end
+    if what == 1 then
+        shell_puts(s, "bt: connecting ")
+    elif what == 2 then
+        shell_puts(s, "bt: disconnecting ")
+    else
+        shell_puts(s, "bt: forgot ")
+    end
+    shell_bt_addr(s, a)
+    shell_newline(s)
+    if what == 1 then shell_bt_wait(s, SHELL_BT_OP, SHELL_BT_OP_TICKS) end
+end
+
+-- bt list: the paired devices with address, kind, link and name.
+proc shell_bt_list(s: @Shell) in any
+    var d: BtDevInfo
+    var n: u64 = 0
+    for i in 0 .. BT_BONDS do
+        if bt_get_dev(i, &d) then n += 1 end
+    end
+    if n == 0 then
+        shell_line(s, "bt: no paired devices")
+        return
+    end
+    shell_puts(s, "bt: ")
+    shell_put_dec(s, n)
+    if n == 1 then shell_line(s, " paired device") else shell_line(s, " paired devices") end
+    for i in 0 .. BT_BONDS do
+        if bt_get_dev(i, &d) then shell_bt_device(s, &d, true) end
+    end
+end
+
+-- True while the shell waits for the radio, which an SSH session keeps open after the peer's end of input.
+proc shell_bt_waiting(s: @Shell) -> bool in any
+    return s.input == SHELL_INPUT_BT
+end
+
+-- The waiting ends with the prompt, or the shell's end for a one-shot command.
+proc shell_bt_end(s: @Shell) in any
+    s.input <- SHELL_INPUT_LINE
+    s.bt_what <- 0
+    if s.once then s.exited <- true else shell_prompt(s) end
+end
+
+-- Prints the found devices whose names are settled, each once, or all of them when all is set; the number printed so far.
+proc shell_bt_found(s: @Shell, all: bool) -> u64 in any
+    var d: BtDevInfo
+    var shown: u64 = 0
+    for i in 0 .. BT_FOUND_MAX do
+        if bt_get_found(i, &d) then
+            bit = 1 << i
+            if s.bt_shown & bit == 0 and (all or d.state == BT_FOUND_NAMED or d.state == BT_FOUND_NO_NAME) then
+                s.bt_shown <- s.bt_shown | bit
+                shell_bt_device(s, &d, false)
+            end
+            if s.bt_shown & bit != 0 then shown += 1 end
+        end
+    end
+    return shown
+end
+
+-- One step of the waiting: a search prints its devices and ends with their count, a pairing or connection prints each step and ends with its outcome; false once it ended.
+proc shell_bt_step(s: @Shell) -> bool in any
+    var op: BtOpInfo
+    var r: BtRadio
+    bt_get_state(&op, &r)
+    late = arch_ticks() >= s.bt_until
+    if s.bt_what == SHELL_BT_SCAN then
+        over = r.inquiry != BT_INQ_RUNNING and r.inquiry != BT_INQ_NAMING
+        n = shell_bt_found(s, over or late)
+        if not over and not late then return true end
+        if r.inquiry == BT_INQ_FAILED then
+            shell_line(s, "bt: the search failed")
+        elif n == 1 then
+            shell_line(s, "bt: 1 device found")
+        else
+            shell_puts(s, "bt: ")
+            shell_put_dec(s, n)
+            shell_line(s, " devices found")
+        end
+        shell_bt_end(s)
+        return false
+    end
+    if op.seq != s.bt_seq then
+        s.bt_seq <- op.seq
+        shell_bt_op_line(s, &op)
+    end
+    if op.step < BT_OPS_DONE and not late then return true end
+    if op.step < BT_OPS_DONE then shell_line(s, "bt: still at it; bt list shows how it ends") end
+    shell_bt_end(s)
+    return false
+end
+
+-- The line of an operation's step.
+proc shell_bt_op_line(s: @Shell, op: @BtOpInfo) in any
+    st = op.step
+    if st == BT_OPS_PAGING then
+        shell_line(s, "bt: connecting")
+    elif st == BT_OPS_SECURING then
+        shell_line(s, "bt: connected, securing the link")
+    elif st == BT_OPS_PAIRED then
+        shell_line(s, "bt: paired")
+    elif st == BT_OPS_SERVICES then
+        shell_line(s, "bt: reading its services")
+    elif st == BT_OPS_HID then
+        shell_line(s, "bt: opening its HID channels")
+    elif st == BT_OPS_DONE then
+        shell_puts(s, "bt: ")
+        shell_bt_addr(s, &op.addr[0])
+        if op.op == BT_OP_PAIR then shell_puts(s, " paired and connected") else shell_puts(s, " connected") end
+        var d: BtDevInfo
+        for i in 0 .. BT_BONDS do
+            if bt_get_dev(i, &d) and bt_addr_same(&d.addr[0], &op.addr[0]) and d.name_len > 0 then
+                shell_puts(s, ": ")
+                shell_emit(s, &d.name[0], d.name_len)
+            end
+        end
+        shell_newline(s)
+    elif st == BT_OPS_FAILED then
+        shell_puts(s, "bt: ")
+        shell_bt_addr(s, &op.addr[0])
+        shell_puts(s, " failed: ")
+        shell_puts(s, op.why)
+        if op.code != BT_NO_CODE then
+            shell_puts(s, " (0x")
+            shell_put_hex_bytes(s, op.code, 2)
+            shell_putc(s, ')')
+        end
+        shell_newline(s)
+    end
+end
+
+-- A key while the shell waits: q or Ctrl+C stops the waiting; what was started goes on.
+proc shell_bt_key(s: @Shell, c: u8) in any
+    if c != 'q' and c != 3 then return end
+    shell_line(s, "bt: no longer waiting; bt list shows how it ends")
+    shell_bt_end(s)
+end
+
+-- bt [on|off|scan|list|pair [<address>]|connect|disconnect|forget <address>]: shows the chip, or does what the word says; on and off switch it, admins, and /etc/bt keeps the choice.
+proc shell_cmd_bt(s: @Shell) in any
+    var b: BtInfo
+    var node: u64 = 0
+    var config: u64 = 0
+    bt_status(&b, &node, &config)
+    if s.arg_end > s.arg_start then
+        w = s.arg_start
+        we = shell_word_end(s, w)
+        rest = shell_next_word(s, we)
+        if shell_word_at(s, w, we, "scan") and rest >= s.arg_end then
+            shell_bt_scan(s)
+            return
+        elif shell_word_at(s, w, we, "list") and rest >= s.arg_end then
+            if node == BTC_NODE_NONE then shell_line(s, "bt: no Bluetooth chip") else shell_bt_list(s) end
+            return
+        elif shell_word_at(s, w, we, "pair") then
+            shell_bt_pair(s, rest)
+            return
+        elif shell_word_at(s, w, we, "connect") then
+            shell_bt_on_device(s, 1, rest)
+            return
+        elif shell_word_at(s, w, we, "disconnect") then
+            shell_bt_on_device(s, 2, rest)
+            return
+        elif shell_word_at(s, w, we, "forget") then
+            shell_bt_on_device(s, 3, rest)
+            return
+        elif shell_word_at(s, w, we, "hid") then
+            if node == BTC_NODE_NONE then shell_line(s, "bt: no Bluetooth chip") else shell_bt_hid(s, rest) end
+            return
+        end
+        var on = false
+        if shell_arg_is(s, "on") then
+            on <- true
+        elif not shell_arg_is(s, "off") then
+            shell_line(s, SHELL_BT_USAGE)
+            return
+        end
+        if shell_need_admin(s) then return end
+        if b.state != BT_NONE and b.state != BT_RESTART and b.state != BT_CONFIG_OFF then
+            if not bt_switch(on, true) then shell_fail(s, "cannot write /etc/bt, the choice holds until the next restart") end
+            bt_status(&b, &node, &config)
+        end
+    end
+    shell_bt_state(s, &b, node)
+    if node == BTC_NODE_NONE then return end
+    -- Switched off, the chip forgot its patch, and its lines would tell of the last start.
+    if b.state != BT_OFF then shell_bt_chip(s, &b) end
+    if b.state == BT_READY then shell_bt_radio(s) end
+    shell_bt_config(s, config)
+    if b.events + b.bad + b.data + b.junk + b.lost + b.errors + b.cut > 0 then
+        shell_puts(s, "bt: events ")
+        shell_put_dec(s, b.events)
+        shell_puts(s, ", not waited for ")
+        shell_put_dec(s, b.other)
+        shell_puts(s, ", broken ")
+        shell_put_dec(s, b.bad)
+        shell_puts(s, ", data ")
+        shell_put_dec(s, b.data)
+        shell_puts(s, ", junk bytes ")
+        shell_put_dec(s, b.junk)
+        shell_puts(s, ", too long ")
+        shell_put_dec(s, b.long)
+        shell_puts(s, ", lost ")
+        shell_put_dec(s, b.lost)
+        if b.tr == BT_TR_USB then
+            shell_puts(s, ", cut off ")
+            shell_put_dec(s, b.cut)
+            shell_puts(s, ", usb errors ")
+        else
+            shell_puts(s, ", uart errors ")
+        end
+        shell_put_dec(s, b.errors)
+        shell_puts(s, ", not sent ")
+        shell_put_dec(s, b.stuck)
+        if b.tr == BT_TR_UART then
+            shell_puts(s, ", flags 0x")
+            shell_put_hex_bytes(s, b.flags, 3)
+        end
+        shell_newline(s)
+    end
+end

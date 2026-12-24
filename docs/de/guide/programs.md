@@ -227,6 +227,29 @@ Finger dem Desktop zurück. `programs/fingers.tmxl` zeichnet unter
 jeden Finger ein Quadrat und schreibt `fingers: <n> down|up <x> <y>`
 ins Log.
 
+Seit 1.30.0 kann ein Programm die Gamepads nehmen (ADR 0162), am Pi 400
+einen Bluetooth-Controller wie einen DualShock 4 oder einen Nachbau
+([pi.md](pi.md#bluetooth-geräte)): `sys_pad(true)` nach `sys_window`
+lässt jede Änderung eines Pads als `EV_PAD` kommen, solange das Fenster
+vorn ist, und sofort sowie jedes Mal, wenn das Fenster wieder nach vorn
+kommt, den Zustand jedes Pads, das da ist. `a` hält die Knöpfe als Bits
+`PAD_*` in der Reihenfolge des Standard-Gamepads der Browser
+(`PAD_SOUTH` Kreuz oder A, `PAD_EAST`, `PAD_WEST`, `PAD_NORTH`,
+`PAD_L1`, `PAD_R1`, `PAD_L2`, `PAD_R2`, `PAD_SELECT` Share, `PAD_START`
+Options, `PAD_L3`, `PAD_R3`, das Steuerkreuz `PAD_UP`, `PAD_DOWN`,
+`PAD_LEFT`, `PAD_RIGHT`, `PAD_HOME` PS, `PAD_TOUCH`), den Hat in Bit 32
+bis 35 (`PAD_HAT_NONE`, `PAD_HAT_N` bis `PAD_HAT_NW` im Uhrzeigersinn),
+die Nummer des Pads 0 bis 3 in Bit 40 bis 47 und `PAD_STATE` oder,
+einmal, wenn es geht, `PAD_GONE` in Bit 48 bis 55; `pad_axis(ev.b,
+PAD_LX)`, `PAD_LY`, `PAD_RX` und `PAD_RY` geben die Sticks von -32767
+bis 32767, rechts und unten positiv, `pad_axis(ev.c, PAD_L2_AXIS)` und
+`PAD_R2_AXIS` die Trigger von 0 bis 32767. Ein Programm, das nie
+`sys_pad` aufruft, bekommt nichts. `programs/pad.tmxl` zeigt Sticks,
+Trigger und Knöpfe eines Pads und schreibt `pad: <n> buttons <hex> hat
+<h> left <x> <y> right <x> <y> triggers <l2> <r2>` ins Log. In der
+WebAssembly-Laufzeit des Portals geben die Gamepads des Browsers
+dasselbe Ereignis ([wasm-design.md](../kernel/wasm-design.md#das-gamepad)).
+
 Seit 1.25.0 können Programme TCP nutzen (ADR 0154): `sys_net_listen`
 auf einem Port ab 1024, `sys_net_accept`, `sys_net_connect` zu einer
 IPv4-Adresse, die `sys_ip_parse` aus ihrer Punktschreibweise liest,

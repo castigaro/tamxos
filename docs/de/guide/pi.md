@@ -31,7 +31,7 @@ Partition für die Dateien von TamXOs. Diese Seite behandelt:
 
 | Geht | Noch nicht |
 | --- | --- |
-| der Start von der SD-Karte, alle vier Kerne | WLAN und Bluetooth |
+| der Start von der SD-Karte, alle vier Kerne | WLAN |
 | der Desktop über HDMI mit seiner lokalen Anmeldung | Ton über HDMI oder die Kopfhörerbuchse |
 | die Tastatur des Pi 400, USB-Tastaturen, eine USB-Maus und USB-Sticks | eine Passphrase für die Platte: die Karte bleibt unverschlüsselt |
 | Ton über eine USB-Soundkarte der Audio-Klasse | eine Uhr, die die Zeit hält, während der Pi aus ist: die Zeit kommt nach jedem Start über das Netz |
@@ -40,6 +40,8 @@ Partition für die Dateien von TamXOs. Diese Seite behandelt:
 | `build tamxos-pi.toml`: der Pi baut sein eigenes Image, Byte für Byte wie der Seed, in etwa 11 Sekunden | |
 | die serielle Konsole an den Pins 8 und 10 der Stiftleiste mit 115200 Baud | |
 | der Neustart über den Watchdog | |
+| der Bluetooth-Chip mit dem Patch seines Herstellers; Geräte suchen, koppeln und verbinden (`bt`, das Programm Bluetooth) | |
+| ein Bluetooth-Gamecontroller in Programmen, die nach ihm fragen (`sys_pad`, `programs/pad.tmxl`) | Licht, Rumble und Bewegung des Controllers |
 
 ## Das Image herunterladen
 
@@ -57,10 +59,13 @@ Unter Linux oder macOS: `sha256sum tamxos-pi4-sd.zip` (macOS: `shasum -a
 gleichen.
 
 Das Image enthält die Boot-Firmware des Raspberry Pi (`start4.elf`,
-`fixup4.dat`, die Gerätebäume und ein Overlay), die Broadcom in dieser
-Form weiterzugeben erlaubt. Ihre Lizenz, `LICENCE.broadcom`, liegt
-daneben auf der Boot-Partition der Karte. Alles andere auf der Karte ist
-TamXOs, unter der GPL.
+`fixup4.dat` und die Gerätebäume), die Broadcom in dieser Form
+weiterzugeben erlaubt. Ihre Lizenz, `LICENCE.broadcom`, liegt daneben
+auf der Boot-Partition der Karte. Ebenso die Patches der Bluetooth-Chips
+des Pi 400 und des Pi 4 Model B (`BCM4345C5.hcd`, `BCM4345C0.hcd`), die
+Cypress unverändert für seine Chips weiterzugeben erlaubt; ihre Lizenz
+ist `LICENSE.cypress`. Alles andere auf der Karte ist TamXOs, unter der
+GPL.
 
 Das Image enthält keine Schlüssel: kein Passwort, keinen Hostschlüssel.
 TamXOs zieht seinen Hostschlüssel beim ersten Start, und niemand kann
@@ -164,6 +169,62 @@ Statt eines Passworts kann sich ein Ed25519-Schlüssel anmelden: Seine
 Zeile `ssh-ed25519` kommt in `~/.ssh/authorized_keys` im Zuhause des
 Benutzers, für tam `/.ssh/authorized_keys` ([login.md](login.md)).
 
+## Bluetooth-Geräte
+
+Der Desktop zeigt am Pi das Symbol `Blue-tooth` (M125), und an einem PC
+mit einem USB-Bluetooth-Adapter, der bei seinem Start steckt, wo dieser
+ganze Abschnitt ebenso gilt ([install.md](install.md#hardware)). Das Programm
+Bluetooth schaltet Bluetooth ein und aus, zeigt die gekoppelten Geräte
+und ob sie verbunden sind, und sucht, koppelt, verbindet, trennt und
+entfernt sie, mit der Maus, den Tasten (Pfeile, Tab, Enter, Entf, S für
+Suchen, Esc) oder einem Finger im Web-Desktop am Handy; `bt` in der
+Shell tut dasselbe ([shell.md](shell.md#bt-onoffscanlistpair-addressconnectdisconnectforgethid-address)).
+Änderungen sind für Admins.
+
+So koppelt man einen Gamecontroller wie einen DualShock 4 oder einen
+Nachbau:
+
+1. Am Controller Share und PS halten, bis sein Licht schnell blinkt.
+   PS ist der runde Knopf zwischen den Sticks, bei manchen Nachbauten
+   ein Haus.
+2. Im Programm Suchen drücken (`bt scan`); der Controller erscheint als
+   Gamepad, oft mit dem Namen `Wireless Controller`.
+3. Ihn wählen und Koppeln drücken (`bt pair <adresse>`). Der Pi
+   verbindet sich, koppelt ohne PIN, oder mit 0000 für einen Controller,
+   der eine will, liest seinen HID-Dienst und öffnet seine Kanäle.
+
+Ein Controller, der noch mit einem anderen Rechner in der Nähe gekoppelt
+ist, etwa einem PC mit eingeschaltetem Bluetooth, verbindet sich unter
+Umständen mit diesem und antwortet dem Pi dann nicht (`the device does
+not answer`, 0x04): dort Bluetooth ausschalten oder den Controller dort
+entfernen, dann wieder bei Schritt 1 beginnen.
+
+Danach kommt der Controller von selbst zurück: PS drücken, und er
+verbindet sich in wenigen Sekunden, auch nach einem Neustart des Pi.
+Trennen beendet die Verbindung und behält die Kopplung, Entfernen
+vergisst das Gerät; ein Controller, der seither mit einem anderen
+Rechner gekoppelt wurde, muss neu gekoppelt werden. Sein Licht zeigt die
+Farbe, die der Controller selbst wählt, bei manchen Nachbauten rot, denn
+TamXOs setzt keine: ruhig, solange er verbunden ist, blinkend, während
+er sucht oder auf das Koppeln wartet.
+
+Ein verbundener Controller ist ein Gamepad für Programme, die nach einem
+fragen (ADR 0162): `bt` zeigt ihn als `gamepad 0`, und `start
+/programs/pad.tmxl` in einem Shell-Fenster des Desktops öffnet ein
+Fenster, das seine Sticks, Trigger und Knöpfe zeigt und jede Änderung
+ins Log des Programms schreibt (`log <id>`). Bis zu vier Controller
+gehen zugleich, nummeriert von 0 bis 3 in der Reihenfolge, in der sie
+sich verbinden; ein Programm, das nicht fragte, bekommt nichts von ihnen
+([programs.md](programs.md)). `bt hid <adresse>` zeigt den
+Report-Deskriptor eines Controllers und seinen letzten Bericht, was bei
+einem Nachbau hilft, dessen Knöpfe falsch herauskommen.
+
+Für andere Geräte sichtbar ist der Pi nur zwei Minuten nach Koppeln oder
+`bt pair`, im Kopplungsfenster; außerhalb davon dürfen sich nur
+gekoppelte Geräte verbinden, und jede andere Verbindung und jedes
+Koppeln wird abgelehnt. Die Schlüssel der gekoppelten Geräte bleiben in
+`/etc/bt-bonds`, das nur das System und Admins lesen.
+
 ## Die serielle Konsole (optional)
 
 Bevor der Desktop erscheint, gehen die Boot-Zeilen nur an die serielle
@@ -177,7 +238,9 @@ Sie braucht einen USB-Seriell-Adapter für 3,3 Volt:
 - seine Sendeleitung an Pin 10 (RX des Pi).
 
 Ein Terminalprogramm auf dem PC öffnet den Anschluss des Adapters mit
-115200 Baud, 8 Bit, ohne Parität.
+115200 Baud, 8 Bit, ohne Parität. Seit 1.30.0 bedient die Mini-UART des
+Pi diese Pins, und seine PL011 gehört dem Bluetooth-Chip; Kabel und
+Einstellungen bleiben.
 
 ## TamXOs aktualisieren
 
@@ -208,7 +271,8 @@ die Dateien auf der Karte gehen verloren. Sie vorher sichern, mit `scp`
 oder auf einen USB-Stick.
 
 `config.txt` sagt der Firmware, wohin sie den Kernel lädt, und gibt der
-seriellen Konsole die Pins der Stiftleiste:
+seriellen Konsole die Pins der Stiftleiste, die PL011 dem
+Bluetooth-Chip:
 
 ```
 arm_64bit=1
@@ -216,10 +280,33 @@ kernel=tamxos-pi.img
 kernel_address=0x200000
 device_tree_address=0x100000
 enable_uart=1
-dtoverlay=disable-bt
 disable_overscan=1
 hdmi_force_hotplug=1
 ```
+
+**Von vor 1.30.0:** Die alte `config.txt` der Karte hat noch die Zeile
+`dtoverlay=disable-bt`, die Bluetooth aus hält. Beim ersten Start findet
+der neue Kernel die Datei so, wie ein früheres `tamxlc sdcard` sie
+schrieb, schreibt den Text oben und behält die alte als
+`/boot/config.bak`; `bt` sagt, dass Bluetooth nach dem nächsten
+Neustart kommt, also noch einmal neu starten. Eine von Hand geänderte
+`config.txt` bleibt, wie sie ist: die Zeile `dtoverlay=disable-bt` selbst
+entfernen, dann neu starten.
+
+Der Bluetooth-Chip läuft besser mit dem Patch seines Herstellers, der
+einer älteren Karte fehlt. Er kommt von der Boot-Partition eines neuen
+Karten-Images oder aus `build\pi-firmware` nach `scripts\pi-firmware.ps1`
+(`BCM4345C5.hcd` für den Pi 400, `BCM4345C0.hcd` für den Pi 4 Model B)
+und auf die Karte wie der Kernel:
+
+```
+scp -O BCM4345C5.hcd tam@<Adresse>:
+ssh tam@<Adresse> cp /BCM4345C5.hcd /boot/BCM4345C5.hcd
+ssh tam@<Adresse> bt on
+```
+
+`bt on` startet den Chip mit dem Patch neu; `bt` zeigt danach
+`patch /boot/BCM4345C5.hcd loaded`.
 
 ## Die Karte selbst bauen
 
@@ -307,4 +394,5 @@ Adresse, Schritt 3 und 4 wiederholen.
 | `df` zeigt nur etwa 1 GiB | die Karte trug schon vor diesem Start Dateien von TamXOs, oder hinter der Partition von TamXOs liegt etwas; TamXOs lässt nur eine leere Partition am Ende der Karte wachsen |
 | `ssh` wird abgewiesen | der Zugang ist zu: `access ssh on`; und tam braucht ein Passwort (`passwd`) oder einen Schlüssel |
 | wirre Zeichen auf der seriellen Konsole | das Terminal steht nicht auf 115200 Baud, oder der Adapter ist für 5 Volt |
+| `bt` sagt `failed at …: no answer from the chip` | `bt on` versucht es noch einmal; nach einem Update von vor 1.30.0 braucht die Karte ihren Neustart für die neue `config.txt` |
 | nach einer Weile wird alles dreimal langsamer | `firmware` zeigt den Takt und seine Drosselung: `under-voltage` will ein stärkeres Netzteil (5,1 V, 3 A) oder die Soundkarte an einem Hub mit eigener Versorgung, die Temperaturgrenze mehr Luft |

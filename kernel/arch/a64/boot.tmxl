@@ -12,6 +12,7 @@ use "../../proc.tmxl"
 use "../../tamxl/run.tmxl"
 use "../../pci.tmxl"
 use "../../sdhci.tmxl"
+use "../../btcore.tmxl"
 use "pcie.tmxl"
 
 -- The most the kernel reads of the tree the loader hands over.
@@ -33,6 +34,9 @@ const A64_RAMFB_XRGB8888: u32 = 0x34325258
 const A64_CLOCK_EMMC2: u32 = 12
 const A64_CLOCK_EMMC: u32 = 1
 const A64_CLOCK_ARM: u32 = 3
+-- The firmware's clock of the PL011s, and what the Pi 4 family's firmware sets it to when it does not say.
+const A64_CLOCK_UART: u32 = 2
+const A64_UART_HZ: u64 = 48000000
 
 static a64_info : BootInfo
 static a64_dtb : u64
@@ -432,8 +436,96 @@ proc arch_boot_interrupts() in boot
     end
     serterm_listen(a64_uart_read)
     serial_line("kernel: the serial port is the console")
+    if a64_gic_ok then a64_bt_boot() end
     cpu.sti()
     serial_line("kernel: interrupts enabled")
+end
+
+-- True when the node's status is okay or it has none.
+proc a64_node_okay(node: u64) -> bool in boot
+    var len: u64 = 0
+    return fdt_prop(node, "status", &len) == FDT_NONE or fdt_has_string(node, "status", "okay")
+end
+
+-- The index of name in the string list prop of node, FDT_NONE when it is not there.
+proc a64_string_index(node: u64, prop: str, name: str) -> u64 in boot
+    var len: u64 = 0
+    at = fdt_prop(node, prop, &len)
+    if node == FDT_NONE or at == FDT_NONE then return FDT_NONE end
+    p = fdt_ptr(at)
+    var i: u64 = 0
+    var k: u64 = 0
+    while i < len do
+        var e = i
+        while e < len and p[e] != 0 do e += 1 end
+        if e - i == name.len then
+            var same = true
+            for j in 0 .. name.len do
+                if p[i + j] != name.bytes[j] then same <- false end
+            end
+            if same then return k end
+        end
+        i <- e + 1
+        k += 1
+    end
+    return FDT_NONE
+end
+
+-- The Bluetooth part of the Pi's radio chip (M125, ADR 0159): the bluetooth node of a PL011 that is not the console, its interrupt attached; the firmware's GPIO line named BT_ON, the GPIO block, the UART's clock from the mailbox, the rate the node allows and the address the firmware wrote into it go to btcore.tmxl; a node the tree keeps off is named too.
+proc a64_bt_boot() in boot
+    var node = fdt_find_compatible("brcm,bcm43438-bt", FDT_NONE)
+    var found = FDT_NONE
+    var seen = false
+    while node != FDT_NONE and found == FDT_NONE do
+        seen <- true
+        uart = fdt_parent(node)
+        if uart != FDT_NONE and uart != fdt_stdout() and fdt_has_string(uart, "compatible", "arm,pl011") and a64_node_okay(node) and a64_node_okay(uart) then found <- node end
+        node <- fdt_find_compatible("brcm,bcm43438-bt", node)
+    end
+    if found == FDT_NONE then
+        if seen then
+            bt_offer_off()
+            serial_line("bt: the device tree keeps the radio's bluetooth off")
+        end
+        return
+    end
+    uart = fdt_parent(found)
+    var base: u64 = 0
+    var size: u64 = 0
+    var gpio: u64 = 0
+    var gsize: u64 = 0
+    var edge = false
+    irq = fdt_irq(uart, 0, &edge)
+    gnode = fdt_find_compatible("brcm,bcm2711-gpio", FDT_NONE)
+    line = a64_string_index(fdt_find_compatible("raspberrypi,firmware-gpio", FDT_NONE), "gpio-line-names", "BT_ON")
+    if not fdt_reg(uart, 0, &base, &size) or gnode == FDT_NONE or not fdt_reg(gnode, 0, &gpio, &gsize) or irq == FDT_NONE or line == FDT_NONE then
+        serial_line("bt: the radio's node lacks its uart, its interrupt, the gpio block or the line BT_ON")
+        return
+    end
+    var clock = a64_mbox_clock(A64_CLOCK_UART)
+    if clock == 0 then clock <- A64_UART_HZ end
+    rate = fdt_prop_u32(found, "max-speed", 115200)
+    var len: u64 = 0
+    at = fdt_prop(found, "local-bd-address", &len)
+    var addr: @u8 = 0
+    if at != FDT_NONE and len == 6 then addr <- fdt_ptr(at) end
+    if not a64_gic_attach(irq, btu_irq) then
+        serial_line("bt: the radio's interrupt cannot be attached")
+        return
+    end
+    btu_quiet(base)
+    a64_gic_enable(irq, edge)
+    bt_offer(base, gpio, clock, rate, line, irq, addr)
+    a64_put_range("bt: radio on the pl011 at ", base, size)
+    serial_puts("bt: irq ")
+    serial_put_dec(irq)
+    serial_puts(", BT_ON is the firmware's gpio line ")
+    serial_put_dec(line)
+    serial_puts(", uart clock ")
+    serial_put_dec(clock)
+    serial_puts(" Hz, up to ")
+    serial_put_dec(rate)
+    serial_line(" baud")
 end
 
 -- Hands faults in programs and the timer's steps to the process table once it exists, lets programs use floating point and has the compiler generate their code for aarch64.

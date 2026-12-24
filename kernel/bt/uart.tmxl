@@ -1,0 +1,225 @@
+-- The Raspberry Pi's Bluetooth UART, the H4 transport of the domain bt (M125, ADR 0159): the PL011 that the radio's node names, on GPIO 30 to 33 with CTS and RTS, whose receive interrupt moves the bytes into a ring that the domain drains through H4; the pins, the clock and the rate come from the device tree and the firmware.
+
+use "bt.tmxl"
+use "h4.tmxl"
+use "../irq.tmxl"
+
+-- The PL011's registers as u32 indices: data, flags, the rate's integer and fraction, line control, control, the FIFO levels, the interrupt mask, the masked interrupts and their clear.
+const BTU_DR: u64 = 0
+const BTU_FR: u64 = 6
+const BTU_IBRD: u64 = 9
+const BTU_FBRD: u64 = 10
+const BTU_LCRH: u64 = 11
+const BTU_CR: u64 = 12
+const BTU_IFLS: u64 = 13
+const BTU_IMSC: u64 = 14
+const BTU_ICR: u64 = 17
+-- Flags: the UART busy sending, the receive FIFO empty, the transmit FIFO full.
+const BTU_FR_BUSY: u32 = 0x08
+const BTU_FR_RXFE: u32 = 0x10
+const BTU_FR_TXFF: u32 = 0x20
+-- Eight data bits with the FIFOs; the UART with its transmitter, receiver, RTS and CTS, or with RTS held off; receive and receive timeout interrupts; every interrupt cleared; the FIFOs' levels at half.
+const BTU_LCRH_8_FIFO: u32 = 0x70
+const BTU_CR_ON: u32 = 0xC301
+const BTU_CR_HELD: u32 = 0x0301
+const BTU_RX_INTS: u32 = 0x50
+const BTU_ALL_INTS: u32 = 0x7FF
+const BTU_IFLS_HALF: u32 = 0x12
+-- A received byte's error bits: framing, parity, break, overrun.
+const BTU_DR_ERRORS: u32 = 0xF00
+-- The GPIO block's function selects of pins 30 to 39 and the BCM2711's pull registers of pins 16 to 31 and 32 to 47, as u32 indices.
+const BTU_GPFSEL3: u64 = 3
+const BTU_PULL1: u64 = 58
+const BTU_PULL2: u64 = 59
+-- Function alt3 gives pins 30 to 33 to the PL011 as CTS, RTS, TXD and RXD; the BCM2711's pull-up.
+const BTU_ALT3: u32 = 7
+const BTU_PULL_UP: u32 = 1
+-- The ring of received bytes, the spins a byte to send may wait for room, the spins the UART may stay busy before a new rate.
+const BTU_RING: u64 = 4096
+const BTU_TX_SPINS: u64 = 4000000
+const BTU_BUSY_SPINS: u64 = 1000000
+
+-- Received bytes: the interrupt appends at head, the domain takes at tail, both count bytes and the slot is the count modulo BTU_RING.
+record BtuRing
+    head   : u64
+    tail   : u64
+    lost   : u64
+    errors : u64
+    irqs   : u64
+    data   : [u8; 4096]
+end
+
+-- The ring is filled by the interrupt on the first core and drained in the domain, so its words go through atomics and the bytes are written before head moves.
+static btu_ring : BtuRing shared
+-- The PL011's registers for the interrupt, 0 until the domain started it.
+static btu_irq_base : u64 shared
+
+static btu_base : u64 in bt
+static btu_gpio : u64 in bt
+static btu_clock : u64 in bt
+static btu_rate : u64 in bt
+static btu_rx : H4Rx in bt
+static btu_tx_stuck : u64 in bt
+-- RTS stays off while the chip powers up: a Broadcom chip that finds its CTS asserted then starts in autobaud mode, where it answers only Reset and Download Minidriver.
+static btu_held : bool in bt
+
+-- The receive interrupt: every byte in the FIFO into the ring, bytes beyond a full ring and bytes the UART marked counted; the FIFO's interrupt is cleared first, so a byte that arrives meanwhile raises it again.
+proc btu_irq() in irq
+    base = atomic.load(&btu_irq_base)
+    if base == 0 then return end
+    u = trust mmio@u32 base
+    u[BTU_ICR] <- BTU_RX_INTS
+    r = &btu_ring
+    atomic.add(&r.irqs, 1)
+    while u[BTU_FR] & BTU_FR_RXFE == 0 do
+        d = u[BTU_DR]
+        if d & BTU_DR_ERRORS != 0 then atomic.add(&r.errors, 1) end
+        head = atomic.load(&r.head)
+        if head - atomic.load(&r.tail) < BTU_RING then
+            r.data[head % BTU_RING] <- (d & 0xFF) as u8
+            atomic.store(&r.head, head + 1)
+        else
+            atomic.add(&r.lost, 1)
+        end
+    end
+    irq_wake()
+end
+
+-- Masks and clears every interrupt of the PL011 at base, which the firmware may have left on, before its line is enabled at the GIC; until btu_start the handler does not touch it.
+proc btu_quiet(base: u64) in boot
+    u = trust mmio@u32 base
+    u[BTU_IMSC] <- 0
+    u[BTU_ICR] <- BTU_ALL_INTS
+end
+
+-- The PL011 at base, the GPIO block at gpio and the UART's clock in Hz for the transport; the interrupt stays off until btu_start.
+proc btu_set(base: u64, gpio: u64, clock: u64) in bt
+    btu_base <- base
+    btu_gpio <- gpio
+    btu_clock <- clock
+end
+
+-- Gives pins 30 to 33 to the PL011, CTS and RXD with their pull-ups; the old function select of pins 30 to 39 for the log.
+proc btu_pins() -> u32 in bt
+    g = trust mmio@u32 btu_gpio
+    old = g[BTU_GPFSEL3]
+    var sel = old & ~(0xFFF as u32)
+    for k in 0 .. 4 do sel <- sel | BTU_ALT3 << (k * 3) end
+    g[BTU_GPFSEL3] <- sel
+    -- Pin 30 (CTS) is bits 28 and 29 of the second pull register, pin 33 (RXD) bits 2 and 3 of the third; 31 and 32 have none.
+    g[BTU_PULL1] <- (g[BTU_PULL1] & ~(0xF0000000 as u32)) | BTU_PULL_UP << 28
+    g[BTU_PULL2] <- (g[BTU_PULL2] & ~(0xF as u32)) | BTU_PULL_UP << 2
+    return old
+end
+
+-- The divisor of rate at the UART's clock in 64ths, 0 for a rate the PL011 cannot make.
+proc btu_divisor(clock: u64, rate: u64) -> u64 in any
+    if rate == 0 or clock == 0 then return 0 end
+    d = (clock * 4 + rate / 2) / rate
+    if d < 64 or d >> 6 > 0xFFFF then return 0 end
+    return d
+end
+
+-- Sets the rate: the UART stops once its last byte went out, its FIFOs empty, the divisor and the line control go in, and it runs again; false for a rate its clock cannot make.
+proc btu_set_rate(rate: u64) -> bool in bt
+    if btu_base == 0 then return false end
+    d = btu_divisor(btu_clock, rate)
+    if d == 0 then return false end
+    u = trust mmio@u32 btu_base
+    var spins: u64 = 0
+    while u[BTU_FR] & BTU_FR_BUSY != 0 and spins < BTU_BUSY_SPINS do spins += 1 end
+    u[BTU_CR] <- 0
+    u[BTU_LCRH] <- 0
+    u[BTU_IBRD] <- (d >> 6) as u32
+    u[BTU_FBRD] <- (d & 0x3F) as u32
+    u[BTU_LCRH] <- BTU_LCRH_8_FIFO
+    if btu_held then u[BTU_CR] <- BTU_CR_HELD else u[BTU_CR] <- BTU_CR_ON end
+    btu_rate <- rate
+    return true
+end
+
+-- Starts the transport at rate: the pins, the UART, its receive interrupt, the ring and the receiver emptied, and the operations handed to the stack; false without a UART or a rate it can make.
+proc btu_start(rate: u64) -> bool in bt
+    if btu_base == 0 or btu_gpio == 0 then return false end
+    old = btu_pins()
+    var n = bt_text(0, "bt: gpio 30 to 33 had the functions ")
+    for k in 0 .. 4 do
+        if k > 0 then n <- bt_text(n, ",") end
+        n <- bt_text_dec(n, ((old >> (k * 3)) & 7) as u64)
+    end
+    n <- bt_text(n, ", now alt3 for the pl011")
+    bt_log(n)
+    u = trust mmio@u32 btu_base
+    u[BTU_IMSC] <- 0
+    if not btu_set_rate(rate) then return false end
+    u[BTU_IFLS] <- BTU_IFLS_HALF
+    u[BTU_ICR] <- BTU_ALL_INTS
+    btu_flush()
+    atomic.store(&btu_irq_base, btu_base)
+    u[BTU_IMSC] <- BTU_RX_INTS
+    bt_use(btu_send, btu_poll, btu_set_rate, btu_flush, btu_hold, BT_TR_UART)
+    return true
+end
+
+-- Holds RTS off, the chip's CTS, while it powers up, or gives RTS and CTS back to the UART; the rate stays.
+proc btu_hold(hold: bool) in bt
+    btu_held <- hold
+    if btu_base != 0 and btu_rate != 0 then btu_set_rate(btu_rate) end
+end
+
+-- Forgets the bytes received so far and the packet under way.
+proc btu_flush() in bt
+    r = &btu_ring
+    atomic.store(&r.tail, atomic.load(&r.head))
+    h4_rx_reset(&btu_rx)
+end
+
+-- Puts one byte into the transmit FIFO once it has room; false when the chip held CTS for BTU_TX_SPINS.
+proc btu_put(u: mmio@u32, c: u8) -> bool in bt
+    var spins: u64 = 0
+    while u[BTU_FR] & BTU_FR_TXFF != 0 do
+        spins += 1
+        if spins > BTU_TX_SPINS then return false end
+        cpu.pause()
+    end
+    u[BTU_DR] <- c as u32
+    return true
+end
+
+-- Sends a packet of an H4 type with its n bytes.
+proc btu_send(kind: u8, p: @u8, n: u64) -> bool in bt
+    if btu_base == 0 then return false end
+    u = trust mmio@u32 btu_base
+    var ok = btu_put(u, kind)
+    var i: u64 = 0
+    while ok and i < n do
+        ok <- btu_put(u, p[i])
+        i += 1
+    end
+    if not ok then btu_tx_stuck += 1 end
+    return ok
+end
+
+-- Takes the bytes the interrupt moved into the ring through H4 and hands each packet to the stack.
+proc btu_poll() in bt
+    r = &btu_ring
+    head = atomic.load(&r.head)
+    var tail = atomic.load(&r.tail)
+    while tail != head do
+        c = r.data[tail % BTU_RING]
+        tail += 1
+        atomic.store(&r.tail, tail)
+        if h4_rx_byte(&btu_rx, c) == H4_PACKET then bt_packet(btu_rx.kind, &btu_rx.buf[0], btu_rx.len) end
+    end
+end
+
+-- Copies the transport's counts for the shell: junk and packets too long from H4, bytes lost and marked from the ring, packets that did not go out, and the PL011's flags.
+proc btu_info(out: @BtInfo) in bt
+    r = &btu_ring
+    out.junk <- btu_rx.junk
+    out.long <- btu_rx.long
+    out.lost <- atomic.load(&r.lost)
+    out.errors <- atomic.load(&r.errors)
+    out.stuck <- btu_tx_stuck
+    if btu_base != 0 then out.flags <- (trust mmio@u32 btu_base)[BTU_FR] as u64 end
+end

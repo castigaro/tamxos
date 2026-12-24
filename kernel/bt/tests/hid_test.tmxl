@@ -1,0 +1,135 @@
+-- Host test of hid.tmxl (M125, ADR 0162): a paired device with a report descriptor laid out as the DualShock 4's and Sony's Device ID becomes a pad read by its descriptor, one with the class of a gamepad and no descriptor a pad read by the DualShock 4's layout, a keyboard and a mouse none; input reports become a state for the first core once they change it, and only those of the interrupt channel with HID's input header; reports cut off and of an ID not declared are counted as not read; a pad's end is taken once and frees its slot; a fifth pad gets none; the last report is kept for bt hid.
+
+use "radio.tmxl"
+use "../../arch/test/arch.tmxl"
+
+const DS4_DESC: str = "\x05\x01\x09\x05\xa1\x01\x85\x01\x09\x30\x09\x31\x09\x32\x09\x35\x15\x00\x26\xff\x00\x75\x08\x95\x04\x81\x02\x09\x39\x15\x00\x25\x07\x35\x00\x46\x3b\x01\x65\x14\x75\x04\x95\x01\x81\x42\x65\x00\x05\x09\x19\x01\x29\x0e\x15\x00\x25\x01\x75\x01\x95\x0e\x81\x02\x06\x00\xff\x09\x20\x75\x06\x95\x01\x81\x02\x05\x01\x09\x33\x09\x34\x15\x00\x26\xff\x00\x75\x08\x95\x02\x81\x02\x06\x00\xff\x85\x11\x09\x20\x95\x4d\x81\x02\x09\x21\x91\x02\x85\x05\x09\x22\x95\x1f\xb1\x02\xc0"
+const MOUSE_DESC: str = "\x05\x01\x09\x02\xa1\x01\x09\x01\xa1\x00\x05\x09\x19\x01\x29\x03\x15\x00\x25\x01\x95\x03\x75\x01\x81\x02\x95\x01\x75\x05\x81\x03\x05\x01\x09\x30\x09\x31\x15\x81\x25\x7f\x75\x08\x95\x02\x81\x06\xc0\xc0"
+-- Input reports with HID's header: the DualShock 4's report 0x01 with cross pressed and the left stick full left, the same with nothing pressed, its report 0x11 with triangle.
+const REP_CROSS: str = "\xa1\x01\x00\x80\x80\x80\x28\x00\x00\x00\x00"
+const REP_REST: str = "\xa1\x01\x80\x80\x80\x80\x08\x00\x00\x00\x00"
+const REP_FULL: str = "\xa1\x11\xc0\x00\x80\x80\x80\x80\x88\x00\x00\x00\x00\x00\x00"
+
+static key : [u8; 16] in bt
+static addr : [u8; 6] in bt
+static logbuf : [u8; 4096] in bt
+static big : [u8; 100] in bt
+static desc : [u8; 1024] in bt
+static rep : [u8; 64] in bt
+
+-- Pairs device k with the class, the Device ID's vendor and the report descriptor of n bytes at p; its entry.
+proc paired(k: u64, class: u64, vid: u64, p: @u8, n: u64) -> u64 in bt
+    dev_addr(&addr[0], k)
+    i = bt_bond_add(&addr[0], &key[0], 4)
+    bt_bonds[i].class <- class
+    bt_bonds[i].vid <- vid
+    if n > 0 then bt_bond_set_hid(i, p, n) end
+    return i
+end
+
+-- Hands the report to device i on the interrupt channel.
+proc report(i: u64, r: str) in bt
+    bt_hid_data(i, true, &r.bytes[0], r.len)
+end
+
+proc logged(t: str) -> bool in bt
+    n = klog_take(&logbuf[0], 4096)
+    var k: u64 = 0
+    while k + t.len <= n do
+        if bt_bytes_same(&logbuf[k], &t.bytes[0], t.len) then return true end
+        k += 1
+    end
+    return false
+end
+
+proc t_main() -> u64 in bt
+    dd = DS4_DESC
+    md = MOUSE_DESC
+    var st: PadState
+    var there = false
+    -- 1: Sony's controller with its descriptor takes slot 0, read by the descriptor with the DualShock 4's buttons, and says so; nothing waits yet.
+    a = paired(0, 0x002508, 0x054C, &dd.bytes[0], dd.len)
+    bt_hid_up(a)
+    if bt_pad_of(a) != 0 or bt_pads[0].map.kind != HP_KIND_DESC or not bt_pads[0].map.ds4 or bt_pads_waiting() then return 1 end
+    if not logged("a gamepad, read by its report descriptor with the DualShock 4's buttons") then return 1 end
+    if bt_pump(1) & BT_WANT_PAD != 0 then return 1 end
+    -- 2: a report that changes the state waits for the first core, which takes it once; cross is south, the stick full left.
+    report(a, REP_CROSS)
+    if bt_pads[0].read != 1 or not bt_pads_waiting() or bt_pump(2) & BT_WANT_PAD == 0 then return 2 end
+    if not bt_pad_take(0, &st, &there) or not there or st.buttons != PAD_SOUTH or st.lx != -32767 or st.hat != PAD_HAT_NONE then return 2 end
+    if bt_pad_take(0, &st, &there) or bt_pads_waiting() or bt_pump(3) & BT_WANT_PAD != 0 then return 2 end
+    -- 3: the same report again is read but changes nothing; another one does.
+    report(a, REP_CROSS)
+    if bt_pads[0].read != 2 or bt_pads_waiting() then return 3 end
+    report(a, REP_REST)
+    if not bt_pad_take(0, &st, &there) or st.buttons != 0 or st.lx != 128 then return 3 end
+    -- 4: the control channel's data, a report without the input header, the header alone, one cut off and one of an ID not declared change no state; the last two count as not read; all count as reports.
+    r4 = REP_CROSS
+    before = bt_bonds[a].reports
+    bt_hid_data(a, false, &r4.bytes[0], r4.len)
+    mem.copy(&big[0], &r4.bytes[0], r4.len)
+    big[0] <- 0xA2
+    bt_hid_data(a, true, &big[0], r4.len)
+    bt_hid_data(a, true, &r4.bytes[0], 1)
+    if bt_pads[0].read != 3 or bt_pads[0].unread != 0 or bt_pads_waiting() then return 4 end
+    bt_hid_data(a, true, &r4.bytes[0], 2)
+    big[0] <- 0xA1
+    big[1] <- 0x07
+    bt_hid_data(a, true, &big[0], r4.len)
+    if bt_pads[0].unread != 2 or bt_pads_waiting() or bt_bonds[a].reports != before + 5 then return 4 end
+    -- 5: the full report 0x11 by the DualShock 4's layout: triangle.
+    report(a, REP_FULL)
+    if not bt_pad_take(0, &st, &there) or st.buttons != PAD_NORTH then return 5 end
+    -- 6: a gamepad by its class without a descriptor or Device ID reads by the DualShock 4's layout; a keyboard without one and a mouse with its descriptor are no pads, their reports only counted.
+    b = paired(1, 0x002508, BT_NO_DEV, &dd.bytes[0], 0)
+    bt_hid_up(b)
+    if bt_pad_of(b) != 1 or bt_pads[1].map.kind != HP_KIND_DS4 or not logged("the DualShock 4's layout") then return 6 end
+    report(b, REP_CROSS)
+    if not bt_pad_take(1, &st, &there) or st.buttons != PAD_SOUTH then return 6 end
+    c = paired(2, 0x002540, BT_NO_DEV, &dd.bytes[0], 0)
+    bt_hid_up(c)
+    m = paired(3, 0x002580, 0x046D, &md.bytes[0], md.len)
+    bt_hid_up(m)
+    report(c, REP_CROSS)
+    report(m, REP_CROSS)
+    if bt_pad_of(c) != BT_NO_DEV or bt_pad_of(m) != BT_NO_DEV or bt_bonds[c].reports != 1 or bt_pads_waiting() then return 6 end
+    -- 7: a pad's end waits for the first core, which takes it once and frees the slot; its reports are not read after it.
+    read7 = bt_pads[0].read
+    bt_hid_down(a)
+    report(a, REP_CROSS)
+    if bt_pads[0].read != read7 or not bt_pads_waiting() or bt_pump(4) & BT_WANT_PAD == 0 then return 7 end
+    if not bt_pad_take(0, &st, &there) or there or st.buttons != 0 or bt_pad_of(a) != BT_NO_DEV or bt_pads[0].used then return 7 end
+    if bt_pad_take(0, &st, &there) or bt_pads_waiting() then return 7 end
+    -- 8: back before its end was taken, a pad keeps its slot and its end is not given.
+    bt_hid_up(a)
+    bt_hid_down(a)
+    bt_hid_up(a)
+    if bt_pad_of(a) != 0 or bt_pads_waiting() then return 8 end
+    -- 9: four pads fill the slots; a fifth is not read and the log says so.
+    d4 = paired(4, 0x002508, 0x054C, &dd.bytes[0], dd.len)
+    d5 = paired(5, 0x002508, 0x054C, &dd.bytes[0], dd.len)
+    bt_hid_up(d4)
+    if bt_pad_of(d4) != 2 then return 9 end
+    klog_take(&logbuf[0], 4096)
+    bt_hid_up(d5)
+    d6 = paired(6, 0x002508, 0x054C, &dd.bytes[0], dd.len)
+    bt_hid_up(d6)
+    if bt_pad_of(d5) != 3 or bt_pad_of(d6) != BT_NO_DEV or not logged("a fifth gamepad is not read") then return 9 end
+    -- 10: bt hid's copy: the descriptor whole, the last report's first 64 bytes and its whole length.
+    var dn: u64 = 0
+    var rn: u64 = 0
+    mem.set(&big[0], 0x5A, 100)
+    big[0] <- 0xA1
+    bt_hid_data(d4, true, &big[0], 100)
+    if not bt_hid_copy(d4, &desc[0], &dn, &rep[0], &rn) or dn != dd.len or desc[dn - 1] != 0xC0 or rn != 100 or rep[0] != 0xA1 or rep[63] != 0x5A or bt_hid_last_rep[5 * BT_HID_LAST] == 0x5A then return 10 end
+    if bt_hid_copy(7, &desc[0], &dn, &rep[0], &rn) then return 10 end
+    return 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter bt do
+        r <- t_main()
+    end
+    return r
+end

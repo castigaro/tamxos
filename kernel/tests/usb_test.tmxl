@@ -7,7 +7,7 @@ const NONE: u64 = 0xFFFFFFFFFFFFFFFF
 const DEVS: u64 = 14
 const CFG: u64 = 128
 const LOG_CAP: u64 = 16384
-const REQ_CAP: u64 = 1024
+const REQ_CAP: u64 = 2048
 
 -- Fake devices: 0 keyboard, 1 tablet, 2 hub, 3 mouse, 4 storage, 5 stalls, 6 keyboard behind the hub, 7 super-speed keyboard, 8 super-speed stick, 9 mouse with a keyboard interface, 10 keyboard with a touchpad, 11 Razer-style mouse, 12 gaming mouse with report IDs, 13 mouse without boot protocol.
 const KBD: u64 = 0
@@ -31,6 +31,10 @@ record Req
     req   : u64
     value : u64
     index : u64
+    len   : u64
+    -- The order of the call among all calls of the fake controller, and the slot's state then: 0 enabled, 1 default, 2 addressed.
+    seq   : u64
+    state : u64
 end
 
 static dev_speed : [u64; 14] in usb
@@ -88,8 +92,28 @@ static hub_set_slot : u64 in usb
 static hub_set_ports : u64 in usb
 static hub_set_ttt : u64 in usb
 static hub_set_mtt : bool in usb
+-- The order of the calls of the fake controller: per slot of its last Address Device with and without BSR and of its Evaluate Context, the count of those with BSR, its state and the clock of its first Address Device.
+static seq : u64 in usb
+static slot_bsr_seq : [u64; 32] in usb
+static slot_addr_seq : [u64; 32] in usb
+static slot_mps_seq : [u64; 32] in usb
+static slot_bsrs : [u64; 32] in usb
+static slot_state : [u64; 32] in usb
+static slot_addr_at : [u64; 32] in usb
+-- The clock of each root port's last reset, of a hub port's last SET_FEATURE(PORT_RESET), of its last cleared C_PORT_RESET and of the hub's last PORT_POWER.
+static reset_at : [u64; 9] in usb
+static hub_reset_at : [u64; 5] in usb
+static hub_reset_done_at : [u64; 5] in usb
+static hub_power_at : u64 in usb
+-- A connection that bounces: the next reads of root port flap_port or hub port hflap_port toggle until flap_n or hflap_n runs out, the clock of the last toggle kept.
+static flap_port : u64 in usb
+static flap_n : u64 in usb
+static flap_at : u64 in usb
+static hflap_port : u64 in usb
+static hflap_n : u64 in usb
+static hflap_at : u64 in usb
 
-static reqs : [Req; 1024] in usb
+static reqs : [Req; 2048] in usb
 static req_n : u64 in usb
 
 static clock : u64 in usb
@@ -291,10 +315,16 @@ proc f_ports(c: u64) -> u64 in usb
 end
 
 proc f_connected(c: u64, port: u64) -> bool in usb
+    if port == flap_port and flap_n > 0 then
+        flap_n <- flap_n - 1
+        flap_at <- clock
+        return flap_n % 2 == 0
+    end
     return root_dev[port] != NONE
 end
 
 proc f_port_reset(c: u64, port: u64) -> u64 in usb
+    reset_at[port] <- clock
     if root_dev[port] == NONE then return 0 end
     return dev_speed[root_dev[port]]
 end
@@ -308,6 +338,7 @@ end
 proc f_slot_enable(c: u64) -> u64 in usb
     next_slot <- next_slot + 1
     slot_dev[next_slot] <- NONE
+    slot_state[next_slot] <- 0
     return next_slot
 end
 
@@ -315,11 +346,22 @@ proc f_slot_disable(c: u64, slot: u64) in usb
     slot_disabled[slot] <- true
 end
 
-proc f_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slot: u64, tt_port: u64) -> bool in usb
+-- Address Device: with bsr the slot enters the Default state, else the device at late_route takes no SET_ADDRESS while late_fails lasts.
+proc f_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slot: u64, tt_port: u64, bsr: bool) -> bool in usb
+    seq <- seq + 1
     r = route as u64
-    if r == late_route and root_port == late_root and late_fails > 0 then
-        late_fails <- late_fails - 1
-        return false
+    if slot_bsr_seq[slot] == 0 and slot_addr_seq[slot] == 0 then slot_addr_at[slot] <- clock end
+    if bsr then
+        slot_bsr_seq[slot] <- seq
+        slot_bsrs[slot] <- slot_bsrs[slot] + 1
+        slot_state[slot] <- 1
+    else
+        slot_addr_seq[slot] <- seq
+        if r == late_route and root_port == late_root and late_fails > 0 then
+            late_fails <- late_fails - 1
+            return false
+        end
+        slot_state[slot] <- 2
     end
     if r == 0 then
         slot_dev[slot] <- root_dev[root_port]
@@ -335,6 +377,8 @@ proc f_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slo
 end
 
 proc f_set_mps0(c: u64, slot: u64, mps: u64) -> bool in usb
+    seq <- seq + 1
+    slot_mps_seq[slot] <- seq
     slot_mps0[slot] <- mps
     return true
 end
@@ -351,7 +395,13 @@ proc hub_port_status(p: u64) -> u64 in usb
     var s: u64 = 0
     if hub_powered[p] then s <- s | 0x100 end
     d = hub_dev[p]
-    if d != NONE and hub_powered[p] then
+    var there = d != NONE and hub_powered[p]
+    if p == hflap_port and hflap_n > 0 and there then
+        hflap_n <- hflap_n - 1
+        hflap_at <- clock
+        there <- hflap_n % 2 == 0
+    end
+    if there then
         s <- s | 1
         if dev_speed[d] == 2 then s <- s | 0x200 end
         if dev_speed[d] == 3 then s <- s | 0x400 end
@@ -361,6 +411,7 @@ proc hub_port_status(p: u64) -> u64 in usb
 end
 
 proc f_control(c: u64, slot: u64, rt: u8, req: u8, value: u16, index: u16, buf: @u8, len: u64) -> i64 in usb
+    seq <- seq + 1
     if req_n < REQ_CAP then
         q = &reqs[req_n]
         q.slot <- slot
@@ -368,6 +419,9 @@ proc f_control(c: u64, slot: u64, rt: u8, req: u8, value: u16, index: u16, buf: 
         q.req <- req as u64
         q.value <- value as u64
         q.index <- index as u64
+        q.len <- len
+        q.seq <- seq
+        q.state <- slot_state[slot]
         req_n <- req_n + 1
     end
     d = slot_dev[slot]
@@ -403,7 +457,11 @@ proc f_control(c: u64, slot: u64, rt: u8, req: u8, value: u16, index: u16, buf: 
         return 4
     end
     if rt == 0x23 and req == 3 then
-        if v == 8 then hub_powered[p] <- true end
+        if v == 8 then
+            hub_powered[p] <- true
+            hub_power_at <- clock
+        end
+        if v == 4 then hub_reset_at[p] <- clock end
         if v == 4 and hub_dev[p] != NONE then
             hub_enabled[p] <- true
             hub_change[p] <- hub_change[p] | 0x10
@@ -411,6 +469,8 @@ proc f_control(c: u64, slot: u64, rt: u8, req: u8, value: u16, index: u16, buf: 
         return 0
     end
     if rt == 0x23 and req == 1 then
+        if v == 1 then hub_enabled[p] <- false end
+        if v == 20 then hub_reset_done_at[p] <- clock end
         if v >= 16 and v <= 20 then hub_change[p] <- hub_change[p] & ~(1 << (v - 16)) end
         return 0
     end
@@ -583,6 +643,38 @@ proc seen(slot: u64, rt: u64, req: u64, value: u64, index: u64) -> bool in usb
     return false
 end
 
+-- The index of the first request of a slot with these fields and length, NONE for none.
+proc req_at(slot: u64, rt: u64, req: u64, value: u64, len: u64) -> u64 in usb
+    for i in 0 .. req_n do
+        q = &reqs[i]
+        if q.slot == slot and q.rt == rt and q.req == req and q.value == value and q.len == len then return i end
+    end
+    return NONE
+end
+
+-- True when the device in slot was set up in order: with bsr Address Device with BSR, the first 8 bytes at the default address and Address Device, else Address Device and the first 8 bytes; then Evaluate Context when mps says so and the device descriptor at the new address.
+proc set_up_in_order(slot: u64, bsr: bool, mps: bool) -> bool in usb
+    first = req_at(slot, 0x80, 6, 0x0100, 8)
+    whole = req_at(slot, 0x80, 6, 0x0100, 18)
+    if first == NONE or whole == NONE or reqs[whole].state != 2 then return false end
+    f = reqs[first].seq
+    a = slot_addr_seq[slot]
+    if bsr then
+        if slot_bsrs[slot] != 1 or slot_bsr_seq[slot] >= f or f >= a or reqs[first].state != 1 then return false end
+    elif slot_bsrs[slot] != 0 or a >= f or reqs[first].state != 2 then
+        return false
+    end
+    var last = f
+    if a > last then last <- a end
+    if mps then
+        if slot_mps_seq[slot] <= last then return false end
+        last <- slot_mps_seq[slot]
+    elif slot_mps_seq[slot] != 0 then
+        return false
+    end
+    return reqs[whole].seq > last
+end
+
 proc seen_req(slot: u64, req: u64) -> bool in usb
     for i in 0 .. req_n do
         if reqs[i].slot == slot and reqs[i].req == req and reqs[i].rt != 0x80 and reqs[i].rt != 0xA3 then return true end
@@ -678,6 +770,9 @@ end
 proc t_part0() -> u64 in usb
     setup()
     changes <- 0xFF
+    -- The mouse behind the hub bounces when the hub powers its port.
+    hflap_port <- 1
+    hflap_n <- 5
     return 0
 end
 
@@ -715,6 +810,12 @@ proc t_part1() -> u64 in usb
     if slot_tt_slot[ms] != hs or slot_tt_port[ms] != 1 then return 22 end
     if slot_mps0[ks] != 64 or slot_mps0[ts] != 0 or slot_mps0[hs] != 0 then return 23 end
     if hub_set_slot != hs or hub_set_ports != 4 or hub_set_mtt or hub_set_ttt != 1 then return 24 end
+    -- The order of the setup: a full-speed keyboard whose endpoint 0 takes 64 bytes, a tablet, a hub and a low-speed mouse behind it, a high-speed disk.
+    if not set_up_in_order(ks, true, true) or not set_up_in_order(ts, true, false) or not set_up_in_order(hs, true, false) then return 137 end
+    if not set_up_in_order(ms, true, false) or not set_up_in_order(ds, true, false) then return 137 end
+    -- The hub's ports are reset only after their connections held still, and the mouse is addressed after the reset recovery.
+    if hflap_n != 0 or hub_reset_at[1] < hflap_at + USB_DEBOUNCE_STABLE or hub_reset_at[1] < hub_power_at + USB_DEBOUNCE_STABLE then return 138 end
+    if hub_reset_done_at[1] <= hub_reset_at[1] or slot_addr_at[ms] < hub_reset_done_at[1] + USB_RECOVERY_TICKS then return 138 end
 
     -- Requests: configuration, boot protocol, idle, and only the configuration for the storage device.
     if not seen(ks, 0x00, 9, 1, 0) or not seen(ts, 0x00, 9, 1, 0) then return 25 end
@@ -762,6 +863,8 @@ proc t_part1() -> u64 in usb
     if not log_has("usb: trying again on xhci0 port 5") or not log_has("usb: gave up on the device on xhci0 port 5") then return 127 end
     if usb_retry_find(0, USB_NONE, 5) != USB_NONE then return 128 end
     if next_slot != 9 or not slot_disabled[7] or not slot_disabled[8] or not slot_disabled[9] then return 129 end
+    -- The first two tries read the first descriptor at the default address, the last two address the device at once.
+    if not set_up_in_order(6, true, false) or not set_up_in_order(7, true, false) or not set_up_in_order(8, false, false) or not set_up_in_order(9, false, false) then return 139 end
     slot_buf[ks][0] <- 0x02
     slot_buf[ks][2] <- 0x04
     xhci_done(0, ks, 3, 8, true)
@@ -802,9 +905,11 @@ proc t_part1() -> u64 in usb
     t_storage()
     if slot_submits[ts] != 6 then return 47 end
 
-    -- Hot plug behind the hub: a keyboard on port 2 gets the hub's TT.
+    -- Hot plug behind the hub: a keyboard on port 2 gets the hub's TT, and its port is reset once its bouncing connection held still.
     hub_dev[2] <- KBD2
     hub_change[2] <- 1
+    hflap_port <- 2
+    hflap_n <- 5
     slot_buf[hs][0] <- 0x04
     xhci_done(0, hs, 3, 1, true)
     usb_poll()
@@ -815,6 +920,7 @@ proc t_part1() -> u64 in usb
     if not seen(hs, 0x23, 3, 4, 2) or hub_change[2] != 0 then return 50 end
     if slot_submits[hs] != 2 or attached_n != 4 then return 51 end
     if not line_is(5, "xhci0 port 3.2 keyboard 0627:0004 full") then return 52 end
+    if hflap_n != 0 or hub_reset_at[2] < hflap_at + USB_DEBOUNCE_STABLE or not set_up_in_order(k2, true, false) then return 140 end
 
     -- A repeated change on a root port with the same device keeps it.
     changes <- 1
@@ -835,14 +941,17 @@ proc t_part1() -> u64 in usb
     if usb_count() != 3 or usb_kind(2) != USB_KIND_NONE or usb_kind(3) != USB_KIND_NONE then return 59 end
     if not usb_selftest() then return 60 end
 
-    -- A super-speed keyboard plugged in later takes the first free entry.
+    -- A super-speed keyboard plugged in later takes the first free entry once its bouncing connection held still, and is addressed at once.
     root_dev[6] <- KBD3
     changes <- 1 << 5
+    flap_port <- 6
+    flap_n <- 5
     usb_poll()
     t_storage()
     if not log_has("usb: keyboard 0627:0005 on xhci0 port 6") then return 61 end
     k3 = slot_of(KBD3)
     if k3 != 11 or slot_speed[k3] != 4 or slot_mps0[k3] != 0 then return 62 end
+    if flap_n != 0 or reset_at[6] < flap_at + USB_DEBOUNCE_STABLE or not set_up_in_order(k3, false, false) then return 141 end
     if not line_is(2, "xhci0 port 6 keyboard 0627:0005 super") then return 63 end
     if usb_count() != 4 or attached_n != 5 or not usb_selftest() then return 64 end
 
@@ -1040,7 +1149,7 @@ proc t_part1() -> u64 in usb
     changes <- 1 << 7
     usb_poll()
     t_storage()
-    if not log_has("usb: setup failed for device on xhci0 port 8") or usb_retry_find(0, USB_NONE, 8) == USB_NONE then return 130 end
+    if not log_has("usb: setup failed for device on xhci0 port 8") or not log_has("usb: xhci0 port 8 stopped at the address") or usb_retry_find(0, USB_NONE, 8) == USB_NONE then return 130 end
     clock <- clock + USB_ATTACH_TICKS
     usb_poll()
     t_storage()
@@ -1063,6 +1172,8 @@ proc t_part1() -> u64 in usb
     usb_poll()
     t_storage()
     if not log_has("usb: setup failed for device on xhci0 port 3.3") then return 133 end
+    -- The failed device's port is disabled, so it cannot answer at address 0 beside the hub's next device.
+    if not seen(slot_of(HUB), 0x23, 1, 1, 3) or hub_enabled[3] then return 142 end
     h3 = usb_find_root(0, 3)
     if h3 == USB_NONE or usb_retry_find(0, h3, 3) == USB_NONE then return 134 end
     clock <- clock + USB_ATTACH_TICKS

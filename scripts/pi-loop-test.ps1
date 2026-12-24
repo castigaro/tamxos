@@ -84,9 +84,9 @@ Push-Location $root
 try {
     $boot = Join-Path $work "boot"
     $out = & $Tamxlc netboot tamxos-pi.toml --out $boot 2>&1 | Out-String
-    Check ($out -match "wrote .* \(config\.txt, the firmware and tamxos-pi\.img of \d+ bytes, for the Pi's start over the network\)" -and (Test-Path (Join-Path $boot "overlays\disable-bt.dtbo"))) "tamxlc netboot writes the boot files" $out
+    Check ($out -match "wrote .* \(config\.txt, the firmware and tamxos-pi\.img of \d+ bytes, for the Pi's start over the network\)" -and (Test-Path (Join-Path $boot "BCM4345C5.hcd"))) "tamxlc netboot writes the boot files" $out
     $config = Get-Content (Join-Path $boot "config.txt") -Raw
-    Check ($config -match "(?m)^kernel=tamxos-pi\.img$" -and $config -match "(?m)^hdmi_force_hotplug=1$") "the folder's config.txt is the card's" $config
+    Check ($config -match "(?m)^kernel=tamxos-pi\.img$" -and $config -match "(?m)^hdmi_force_hotplug=1$" -and $config -notmatch "disable-bt") "the folder's config.txt is the card's, with the PL011 for the radio" $config
 
     $port = Get-FreeUdpPort
     $job = Start-Job -FilePath (Join-Path $PSScriptRoot "pi-tftp.ps1") -ArgumentList $boot, $port, 4
@@ -96,9 +96,9 @@ try {
         $kernel = [IO.File]::ReadAllBytes((Join-Path $boot "tamxos-pi.img"))
         $got = Get-Tftp $port "1a2b3c4d/tamxos-pi.img" $true
         Check (Same $got $kernel) "the kernel comes over TFTP with blksize and tsize behind the serial number" "$(if ($got -is [string]) { $got } else { "$($got.Length) bytes" })"
-        $overlay = [IO.File]::ReadAllBytes((Join-Path $boot "overlays\disable-bt.dtbo"))
-        $got = Get-Tftp $port "overlays/disable-bt.dtbo" $false
-        Check (Same $got $overlay) "an overlay comes in 512-byte blocks without options" "$(if ($got -is [string]) { $got } else { "$($got.Length) bytes" })"
+        $patch = [IO.File]::ReadAllBytes((Join-Path $boot "BCM4345C5.hcd"))
+        $got = Get-Tftp $port "BCM4345C5.hcd" $false
+        Check (Same $got $patch) "a Bluetooth patch comes in 512-byte blocks without options" "$(if ($got -is [string]) { $got } else { "$($got.Length) bytes" })"
         $got = Get-Tftp $port "1a2b3c4d/missing.bin" $true
         Check ($got -eq "error file not found") "a missing file is refused" "$got"
         $got = Get-Tftp $port "../../secret.txt" $false

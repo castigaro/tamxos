@@ -1,0 +1,568 @@
+-- L2CAP in the domain bt (M125, ADR 0161): the signalling channel of each link, channels in basic mode made by either side with their configuration, and frames on them; every command is read only after its length and the frame's agree. SDP and HID's control and interrupt channels are the protocols above it.
+
+use "hci.tmxl"
+use "dev.tmxl"
+use "link.tmxl"
+
+-- The fixed signalling channel, the first channel identifier a link hands out, the protocols, the MTU this side receives and the least one the other side may name.
+const L2_SIGNAL: u64 = 0x0001
+const L2_CID_FIRST: u64 = 0x0040
+const L2_PSM_SDP: u64 = 0x0001
+const L2_PSM_HID_CONTROL: u64 = 0x0011
+const L2_PSM_HID_INTR: u64 = 0x0013
+const L2_MTU: u64 = 672
+const L2_MTU_MIN: u64 = 48
+-- The signalling commands.
+const L2_REJECT: u8 = 0x01
+const L2_CONN_REQ: u8 = 0x02
+const L2_CONN_RSP: u8 = 0x03
+const L2_CONF_REQ: u8 = 0x04
+const L2_CONF_RSP: u8 = 0x05
+const L2_DISC_REQ: u8 = 0x06
+const L2_DISC_RSP: u8 = 0x07
+const L2_ECHO_REQ: u8 = 0x08
+const L2_ECHO_RSP: u8 = 0x09
+const L2_INFO_REQ: u8 = 0x0A
+const L2_INFO_RSP: u8 = 0x0B
+-- The reasons of a command reject: not understood, a channel identifier that names no channel.
+const L2_REJECT_UNKNOWN: u64 = 0x0000
+const L2_REJECT_CID: u64 = 0x0002
+-- The results of a connection response, and its status while authentication is pending.
+const L2_CR_OK: u64 = 0
+const L2_CR_PENDING: u64 = 1
+const L2_CR_PSM: u64 = 2
+const L2_CR_SECURITY: u64 = 3
+const L2_CR_RESOURCES: u64 = 4
+const L2_CR_BAD_CID: u64 = 6
+const L2_CR_CID_TAKEN: u64 = 7
+const L2_CS_AUTH: u64 = 1
+-- The results of a configuration response.
+const L2_CONF_OK: u64 = 0
+const L2_CONF_UNACCEPTABLE: u64 = 1
+const L2_CONF_UNKNOWN: u64 = 3
+const L2_CONF_PENDING: u64 = 4
+-- The configuration options read: MTU, flush timeout, quality of service, retransmission and flow control, frame check sequence; bit 7 marks a hint, which may be skipped.
+const L2_OPT_MTU: u64 = 1
+const L2_OPT_FLUSH: u64 = 2
+const L2_OPT_QOS: u64 = 3
+const L2_OPT_RFC: u64 = 4
+const L2_OPT_FCS: u64 = 5
+const L2_OPT_HINT: u64 = 0x80
+-- A channel: free, our connection request out, theirs answered pending until the link is encrypted, configuring, open, our disconnection request out.
+const BT_CH_FREE: u64 = 0
+const BT_CH_CONNECTING: u64 = 1
+const BT_CH_PENDING: u64 = 2
+const BT_CH_CONFIG: u64 = 3
+const BT_CH_OPEN: u64 = 4
+const BT_CH_CLOSING: u64 = 5
+-- The configuration's halves: our request sent, our request taken, theirs taken.
+const BT_CF_OUT: u64 = 1
+const BT_CF_OUT_OK: u64 = 2
+const BT_CF_IN_OK: u64 = 4
+-- Channels per link, the ticks a channel may take to open or close, the tries of our configuration.
+const BT_CH_PER_LINK: u64 = 4
+const BT_CH_TICKS: u64 = 2000
+const BT_CH_TRIES: u64 = 3
+
+-- A channel of a link: its state, protocol, our and their identifier, the MTU we may send, the configuration's halves, the identifier of our open request and of theirs answered pending, since when it is in its state, and our configuration's tries and MTU.
+record BtChan
+    state  : u64
+    psm    : u64
+    lcid   : u64
+    rcid   : u64
+    rmtu   : u64
+    flags  : u64
+    ident  : u64
+    pend   : u64
+    since  : u64
+    tries  : u64
+    mtu    : u64
+end
+
+static bt_chans : [BtChan; 16] in bt
+-- Frames and commands dropped: on a channel that is not open, longer than the MTU, broken.
+static bt_l2_dropped : u64 in bt
+static bt_l2_broken : u64 in bt
+static bt_l2_out : [u8; 96] in bt
+
+proc bt_l2_chan(li: u64, k: u64) -> @BtChan in bt
+    return &bt_chans[li * BT_CH_PER_LINK + k]
+end
+
+-- The channel of the link with our identifier cid, BT_NO_DEV for none.
+proc bt_l2_by_lcid(li: u64, cid: u64) -> u64 in bt
+    for k in 0 .. BT_CH_PER_LINK do
+        c = bt_l2_chan(li, k)
+        if c.state != BT_CH_FREE and c.lcid == cid then return k end
+    end
+    return BT_NO_DEV
+end
+
+-- The channel of the link for the protocol, BT_NO_DEV for none.
+proc bt_l2_by_psm(li: u64, psm: u64) -> u64 in bt
+    for k in 0 .. BT_CH_PER_LINK do
+        c = bt_l2_chan(li, k)
+        if c.state != BT_CH_FREE and c.psm == psm then return k end
+    end
+    return BT_NO_DEV
+end
+
+-- Takes a free channel of the link for the protocol with its identifier L2_CID_FIRST plus its place; BT_NO_DEV when all are in use.
+proc bt_l2_alloc(li: u64, psm: u64) -> u64 in bt
+    for k in 0 .. BT_CH_PER_LINK do
+        c = bt_l2_chan(li, k)
+        if c.state == BT_CH_FREE then
+            c.psm <- psm
+            c.lcid <- L2_CID_FIRST + li * BT_CH_PER_LINK + k
+            c.rcid <- 0
+            c.rmtu <- L2_MTU
+            c.flags <- 0
+            c.ident <- 0
+            c.pend <- 0
+            c.since <- bt_now
+            c.tries <- 0
+            c.mtu <- L2_MTU
+            return k
+        end
+    end
+    return BT_NO_DEV
+end
+
+-- Sends a signalling command with its identifier and n bytes of data on the link's signalling channel.
+proc bt_l2_signal_send(li: u64, code: u8, ident: u64, p: @u8, n: u64) -> bool in bt
+    if n + 4 > 96 then return false end
+    bt_l2_out[0] <- code
+    bt_l2_out[1] <- (ident & 0xFF) as u8
+    hci_put16(&bt_l2_out[2], n)
+    if n > 0 then mem.copy(&bt_l2_out[4], p, n) end
+    return bt_acl_send(li, L2_SIGNAL, &bt_l2_out[0], n + 4)
+end
+
+-- Rejects the command with its identifier for the reason, with n bytes of data.
+proc bt_l2_reject(li: u64, ident: u64, reason: u64, a: u64, b: u64, n: u64) in bt
+    var d: [u8; 6]
+    hci_put16(&d[0], reason)
+    hci_put16(&d[2], a)
+    hci_put16(&d[4], b)
+    bt_l2_signal_send(li, L2_REJECT, ident, &d[0], 2 + n)
+    bt_l2_broken += 1
+end
+
+-- Sends our configuration request for channel k: our MTU, nothing else.
+proc bt_l2_config(li: u64, k: u64) in bt
+    c = bt_l2_chan(li, k)
+    var d: [u8; 8]
+    hci_put16(&d[0], c.rcid)
+    hci_put16(&d[2], 0)
+    d[4] <- L2_OPT_MTU as u8
+    d[5] <- 2
+    hci_put16(&d[6], c.mtu)
+    c.ident <- bt_link_ident(li)
+    c.flags <- c.flags | BT_CF_OUT
+    c.tries += 1
+    bt_l2_signal_send(li, L2_CONF_REQ, c.ident, &d[0], 8)
+end
+
+-- Opens a channel to the protocol on the link: our connection request goes out; the channel, BT_NO_DEV when none is free or it does not go.
+proc bt_l2_open(li: u64, psm: u64) -> u64 in bt
+    k = bt_l2_alloc(li, psm)
+    if k == BT_NO_DEV then return BT_NO_DEV end
+    c = bt_l2_chan(li, k)
+    var d: [u8; 4]
+    hci_put16(&d[0], psm)
+    hci_put16(&d[2], c.lcid)
+    c.ident <- bt_link_ident(li)
+    c.state <- BT_CH_CONNECTING
+    if not bt_l2_signal_send(li, L2_CONN_REQ, c.ident, &d[0], 4) then
+        c.state <- BT_CH_FREE
+        return BT_NO_DEV
+    end
+    return k
+end
+
+-- Ends channel k: the upper protocol hears of it, whether it was open, and the channel is free; a closing one was heard of when it began to close.
+proc bt_l2_free(li: u64, k: u64) in bt
+    c = bt_l2_chan(li, k)
+    if c.state == BT_CH_FREE then return end
+    if c.state == BT_CH_CLOSING then
+        c.state <- BT_CH_FREE
+        return
+    end
+    was_open = c.state == BT_CH_OPEN
+    psm = c.psm
+    c.state <- BT_CH_FREE
+    bt_chan_down(li, k, psm, was_open)
+end
+
+-- Closes channel k: an open or configuring one sends our disconnection request and waits for the answer, any other is free at once.
+proc bt_l2_close(li: u64, k: u64) in bt
+    c = bt_l2_chan(li, k)
+    if c.state == BT_CH_OPEN or c.state == BT_CH_CONFIG then
+        var d: [u8; 4]
+        hci_put16(&d[0], c.rcid)
+        hci_put16(&d[2], c.lcid)
+        c.ident <- bt_link_ident(li)
+        if bt_l2_signal_send(li, L2_DISC_REQ, c.ident, &d[0], 4) then
+            was_open = c.state == BT_CH_OPEN
+            psm = c.psm
+            c.state <- BT_CH_CLOSING
+            c.since <- bt_now
+            bt_chan_down(li, k, psm, was_open)
+            return
+        end
+    end
+    bt_l2_free(li, k)
+end
+
+-- Every channel of a link that is gone ends, without a word on the air.
+proc bt_l2_reset(li: u64) in bt
+    for k in 0 .. BT_CH_PER_LINK do bt_l2_free(li, k) end
+end
+
+-- The channel is open once both halves of its configuration were taken.
+proc bt_l2_maybe_open(li: u64, k: u64) in bt
+    c = bt_l2_chan(li, k)
+    if c.state == BT_CH_CONFIG and c.flags & BT_CF_OUT_OK != 0 and c.flags & BT_CF_IN_OK != 0 then
+        c.state <- BT_CH_OPEN
+        c.since <- bt_now
+        bt_chan_up(li, k)
+    end
+end
+
+-- Sends the answer to a connection request: the channel's identifier, theirs, the result and the status.
+proc bt_l2_conn_answer(li: u64, ident: u64, lcid: u64, rcid: u64, result: u64, status: u64) in bt
+    var d: [u8; 8]
+    hci_put16(&d[0], lcid)
+    hci_put16(&d[2], rcid)
+    hci_put16(&d[4], result)
+    hci_put16(&d[6], status)
+    bt_l2_signal_send(li, L2_CONN_RSP, ident, &d[0], 8)
+end
+
+-- The other side asks for a channel to psm from its scid: HID's two protocols only, for a paired device or one that pairs in the pairing window, one channel per protocol; answered pending until the link is encrypted, then the configuration starts.
+proc bt_l2_conn_req(li: u64, ident: u64, psm: u64, scid: u64) in bt
+    if scid < L2_CID_FIRST then
+        bt_l2_conn_answer(li, ident, 0, scid, L2_CR_BAD_CID, 0)
+        return
+    end
+    if psm != L2_PSM_HID_CONTROL and psm != L2_PSM_HID_INTR then
+        bt_l2_conn_answer(li, ident, 0, scid, L2_CR_PSM, 0)
+        return
+    end
+    if not bt_link_may_open(li) then
+        bt_l2_conn_answer(li, ident, 0, scid, L2_CR_SECURITY, 0)
+        return
+    end
+    for j in 0 .. BT_CH_PER_LINK do
+        o = bt_l2_chan(li, j)
+        if o.state != BT_CH_FREE and o.rcid == scid then
+            bt_l2_conn_answer(li, ident, 0, scid, L2_CR_CID_TAKEN, 0)
+            return
+        end
+    end
+    var k = bt_l2_by_psm(li, psm)
+    if k != BT_NO_DEV then
+        bt_l2_conn_answer(li, ident, 0, scid, L2_CR_RESOURCES, 0)
+        return
+    end
+    k <- bt_l2_alloc(li, psm)
+    if k == BT_NO_DEV then
+        bt_l2_conn_answer(li, ident, 0, scid, L2_CR_RESOURCES, 0)
+        return
+    end
+    c = bt_l2_chan(li, k)
+    c.rcid <- scid
+    c.pend <- ident
+    if bt_link_secure_now(li) then
+        c.state <- BT_CH_CONFIG
+        bt_l2_conn_answer(li, ident, c.lcid, scid, L2_CR_OK, 0)
+        bt_l2_config(li, k)
+        return
+    end
+    c.state <- BT_CH_PENDING
+    bt_l2_conn_answer(li, ident, c.lcid, scid, L2_CR_PENDING, L2_CS_AUTH)
+    bt_link_want_secure(li)
+end
+
+-- The link is encrypted: every channel answered pending is taken and configures.
+proc bt_l2_secured(li: u64) in bt
+    for k in 0 .. BT_CH_PER_LINK do
+        c = bt_l2_chan(li, k)
+        if c.state == BT_CH_PENDING then
+            c.state <- BT_CH_CONFIG
+            c.since <- bt_now
+            bt_l2_conn_answer(li, c.pend, c.lcid, c.rcid, L2_CR_OK, 0)
+            bt_l2_config(li, k)
+        end
+    end
+end
+
+-- The answer to our connection request, the 8 bytes at d: success configures, pending waits, anything else ends the channel.
+proc bt_l2_conn_rsp(li: u64, ident: u64, d: @u8) in bt
+    dcid = hci_u16(&d[0])
+    scid = hci_u16(&d[2])
+    result = hci_u16(&d[4])
+    k = bt_l2_by_lcid(li, scid)
+    if k == BT_NO_DEV then return end
+    c = bt_l2_chan(li, k)
+    if c.state != BT_CH_CONNECTING or c.ident != ident then return end
+    if result == L2_CR_OK then
+        if dcid < L2_CID_FIRST then
+            bt_l2_free(li, k)
+            return
+        end
+        c.rcid <- dcid
+        c.state <- BT_CH_CONFIG
+        c.since <- bt_now
+        bt_l2_config(li, k)
+    elif result == L2_CR_PENDING then
+        c.since <- bt_now
+    else
+        bt_l2_free(li, k)
+    end
+end
+
+-- Their configuration request, n bytes at d: every option is read within its length, the MTU they can take is kept, basic mode is the only mode, and an unknown option that is no hint is named back; the answer goes out.
+proc bt_l2_conf_req(li: u64, ident: u64, d: @u8, n: u64) in bt
+    if n < 4 then
+        bt_l2_reject(li, ident, L2_REJECT_UNKNOWN, 0, 0, 0)
+        return
+    end
+    dcid = hci_u16(&d[0])
+    flags = hci_u16(&d[2])
+    k = bt_l2_by_lcid(li, dcid)
+    if k == BT_NO_DEV then
+        bt_l2_reject(li, ident, L2_REJECT_CID, dcid, 0, 4)
+        return
+    end
+    c = bt_l2_chan(li, k)
+    if c.state != BT_CH_CONFIG and c.state != BT_CH_OPEN then
+        bt_l2_reject(li, ident, L2_REJECT_CID, dcid, 0, 4)
+        return
+    end
+    var unknown: [u8; 16]
+    var nu: u64 = 0
+    var counter: [u8; 16]
+    var nc: u64 = 0
+    var mtu = c.rmtu
+    var at: u64 = 4
+    while at < n do
+        if at + 2 > n or at + 2 + d[at + 1] as u64 > n then
+            bt_l2_reject(li, ident, L2_REJECT_UNKNOWN, 0, 0, 0)
+            return
+        end
+        kind = d[at] as u64
+        olen = d[at + 1] as u64
+        t = kind & 0x7F
+        if t == L2_OPT_MTU then
+            if olen == 2 then
+                v = hci_u16(&d[at + 2])
+                if v < L2_MTU_MIN and nc + 4 <= 16 then
+                    counter[nc] <- L2_OPT_MTU as u8
+                    counter[nc + 1] <- 2
+                    hci_put16(&counter[nc + 2], L2_MTU_MIN)
+                    nc += 4
+                elif v >= L2_MTU_MIN then
+                    mtu <- v
+                end
+            end
+        elif t == L2_OPT_RFC then
+            if olen >= 1 and d[at + 2] != 0 and nc + 11 <= 16 then
+                counter[nc] <- L2_OPT_RFC as u8
+                counter[nc + 1] <- 9
+                mem.set(&counter[nc + 2], 0, 9)
+                nc += 11
+            end
+        elif t != L2_OPT_FLUSH and t != L2_OPT_QOS and t != L2_OPT_FCS and kind & L2_OPT_HINT == 0 then
+            if nu < 16 then
+                unknown[nu] <- kind as u8
+                nu += 1
+            end
+        end
+        at += 2 + olen
+    end
+    var r: [u8; 22]
+    hci_put16(&r[0], c.rcid)
+    hci_put16(&r[2], flags & 1)
+    var rn: u64 = 6
+    var result = L2_CONF_OK
+    if nu > 0 then
+        result <- L2_CONF_UNKNOWN
+        mem.copy(&r[6], &unknown[0], nu)
+        rn += nu
+    elif nc > 0 then
+        result <- L2_CONF_UNACCEPTABLE
+        mem.copy(&r[6], &counter[0], nc)
+        rn += nc
+    end
+    hci_put16(&r[4], result)
+    bt_l2_signal_send(li, L2_CONF_RSP, ident, &r[0], rn)
+    if result != L2_CONF_OK then return end
+    c.rmtu <- mtu
+    if flags & 1 == 0 then
+        c.flags <- c.flags | BT_CF_IN_OK
+        bt_l2_maybe_open(li, k)
+    end
+end
+
+-- Their answer to our configuration request, n bytes at d: success makes our half, an MTU they cannot take is tried again with theirs when it lies between the least and ours, pending waits, anything else closes the channel.
+proc bt_l2_conf_rsp(li: u64, ident: u64, d: @u8, n: u64) in bt
+    if n < 6 then return end
+    scid = hci_u16(&d[0])
+    flags = hci_u16(&d[2])
+    result = hci_u16(&d[4])
+    k = bt_l2_by_lcid(li, scid)
+    if k == BT_NO_DEV then return end
+    c = bt_l2_chan(li, k)
+    if c.state != BT_CH_CONFIG or c.ident != ident then return end
+    if result == L2_CONF_OK then
+        if flags & 1 == 0 then
+            c.flags <- c.flags | BT_CF_OUT_OK
+            bt_l2_maybe_open(li, k)
+        end
+        return
+    end
+    if result == L2_CONF_PENDING then return end
+    if result == L2_CONF_UNACCEPTABLE and c.tries < BT_CH_TRIES then
+        var at: u64 = 6
+        while at + 2 <= n and at + 2 + d[at + 1] as u64 <= n do
+            if d[at] & 0x7F == L2_OPT_MTU as u8 and d[at + 1] == 2 then
+                v = hci_u16(&d[at + 2])
+                if v >= L2_MTU_MIN and v <= L2_MTU then
+                    c.mtu <- v
+                    bt_l2_config(li, k)
+                    return
+                end
+            end
+            at += 2 + d[at + 1] as u64
+        end
+    end
+    bt_l2_close(li, k)
+end
+
+-- Their disconnection request for our dcid from their scid: answered and the channel ends; one that names no channel is rejected.
+proc bt_l2_disc_req(li: u64, ident: u64, dcid: u64, scid: u64) in bt
+    k = bt_l2_by_lcid(li, dcid)
+    if k == BT_NO_DEV or bt_l2_chan(li, k).rcid != scid then
+        bt_l2_reject(li, ident, L2_REJECT_CID, dcid, scid, 4)
+        return
+    end
+    var d: [u8; 4]
+    hci_put16(&d[0], dcid)
+    hci_put16(&d[2], scid)
+    bt_l2_signal_send(li, L2_DISC_RSP, ident, &d[0], 4)
+    bt_l2_free(li, k)
+end
+
+-- Their answer to our disconnection request.
+proc bt_l2_disc_rsp(li: u64, ident: u64, scid: u64) in bt
+    k = bt_l2_by_lcid(li, scid)
+    if k == BT_NO_DEV then return end
+    c = bt_l2_chan(li, k)
+    if c.state == BT_CH_CLOSING and c.ident == ident then bt_l2_free(li, k) end
+end
+
+-- A command reject for one of our requests ends the channel that waits for it.
+proc bt_l2_rejected(li: u64, ident: u64) in bt
+    for k in 0 .. BT_CH_PER_LINK do
+        c = bt_l2_chan(li, k)
+        if c.state != BT_CH_FREE and c.state != BT_CH_OPEN and c.state != BT_CH_PENDING and c.ident == ident then
+            bt_l2_free(li, k)
+            return
+        end
+    end
+end
+
+-- Answers an information request of the type: the extended features, of which there are none, and not supported for every other type.
+proc bt_l2_info(li: u64, ident: u64, kind: u64) in bt
+    var d: [u8; 8]
+    hci_put16(&d[0], kind)
+    if kind == 2 then
+        hci_put16(&d[2], 0)
+        mem.set(&d[4], 0, 4)
+        bt_l2_signal_send(li, L2_INFO_RSP, ident, &d[0], 8)
+        return
+    end
+    hci_put16(&d[2], 1)
+    bt_l2_signal_send(li, L2_INFO_RSP, ident, &d[0], 4)
+end
+
+-- The commands of a frame on the signalling channel, n bytes at p: each read after its header and length agree with what is left, a broken frame stops at the first that does not.
+proc bt_l2_signal(li: u64, p: @u8, n: u64) in bt
+    var at: u64 = 0
+    while at < n do
+        if at + 4 > n then
+            bt_l2_broken += 1
+            return
+        end
+        code = p[at]
+        ident = p[at + 1] as u64
+        len = hci_u16(&p[at + 2])
+        if at + 4 + len > n then
+            bt_l2_broken += 1
+            return
+        end
+        d = &p[at + 4]
+        if code == L2_CONN_REQ then
+            if len == 4 then bt_l2_conn_req(li, ident, hci_u16(&d[0]), hci_u16(&d[2])) else bt_l2_reject(li, ident, L2_REJECT_UNKNOWN, 0, 0, 0) end
+        elif code == L2_CONN_RSP then
+            if len == 8 then bt_l2_conn_rsp(li, ident, d) else bt_l2_broken += 1 end
+        elif code == L2_CONF_REQ then
+            bt_l2_conf_req(li, ident, d, len)
+        elif code == L2_CONF_RSP then
+            bt_l2_conf_rsp(li, ident, d, len)
+        elif code == L2_DISC_REQ then
+            if len == 4 then bt_l2_disc_req(li, ident, hci_u16(&d[0]), hci_u16(&d[2])) else bt_l2_reject(li, ident, L2_REJECT_UNKNOWN, 0, 0, 0) end
+        elif code == L2_DISC_RSP then
+            if len == 4 then bt_l2_disc_rsp(li, ident, hci_u16(&d[2])) else bt_l2_broken += 1 end
+        elif code == L2_REJECT then
+            if len >= 2 then bt_l2_rejected(li, ident) else bt_l2_broken += 1 end
+        elif code == L2_ECHO_REQ then
+            var m = len
+            if m > 64 then m <- 64 end
+            bt_l2_signal_send(li, L2_ECHO_RSP, ident, d, m)
+        elif code == L2_INFO_REQ then
+            if len == 2 then bt_l2_info(li, ident, hci_u16(&d[0])) else bt_l2_reject(li, ident, L2_REJECT_UNKNOWN, 0, 0, 0) end
+        elif code != L2_ECHO_RSP and code != L2_INFO_RSP then
+            bt_l2_reject(li, ident, L2_REJECT_UNKNOWN, 0, 0, 0)
+        end
+        at += 4 + len
+    end
+end
+
+-- A whole L2CAP frame of the link, its header at p and n bytes in all as the reassembly checked: the signalling channel's commands, or the payload of an open channel up to our MTU; any other is dropped.
+proc bt_l2_frame(li: u64, p: @u8, n: u64) in bt
+    if n < 4 then
+        bt_l2_broken += 1
+        return
+    end
+    cid = hci_u16(&p[2])
+    if cid == L2_SIGNAL then
+        bt_l2_signal(li, &p[4], n - 4)
+        return
+    end
+    var k = BT_NO_DEV
+    if cid >= L2_CID_FIRST then k <- bt_l2_by_lcid(li, cid) end
+    if k == BT_NO_DEV or bt_l2_chan(li, k).state != BT_CH_OPEN or n - 4 > L2_MTU then
+        bt_l2_dropped += 1
+        return
+    end
+    bt_chan_data(li, k, &p[4], n - 4)
+end
+
+-- Sends n bytes on open channel k, at most the MTU the other side named.
+proc bt_l2_send(li: u64, k: u64, p: @u8, n: u64) -> bool in bt
+    c = bt_l2_chan(li, k)
+    if c.state != BT_CH_OPEN or n > c.rmtu then return false end
+    return bt_acl_send(li, c.rcid, p, n)
+end
+
+-- Ends the link's channels that took longer than BT_CH_TICKS to open or to close.
+proc bt_l2_pump(li: u64, now: u64) in bt
+    for k in 0 .. BT_CH_PER_LINK do
+        c = bt_l2_chan(li, k)
+        if c.state != BT_CH_FREE and c.state != BT_CH_OPEN and c.state != BT_CH_PENDING and now >= c.since + BT_CH_TICKS then
+            if c.state == BT_CH_CLOSING then bt_l2_free(li, k) else bt_l2_close(li, k) end
+        end
+    end
+end

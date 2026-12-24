@@ -212,6 +212,28 @@ the wheel of the fingers; the keybar stays. Another window on top
 gives the fingers back to the desktop. `programs/fingers.tmxl` draws a
 square under each finger and logs `fingers: <n> down|up <x> <y>`.
 
+Since 1.30.0 a program can take the gamepads (ADR 0162), on the Pi 400
+a Bluetooth controller such as a DualShock 4 or a clone of it
+([pi.md](pi.md#bluetooth-devices)): `sys_pad(true)` after `sys_window`
+makes every change of a pad come as `EV_PAD` while the window is on
+top, and at once, and whenever the window comes on top again, the
+state of each pad that is there. `a` holds the buttons as `PAD_*` bits
+in the order of the browser's standard gamepad (`PAD_SOUTH` cross or A,
+`PAD_EAST`, `PAD_WEST`, `PAD_NORTH`, `PAD_L1`, `PAD_R1`, `PAD_L2`,
+`PAD_R2`, `PAD_SELECT` Share, `PAD_START` Options, `PAD_L3`, `PAD_R3`,
+the d-pad `PAD_UP`, `PAD_DOWN`, `PAD_LEFT`, `PAD_RIGHT`, `PAD_HOME` PS,
+`PAD_TOUCH`), the hat in bits 32 to 35 (`PAD_HAT_NONE`, `PAD_HAT_N` to
+`PAD_HAT_NW` clockwise), the pad's number 0 to 3 in bits 40 to 47 and
+`PAD_STATE` or, once when it goes, `PAD_GONE` in bits 48 to 55;
+`pad_axis(ev.b, PAD_LX)`, `PAD_LY`, `PAD_RX` and `PAD_RY` give the
+sticks from -32767 to 32767, right and down positive, `pad_axis(ev.c,
+PAD_L2_AXIS)` and `PAD_R2_AXIS` the triggers from 0 to 32767. A
+program that never calls `sys_pad` gets nothing. `programs/pad.tmxl`
+shows a pad's sticks, triggers and buttons and logs `pad: <n> buttons
+<hex> hat <h> left <x> <y> right <x> <y> triggers <l2> <r2>`. In the
+portal's WebAssembly runtime the browser's gamepads give the same event
+([wasm-design.md](../kernel/wasm-design.md#the-gamepad)).
+
 Since 1.25.0 programs can use TCP (ADR 0154): `sys_net_listen` on a
 port from 1024 on, `sys_net_accept`, `sys_net_connect` to an IPv4
 address that `sys_ip_parse` reads from its dotted text, `sys_net_send`

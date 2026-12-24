@@ -44,7 +44,10 @@ click on `Files` starts the file manager
 ([filemanager.md](filemanager.md)), one on `Edit` the editor
 ([editor.md](editor.md)), and those on `View`, `Calc` and `Clock` the
 viewer, the calculator and the clock ([programs.md](programs.md)), each
-as the session's user. Your own shortcuts follow them (M65b): `shortcut
+as the session's user. On a board with a Bluetooth chip, the Raspberry
+Pi, and on a PC with a USB Bluetooth adapter plugged in at its start,
+the icon `Blue-tooth` follows and starts the program Bluetooth
+([pi.md](pi.md#bluetooth-devices), M125). Your own shortcuts follow them (M65b): `shortcut
 add Hello start /programs/hello.tmxl` in a shell puts an icon `Hello`
 with an `H` on the desktop, and a double click on it starts the
 program as the fixed icons do. Any other command, and a start that

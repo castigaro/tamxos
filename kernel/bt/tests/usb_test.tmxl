@@ -1,0 +1,200 @@
+-- Host test of the USB transport of the domain bt (M125, ADR 0163), kernel/bt/usb.tmxl over the rings of usbring.tmxl, with the class driver's side played by the test: the adapter taken; the start without BT_ON from HCI Reset to ready, an event in two transfers and one of four, no patch for a CSR chip; a packet a short transfer cuts off, an ACL packet too long skipped across two transfers, two packets in one transfer; bt off with its HCI Reset; an adapter that left; a full ring and records across its end; what btx_clone makes of a genuine CSR chip and its clones.
+
+use "../usb.tmxl"
+use "../../arch/test/arch.tmxl"
+
+-- The last record the transport left for the class driver, its kind and length; a record built for it; the log taken.
+static t_rec : [u8; 1100] in bt
+static t_kind : u8 in bt
+static t_len : u64 in bt
+static t_in : [u8; 2100] in bt
+static t_log : [u8; 16384] in bt
+static t_log_len : u64 in bt
+
+-- The opcode of the next command the transport left, 0 for none or another kind.
+proc next_op() -> u64 in bt
+    var flags: u8 = 0
+    t_len <- btr_get(&btr_tx, &t_rec[0], 1100, &t_kind, &flags)
+    if t_len == BTR_EMPTY or t_kind != BTR_COMMAND or t_len < 3 then return 0 end
+    return t_rec[0] as u64 | (t_rec[1] as u64) << 8
+end
+
+-- Hands the n bytes of t_in from at as a transfer of the kind, short or not.
+proc give(kind: u8, at: u64, n: u64, short: bool) in bt
+    var flags: u8 = 0
+    if short then flags <- BTR_SHORT end
+    btr_put(&btr_rx, kind, flags, &t_in[at], n)
+end
+
+-- Builds Command Complete for opcode with status 0 and the n return bytes after it in t_in; its length.
+proc complete(opcode: u64, n: u64) -> u64 in bt
+    t_in[0] <- HCI_EV_COMMAND_COMPLETE
+    t_in[1] <- (4 + n) as u8
+    t_in[2] <- 1
+    t_in[3] <- (opcode & 0xFF) as u8
+    t_in[4] <- (opcode >> 8) as u8
+    t_in[5] <- 0
+    return 6 + n
+end
+
+-- The answer to opcode with n return bytes, in transfers of 64 bytes, the last short.
+proc answer(opcode: u64, n: u64) in bt
+    len = complete(opcode, n)
+    var at: u64 = 0
+    while at < len do
+        var m = len - at
+        if m > 64 then m <- 64 end
+        give(BTR_EVENT, at, m, m < 64)
+        at += m
+    end
+end
+
+-- An ACL packet header for handle with a length of n in t_in at at.
+proc acl_head(at: u64, handle: u64, n: u64) in bt
+    hci_put16(&t_in[at], handle | 0x2000)
+    hci_put16(&t_in[at + 2], n)
+end
+
+-- True when the log taken so far holds s.
+proc log_has(s: str) -> bool in bt
+    t_log_len += klog_take(&t_log[t_log_len], 16384 - t_log_len)
+    if s.len > t_log_len then return false end
+    for at in 0 .. t_log_len - s.len + 1 do
+        var same = true
+        for k in 0 .. s.len do
+            if t_log[at + k] != s.bytes[k] then same <- false end
+        end
+        if same then return true end
+    end
+    return false
+end
+
+proc t_main() -> u64 in bt
+    d = &btr_dev
+    -- 1: the adapter the class driver set up is taken, the ring opened, off until the start; another number is not.
+    atomic.store(&d.ids, 0x0A1200018891)
+    atomic.store(&d.gen, 1)
+    atomic.store(&d.there, 1)
+    if btx_take(2) or btx_take(0) or not btx_take(1) or atomic.load(&d.open) != 1 or bt_tr_kind != BT_TR_USB then return 1 end
+    bt_attach(0, 0, false)
+    if bt_state != BT_OFF then return 1 end
+    -- 2: the start without BT_ON: nothing asked of the first core, HCI Reset at once, what the ring held before dropped.
+    t_in[0] <- 0xEE
+    give(BTR_EVENT, 0, 1, false)
+    bt_start(100)
+    if bt_pump(100) != 0 or bt_step != BT_STEP_RESET or next_op() != 0x0C03 or t_len != 3 or t_rec[2] != 0 then return 2 end
+    if atomic.load(&btr_rx.head) != atomic.load(&btr_rx.tail) or btx_ev.len != 0 then return 2 end
+    -- 3: the reset's answer, then Read Local Version 100 ms later, its answer in two transfers, the first ending at a full packet; a CSR chip by its version, logged with the IDs and the release.
+    answer(0x0C03, 0)
+    bt_pump(101)
+    if bt_step != BT_STEP_VERSION or next_op() != 0 then return 3 end
+    bt_pump(111)
+    if next_op() != 0x1001 then return 3 end
+    len = complete(0x1001, 8)
+    t_in[6] <- 6
+    hci_put16(&t_in[7], 0x22BB)
+    t_in[9] <- 6
+    hci_put16(&t_in[10], 10)
+    hci_put16(&t_in[12], 0x22BB)
+    give(BTR_EVENT, 0, 8, false)
+    bt_pump(111)
+    if bt_step != BT_STEP_VERSION or bt_has_ver then return 3 end
+    give(BTR_EVENT, 8, len - 8, true)
+    bt_pump(112)
+    if not bt_has_ver or bt_ver.maker != 10 or bt_ver.subver != 0x22BB or btx_kind != BTX_CSR or next_op() != 0x0C14 then return 3 end
+    if not log_has("bt: usb adapter 0a12:0001 release 8891, a CSR chip") then return 3 end
+    -- 4: the name's answer of 254 bytes in four transfers, the address, no patch for a CSR chip and no rate, the address read back, ready; the setup goes out.
+    mem.set(&t_in[6], 0, HCI_NAME_RET - 1)
+    name = "CSR8510 A10"
+    mem.copy(&t_in[6], &name.bytes[0], name.len)
+    answer(0x0C14, HCI_NAME_RET - 1)
+    bt_pump(113)
+    if bt_name_len != name.len or next_op() != 0x1009 then return 4 end
+    complete(0x1009, 6)
+    for k in 0 .. 6 do t_in[6 + k] <- (0x30 + k) as u8 end
+    give(BTR_EVENT, 0, 12, true)
+    bt_pump(114)
+    if bt_patch != BT_PATCH_NONE or bt_want != 0 or next_op() != 0x1009 then return 4 end
+    give(BTR_EVENT, 0, 12, true)
+    bt_pump(115)
+    if bt_state != BT_READY or bt_addr[5] != 0x35 or next_op() != HCI_SET_EVENT_MASK as u64 then return 4 end
+    if not log_has("bt: ready over USB, address 35:34:33:32:31:30") then return 4 end
+    -- 5: a packet a short transfer ends before its length is dropped and counted, and the next transfer starts a packet again.
+    bad = bt_bad
+    complete(HCI_SET_EVENT_MASK as u64, 0)
+    give(BTR_EVENT, 0, 4, true)
+    bt_pump(116)
+    if btx_cut != 1 or bt_bad != bad or next_op() != 0 then return 5 end
+    answer(HCI_SET_EVENT_MASK as u64, 0)
+    bt_pump(116)
+    if next_op() != HCI_READ_BUFFER_SIZE as u64 or btx_cut != 1 then return 5 end
+    -- 6: ACL data: a packet longer than the stack keeps is skipped by its length across two transfers and counted, without a cut; two packets in one transfer both arrive, a link that is not up drops them.
+    acl_head(0, 1, 2000)
+    give(BTR_ACL, 0, 1024, false)
+    give(BTR_ACL, 1024, 980, true)
+    drops = bt_acl_dropped
+    bt_pump(117)
+    if btx_acl.long != 1 or btx_cut != 1 or bt_acl_dropped != drops then return 6 end
+    acl_head(0, 1, 4)
+    acl_head(8, 1, 4)
+    give(BTR_ACL, 0, 16, true)
+    bt_pump(118)
+    if bt_acl_dropped != drops + 2 or btx_cut != 1 then return 6 end
+    -- 7: bt off: the records that came are dropped and the adapter gets HCI Reset; on again starts from the reset.
+    give(BTR_EVENT, 0, 4, false)
+    bt_stop()
+    if bt_state != BT_OFF or next_op() != 0x0C03 or atomic.load(&btr_rx.head) != atomic.load(&btr_rx.tail) then return 7 end
+    bt_start(200)
+    bt_pump(200)
+    if next_op() != 0x0C03 or bt_step != BT_STEP_RESET then return 7 end
+    -- 8: the adapter left: nothing goes out and a start fails at its reset; it leaves the domain without a chip.
+    atomic.store(&d.there, 0)
+    bt_start(300)
+    bt_pump(300)
+    if bt_state != BT_FAILED or bt_step != BT_STEP_RESET or next_op() != 0 then return 8 end
+    bt_detach()
+    if bt_state != BT_NONE then return 8 end
+    -- 9: a full ring refuses a record and counts it; a record across the ring's end comes back whole.
+    r = &btr_tx
+    lost = atomic.load(&r.lost)
+    var puts: u64 = 0
+    while puts < 20 and btr_put(r, BTR_ACL, 0, &t_in[0], 1000) do puts += 1 end
+    if puts != 8 or atomic.load(&r.lost) != lost + 1 then return 9 end
+    btr_drop(r)
+    at = BTR_BYTES - 6
+    atomic.store(&r.head, at)
+    atomic.store(&r.tail, at)
+    for k in 0 .. 20 do t_in[k] <- (k + 1) as u8 end
+    var flags: u8 = 0
+    if not btr_put(r, BTR_ACL, BTR_SHORT, &t_in[0], 20) or btr_get(r, &t_rec[0], 1100, &t_kind, &flags) != 20 or t_kind != BTR_ACL or flags != BTR_SHORT or t_rec[19] != 20 then return 9 end
+    if btr_get(r, &t_rec[0], 1100, &t_kind, &flags) != BTR_EMPTY then return 9 end
+    return 0
+end
+
+-- 10: a version as an adapter answers.
+proc ver(v: @HciVersion, hci: u64, rev: u64, maker: u64, subver: u64) -> @HciVersion in any
+    v.hci <- hci
+    v.rev <- rev
+    v.lmp <- hci
+    v.maker <- maker
+    v.subver <- subver
+    return v
+end
+
+proc kmain(u: u64) -> u64 in boot
+    -- 10: btx_clone: a CSR8510 with its build in revision and subversion, a newer build, a Bluetooth 2.0 chip of release 0100; clones by maker, by revision, by builds older than their versions, release 0134; other IDs not judged.
+    var v: HciVersion
+    csr = 0x0A1200018891
+    if btx_clone(csr, ver(&v, 6, 0x22BB, 10, 0x22BB)) != BTX_CSR or btx_clone(csr, ver(&v, 9, 0x3001, 10, 0x3001)) != BTX_CSR then return 10 end
+    if btx_clone(0x0A1200010100, ver(&v, 3, 0x0C5C, 10, 0x0C5C)) != BTX_CSR then return 10 end
+    if btx_clone(csr, ver(&v, 6, 0x22BB, 93, 0x22BB)) != BTX_CLONE_MAKER or btx_clone(csr, ver(&v, 6, 0x0810, 10, 0x1012)) != BTX_CLONE_REV then return 10 end
+    if btx_clone(csr, ver(&v, 9, 0x22BB, 10, 0x22BB)) != BTX_CLONE_BUILD or btx_clone(csr, ver(&v, 4, 0x0C5C, 10, 0x0C5C)) != BTX_CLONE_BUILD then return 10 end
+    if btx_clone(csr, ver(&v, 2, 0x0073, 10, 0x0073)) != BTX_CLONE_BUILD or btx_clone(csr, ver(&v, 7, 0x1899, 10, 0x1899)) != BTX_CLONE_BUILD then return 10 end
+    if btx_clone(0x0A1200010134, ver(&v, 3, 0x0C5C, 10, 0x0C5C)) != BTX_CLONE_BCD then return 10 end
+    if btx_clone(0x0A1200028891, ver(&v, 9, 1, 93, 2)) != BTX_OTHER or btx_clone(0x0BDA81798891, ver(&v, 9, 1, 93, 2)) != BTX_OTHER then return 10 end
+    var r: u64 = 0
+    enter bt do
+        r <- t_main()
+    end
+    return r
+end

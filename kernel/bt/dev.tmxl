@@ -1,0 +1,456 @@
+-- Bluetooth's devices in the domain bt (M125, ADR 0161): the paired ones with their link keys, names, classes, Device ID and HID report descriptors, which the first core keeps in /etc/bt-bonds as the text bt_bonds_text writes and bt_bonds_take reads, and the ones an inquiry found; addresses as text and a device's kind from its class of device.
+
+-- At most 8 paired devices and 16 found by one inquiry; a name keeps 48 bytes, a report descriptor 1024, a link key 16.
+const BT_BONDS: u64 = 8
+const BT_FOUND_MAX: u64 = 16
+const BT_DEV_NAME: u64 = 48
+const BT_HID_MAX: u64 = 1024
+const BT_KEY_LEN: u64 = 16
+-- No device, no link, no channel, no Device ID.
+const BT_NO_DEV: u64 = 0xFFFFFFFFFFFFFFFF
+-- Link key types: a debug key, which is never kept, and a changed combination key, which keeps the type of the key it replaces.
+const BT_KEY_DEBUG: u64 = 3
+const BT_KEY_CHANGED: u64 = 6
+-- A found device's name: still to ask for, asked for, known, not given.
+const BT_FOUND_NAMELESS: u64 = 0
+const BT_FOUND_ASKING: u64 = 1
+const BT_FOUND_NAMED: u64 = 2
+const BT_FOUND_NO_NAME: u64 = 3
+-- The first line of /etc/bt-bonds, its longest line (a descriptor in hex), and what an address takes as text.
+const BT_BONDS_HEAD: str = "tamxos bt bonds 1"
+const BT_ADDR_TEXT: u64 = 17
+
+-- A paired device: its link key and its type, its class of device, its Device ID's vendor and product (BT_NO_DEV when unknown), the report descriptor's length in bt_bond_hid and whether it was longer, the name, and the HID reports that arrived since the start.
+record BtBond
+    key_type : u64
+    class    : u64
+    vid      : u64
+    pid      : u64
+    hid_len  : u64
+    name_len : u64
+    reports  : u64
+    addr     : [u8; 6]
+    key      : [u8; 16]
+    name     : [u8; 48]
+    used     : bool
+    hid_cut  : bool
+end
+
+-- A device the inquiry found: its class, its clock offset with bit 15 set when valid, its page scan repetition mode and signal, its name and how far that is.
+record BtFound
+    class    : u64
+    clock    : u64
+    psrm     : u64
+    rssi     : u64
+    name_len : u64
+    state    : u64
+    addr     : [u8; 6]
+    name     : [u8; 48]
+end
+
+static bt_bonds : [BtBond; 8] in bt
+-- The report descriptors, BT_HID_MAX bytes per paired device.
+static bt_bond_hid : [u8; 8192] in bt
+-- True while /etc/bt-bonds is older than the table; lines of the file that were not taken.
+static bt_bonds_dirty : bool in bt
+static bt_bonds_skipped : u64 in bt
+static bt_found : [BtFound; 16] in bt
+static bt_found_n : u64 in bt
+
+-- True when the 6 bytes at a and b are one address.
+proc bt_addr_same(a: @u8, b: @u8) -> bool in any
+    for k in 0 .. 6 do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end
+
+-- A hex digit's value, 16 for any other byte.
+proc bt_hex_value(c: u8) -> u64 in any
+    if c >= '0' and c <= '9' then return (c - '0') as u64 end
+    if c >= 'a' and c <= 'f' then return (c - 'a') as u64 + 10 end
+    if c >= 'A' and c <= 'F' then return (c - 'A') as u64 + 10 end
+    return 16
+end
+
+-- The lower-case hex digit of v's low four bits.
+proc bt_hex_digit(v: u64) -> u8 in any
+    d = v & 0xF
+    if d < 10 then return ('0' as u64 + d) as u8 end
+    return ('a' as u64 + d - 10) as u8
+end
+
+-- Writes the address of 6 bytes at a, least significant first, as 17 bytes of text at out, most significant first with colons.
+proc bt_addr_text(out: @u8, a: @u8) in any
+    for k in 0 .. 6 do
+        v = a[5 - k] as u64
+        out[k * 3] <- bt_hex_digit(v >> 4)
+        out[k * 3 + 1] <- bt_hex_digit(v)
+        if k < 5 then out[k * 3 + 2] <- ':' end
+    end
+end
+
+-- Reads an address of exactly 17 bytes of text at p, six pairs of hex digits with colons, into out, least significant first; false for anything else.
+proc bt_addr_parse(p: @u8, n: u64, out: @u8) -> bool in any
+    if n != BT_ADDR_TEXT then return false end
+    var a: [u8; 6]
+    for k in 0 .. 6 do
+        hi = bt_hex_value(p[k * 3])
+        lo = bt_hex_value(p[k * 3 + 1])
+        if hi > 15 or lo > 15 then return false end
+        if k < 5 and p[k * 3 + 2] != ':' then return false end
+        a[5 - k] <- (hi << 4 | lo) as u8
+    end
+    mem.copy(out, &a[0], 6)
+    return true
+end
+
+-- One word for a device's kind from its class of device: the minor class of a peripheral, else the major class.
+proc bt_class_kind(class: u64) -> str in any
+    major = (class >> 8) & 0x1F
+    minor = (class >> 2) & 0x3F
+    if major == 0x05 then
+        sub = minor & 0x0F
+        if sub == 1 then return "joystick" end
+        if sub == 2 then return "gamepad" end
+        if sub == 3 then return "remote" end
+        top = minor >> 4
+        if top == 1 or top == 3 then return "keyboard" end
+        if top == 2 then return "mouse" end
+        return "input"
+    end
+    if major == 0x01 then return "computer" end
+    if major == 0x02 then return "phone" end
+    if major == 0x03 then return "network" end
+    if major == 0x04 then return "audio" end
+    if major == 0x06 then return "imaging" end
+    if major == 0x07 then return "wearable" end
+    if major == 0x08 then return "toy" end
+    return "device"
+end
+
+-- True for a class whose device speaks HID: a peripheral.
+proc bt_class_hid(class: u64) -> bool in any
+    return (class >> 8) & 0x1F == 0x05
+end
+
+-- Copies a name of at most n bytes at p, up to its first zero, into out of cap bytes: a byte below a space or DEL becomes '?', spaces at the end go, and so does a UTF-8 character cut off at the end; its length.
+proc bt_name_take(out: @u8, cap: u64, p: @u8, n: u64) -> u64 in any
+    var k: u64 = 0
+    while k < n and k < cap and p[k] != 0 do
+        c = p[k]
+        if c < 0x20 or c == 0x7F then out[k] <- '?' else out[k] <- c end
+        k += 1
+    end
+    -- A character's lead byte and the continuations it wants: a cut one at the end is dropped.
+    var j = k
+    while j > 0 and out[j - 1] & 0xC0 == 0x80 do j -= 1 end
+    if j > 0 and out[j - 1] >= 0xC0 then
+        lead = out[j - 1]
+        var want: u64 = 2
+        if lead >= 0xE0 then want <- 3 end
+        if lead >= 0xF0 then want <- 4 end
+        if k - (j - 1) < want then k <- j - 1 end
+    end
+    while k > 0 and out[k - 1] == ' ' do k -= 1 end
+    return k
+end
+
+-- The paired device with the address, BT_NO_DEV for none.
+proc bt_bond_find(a: @u8) -> u64 in bt
+    for i in 0 .. BT_BONDS do
+        if bt_bonds[i].used and bt_addr_same(&bt_bonds[i].addr[0], a) then return i end
+    end
+    return BT_NO_DEV
+end
+
+-- How many devices are paired.
+proc bt_bond_count() -> u64 in bt
+    var n: u64 = 0
+    for i in 0 .. BT_BONDS do
+        if bt_bonds[i].used then n += 1 end
+    end
+    return n
+end
+
+-- Takes a free entry for the address with its key and type, every other field empty; BT_NO_DEV when the table is full.
+proc bt_bond_add(a: @u8, key: @u8, key_type: u64) -> u64 in bt
+    for i in 0 .. BT_BONDS do
+        b = &bt_bonds[i]
+        if not b.used then
+            mem.set(&b.key[0], 0, BT_KEY_LEN)
+            mem.set(&b.name[0], 0, BT_DEV_NAME)
+            b.used <- true
+            mem.copy(&b.addr[0], a, 6)
+            mem.copy(&b.key[0], key, BT_KEY_LEN)
+            b.key_type <- key_type
+            b.class <- 0
+            b.vid <- BT_NO_DEV
+            b.pid <- BT_NO_DEV
+            b.hid_len <- 0
+            b.hid_cut <- false
+            b.name_len <- 0
+            b.reports <- 0
+            return i
+        end
+    end
+    return BT_NO_DEV
+end
+
+-- Forgets paired device i with its key.
+proc bt_bond_drop(i: u64) in bt
+    if i >= BT_BONDS then return end
+    b = &bt_bonds[i]
+    mem.set(&b.key[0], 0, BT_KEY_LEN)
+    b.used <- false
+    b.hid_len <- 0
+    b.name_len <- 0
+    bt_bonds_dirty <- true
+end
+
+-- Sets paired device i's name from n bytes at p, cleaned as bt_name_take does.
+proc bt_bond_name(i: u64, p: @u8, n: u64) in bt
+    b = &bt_bonds[i]
+    b.name_len <- bt_name_take(&b.name[0], BT_DEV_NAME, p, n)
+    bt_bonds_dirty <- true
+end
+
+-- Keeps n bytes at p as paired device i's report descriptor, cut at BT_HID_MAX.
+proc bt_bond_set_hid(i: u64, p: @u8, n: u64) in bt
+    b = &bt_bonds[i]
+    var m = n
+    b.hid_cut <- n > BT_HID_MAX
+    if m > BT_HID_MAX then m <- BT_HID_MAX end
+    if m > 0 then mem.copy(&bt_bond_hid[i * BT_HID_MAX], p, m) end
+    b.hid_len <- m
+    bt_bonds_dirty <- true
+end
+
+-- The found device with the address, BT_NO_DEV for none.
+proc bt_found_find(a: @u8) -> u64 in bt
+    for i in 0 .. bt_found_n do
+        if bt_addr_same(&bt_found[i].addr[0], a) then return i end
+    end
+    return BT_NO_DEV
+end
+
+-- Notes a device of an inquiry result: its address, page scan repetition mode, class, clock offset and signal, and its name of name_len bytes at name when the result gave one; a device found before keeps its entry, a full table takes no more. The entry, BT_NO_DEV when none.
+proc bt_found_note(a: @u8, psrm: u64, class: u64, clock: u64, rssi: u64, name: @u8, name_len: u64, has_name: bool) -> u64 in bt
+    var i = bt_found_find(a)
+    if i == BT_NO_DEV then
+        if bt_found_n >= BT_FOUND_MAX then return BT_NO_DEV end
+        i <- bt_found_n
+        bt_found_n += 1
+        f = &bt_found[i]
+        mem.copy(&f.addr[0], a, 6)
+        f.state <- BT_FOUND_NAMELESS
+        f.name_len <- 0
+    end
+    f = &bt_found[i]
+    f.psrm <- psrm
+    f.class <- class
+    f.clock <- clock | 0x8000
+    f.rssi <- rssi
+    if has_name and name_len > 0 and f.state != BT_FOUND_NAMED then
+        f.name_len <- bt_name_take(&f.name[0], BT_DEV_NAME, name, name_len)
+        if f.name_len > 0 then f.state <- BT_FOUND_NAMED end
+    end
+    return i
+end
+
+-- Appends text at out[n] when it fits cap; the new length.
+proc bt_put(out: @u8, n: u64, cap: u64, p: @u8, len: u64) -> u64 in any
+    if n + len > cap then return n end
+    if len > 0 then mem.copy(&out[n], p, len) end
+    return n + len
+end
+
+proc bt_put_str(out: @u8, n: u64, cap: u64, s: str) -> u64 in any
+    return bt_put(out, n, cap, &s.bytes[0], s.len)
+end
+
+-- Appends the n bytes at p as hex.
+proc bt_put_hex(out: @u8, at: u64, cap: u64, p: @u8, n: u64) -> u64 in any
+    if at + 2 * n > cap then return at end
+    for k in 0 .. n do
+        out[at + 2 * k] <- bt_hex_digit((p[k] >> 4) as u64)
+        out[at + 2 * k + 1] <- bt_hex_digit(p[k] as u64)
+    end
+    return at + 2 * n
+end
+
+-- Appends the low digits hex digits of v, or a dash when v is BT_NO_DEV.
+proc bt_put_num(out: @u8, at: u64, cap: u64, v: u64, digits: u64) -> u64 in any
+    if v == BT_NO_DEV then return bt_put_str(out, at, cap, "-") end
+    if at + digits > cap then return at end
+    for k in 0 .. digits do out[at + k] <- bt_hex_digit(v >> ((digits - 1 - k) * 4)) end
+    return at + digits
+end
+
+-- Writes the table as /etc/bt-bonds keeps it into out of cap bytes: the head line, then per device a line dev with its address, key, key type, class, vendor, product and name, and a line hid with its report descriptor in hex when it has one; the length, 0 when it does not fit.
+proc bt_bonds_text(out: @u8, cap: u64) -> u64 in bt
+    var n = bt_put_str(out, 0, cap, BT_BONDS_HEAD)
+    n <- bt_put_str(out, n, cap, "\n")
+    for i in 0 .. BT_BONDS do
+        b = &bt_bonds[i]
+        if b.used then
+            var addr: [u8; 17]
+            bt_addr_text(&addr[0], &b.addr[0])
+            want = 4 + 17 + 1 + 32 + 1 + 2 + 1 + 6 + 1 + 4 + 1 + 4 + 1 + b.name_len + 1 + 4 + 2 * b.hid_len + 1
+            if n + want > cap then return 0 end
+            n <- bt_put_str(out, n, cap, "dev ")
+            n <- bt_put(out, n, cap, &addr[0], 17)
+            n <- bt_put_str(out, n, cap, " ")
+            n <- bt_put_hex(out, n, cap, &b.key[0], BT_KEY_LEN)
+            n <- bt_put_str(out, n, cap, " ")
+            n <- bt_put_num(out, n, cap, b.key_type, 2)
+            n <- bt_put_str(out, n, cap, " ")
+            n <- bt_put_num(out, n, cap, b.class & 0xFFFFFF, 6)
+            n <- bt_put_str(out, n, cap, " ")
+            n <- bt_put_num(out, n, cap, b.vid, 4)
+            n <- bt_put_str(out, n, cap, " ")
+            n <- bt_put_num(out, n, cap, b.pid, 4)
+            if b.name_len > 0 then
+                n <- bt_put_str(out, n, cap, " ")
+                n <- bt_put(out, n, cap, &b.name[0], b.name_len)
+            end
+            n <- bt_put_str(out, n, cap, "\n")
+            if b.hid_len > 0 then
+                n <- bt_put_str(out, n, cap, "hid ")
+                n <- bt_put_hex(out, n, cap, &bt_bond_hid[i * BT_HID_MAX], b.hid_len)
+                n <- bt_put_str(out, n, cap, "\n")
+            end
+        end
+    end
+    return n
+end
+
+-- Reads count hex digits at p[at] of a line ending at e into v; false unless they are all there and all hex.
+proc bt_take_hex(p: @u8, at: u64, e: u64, count: u64, v: @u64) -> bool in any
+    if at + count > e then return false end
+    var x: u64 = 0
+    for k in 0 .. count do
+        d = bt_hex_value(p[at + k])
+        if d > 15 then return false end
+        x <- x << 4 | d
+    end
+    v^ <- x
+    return true
+end
+
+-- Reads a field of count hex digits or a dash for BT_NO_DEV at p[at], followed by a space or the line's end at e; the offset after the field, BT_NO_DEV when it does not parse.
+proc bt_take_num(p: @u8, at: u64, e: u64, count: u64, v: @u64) -> u64 in any
+    var next: u64 = 0
+    if at < e and p[at] == '-' then
+        v^ <- BT_NO_DEV
+        next <- at + 1
+    elif bt_take_hex(p, at, e, count, v) then
+        next <- at + count
+    else
+        return BT_NO_DEV
+    end
+    if next < e and p[next] != ' ' then return BT_NO_DEV end
+    return next
+end
+
+-- Takes one dev line p[a .. e) into a new entry; false for a line that does not parse, an address paired already or a full table.
+proc bt_bonds_dev(p: @u8, a: u64, e: u64) -> bool in bt
+    var at = a + 4
+    var addr: [u8; 6]
+    if at + BT_ADDR_TEXT + 1 > e or not bt_addr_parse(&p[at], BT_ADDR_TEXT, &addr[0]) or p[at + BT_ADDR_TEXT] != ' ' then return false end
+    at += BT_ADDR_TEXT + 1
+    var key: [u8; 16]
+    for k in 0 .. BT_KEY_LEN do
+        var v: u64 = 0
+        if not bt_take_hex(p, at + 2 * k, e, 2, &v) then return false end
+        key[k] <- v as u8
+    end
+    at += 2 * BT_KEY_LEN
+    if at >= e or p[at] != ' ' then return false end
+    var key_type: u64 = 0
+    var class: u64 = 0
+    var vid: u64 = 0
+    var pid: u64 = 0
+    at <- bt_take_num(p, at + 1, e, 2, &key_type)
+    if at == BT_NO_DEV or at >= e then return false end
+    at <- bt_take_num(p, at + 1, e, 6, &class)
+    if at == BT_NO_DEV or at >= e then return false end
+    at <- bt_take_num(p, at + 1, e, 4, &vid)
+    if at == BT_NO_DEV or at >= e then return false end
+    at <- bt_take_num(p, at + 1, e, 4, &pid)
+    if at == BT_NO_DEV or key_type == BT_NO_DEV or key_type == BT_KEY_DEBUG then return false end
+    if bt_bond_find(&addr[0]) != BT_NO_DEV then return false end
+    i = bt_bond_add(&addr[0], &key[0], key_type)
+    mem.set(&key[0], 0, BT_KEY_LEN)
+    if i == BT_NO_DEV then return false end
+    b = &bt_bonds[i]
+    if class != BT_NO_DEV then b.class <- class end
+    b.vid <- vid
+    b.pid <- pid
+    if at < e then b.name_len <- bt_name_take(&b.name[0], BT_DEV_NAME, &p[at + 1], e - at - 1) end
+    bt_hid_last <- i
+    return true
+end
+
+-- The entry the last dev line made, for the hid line after it.
+static bt_hid_last : u64 in bt = BT_NO_DEV
+
+-- Takes one hid line p[a .. e) as the report descriptor of the device before it; false when there is none or the hex does not parse.
+proc bt_bonds_hid(p: @u8, a: u64, e: u64) -> bool in bt
+    i = bt_hid_last
+    bt_hid_last <- BT_NO_DEV
+    if i == BT_NO_DEV then return false end
+    hex = e - a - 4
+    if hex % 2 != 0 or hex / 2 > BT_HID_MAX then return false end
+    base = i * BT_HID_MAX
+    for k in 0 .. hex / 2 do
+        var v: u64 = 0
+        if not bt_take_hex(p, a + 4 + 2 * k, e, 2, &v) then return false end
+        bt_bond_hid[base + k] <- v as u8
+    end
+    bt_bonds[i].hid_len <- hex / 2
+    return true
+end
+
+-- Takes the text of /etc/bt-bonds, n bytes at p, into the table: devices paired already stay as they are, a line that does not parse counts in bt_bonds_skipped, and a file whose first line is not BT_BONDS_HEAD is not read at all; the devices taken. When the table held devices before, it is written back, so the file holds them too.
+proc bt_bonds_take(p: @u8, n: u64) -> u64 in bt
+    bt_bonds_skipped <- 0
+    bt_hid_last <- BT_NO_DEV
+    had = bt_bond_count()
+    head = BT_BONDS_HEAD
+    var e: u64 = 0
+    while e < n and p[e] != '\n' do e += 1 end
+    var d = e
+    if d > 0 and p[d - 1] == '\r' then d -= 1 end
+    if d != head.len or not bt_bytes_same(p, &head.bytes[0], head.len) then
+        bt_bonds_skipped <- 1
+        return 0
+    end
+    var taken: u64 = 0
+    var at = e + 1
+    while at < n do
+        var le = at
+        while le < n and p[le] != '\n' do le += 1 end
+        var te = le
+        if te > at and p[te - 1] == '\r' then te -= 1 end
+        if te > at then
+            if te - at > 4 and bt_bytes_same(&p[at], &"dev ".bytes[0], 4) then
+                if bt_bonds_dev(p, at, te) then taken += 1 else bt_bonds_skipped += 1 end
+            elif te - at > 4 and bt_bytes_same(&p[at], &"hid ".bytes[0], 4) then
+                if not bt_bonds_hid(p, at, te) then bt_bonds_skipped += 1 end
+            else
+                bt_bonds_skipped += 1
+            end
+        end
+        at <- le + 1
+    end
+    bt_bonds_dirty <- had > 0
+    return taken
+end
+
+proc bt_bytes_same(a: @u8, b: @u8, n: u64) -> bool in any
+    for k in 0 .. n do
+        if a[k] != b[k] then return false end
+    end
+    return true
+end

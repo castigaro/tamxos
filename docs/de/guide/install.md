@@ -31,8 +31,9 @@ zu ändern ([stick.md](stick.md)).
 | Platten | SATA über AHCI, NVMe, USB-Sticks mit 512-Byte-Blöcken | eine SATA-SSD, USB-Sticks |
 | Netzwerkkarte | Intel 8254x, 82574L, 82579, I217/I218/I219 (e1000); Intel 82575/82576 bis I350, I210/I211, I225/I226 (igb); Realtek RTL8111/8168, RTL8125 (rtl) | Realtek RTL8168G; die Intel-Karten nur als Modelle von QEMU |
 | Tastatur und Maus | PS/2, und USB über xHCI, auch hinter Hubs | USB-Tastaturen und -Mäuse |
+| Bluetooth | ein USB-Adapter der Bluetooth-Klasse (HCI über USB), einer zur Zeit, beim Start oder später eingesteckt; Suchen, Koppeln und Gamecontroller wie am Pi ([pi.md](pi.md#bluetooth-geräte), [shell.md](shell.md#bt-onoffscanlistpair-addressconnectdisconnectforgethid-address)) | ein Stick mit CSR8510 A10 (0a12:0001) |
 | Ton | Intel HD Audio mit jedem Lautsprecher-, Line-out- und Kopfhörer-Pin seines Codecs, wobei eine Kopfhörer- oder Line-Out-Buchse, die einen Stecker erkennt, den Lautsprecher stumm schaltet; USB-Soundkarten der Audio-Klasse ([shell.md](shell.md#snd)); der Browser-Desktop und der Viewer spielen ihn ebenfalls ([login.md](login.md)) | HD Audio des ThinkCentre (Realtek ALC662), lokal und über den Browser-Desktop; eine USB-Soundkarte am Pi 400 |
-| nicht unterstützt | WLAN, Bluetooth, Grafikbeschleunigung, Controller nur für USB 2 (EHCI), mehr als eine Netzwerkkarte zugleich | |
+| nicht unterstützt | WLAN, eingebautes Bluetooth und Adapter, deren Chips erst die Firmware ihres Herstellers geladen brauchen (Intel, Realtek), Grafikbeschleunigung, Controller nur für USB 2 (EHCI), mehr als eine Netzwerkkarte zugleich | |
 
 Ohne unterstützte Netzwerkkarte läuft TamXOs trotzdem, nur ohne SSH und
 den Desktop im Browser. Das [Shell-Handbuch](shell.md#netzwerkkarten)

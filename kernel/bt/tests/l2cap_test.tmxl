@@ -1,0 +1,247 @@
+-- Host test of l2cap.tmxl and the ACL reassembly of link.tmxl (M125, ADR 0161) with foreign input: ACL packets of the wrong length, for no link, a start too short, a continuation without a start, a frame in three fragments, fragments that overrun their frame, a frame too long dropped with its continuations; signalling commands cut off, longer than their frame, of the wrong length, of an unknown code, two in one frame; connection requests for SDP, from a bad channel, from a device that is not paired, twice for one protocol and twice from one channel; configuration requests too short, for no channel, with an MTU too small, another mode, an unknown option, a hint, an option running past the command; an MTU refused and tried again; data on a channel not open and beyond the MTU; disconnects, a rejected request and a request that times out.
+
+use "radio.tmxl"
+use "../../arch/test/arch.tmxl"
+
+static a_dev : [u8; 6] in bt
+static b_dev : [u8; 6] in bt
+static key : [u8; 16] in bt
+static buf : [u8; 1200] in bt
+
+-- Brings up link handle for the address, encrypted when secure; its index.
+proc link_up(a: @u8, handle: u64, secure: bool) -> u64 in bt
+    li = bt_link_alloc(a, BT_JOB_IN, false)
+    l = &bt_links[li]
+    l.state <- BT_LINK_UP
+    l.handle <- handle
+    if secure then l.sec <- BT_SEC_ON else l.sec <- BT_SEC_AUTH end
+    return li
+end
+
+-- Sends an ACL packet with the boundary flag pb and the n bytes of buf as its data, its length field off by skew.
+proc raw(handle: u64, pb: u64, n: u64, skew: u64) in bt
+    ack()
+    var h: [u8; 1100]
+    hci_put16(&h[0], handle | pb << 12)
+    hci_put16(&h[2], n + skew)
+    mem.copy(&h[4], &buf[0], n)
+    bt_packet(H4_ACL, &h[0], 4 + n)
+end
+
+-- The last connection response's result, BT_NO_DEV for none since mark.
+proc conn_result(mark: u64) -> u64 in bt
+    i = sig_last(L2_CONN_RSP)
+    if i == BT_NO_DEV or i < mark then return BT_NO_DEV end
+    return sig_u16(i, 4)
+end
+
+-- The last command reject's reason since mark, BT_NO_DEV for none.
+proc reject_reason(mark: u64) -> u64 in bt
+    i = sig_last(L2_REJECT)
+    if i == BT_NO_DEV or i < mark then return BT_NO_DEV end
+    return sig_u16(i, 0)
+end
+
+-- Sends a connection request for psm from scid with the identifier.
+proc conn_req(handle: u64, ident: u64, psm: u64, scid: u64) in bt
+    var d: [u8; 4]
+    hci_put16(&d[0], psm)
+    hci_put16(&d[2], scid)
+    sig_in(handle, L2_CONN_REQ, ident, &d[0], 4)
+end
+
+-- Sends a configuration request to dcid with the n option bytes at opts; the result of our answer, BT_NO_DEV when none came.
+proc conf_req(handle: u64, dcid: u64, opts: str) -> u64 in bt
+    var d: [u8; 40]
+    hci_put16(&d[0], dcid)
+    hci_put16(&d[2], 0)
+    if opts.len > 0 then mem.copy(&d[4], &opts.bytes[0], opts.len) end
+    mark = r_nacl
+    sig_in(handle, L2_CONF_REQ, 0x21, &d[0], 4 + opts.len)
+    i = sig_last(L2_CONF_RSP)
+    if i == BT_NO_DEV or i < mark then return BT_NO_DEV end
+    return sig_u16(i, 4)
+end
+
+proc t_main() -> u64 in bt
+    dev_addr(&a_dev[0], 0)
+    dev_addr(&b_dev[0], 1)
+    r_ready(500)
+    bond = bt_bond_add(&a_dev[0], &key[0], 4)
+    la = link_up(&a_dev[0], 0x21, true)
+    lb = link_up(&b_dev[0], 0x22, false)
+    if bond == BT_NO_DEV or la == BT_NO_DEV or lb == BT_NO_DEV then return 1 end
+    -- 1: an ACL packet whose length field does not match its bytes is broken; one for a handle without a link is dropped.
+    bad = bt_bad
+    dropped = bt_acl_dropped
+    raw(0x21, 2, 8, 1)
+    raw(0x30, 2, 8, 0)
+    if bt_bad != bad + 1 or bt_acl_dropped != dropped + 1 then return 1 end
+    -- 2: a start of fewer than four bytes and a continuation without a start are dropped.
+    raw(0x21, 2, 3, 0)
+    raw(0x21, 1, 8, 0)
+    if bt_acl_dropped != dropped + 3 then return 2 end
+    -- 3: an echo request in three fragments is answered with its data.
+    hci_put16(&buf[0], 14)
+    hci_put16(&buf[2], L2_SIGNAL)
+    buf[4] <- L2_ECHO_REQ
+    buf[5] <- 9
+    hci_put16(&buf[6], 6)
+    for k in 0 .. 6 do buf[8 + k] <- (0x61 + k) as u8 end
+    mem.copy(&buf[100], &buf[0], 18)
+    raw(0x21, 2, 5, 0)
+    mem.copy(&buf[0], &buf[105], 7)
+    raw(0x21, 1, 7, 0)
+    if sig_last(L2_ECHO_RSP) != BT_NO_DEV then return 3 end
+    mem.copy(&buf[0], &buf[112], 6)
+    raw(0x21, 1, 6, 0)
+    e3 = sig_last(L2_ECHO_RSP)
+    if e3 == BT_NO_DEV or acl_byte(e3, 1) != 9 or acl_u16(e3, 2) != 6 or acl_byte(e3, 4) != 0x61 or acl_byte(e3, 9) != 0x66 then return 3 end
+    -- 4: fragments that run past their frame drop it; the next frame comes whole.
+    mem.copy(&buf[0], &buf[100], 5)
+    raw(0x21, 2, 5, 0)
+    raw(0x21, 1, 20, 0)
+    if bt_acl_dropped != dropped + 4 or bt_links[la].rx_need != 0 then return 4 end
+    -- 5: a frame longer than the reassembly holds is dropped with its continuations, and the link takes the next.
+    hci_put16(&buf[0], 2000)
+    hci_put16(&buf[2], L2_SIGNAL)
+    raw(0x21, 2, 100, 0)
+    mark5 = r_nacl
+    buf[0] <- L2_ECHO_REQ
+    raw(0x21, 1, 100, 0)
+    if bt_acl_dropped != dropped + 5 or sig_last(L2_ECHO_RSP) >= mark5 and sig_last(L2_ECHO_RSP) != BT_NO_DEV then return 5 end
+    mem.copy(&buf[0], &buf[100], 18)
+    raw(0x21, 2, 18, 0)
+    if sig_last(L2_ECHO_RSP) < mark5 then return 5 end
+    -- 6: a command cut off in its header or longer than its frame is broken and unanswered; two commands in one frame are both answered.
+    broken = bt_l2_broken
+    mark6 = r_nacl
+    t6 = "\x08\x01\x00"
+    sig_raw(0x21, &t6.bytes[0], 3)
+    t6b = "\x08\x02\x10\x00abc"
+    sig_raw(0x21, &t6b.bytes[0], 7)
+    if bt_l2_broken != broken + 2 or r_nacl != mark6 then return 6 end
+    t6c = "\x08\x03\x01\x00z\x0a\x04\x02\x00\x02\x00"
+    sig_raw(0x21, &t6c.bytes[0], t6c.len)
+    e6 = sig_last(L2_ECHO_RSP)
+    i6 = sig_last(L2_INFO_RSP)
+    if e6 < mark6 or acl_byte(e6, 4) != 'z' or i6 < mark6 or sig_u16(i6, 0) != 2 or sig_u16(i6, 2) != 0 or acl_u16(i6, 2) != 8 then return 6 end
+    -- 7: a connection request of the wrong length and an unknown code are rejected as not understood; information of another type is not supported.
+    mark7 = r_nacl
+    t7 = "\x02\x04\x03\x00\x11\x00\x40"
+    sig_raw(0x21, &t7.bytes[0], t7.len)
+    if reject_reason(mark7) != L2_REJECT_UNKNOWN then return 7 end
+    mark7b = r_nacl
+    t7b = "\x20\x05\x00\x00"
+    sig_raw(0x21, &t7b.bytes[0], t7b.len)
+    if reject_reason(mark7b) != L2_REJECT_UNKNOWN then return 7 end
+    t7c = "\x0a\x06\x02\x00\x03\x00"
+    sig_raw(0x21, &t7c.bytes[0], t7c.len)
+    i7 = sig_last(L2_INFO_RSP)
+    if acl_byte(i7, 1) != 6 or sig_u16(i7, 2) != 1 then return 7 end
+    -- 8: SDP is not served, a channel below 0x40 is invalid, a device neither paired nor pairing is blocked, one protocol takes one channel, and one channel identifier one channel.
+    var m8 = r_nacl
+    conn_req(0x21, 1, L2_PSM_SDP, 0x60)
+    if conn_result(m8) != L2_CR_PSM then return 8 end
+    m8 <- r_nacl
+    conn_req(0x21, 2, L2_PSM_HID_CONTROL, 0x0001)
+    if conn_result(m8) != L2_CR_BAD_CID then return 8 end
+    m8 <- r_nacl
+    conn_req(0x22, 3, L2_PSM_HID_CONTROL, 0x60)
+    if conn_result(m8) != L2_CR_SECURITY or bt_l2_by_psm(lb, L2_PSM_HID_CONTROL) != BT_NO_DEV then return 8 end
+    m8 <- r_nacl
+    conn_req(0x21, 4, L2_PSM_HID_CONTROL, 0x60)
+    ok8 = sig_last(L2_CONN_RSP)
+    if conn_result(m8) != L2_CR_OK or sig_last(L2_CONF_REQ) < m8 then return 8 end
+    lcid = sig_u16(ok8, 0)
+    m8 <- r_nacl
+    conn_req(0x21, 5, L2_PSM_HID_CONTROL, 0x61)
+    if conn_result(m8) != L2_CR_RESOURCES then return 8 end
+    m8 <- r_nacl
+    conn_req(0x21, 6, L2_PSM_HID_INTR, 0x60)
+    if conn_result(m8) != L2_CR_CID_TAKEN then return 8 end
+    -- 9: configuration requests: too short and for no channel rejected, an MTU below 48 and another mode answered unacceptable with ours, an unknown option named, a hint skipped, an option past the command rejected, and one of MTU 256, flush timeout and QoS taken.
+    var m9 = r_nacl
+    t9 = "\x04\x07\x02\x00\x40\x00"
+    sig_raw(0x21, &t9.bytes[0], t9.len)
+    if reject_reason(m9) != L2_REJECT_UNKNOWN then return 9 end
+    m9 <- r_nacl
+    if conf_req(0x21, 0x7F, "") != BT_NO_DEV or reject_reason(m9) != L2_REJECT_CID then return 9 end
+    if conf_req(0x21, lcid, "\x01\x02\x28\x00") != L2_CONF_UNACCEPTABLE then return 9 end
+    u9 = sig_last(L2_CONF_RSP)
+    if acl_byte(u9, 10) != 1 or sig_u16(u9, 8) != L2_MTU_MIN then return 9 end
+    if conf_req(0x21, lcid, "\x04\x09\x03\x00\x00\x00\x00\x00\x00\x00\x00") != L2_CONF_UNACCEPTABLE or acl_byte(sig_last(L2_CONF_RSP), 10) != 4 or acl_byte(sig_last(L2_CONF_RSP), 12) != 0 then return 9 end
+    if conf_req(0x21, lcid, "\x09\x01\x00") != L2_CONF_UNKNOWN or acl_byte(sig_last(L2_CONF_RSP), 10) != 9 then return 9 end
+    m9 <- r_nacl
+    if conf_req(0x21, lcid, "\x01\x05\x00\x01") != BT_NO_DEV or reject_reason(m9) != L2_REJECT_UNKNOWN then return 9 end
+    if bt_l2_chan(la, bt_l2_by_lcid(la, lcid)).flags & BT_CF_IN_OK != 0 then return 9 end
+    if conf_req(0x21, lcid, "\x89\x01\x00\x01\x02\x00\x01\x02\x02\xff\xff\x03\x16\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") != L2_CONF_OK then return 9 end
+    k9 = bt_l2_by_lcid(la, lcid)
+    c9 = bt_l2_chan(la, k9)
+    if c9.rmtu != 256 or c9.flags & BT_CF_IN_OK == 0 or c9.state != BT_CH_CONFIG then return 9 end
+    -- 10: our MTU refused with a smaller one is tried again with it, then taken; the channel opens; data within the MTU arrives, beyond it it is dropped and not sent.
+    o10 = sig_last(L2_CONF_REQ)
+    var d10: [u8; 10]
+    hci_put16(&d10[0], lcid)
+    hci_put16(&d10[2], 0)
+    hci_put16(&d10[4], L2_CONF_UNACCEPTABLE)
+    d10[6] <- 1
+    d10[7] <- 2
+    hci_put16(&d10[8], 512)
+    m10 = r_nacl
+    sig_in(0x21, L2_CONF_RSP, acl_byte(o10, 1) as u64, &d10[0], 10)
+    n10 = sig_last(L2_CONF_REQ)
+    if n10 < m10 or sig_u16(n10, 6) != 512 or c9.state != BT_CH_CONFIG then return 10 end
+    hci_put16(&d10[4], L2_CONF_OK)
+    sig_in(0x21, L2_CONF_RSP, acl_byte(n10, 1) as u64, &d10[0], 6)
+    if c9.state != BT_CH_OPEN then return 10 end
+    reports = bt_bonds[bond].reports
+    acl_in(0x21, lcid, &buf[0], 300)
+    acl_in(0x21, lcid, &buf[0], L2_MTU + 1)
+    if bt_bonds[bond].reports != reports + 1 or not bt_l2_send(la, k9, &buf[0], 100) or bt_l2_send(la, k9, &buf[0], 257) then return 10 end
+    -- 11: a disconnect for no channel is rejected, the right one answered and the channel ends.
+    m11 = r_nacl
+    var d11: [u8; 4]
+    hci_put16(&d11[0], 0x7E)
+    hci_put16(&d11[2], 0x60)
+    sig_in(0x21, L2_DISC_REQ, 0x31, &d11[0], 4)
+    if reject_reason(m11) != L2_REJECT_CID then return 11 end
+    hci_put16(&d11[0], lcid)
+    sig_in(0x21, L2_DISC_REQ, 0x32, &d11[0], 4)
+    r11 = sig_last(L2_DISC_RSP)
+    if r11 < m11 or acl_byte(r11, 1) != 0x32 or sig_u16(r11, 0) != lcid or bt_l2_by_lcid(la, lcid) != BT_NO_DEV then return 11 end
+    -- 12: our request rejected ends its channel; one never answered ends after BT_CH_TICKS.
+    k12 = bt_l2_open(la, L2_PSM_HID_CONTROL)
+    q12 = sig_last(L2_CONN_REQ)
+    t12 = "\x00\x00"
+    sig_in(0x21, L2_REJECT, acl_byte(q12, 1) as u64, &t12.bytes[0], 2)
+    if k12 == BT_NO_DEV or bt_l2_chan(la, k12).state != BT_CH_FREE then return 12 end
+    k12b = bt_l2_open(la, L2_PSM_HID_INTR)
+    bt_link_pump(500 + BT_CH_TICKS - 1)
+    if bt_l2_chan(la, k12b).state != BT_CH_CONNECTING then return 12 end
+    bt_link_pump(500 + BT_CH_TICKS)
+    if bt_l2_chan(la, k12b).state != BT_CH_FREE then return 12 end
+    -- 13: for a device pairing in the window the channel waits pending, and opens once the link is encrypted.
+    bt_window_until <- 600 + BT_WINDOW_TICKS
+    bt_now <- 600
+    m13 = r_nacl
+    conn_req(0x22, 7, L2_PSM_HID_CONTROL, 0x62)
+    if conn_result(m13) != L2_CR_PENDING then return 13 end
+    bt_links[lb].sec <- BT_SEC_ON
+    bt_l2_secured(lb)
+    if conn_result(m13) != L2_CR_OK or acl_byte(sig_last(L2_CONN_RSP), 1) != 7 then return 13 end
+    return 0
+end
+
+-- A frame on the signalling channel of the handle with the n bytes at p as its commands.
+proc sig_raw(handle: u64, p: @u8, n: u64) in bt
+    acl_in(handle, L2_SIGNAL, p, n)
+end
+
+proc kmain(u: u64) -> u64 in boot
+    var r: u64 = 0
+    enter bt do
+        r <- t_main()
+    end
+    return r
+end

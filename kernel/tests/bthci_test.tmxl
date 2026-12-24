@@ -1,0 +1,353 @@
+-- Host test of the Bluetooth class driver kernel/usb/bthci.tmxl over a fake xHCI bus (M125, ADR 0163): a CSR adapter found as kind bluetooth with its interface 0's endpoints and not its SCO interface's; events from the interrupt endpoint and ACL data from the bulk endpoint as records for the domain bt, flagged when short, none before the domain takes them; commands to the control endpoint as class requests and one that fails; ACL data out one transfer at a time with a command behind it; failures with the halt cleared and the rest after three; removal and a new number; a second adapter left alone; a device of class e0 without bulk endpoints not used.
+
+use "../usb/usb.tmxl"
+use "../arch/test/arch.tmxl"
+
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const CFG_LEN: u64 = 85
+
+-- The adapter's descriptors: a CSR8510 of release 8891 with interface 0 (interrupt 81, bulk 82 and 02) and interface 1 in two settings of isochronous endpoints; a device of class e0 whose interface has no bulk endpoints.
+static dev_desc : [u8; 18] in usb = [18, 1, 0x00, 0x02, 0xE0, 1, 1, 64, 0x12, 0x0A, 0x01, 0x00, 0x91, 0x88, 0, 2, 0, 1]
+static cfg : [u8; 85] in usb = [9, 2, 85, 0, 2, 1, 0, 0xE0, 50, 9, 4, 0, 0, 3, 0xE0, 1, 1, 0, 7, 5, 0x81, 3, 16, 0, 1, 7, 5, 0x82, 2, 64, 0, 1, 7, 5, 0x02, 2, 64, 0, 1, 9, 4, 1, 0, 2, 0xE0, 1, 1, 0, 7, 5, 0x83, 1, 0, 0, 1, 7, 5, 0x03, 1, 0, 0, 1, 9, 4, 1, 1, 2, 0xE0, 1, 1, 0, 7, 5, 0x83, 1, 9, 0, 1, 7, 5, 0x03, 1, 9, 0, 1]
+static cfg_bare : [u8; 25] in usb = [9, 2, 25, 0, 1, 1, 0, 0xE0, 50, 9, 4, 0, 0, 1, 0xE0, 1, 1, 0, 7, 5, 0x81, 3, 16, 0, 1]
+
+-- The bus: what sits on root ports 1 to 3 (0 the adapter, 1 the bare device, NONE nothing), the slots' devices, the root ports whose connection changed.
+static root : [u64; 4] in usb
+static slot_dev : [u64; 16] in usb
+static slot_off : [bool; 16] in usb
+static next_slot : u64 in usb
+static changes : u64 in usb
+static clock : u64 in usb
+-- What the driver did: endpoints opened, the last interrupt and bulk transfers, class requests and halts cleared, the last request's bytes.
+static int_addrs : u64 in usb
+static bulk_addrs : u64 in usb
+static bulk_mps : u64 in usb
+static int_buf : @u8 in usb
+static int_len : u64 in usb
+static int_n : u64 in usb
+static bulk_buf : [@u8; 8] in usb
+static bulk_len : [u64; 8] in usb
+static bulk_n : [u64; 8] in usb
+static bulk_refuse : bool in usb
+static cmds : u64 in usb
+static cmd_fail : bool in usb
+static cmd : [u8; 64] in usb
+static cmd_len : u64 in usb
+static cmd_index : u64 in usb
+static halts : u64 in usb
+static halt_ep : u64 in usb
+static log_all : [u8; 4096] in usb
+static log_len : u64 in usb
+static line : [u8; 160] in usb
+static rec : [u8; 1100] in usb
+
+proc f_init() -> u64 in boot
+    return 1
+end
+
+proc f_count() -> u64 in usb
+    return 1
+end
+
+proc f_ports(c: u64) -> u64 in usb
+    return 3
+end
+
+proc f_connected(c: u64, port: u64) -> bool in usb
+    return port < 4 and root[port] != NONE
+end
+
+proc f_port_reset(c: u64, port: u64) -> u64 in usb
+    if not f_connected(c, port) then return 0 end
+    return USB_SPEED_FULL
+end
+
+proc f_port_changes(c: u64) -> u64 in usb
+    v = changes
+    changes <- 0
+    return v
+end
+
+proc f_slot_enable(c: u64) -> u64 in usb
+    next_slot += 1
+    slot_off[next_slot] <- false
+    return next_slot
+end
+
+proc f_slot_disable(c: u64, slot: u64) in usb
+    slot_off[slot] <- true
+end
+
+proc f_address(c: u64, slot: u64, speed: u64, route: u32, root_port: u64, tt_slot: u64, tt_port: u64, bsr: bool) -> bool in usb
+    slot_dev[slot] <- root[root_port]
+    return true
+end
+
+proc f_set_mps0(c: u64, slot: u64, mps: u64) -> bool in usb
+    return true
+end
+
+proc f_set_hub(c: u64, slot: u64, ports: u64, mtt: bool, ttt: u64) -> bool in usb
+    return true
+end
+
+proc copy_out(buf: @u8, len: u64, src: @u8, n: u64) -> i64 in usb
+    var m = n
+    if m > len then m <- len end
+    mem.copy(buf, src, m)
+    return m as i64
+end
+
+proc f_control(c: u64, slot: u64, rt: u8, req: u8, value: u16, index: u16, buf: @u8, len: u64) -> i64 in usb
+    d = slot_dev[slot]
+    if slot_off[slot] or d == NONE then return -1 end
+    if rt == 0x80 and req == 6 and value == 0x0100 then
+        dev_desc[10] <- (d + 1) as u8
+        return copy_out(buf, len, &dev_desc[0], 18)
+    end
+    if rt == 0x80 and req == 6 and value == 0x0200 then
+        if d == 1 then return copy_out(buf, len, &cfg_bare[0], 25) end
+        return copy_out(buf, len, &cfg[0], CFG_LEN)
+    end
+    if rt == 0x20 and req == 0 and value == 0 then
+        cmds += 1
+        cmd_index <- index as u64
+        cmd_len <- len
+        if len <= 64 then mem.copy(&cmd[0], buf, len) end
+        if cmd_fail then return -1 end
+        return len as i64
+    end
+    if rt == 0x02 and req == 1 and value == 0 then
+        halts += 1
+        halt_ep <- index as u64
+    end
+    return 0
+end
+
+proc f_open_interrupt(c: u64, slot: u64, address: u8, mps: u64, interval: u8, speed: u64) -> u64 in usb
+    int_addrs <- int_addrs << 8 | address as u64
+    return (address & 15) as u64 * 2 + 1
+end
+
+proc f_submit(c: u64, slot: u64, dci: u64, buf: @u8, len: u64) -> bool in usb
+    int_buf <- buf
+    int_len <- len
+    int_n += 1
+    return true
+end
+
+proc f_poll() in usb
+end
+
+proc f_open_bulk(c: u64, slot: u64, address: u8, mps: u64, speed: u64, burst: u64) -> u64 in usb
+    bulk_addrs <- bulk_addrs << 8 | address as u64
+    bulk_mps <- bulk_mps << 8 | mps
+    var dci = (address & 15) as u64 * 2
+    if address & 0x80 != 0 then dci += 1 end
+    return dci
+end
+
+proc f_submit_bulk(c: u64, slot: u64, dci: u64, buf: @u8, len: u64) -> bool in usb
+    if bulk_refuse or dci >= 8 then return false end
+    bulk_buf[dci] <- buf
+    bulk_len[dci] <- len
+    bulk_n[dci] += 1
+    return true
+end
+
+proc f_clock() -> u64 in usb
+    clock += 1
+    return clock
+end
+
+proc f_log(p: @u8, n: u64) in usb
+    for i in 0 .. n do
+        if log_len < 4096 then
+            log_all[log_len] <- p[i]
+            log_len += 1
+        end
+    end
+    if log_len < 4096 then
+        log_all[log_len] <- 10
+        log_len += 1
+    end
+end
+
+-- True when the log holds the whole line s.
+proc log_has(s: str) -> bool in usb
+    var start: u64 = 0
+    for i in 0 .. log_len do
+        if log_all[i] == 10 then
+            if i - start == s.len then
+                var same = true
+                for k in 0 .. s.len do
+                    if log_all[start + k] != s.bytes[k] then same <- false end
+                end
+                if same then return true end
+            end
+            start <- i + 1
+        end
+    end
+    return false
+end
+
+proc line_is(i: u64, s: str) -> bool in usb
+    n = usb_line(i, &line[0], 160)
+    if n != s.len then return false end
+    for k in 0 .. n do
+        if line[k] != s.bytes[k] then return false end
+    end
+    return true
+end
+
+-- The next record for the domain bt: its length, BTR_EMPTY for none; its kind and flags.
+proc take(kind: @u8, flags: @u8) -> u64 in usb
+    return btr_get(&btr_rx, &rec[0], 1100, kind, flags)
+end
+
+proc setup() in usb
+    root[1] <- 0
+    root[2] <- NONE
+    root[3] <- NONE
+    usb_xhci_count <- f_count
+    usb_xhci_ports <- f_ports
+    usb_xhci_connected <- f_connected
+    usb_xhci_port_reset <- f_port_reset
+    usb_xhci_port_changes <- f_port_changes
+    usb_xhci_slot_enable <- f_slot_enable
+    usb_xhci_slot_disable <- f_slot_disable
+    usb_xhci_address <- f_address
+    usb_xhci_set_mps0 <- f_set_mps0
+    usb_xhci_set_hub <- f_set_hub
+    usb_xhci_control <- f_control
+    usb_xhci_open_interrupt <- f_open_interrupt
+    usb_xhci_submit <- f_submit
+    usb_xhci_poll <- f_poll
+    usb_xhci_open_bulk <- f_open_bulk
+    usb_xhci_submit_bulk <- f_submit_bulk
+    usb_clock <- f_clock
+    usb_log <- f_log
+end
+
+proc t_main() -> u64 in usb
+    d = &btr_dev
+    var kind: u8 = 0
+    var flags: u8 = 0
+    -- 1: the adapter on port 1 is a bluetooth device: interface 0's interrupt endpoint and both bulk endpoints opened, not the SCO interface's; its first event transfer of 64 bytes; its number and IDs for the domain bt.
+    if not log_has("usb: bluetooth 0a12:0001 on xhci0 port 1") or not line_is(0, "xhci0 port 1 bluetooth 0a12:0001 full") or usb_kind(0) != USB_KIND_BLUETOOTH then return 1 end
+    if int_addrs != 0x81 or bulk_addrs != 0x8202 or bulk_mps != 0x4040 or int_n != 1 or int_len != 64 then return 1 end
+    if atomic.load(&d.there) != 1 or atomic.load(&d.gen) != 1 or atomic.load(&d.ids) != 0x0A1200018891 or btr_now() != 1 then return 1 end
+    slot = usb_devs[0].slot
+    -- 2: usb_poll starts the transfer in of 1024 bytes into a buffer that crosses no 64 KiB boundary.
+    usb_poll()
+    if bulk_n[5] != 1 or bulk_len[5] != 1024 or (trust u64 bulk_buf[5]) % 1024 != 0 or bulk_n[4] != 0 then return 2 end
+    -- 3: an event before the domain bt takes the adapter is dropped; then a short one and a full one arrive as records, and the transfer goes again from usb_poll.
+    int_buf[0] <- 0x0E
+    xhci_done(0, slot, 3, 6, true)
+    if take(&kind, &flags) != BTR_EMPTY then return 3 end
+    atomic.store(&d.open, 1)
+    xhci_done(0, slot, 3, 6, true)
+    if take(&kind, &flags) != 6 or kind != BTR_EVENT or flags != BTR_SHORT or rec[0] != 0x0E then return 3 end
+    xhci_done(0, slot, 3, 64, true)
+    if take(&kind, &flags) != 64 or flags != 0 then return 3 end
+    usb_poll()
+    if int_n != 2 then return 3 end
+    -- 4: ACL data in, short and full, each a record, the transfer again from usb_poll.
+    bulk_buf[5][0] <- 0x41
+    xhci_done(0, slot, 5, 10, true)
+    if take(&kind, &flags) != 10 or kind != BTR_ACL or flags != BTR_SHORT or rec[0] != 0x41 then return 4 end
+    usb_poll()
+    xhci_done(0, slot, 5, 1024, true)
+    if take(&kind, &flags) != 1024 or flags != 0 or bulk_n[5] != 2 then return 4 end
+    usb_poll()
+    if bulk_n[5] != 3 then return 4 end
+    -- 5: a command goes to the control endpoint as the class request with the interface in wIndex; one the endpoint refuses is counted.
+    var c: [u8; 3]
+    c[0] <- 0x03
+    c[1] <- 0x0C
+    btr_put(&btr_tx, BTR_COMMAND, 0, &c[0], 3)
+    usb_poll()
+    if cmds != 1 or cmd_len != 3 or cmd_index != 0 or cmd[0] != 0x03 or cmd[1] != 0x0C or cmd[2] != 0 then return 5 end
+    cmd_fail <- true
+    btr_put(&btr_tx, BTR_COMMAND, 0, &c[0], 3)
+    usb_poll()
+    cmd_fail <- false
+    if cmds != 2 or atomic.load(&d.failed) != 1 then return 5 end
+    -- 6: ACL data out one transfer at a time, and a command behind it waits for it.
+    var a: [u8; 8]
+    a[0] <- 0x2A
+    btr_put(&btr_tx, BTR_ACL, 0, &a[0], 8)
+    a[0] <- 0x2B
+    btr_put(&btr_tx, BTR_ACL, 0, &a[0], 8)
+    btr_put(&btr_tx, BTR_COMMAND, 0, &c[0], 3)
+    usb_poll()
+    if bulk_n[4] != 1 or bulk_len[4] != 8 or bulk_buf[4][0] != 0x2A or cmds != 2 then return 6 end
+    usb_poll()
+    if bulk_n[4] != 1 then return 6 end
+    xhci_done(0, slot, 4, 8, true)
+    usb_poll()
+    if bulk_n[4] != 2 or bulk_buf[4][0] != 0x2B or cmds != 2 then return 6 end
+    xhci_done(0, slot, 4, 8, true)
+    usb_poll()
+    if cmds != 3 then return 6 end
+    -- 7: a failed transfer in is counted, its halt cleared on the device and the transfer started again; after three in a row it rests a second.
+    xhci_done(0, slot, 5, 0, false)
+    usb_poll()
+    if atomic.load(&d.errors) != 1 or halts != 1 or halt_ep != 0x82 or bulk_n[5] != 4 then return 7 end
+    xhci_done(0, slot, 5, 0, false)
+    usb_poll()
+    xhci_done(0, slot, 5, 0, false)
+    usb_poll()
+    if halts != 3 or bulk_n[5] != 5 then return 7 end
+    clock += BTH_REST
+    usb_poll()
+    if bulk_n[5] != 6 then return 7 end
+    xhci_done(0, slot, 4, 0, false)
+    usb_poll()
+    if halt_ep != 0x02 or atomic.load(&d.errors) != 4 then return 7 end
+    -- 8: a transfer the controller does not take is tried at the next usb_poll.
+    xhci_done(0, slot, 5, 4, true)
+    take(&kind, &flags)
+    bulk_refuse <- true
+    usb_poll()
+    bulk_refuse <- false
+    usb_poll()
+    if bulk_n[5] != 7 then return 8 end
+    -- 9: unplugged: the adapter leaves the domain bt, and a completion after it is not taken.
+    root[1] <- NONE
+    changes <- 1
+    usb_poll()
+    if not log_has("usb: removed bluetooth 0a12:0001 from xhci0 port 1") or atomic.load(&d.there) != 0 or btr_now() != 0 or not slot_off[slot] then return 9 end
+    xhci_done(0, slot, 3, 6, true)
+    xhci_done(0, slot, 5, 6, true)
+    if take(&kind, &flags) != BTR_EMPTY then return 9 end
+    -- 10: plugged in again: a new number; a second adapter beside it is listed and left alone.
+    root[1] <- 0
+    changes <- 1
+    usb_poll()
+    if btr_now() != 2 or usb_kind(0) != USB_KIND_BLUETOOTH then return 10 end
+    opened = bulk_addrs
+    root[2] <- 0
+    changes <- 2
+    usb_poll()
+    if not log_has("usb: bluetooth 0a12:0001 on xhci0 port 2, another adapter is used") or bulk_addrs != opened or btr_now() != 2 then return 10 end
+    -- 11: a device of class e0 with only an interrupt endpoint is not used.
+    root[3] <- 1
+    changes <- 4
+    usb_poll()
+    if not log_has("usb: device 0a12:0002 on xhci0 port 3 class e0, not used") then return 11 end
+    return 0
+end
+
+proc kmain(u: u64) -> u64 in boot
+    usb_xhci_init <- f_init
+    enter usb do
+        setup()
+    end
+    if usb_init() != 1 then return 20 end
+    var r: u64 = 0
+    enter usb do
+        r <- t_main()
+    end
+    return r
+end

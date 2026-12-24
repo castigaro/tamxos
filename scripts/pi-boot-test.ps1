@@ -1,4 +1,4 @@
-﻿# Builds tamxos-pi.toml and the SD card with the seed, its setup block holding a password drawn for this run, and boots the Pi's image in QEMU's raspi4b machine on the developer machine with the card attached and the device tree of the Pi's firmware; checks the boot lines up to the login on the mini UART, the bus addresses translated through the device tree's ranges, the card as the root disk with TamFS and /boot, the four cores of the spin table, the TamFS partition that write-stick.ps1 grows to a card of 2 GiB, the watchdog, the screen of the firmware's mailbox, a program on a core, the picture QEMU shows, and a reboot through the watchdog that keeps the files; then a card without keys copied as it is, which grows to the card's end at its first start and opens tam's session without a password (M91a, M92, M97, ADR 0139, ADR 0140, ADR 0147).
+﻿# Builds tamxos-pi.toml and the SD card with the seed, its setup block holding a password drawn for this run, and boots the Pi's image in QEMU's raspi4b machine on the developer machine with the card attached and the device tree of the Pi's firmware; checks the boot lines up to the login on the mini UART, the bus addresses translated through the device tree's ranges, the card as the root disk with TamFS and /boot, the four cores of the spin table, the TamFS partition that write-stick.ps1 grows to a card of 2 GiB, the watchdog, the screen of the firmware's mailbox, a program on a core, the picture QEMU shows, the radio's Bluetooth node with the patches on the card, and a reboot through the watchdog that keeps the files and replaces an older config.txt, keeping it as config.bak and every other file of /boot; then a card without keys copied as it is, which grows to the card's end at its first start and opens tam's session without a password (M91a, M92, M97, M125, ADR 0139, ADR 0140, ADR 0147, ADR 0159).
 param(
     [string]$Tamxlc = "",
     [int]$TimeoutSeconds = 60
@@ -182,6 +182,7 @@ try {
         Check ($log -match "(?m)^kernel: root disk mmc0 \(mmc card, TamFS 1064960-4194303, boot partition 8192\+1048576\)$") "the card's marked partition, grown to the card's end, makes it the root $what" $log
         Check ($log -match "(?m)^kernel: setup block of the install found$" -and $log -match "(?m)^kernel: file system formatted$") "the first boot takes the setup block and formats TamFS $what" $log
         Check ($log -match "(?m)^esp: mounted, \d+ KiB free$") "the boot partition is mounted as /boot $what" $log
+        Check ($log -match "(?m)^bt: radio on the pl011 at 0x00000000fe201000 size 0x0000000000000200$" -and $log -match "(?m)^bt: irq 153, BT_ON is the firmware's gpio line 0, uart clock \d+ Hz, up to 3000000 baud$") "the radio's Bluetooth node names the PL011 beside the console, its interrupt and the firmware's line BT_ON $what" $log
         Check ($log -match "(?m)^SELFTEST OK \(17 checks, 4 skipped\)$" -and $log -match "(?m)^selftest: serror ok$" -and $log -match "(?m)^selftest: disk ok$" -and $log -match "(?m)^selftest: fs ok$") "every selftest passes or is skipped, the card's disk and file system too $what" $log
         Check ($log -match "(?m)^TamXOs $([regex]::Escape($version)) booted$") "TamXOs $version booted $what" $log
         Check (Enter-Login $s $password) "tam logs in with the password of the setup block $what" (Get-Since $s)
@@ -196,6 +197,9 @@ try {
         Check ($answer -match "(?m)^mmc0 mmc 4194304 sectors 2048 MiB .*root") "disks names the card as the root $what" $answer
         $answer = Invoke-Pi $s "ls /boot"
         Check ($answer -match "(?m)^config\.txt +\d+$" -and $answer -match "(?m)^start4\.elf +2298912$" -and $answer -match "(?m)^tamxos-pi\.img +\d+$") "ls /boot lists config.txt, the firmware and the kernel $what" $answer
+        Check ($answer -match "(?m)^BCM4345C0\.hcd +63806$" -and $answer -match "(?m)^BCM4345C5\.hcd +55676$" -and $answer -match "(?m)^LICENSE\.cypress +22118$" -and $answer -notmatch "overlays") "the card carries the Bluetooth patches with their licence and no overlay $what" $answer
+        $answer = Invoke-Pi $s "bt"
+        Check ($answer -match "(?m)^bt: on, (starting|failed at) " -and $answer -match "(?m)^bt: /boot/config\.txt as tamxlc sdcard writes it$") "bt names the chip's start, which QEMU's PL011 does not answer, and the card's config.txt as the current one $what" $answer
         $ok = $true
         foreach ($l in (Get-Content (Join-Path $root "programs\hello.tmxl"))) {
             $t = $l.Trim()
@@ -219,14 +223,34 @@ try {
         $png = if (Test-Path $shot) { [IO.File]::ReadAllBytes($shot) } else { @() }
         Check ($png.Count -gt 1000 -and $png[1] -eq 0x50 -and $png[2] -eq 0x4E -and $png[3] -eq 0x47) "QEMU shows the firmware's screen $what" ($qmp -join "`n")
 
+        # The config.txt of 1.13.2 to 1.18, written line by line into TamFS and copied to /boot as an older card has it; the next start replaces it (M125).
+        $older = @("# TamXOs on the Raspberry Pi 400, written by tamxlc sdcard.", "arm_64bit=1", "kernel=tamxos-pi.img", "kernel_address=0x200000", "device_tree_address=0x100000", "enable_uart=1", "dtoverlay=disable-bt", "disable_overscan=1", "hdmi_force_hotplug=1")
+        $ok = $true
+        foreach ($l in $older) { if ((Invoke-Pi $s "append /older.txt $l") -notmatch "^appended \d+ bytes to /older\.txt$") { $ok = $false } }
+        $answer = Invoke-Pi $s "cp /older.txt /boot/config.txt"
+        Check ($ok -and $answer -eq "copied 221 bytes to /boot/config.txt") "an older card's config.txt goes to /boot $what" $answer
+        $before = Invoke-Pi $s "ls /boot"
+
         $s.Mark = $s.Text.Length
         $bytes = [Text.Encoding]::ASCII.GetBytes("reboot`r")
         $s.Stream.Write($bytes, 0, $bytes.Length)
         $again = Read-Until $s "rebooting\n(.|\n)*kernel: entered kmain\n(.|\n)*kernel: file system mounted with \d+ files(.|\n)*SELFTEST OK(.|\n)*login: $" ($TimeoutSeconds * 2)
-        Check $again "reboot restarts the machine through the watchdog and mounts the card's TamFS $what" (Get-Since $s)
+        $log = Get-Since $s
+        Check $again "reboot restarts the machine through the watchdog and mounts the card's TamFS $what" $log
+        Check ($log -match "(?m)^bt: /boot/config\.txt was an earlier tamxlc sdcard's and now gives the PL011 to the radio, the old one is /boot/config\.bak; Bluetooth comes after the next restart$") "the start replaces the older config.txt $what" $log
         Check (Enter-Login $s $password) "tam logs in again after the reboot $what" (Get-Since $s)
         $answer = Invoke-Pi $s "ls"
         Check ($answer -match "(?m)^hello\.tmxl +\d+$") "hello is still on the card after the reboot $what" $answer
+        $answer = Invoke-Pi $s "cat /boot/config.txt"
+        Check ($answer -match "(?m)^# TamXOs on the Raspberry Pi 4 family \(Pi 4 Model B, Pi 400\), written by tamxlc sdcard\.$" -and $answer -match "(?m)^enable_uart=1\ndisable_overscan=1\nhdmi_force_hotplug=1$" -and $answer -notmatch "disable-bt") "config.txt is the current one, without disable-bt $what" $answer
+        $answer = Invoke-Pi $s "cat /boot/config.bak"
+        Check ($answer -eq ($older -join "`n")) "config.bak keeps the older one word for word $what" $answer
+        $after = Invoke-Pi $s "ls /boot"
+        $kept = @(($before -split "`n") | Where-Object { $_ -match "^\S+ +\d+$" -and $_ -notmatch "^(config\.|BOOTLOG)" })
+        $now = @(($after -split "`n") | Where-Object { $_ -match "^\S+ +\d+$" -and $_ -notmatch "^(config\.|BOOTLOG)" })
+        Check ($kept.Count -gt 5 -and ($kept -join "`n") -eq ($now -join "`n") -and $after -match "(?m)^config\.bak +221$") "every other file on /boot stays as it was, config.bak beside config.txt $what" ($before + "`n--`n" + $after)
+        $answer = Invoke-Pi $s "bt"
+        Check ($answer -match "(?m)^bt: /boot/config\.txt replaced at this start$") "bt names the replaced config.txt $what" $answer
     } finally {
         Stop-Pi $s
     }

@@ -189,3 +189,5 @@ and the Pi. The rounds run one after the other, since all of them change
 the same files of both compilers. A package of the resting milestones
 runs its milestones one after the other on one branch and comes as one
 round with one version, the whole suite once at its end.
+
+Bluetooth and gamepads follow in [roadmap10.md](roadmap10.md), from M125 on.

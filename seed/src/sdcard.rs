@@ -43,10 +43,10 @@ const ATTR_ARCHIVE: u8 = 0x20;
 const ATTR_LFN: u8 = 0x0F;
 const LABEL: &[u8; 11] = b"TAMXOS BOOT";
 
-/// The firmware files the card needs from the folder of `scripts/pi-firmware.ps1`, by their names on the card.
-pub const FIRMWARE: [&str; 6] = ["start4.elf", "fixup4.dat", "bcm2711-rpi-400.dtb", "bcm2711-rpi-4-b.dtb", "LICENCE.broadcom", "overlays/disable-bt.dtbo"];
+/// The firmware files the card needs from the folder of `scripts/pi-firmware.ps1`, by their names on the card: the boot firmware with its licence, and the Bluetooth chips' patches with theirs (M125, ADR 0160).
+pub const FIRMWARE: [&str; 8] = ["start4.elf", "fixup4.dat", "bcm2711-rpi-400.dtb", "bcm2711-rpi-4-b.dtb", "LICENCE.broadcom", "BCM4345C0.hcd", "BCM4345C5.hcd", "LICENSE.cypress"];
 
-/// The firmware's configuration: the kernel in 64-bit mode at RAM + 2 MiB, the device tree at 1 MiB below it, out of the way of the kernel's bss, the PL011 on the header's pins 8 and 10 at 115200 baud, no overscan, and HDMI even when the display was off at power on.
+/// The firmware's configuration: the kernel in 64-bit mode at RAM + 2 MiB, the device tree at 1 MiB below it, out of the way of the kernel's bss, the mini UART on the header's pins 8 and 10 at 115200 baud while the PL011 goes to the radio's Bluetooth (M125, ADR 0159), no overscan, and HDMI even when the display was off at power on.
 pub fn config_txt(kernel: &str) -> String {
     format!(
         "# TamXOs on the Raspberry Pi 4 family (Pi 4 Model B, Pi 400), written by tamxlc sdcard.\n\
@@ -55,7 +55,6 @@ pub fn config_txt(kernel: &str) -> String {
          kernel_address=0x200000\n\
          device_tree_address=0x100000\n\
          enable_uart=1\n\
-         dtoverlay=disable-bt\n\
          disable_overscan=1\n\
          hdmi_force_hotplug=1\n",
         kernel
@@ -632,7 +631,7 @@ mod tests {
             ("start4.elf".to_string(), (0..10000u32).map(|i| i as u8).collect()),
             ("bcm2711-rpi-400.dtb".to_string(), vec![0xD0, 0x0D, 0xFE, 0xED]),
             ("LICENCE.broadcom".to_string(), b"licence".to_vec()),
-            ("overlays/disable-bt.dtbo".to_string(), vec![7; 5000]),
+            ("overlays/example.dtbo".to_string(), vec![7; 5000]),
             ("tamxos-pi.img".to_string(), vec![0x5A; 8193]),
         ]
     }
@@ -744,5 +743,8 @@ mod tests {
         assert_eq!(named_entries("bcm2711-rpi-400.dtb", 2, ATTR_ARCHIVE, 5, 9).len(), 3);
         assert!(config_txt("tamxos-pi.img").contains("\nkernel=tamxos-pi.img\nkernel_address=0x200000\ndevice_tree_address=0x100000\n"));
         assert!(config_txt("tamxos-pi.img").ends_with("\nhdmi_force_hotplug=1\n"));
+        // The same text as variant 0 of kernel/bt/piconf.tmxl, which kernel/bt/tests/piconf_test.tmxl checks, so the kernel knows its card's file.
+        assert_eq!(config_txt("tamxos-pi.img"), "# TamXOs on the Raspberry Pi 4 family (Pi 4 Model B, Pi 400), written by tamxlc sdcard.\narm_64bit=1\nkernel=tamxos-pi.img\nkernel_address=0x200000\ndevice_tree_address=0x100000\nenable_uart=1\ndisable_overscan=1\nhdmi_force_hotplug=1\n");
+        assert!(!config_txt("tamxos-pi.img").contains("disable-bt"));
     }
 }

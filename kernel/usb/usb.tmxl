@@ -3,6 +3,7 @@
 use "xhci.tmxl"
 use "hid.tmxl"
 use "uac.tmxl"
+use "bthci.tmxl"
 use "../serial.tmxl"
 
 const USB_MAX_DEVICES: u64 = 32
@@ -27,7 +28,14 @@ const USB_REST_MAX: u64 = 800
 const USB_SPIN_MAX: u64 = 20000000
 -- Ticks of the 100 Hz clock that a hub port reset may take.
 const USB_RESET_TICKS: u64 = 50
--- A root or hub port whose device could not be set up is tried again this many times, first after half a second, then after twice and four times that, since some devices do not answer right after power-up.
+-- Reset recovery before the first request to a device behind a hub: the 10 ms of USB 2.0 9.2.6.2 and the margin Linux gives, in ticks.
+const USB_RECOVERY_TICKS: u64 = 5
+-- Debounce of USB 2.0 7.1.7.3: a new connection holds for 100 ms before its port is reset, polled every 20 ms, for at most 1.5 s or 100 polls.
+const USB_DEBOUNCE_STABLE: u64 = 10
+const USB_DEBOUNCE_STEP: u64 = 2
+const USB_DEBOUNCE_MAX: u64 = 150
+const USB_DEBOUNCE_POLLS: u64 = 100
+-- A root or hub port whose device could not be set up is tried again this many times, first after half a second, then after twice and four times that, since some devices do not answer right after power-up; the last two tries address the device at once.
 const USB_ATTACH_TRIES: u64 = 3
 const USB_ATTACH_TICKS: u64 = 50
 const USB_ATTACH_SLOTS: u64 = 8
@@ -40,6 +48,7 @@ const USB_KIND_HUB: u64 = 4
 const USB_KIND_OTHER: u64 = 5
 const USB_KIND_STORAGE: u64 = 6
 const USB_KIND_AUDIO: u64 = 7
+const USB_KIND_BLUETOOTH: u64 = 8
 
 const USB_SPEED_FULL: u64 = 1
 const USB_SPEED_LOW: u64 = 2
@@ -71,6 +80,7 @@ const USB_DESC_REPORT: u16 = 0x2200
 const USB_DESC_HUB: u16 = 0x2900
 const USB_DESC_SS_HUB: u16 = 0x2A00
 
+const USB_PORT_ENABLE: u16 = 1
 const USB_PORT_RESET: u16 = 4
 const USB_PORT_POWER: u16 = 8
 const USB_C_PORT_CONNECTION: u16 = 16
@@ -125,6 +135,8 @@ record UsbDevice
     msc_din     : u64
     msc_dout    : u64
     msc_gen     : u64
+    -- The device descriptor's bcdDevice, which tells clones of a Bluetooth adapter apart (M125).
+    bcd         : u64
 end
 
 -- What the file system needs to attach a storage device.
@@ -203,13 +215,14 @@ static usb_xhci_port_reset : proc(u64, u64) -> u64 in usb in usb = xhci_port_res
 static usb_xhci_port_changes : proc(u64) -> u64 in usb in usb = xhci_port_changes
 static usb_xhci_slot_enable : proc(u64) -> u64 in usb in usb = xhci_slot_enable
 static usb_xhci_slot_disable : proc(u64, u64) in usb in usb = xhci_slot_disable
-static usb_xhci_address : proc(u64, u64, u64, u32, u64, u64, u64) -> bool in usb in usb = xhci_address
+static usb_xhci_address : proc(u64, u64, u64, u32, u64, u64, u64, bool) -> bool in usb in usb = xhci_address
 static usb_xhci_set_mps0 : proc(u64, u64, u64) -> bool in usb in usb = xhci_set_mps0
 static usb_xhci_set_hub : proc(u64, u64, u64, bool, u64) -> bool in usb in usb = xhci_set_hub
 static usb_xhci_control : proc(u64, u64, u8, u8, u16, u16, @u8, u64) -> i64 in usb in usb = xhci_control
 static usb_xhci_open_interrupt : proc(u64, u64, u8, u64, u8, u64) -> u64 in usb in usb = xhci_open_interrupt
 static usb_xhci_submit : proc(u64, u64, u64, @u8, u64) -> bool in usb in usb = xhci_submit
 static usb_xhci_open_bulk : proc(u64, u64, u8, u64, u64, u64) -> u64 in usb in usb = xhci_open_bulk
+static usb_xhci_submit_bulk : proc(u64, u64, u64, @u8, u64) -> bool in usb in usb = xhci_submit_bulk
 static usb_xhci_poll : proc() in usb in usb = xhci_poll
 static usb_xhci_open_isoch : proc(u64, u64, u8, u64, u8, u64) -> u64 in usb in usb = xhci_open_isoch
 static usb_xhci_iso_put : proc(u64, u64, u64, u64, u64) -> bool in usb in usb = xhci_iso_put
@@ -322,6 +335,7 @@ proc usb_kind_name(kind: u64) -> str in usb
     if kind == USB_KIND_AUDIO then return "audio" end
     if kind == USB_KIND_HUB then return "hub" end
     if kind == USB_KIND_STORAGE then return "storage" end
+    if kind == USB_KIND_BLUETOOTH then return "bluetooth" end
     return "device"
 end
 
@@ -403,19 +417,22 @@ proc usb_log_func(i: u64, f: u64, tail: str) in usb
     usb_log(o, l)
 end
 
--- Logs "usb: <what> on xhciC port P" for a device that never got a table entry of its own.
--- The step of a device's setup that failed: the address, the first 8 bytes of the device descriptor, endpoint 0's packet size, the device descriptor, the configuration, SET_CONFIGURATION.
+-- The step of a device's setup that failed: the default address, the first 8 bytes of the device descriptor, the address, endpoint 0's packet size, the device descriptor, the configuration, SET_CONFIGURATION.
 static usb_step : u64 in usb
+-- Set by usb_retry_poll for the last tries of a port and taken by the next setup: its device is addressed before the first descriptor is read.
+static usb_old_way : bool in usb
 
 proc usb_step_name(step: u64) -> str in usb
-    if step == 0 then return "the address" end
+    if step == 0 then return "the default address" end
     if step == 1 then return "the first device descriptor" end
-    if step == 2 then return "the packet size" end
-    if step == 3 then return "the device descriptor" end
-    if step == 4 then return "the configuration" end
+    if step == 2 then return "the address" end
+    if step == 3 then return "the packet size" end
+    if step == 4 then return "the device descriptor" end
+    if step == 5 then return "the configuration" end
     return "set configuration"
 end
 
+-- Logs "usb: <what> on xhciC port P" for a device that never got a table entry of its own.
 proc usb_log_failed(i: u64, what: str) in usb
     o = &usb_text[0]
     var l = usb_put_str(o, USB_LINE_CAP, 0, "usb: ")
@@ -614,6 +631,7 @@ proc usb_remove(i: u64) in usb
         end
     end
     if e.attached then usb_removed(i) end
+    bth_gone(i)
     if e.msc_on and usb_gone_n < USB_MAX_DEVICES then
         usb_gone[usb_gone_n] <- e.msc
         usb_gone_n <- usb_gone_n + 1
@@ -697,7 +715,7 @@ proc usb_failed_transfer(i: u64, f: u64) in usb
         return
     end
     k = fn.kind
-    if k == USB_KIND_KEYBOARD or k == USB_KIND_MOUSE or k == USB_KIND_TABLET or k == USB_KIND_HUB then
+    if k == USB_KIND_KEYBOARD or k == USB_KIND_MOUSE or k == USB_KIND_TABLET or k == USB_KIND_HUB or k == USB_KIND_BLUETOOTH then
         if fn.rest == 0 then
             fn.rest <- USB_REST_FIRST
             usb_log_func(i, f, " resting after errors")
@@ -734,9 +752,10 @@ proc usb_open_func(i: u64, f: u64) -> bool in usb
     fn.dci <- usb_xhci_open_interrupt(e.ctrl, e.slot, fn.ep_addr as u8, fn.ep_mps, fn.ep_interval as u8, e.speed)
     if fn.dci == 0 then return false end
     var n = fn.ep_mps
-    -- A report longer than the packet size needs a transfer that holds it whole; the short packet at its end completes it.
+    -- A report longer than the packet size needs a transfer that holds it whole, and a Bluetooth adapter's events take the longest transfer; the short packet at the end completes it.
     l = &usb_layouts[i]
     if (fn.kind == USB_KIND_MOUSE or fn.kind == USB_KIND_TABLET) and l.valid and l.report_bytes > n then n <- l.report_bytes end
+    if fn.kind == USB_KIND_BLUETOOTH then n <- USB_REPORT_BYTES end
     if n > USB_REPORT_BYTES or n == 0 then n <- USB_REPORT_BYTES end
     fn.report_len <- n
     usb_submit(i, f)
@@ -749,6 +768,10 @@ proc usb_done(c: u64, slot: u64, dci: u64, bytes: u64, ok: bool) in usb
     for i in 0 .. USB_MAX_DEVICES do
         e = &usb_devs[i]
         if e.used and e.ctrl == c and e.slot == slot then
+            if i == bth_dev and (dci == bth_in or dci == bth_out) then
+                bth_done(dci, bytes, ok)
+                return
+            end
             for f in 0 .. e.funcs do
                 fn = usb_func(i, f)
                 if fn.dci == dci then
@@ -771,6 +794,8 @@ proc usb_done(c: u64, slot: u64, dci: u64, bytes: u64, ok: bool) in usb
                                 e.hub_pending <- e.hub_pending | (1 << k)
                             end
                         end
+                    elif fn.kind == USB_KIND_BLUETOOTH then
+                        bth_put(BTR_EVENT, b, n, n < fn.report_len)
                     elif e.attached then
                         if fn.reports == 0 then usb_log_first_report(i, f, b, n) end
                         fn.reports <- fn.reports + 1
@@ -787,16 +812,16 @@ end
 
 -- Enumeration
 
--- Reads the configuration and picks the interfaces to drive: the first boot keyboard and the first boot mouse, else the first other HID interface as a tablet beside the keyboard, else a hub, else a Bulk-Only SCSI storage interface in its alternate setting 0.
+-- Reads the configuration and picks the interfaces to drive: the first boot keyboard and the first boot mouse, else the first other HID interface as a tablet beside the keyboard, else a hub, else a Bluetooth adapter's first HCI interface in its alternate setting 0, else a Bulk-Only SCSI storage interface in its alternate setting 0.
 proc usb_parse_config(i: u64, b: @u8, total: u64, config: @u64) in usb
     e = &usb_devs[i]
     config^ <- b[5] as u64
-    -- The first interrupt IN endpoint per kind (index USB_KIND_KEYBOARD to USB_KIND_HUB) and its interface.
-    var c_addr: [u64; 5]
-    var c_mps: [u64; 5]
-    var c_interval: [u64; 5]
-    var c_iface: [u64; 5]
-    for k in 0 .. 5 do
+    -- The first interrupt IN endpoint per kind (index USB_KIND_KEYBOARD to USB_KIND_BLUETOOTH) and its interface.
+    var c_addr: [u64; 9]
+    var c_mps: [u64; 9]
+    var c_interval: [u64; 9]
+    var c_iface: [u64; 9]
+    for k in 0 .. 9 do
         c_addr[k] <- 0
         c_mps[k] <- 0
         c_interval[k] <- 0
@@ -811,6 +836,7 @@ proc usb_parse_config(i: u64, b: @u8, total: u64, config: @u64) in usb
     var first_class: u64 = 0
     var seen_iface = false
     var stor_iface = USB_NONE
+    var bt_iface = USB_NONE
     var last_ep: u64 = 0
     var p: u64 = 0
     while p + 2 <= total do
@@ -843,10 +869,13 @@ proc usb_parse_config(i: u64, b: @u8, total: u64, config: @u64) in usb
                 end
             elif cls == 9 then
                 cur_kind <- USB_KIND_HUB
+            elif cls == 0xE0 and sub == 1 and prot == 1 and b[p + 3] == 0 and bt_iface == USB_NONE then
+                cur_kind <- USB_KIND_BLUETOOTH
+                bt_iface <- cur_iface
             end
         elif dt == 0x21 and dl >= 9 then
             cur_hid_len <- b[p + 7] as u64 | (b[p + 8] as u64) << 8
-        elif dt == 5 and dl >= 7 and cur_kind == USB_KIND_STORAGE then
+        elif dt == 5 and dl >= 7 and (cur_kind == USB_KIND_STORAGE or (cur_kind == USB_KIND_BLUETOOTH and b[p + 3] & 3 == 2)) then
             addr = b[p + 2]
             mps = (b[p + 4] as u64 | (b[p + 5] as u64) << 8) & 0x7FF
             last_ep <- 0
@@ -888,6 +917,10 @@ proc usb_parse_config(i: u64, b: @u8, total: u64, config: @u64) in usb
         e.desc_len <- tablet_len
     end
     if e.funcs == 0 and c_addr[USB_KIND_HUB] != 0 then usb_add_func(i, USB_KIND_HUB, c_iface[4], c_addr[4], c_mps[4], c_interval[4]) end
+    if e.funcs == 0 and c_addr[USB_KIND_BLUETOOTH] != 0 and e.bulk_in != 0 and e.bulk_out != 0 then
+        usb_add_func(i, USB_KIND_BLUETOOTH, c_iface[8], c_addr[8], c_mps[8], c_interval[8])
+        e.iface <- c_iface[8]
+    end
     -- A sound card with an output the audio class offers is driven as one; its HID buttons stay unused (M95).
     uac_parse(b, total, &usb_uac[i])
     if usb_uac[i].found and c_addr[USB_KIND_KEYBOARD] == 0 and c_addr[USB_KIND_MOUSE] == 0 then
@@ -900,6 +933,7 @@ proc usb_parse_config(i: u64, b: @u8, total: u64, config: @u64) in usb
         e.kind <- usb_func(i, 0).kind
         e.class <- 3
         if e.kind == USB_KIND_HUB then e.class <- 9 end
+        if e.kind == USB_KIND_BLUETOOTH then e.class <- 0xE0 end
     elif stor_iface != USB_NONE and e.bulk_in != 0 and e.bulk_out != 0 then
         e.kind <- USB_KIND_STORAGE
         e.iface <- stor_iface
@@ -1244,7 +1278,48 @@ proc usb_storage_gone() -> u64 in usb
     return m
 end
 
--- Powers the hub's ports, enumerates what is connected and starts its status-change reports.
+-- The connected ports among mask as bits port - 1: root ports of controller c when hub is USB_NONE, else ports of that hub, whose change bits are cleared on the way.
+proc usb_links(c: u64, hub: u64, mask: u64) -> u64 in usb
+    var bits: u64 = 0
+    for p in 1 .. 65 do
+        if mask & (1 << (p - 1)) != 0 then
+            if hub == USB_NONE then
+                if usb_xhci_connected(c, p) then bits <- bits | 1 << (p - 1) end
+            else
+                var st: u64 = 0
+                var ch: u64 = 0
+                if usb_port_status(hub, p, &st, &ch) then
+                    if ch != 0 then usb_port_clear(hub, p, ch) end
+                    if st & USB_PS_CONNECTION != 0 then bits <- bits | 1 << (p - 1) end
+                end
+            end
+        end
+    end
+    return bits
+end
+
+-- Waits until the connections of the ports in mask have held for USB_DEBOUNCE_STABLE ticks and returns the ports connected then; ports that still change after USB_DEBOUNCE_MAX ticks are taken as they are.
+proc usb_debounce(c: u64, hub: u64, mask: u64) -> u64 in usb
+    var up = usb_links(c, hub, mask)
+    start = usb_clock()
+    var since = start
+    var n: u64 = 0
+    while n < USB_DEBOUNCE_POLLS do
+        now = usb_clock()
+        if now >= since + USB_DEBOUNCE_STABLE or now >= start + USB_DEBOUNCE_MAX then break end
+        usb_wait_ticks(USB_DEBOUNCE_STEP)
+        usb_xhci_poll()
+        s = usb_links(c, hub, mask)
+        if s != up then
+            up <- s
+            since <- usb_clock()
+        end
+        n <- n + 1
+    end
+    return up
+end
+
+-- Powers the hub's ports, enumerates what is connected once it held still and starts its status-change reports.
 proc usb_setup_hub(h: u64) -> bool in usb
     e = &usb_devs[h]
     super = e.speed >= USB_SPEED_SUPER
@@ -1272,13 +1347,11 @@ proc usb_setup_hub(h: u64) -> bool in usb
         usb_request(h, USB_RT_PORT_OUT, USB_REQ_SET_FEATURE, USB_PORT_POWER, p as u16)
     end
     usb_wait_ticks(power_ms / 10 + 2)
+    var all: u64 = 0
+    for p in 1 .. ports + 1 do all <- all | 1 << (p - 1) end
+    up = usb_debounce(e.ctrl, h, all)
     for p in 1 .. ports + 1 do
-        var st: u64 = 0
-        var ch: u64 = 0
-        if usb_port_status(h, p, &st, &ch) then
-            usb_port_clear(h, p, ch)
-            if st & USB_PS_CONNECTION != 0 then usb_hub_attach(h, p) end
-        end
+        if up & (1 << (p - 1)) != 0 then usb_hub_attach(h, p) end
     end
     if not usb_open_func(h, 0) then
         usb_log_device(h, " without hot plug")
@@ -1334,8 +1407,7 @@ proc usb_hub_attach_once(h: u64, p: u64) -> bool in usb
             speed <- USB_SPEED_FULL
         end
     end
-    -- Reset recovery of 10 ms before the first request.
-    usb_wait_ticks(2)
+    usb_wait_ticks(USB_RECOVERY_TICKS)
     var tt_slot: u64 = 0
     var tt_port: u64 = 0
     if speed == USB_SPEED_LOW or speed == USB_SPEED_FULL then
@@ -1350,7 +1422,10 @@ proc usb_hub_attach_once(h: u64, p: u64) -> bool in usb
     var nib = p
     if nib > 15 then nib <- 15 end
     route = hub.route | nib << (hub.depth * 4)
-    return usb_enumerate(hub.ctrl, route, hub.root_port, hub.depth + 1, speed, h, p, tt_slot, tt_port) != USB_NONE
+    if usb_enumerate(hub.ctrl, route, hub.root_port, hub.depth + 1, speed, h, p, tt_slot, tt_port) != USB_NONE then return true end
+    -- A device that failed may still answer at address 0, where the hub's next device is set up (USB 2.0 9.1.2), so its port is disabled until the next reset.
+    if hub.speed < USB_SPEED_SUPER then usb_request(h, USB_RT_PORT_OUT, USB_REQ_CLEAR_FEATURE, USB_PORT_ENABLE, p as u16) end
+    return false
 end
 
 -- Enumerates one device and returns its index, or USB_NONE when it could not be set up.
@@ -1400,28 +1475,41 @@ proc usb_enumerate(c: u64, route: u64, root_port: u64, depth: u64, speed: u64, p
     return i
 end
 
+-- Sets up the device in slot i: a low-, full- or high-speed device gives the first 8 bytes of its device descriptor at the default address before SET_ADDRESS, as Windows and Linux ask, a SuperSpeed device and the last tries of a port after it.
 proc usb_enumerate_slot(i: u64) -> bool in usb
     e = &usb_devs[i]
-    usb_step <- 0
-    if not usb_xhci_address(e.ctrl, e.slot, e.speed, e.route as u32, e.root_port, e.tt_slot, e.tt_port) then return false end
+    old = usb_old_way
+    usb_old_way <- false
+    first = e.speed < USB_SPEED_SUPER and not old
     b = usb_ctl()
-    usb_step <- 1
-    if usb_get_desc(i, USB_DESC_DEVICE, 0, b, 8) < 8 then return false end
+    if first then
+        usb_step <- 0
+        if not usb_xhci_address(e.ctrl, e.slot, e.speed, e.route as u32, e.root_port, e.tt_slot, e.tt_port, true) then return false end
+        usb_step <- 1
+        if usb_get_desc(i, USB_DESC_DEVICE, 0, b, 8) < 8 then return false end
+    end
+    usb_step <- 2
+    if not usb_xhci_address(e.ctrl, e.slot, e.speed, e.route as u32, e.root_port, e.tt_slot, e.tt_port, false) then return false end
+    if not first then
+        usb_step <- 1
+        if usb_get_desc(i, USB_DESC_DEVICE, 0, b, 8) < 8 then return false end
+    end
     var want: u64 = 8
     if e.speed == USB_SPEED_HIGH then want <- 64 end
     if e.speed >= USB_SPEED_SUPER then want <- 512 end
     var mps = b[7] as u64
     if e.speed >= USB_SPEED_SUPER then mps <- 1 << (mps & 15) end
-    usb_step <- 2
+    usb_step <- 3
     if mps != want and mps >= 8 then
         if not usb_xhci_set_mps0(e.ctrl, e.slot, mps) then return false end
     end
-    usb_step <- 3
+    usb_step <- 4
     if usb_get_desc(i, USB_DESC_DEVICE, 0, b, 18) < 18 then return false end
     e.vendor <- b[8] as u64 | (b[9] as u64) << 8
     e.product <- b[10] as u64 | (b[11] as u64) << 8
     e.class <- b[4] as u64
-    usb_step <- 4
+    e.bcd <- b[12] as u64 | (b[13] as u64) << 8
+    usb_step <- 5
     if usb_get_desc(i, USB_DESC_CONFIG, 0, b, 9) < 9 then return false end
     var total = b[2] as u64 | (b[3] as u64) << 8
     if total > USB_DESC_BYTES then total <- USB_DESC_BYTES end
@@ -1442,7 +1530,7 @@ proc usb_enumerate_slot(i: u64) -> bool in usb
         usb_log(o, l)
         return true
     end
-    usb_step <- 5
+    usb_step <- 6
     if not usb_request(i, USB_RT_DEVICE_OUT, USB_REQ_SET_CONFIGURATION, config as u16, 0) then return false end
     if e.kind == USB_KIND_HUB then return usb_setup_hub(i) end
     if e.kind == USB_KIND_STORAGE then
@@ -1451,6 +1539,10 @@ proc usb_enumerate_slot(i: u64) -> bool in usb
     end
     if e.kind == USB_KIND_AUDIO then
         usb_setup_audio(i)
+        return true
+    end
+    if e.kind == USB_KIND_BLUETOOTH then
+        bth_setup(i)
         return true
     end
     if not usb_setup_hid(i) then
@@ -1537,19 +1629,23 @@ proc usb_retry_poll() in usb
                 c = r.ctrl
                 h = r.hub
                 p = r.port
+                old = r.tries >= 2
                 if h == USB_NONE then
                     if usb_find_root(c, p) != USB_NONE then
                         r.used <- false
                     else
                         usb_log_port("usb: trying again on ", c, h, p)
+                        usb_old_way <- old
                         usb_root_attach(c, p)
                     end
                 elif usb_find_child(h, p) != USB_NONE then
                     r.used <- false
                 else
                     usb_log_port("usb: trying again on ", c, h, p)
+                    usb_old_way <- old
                     usb_hub_attach(h, p)
                 end
+                usb_old_way <- false
             end
         end
     end
@@ -1578,6 +1674,7 @@ proc usb_alive(i: u64) -> bool in usb
     return usb_get_desc(i, USB_DESC_DEVICE, 0, b, 8) == 8
 end
 
+-- Handles a connection change of a root port: a device that no longer answers is dropped, and a new connection is reset and set up once it held still.
 proc usb_root_change(c: u64, port: u64) in usb
     usb_retry_clear(c, USB_NONE, port)
     i = usb_find_root(c, port)
@@ -1586,7 +1683,7 @@ proc usb_root_change(c: u64, port: u64) in usb
         if connected and usb_alive(i) then return end
         usb_remove(i)
     end
-    if connected then usb_root_attach(c, port) end
+    if connected and usb_debounce(c, USB_NONE, 1 << (port - 1)) != 0 then usb_root_attach(c, port) end
 end
 
 proc usb_hub_change(h: u64, port: u64) in usb
@@ -1600,7 +1697,9 @@ proc usb_hub_change(h: u64, port: u64) in usb
     if i != USB_NONE and (ch & USB_PC_CONNECTION != 0 or not connected) then
         usb_remove(i)
     end
-    if connected and usb_find_child(h, port) == USB_NONE then usb_hub_attach(h, port) end
+    if connected and usb_find_child(h, port) == USB_NONE then
+        if usb_debounce(usb_devs[h].ctrl, h, 1 << (port - 1)) != 0 then usb_hub_attach(h, port) end
+    end
 end
 
 -- Clears the hub's own change bits (local power and over-current).
@@ -1623,6 +1722,7 @@ proc usb_poll() in usb
     end
     usb_retry_poll()
     usb_audio_pump()
+    bth_pump()
     for h in 0 .. USB_MAX_DEVICES do
         e = &usb_devs[h]
         if e.used and e.kind == USB_KIND_HUB and e.hub_pending != 0 then

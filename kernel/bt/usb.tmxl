@@ -1,0 +1,127 @@
+-- The USB transport of the domain bt (M125, ADR 0163): the records of kernel/bt/usbring.tmxl cut into packets by the lengths their headers give, as H4 cuts its stream, events and ACL data each on their own, and a packet that a short transfer ends before its length dropped; the adapter's vendor, product and bcdDevice with its Read Local Version tell a genuine CSR chip from the clones that take its IDs 0a12:0001, by the rules of Linux's drivers/bluetooth/btusb.c, learned and not copied (ADR 0119).
+
+use "bt.tmxl"
+use "h4.tmxl"
+use "usbring.tmxl"
+
+-- What btx_clone finds: not CSR's IDs, a genuine CSR chip, a clone whose maker is not CSR, whose HCI revision is not its LMP subversion, whose firmware build is older than the Bluetooth version it claims, or the clone of bcdDevice 0x0134 that passes the rest.
+const BTX_OTHER: u64 = 0
+const BTX_CSR: u64 = 1
+const BTX_CLONE_MAKER: u64 = 2
+const BTX_CLONE_REV: u64 = 3
+const BTX_CLONE_BUILD: u64 = 4
+const BTX_CLONE_BCD: u64 = 5
+-- CSR's vendor and product, its company identifier, the records one poll takes at most.
+const BTX_CSR_IDS: u64 = 0x0A120001
+const BTX_CSR_MAKER: u64 = 10
+const BTX_RECORDS: u64 = 64
+
+-- The adapter taken, its vendor << 32 | product << 16 | bcdDevice and what its version says it is; the receivers of events and of ACL data, a record on its way in, the packets a short transfer cut off.
+static btx_gen : u64 in bt
+static btx_ids : u64 in bt
+static btx_kind : u64 in bt
+static btx_ev : H4Rx in bt
+static btx_acl : H4Rx in bt
+static btx_buf : [u8; 1028] in bt
+static btx_cut : u64 in bt
+
+-- What the adapter with ids and the version is, BTX_*: only CSR's IDs are judged; a genuine CSR chip names CSR as maker, its firmware build both as HCI revision and as LMP subversion, and a build CSR made for the Bluetooth version it claims (1.1 up to 0x034e, 1.2 up to 0x0529, 2.0 up to 0x0c5c, 2.1 up to 0x1899, 4.0 up to 0x22bb).
+proc btx_clone(ids: u64, v: @HciVersion) -> u64 in any
+    if ids >> 16 != BTX_CSR_IDS then return BTX_OTHER end
+    if v.maker != BTX_CSR_MAKER then return BTX_CLONE_MAKER end
+    if v.rev != v.subver then return BTX_CLONE_REV end
+    s = v.subver
+    h = v.hci
+    if (s <= 0x034E and h > 1) or (s <= 0x0529 and h > 2) or (s <= 0x0C5C and h > 3) or (s <= 0x1899 and h > 4) or (s <= 0x22BB and h > 6) then return BTX_CLONE_BUILD end
+    if ids & 0xFFFF == 0x0134 and s == 0x0C5C and h == 3 then return BTX_CLONE_BCD end
+    return BTX_CSR
+end
+
+-- The words of what btx_clone found, "" for an adapter of other IDs.
+proc btx_clone_text(c: u64) -> str in any
+    if c == BTX_CSR then return ", a CSR chip" end
+    if c == BTX_CLONE_MAKER then return ", a clone under CSR's IDs: its maker is not CSR" end
+    if c == BTX_CLONE_REV then return ", a clone under CSR's IDs: its HCI revision is not its LMP subversion" end
+    if c == BTX_CLONE_BUILD then return ", a clone under CSR's IDs: its firmware is older than the Bluetooth version it claims" end
+    if c == BTX_CLONE_BCD then return ", a clone under CSR's IDs: release 0134 with firmware 0x0c5c" end
+    return ""
+end
+
+-- Takes the adapter of number g as the domain's transport, its rings and receivers emptied; false when it left meanwhile.
+proc btx_take(g: u64) -> bool in bt
+    if g == 0 or btr_now() != g then return false end
+    btx_gen <- g
+    btx_ids <- atomic.load(&btr_dev.ids)
+    btx_kind <- BTX_OTHER
+    btx_flush()
+    atomic.store(&btr_dev.open, 1)
+    bt_use(btx_send, btx_poll, bt_tr_rate_none, btx_flush, bt_tr_hold_none, BT_TR_USB)
+    bt_tr_ver <- btx_version
+    return true
+end
+
+-- Sends a command or ACL data as a record for the class driver; false when the adapter is gone or the ring is full.
+proc btx_send(kind: u8, p: @u8, n: u64) -> bool in bt
+    if btr_now() != btx_gen then return false end
+    return btr_put(&btr_tx, kind, 0, p, n)
+end
+
+-- Cuts the n bytes of a transfer in btx_buf into packets of the kind through receiver r, each handed to the stack; a packet that a short transfer ends before its length is dropped and counted.
+proc btx_feed(r: @H4Rx, kind: u8, n: u64, short: bool) in bt
+    for k in 0 .. n do
+        if r.done or (r.kind == 0 and r.skip == 0) then h4_rx_byte(r, kind) end
+        if h4_rx_byte(r, btx_buf[k]) == H4_PACKET then bt_packet(kind, &r.buf[0], r.len) end
+    end
+    if short and not r.done and (r.kind != 0 or r.skip != 0) then
+        btx_cut += 1
+        h4_rx_reset(r)
+    end
+end
+
+-- Takes the records the class driver left, events and ACL data each through its receiver.
+proc btx_poll() in bt
+    for k in 0 .. BTX_RECORDS do
+        var kind: u8 = 0
+        var flags: u8 = 0
+        n = btr_get(&btr_rx, &btx_buf[0], BTR_MAX, &kind, &flags)
+        if n == BTR_EMPTY then return end
+        short = flags & BTR_SHORT != 0
+        if kind == BTR_EVENT then
+            btx_feed(&btx_ev, H4_EVENT, n, short)
+        elif kind == BTR_ACL then
+            btx_feed(&btx_acl, H4_ACL, n, short)
+        end
+    end
+end
+
+-- Forgets the records that came and the packets under way.
+proc btx_flush() in bt
+    btr_drop(&btr_rx)
+    h4_rx_reset(&btx_ev)
+    h4_rx_reset(&btx_acl)
+end
+
+-- The start read the chip's version: what the adapter is, logged with its IDs and bcdDevice.
+proc btx_version(v: @HciVersion) in bt
+    btx_kind <- btx_clone(btx_ids, v)
+    var n = bt_text(0, "bt: usb adapter ")
+    n <- bt_text_hex(n, btx_ids >> 32, 4)
+    n <- bt_text(n, ":")
+    n <- bt_text_hex(n, (btx_ids >> 16) & 0xFFFF, 4)
+    n <- bt_text(n, " release ")
+    n <- bt_text_hex(n, btx_ids & 0xFFFF, 4)
+    n <- bt_text(n, btx_clone_text(btx_kind))
+    bt_log(n)
+end
+
+-- Copies the transport's counts for the shell: the IDs and what the adapter is, packets too long and cut off, records without room in and out, commands the adapter did not take and transfers that failed.
+proc btx_info(out: @BtInfo) in bt
+    d = &btr_dev
+    out.usb_ids <- btx_ids
+    out.clone <- btx_kind
+    out.cut <- btx_cut
+    out.long <- btx_ev.long + btx_acl.long
+    out.lost <- atomic.load(&btr_rx.lost)
+    out.stuck <- atomic.load(&btr_tx.lost) + atomic.load(&d.failed)
+    out.errors <- atomic.load(&d.errors)
+end

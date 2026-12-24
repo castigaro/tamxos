@@ -1,4 +1,4 @@
--- Host test of xhci.tmxl against a model of the controller in memory: BIOS handoff, halt and reset with its timeout, rings and the command ring's Link TRB, slots, control transfers with a stall, interrupt transfers, bulk transfers chained at 64 KiB boundaries with short packets, stalls and timeouts, the isochronous ring of 256 TRBs, root ports per speed and their change bits, port power control and the settle wait after start.
+-- Host test of xhci.tmxl against a model of the controller in memory: BIOS handoff, halt and reset with its timeout, rings and the command ring's Link TRB, slots, control transfers with a stall, interrupt transfers, bulk transfers chained at 64 KiB boundaries with short packets, stalls and timeouts, bulk transfers straight from the caller's buffer through xhci_done, the isochronous ring of 256 TRBs, root ports per speed and their change bits, port power control and the settle wait after start.
 use "../usb/xhci.tmxl"
 use "../arch/test/arch.tmxl"
 
@@ -74,6 +74,12 @@ static m_slot_dw0 : [u32; 17] in usb
 static m_slot_dw1 : [u32; 17] in usb
 static m_slot_dw2 : [u32; 17] in usb
 static m_mps0 : [u64; 17] in usb
+-- Address Device: the BSR flag of each slot's last one, a completion code the next one without BSR fails with, the clock of each slot's last one, and the slot state at the last SETUP.
+static m_bsr : [bool; 17] in usb
+static m_addr_code : u32 in usb
+static m_addr_at : [u64; 17] in usb
+static m_setup_state : u32 in usb
+static m_setup_at : u64 in usb
 static m_setup : u64 in usb
 static m_stall_status : bool in usb
 static m_out : [u8; 64] in usb
@@ -235,9 +241,19 @@ proc devctx(slot: u64) -> u64 in usb
     return get64(m_dcbaap + slot * 8)
 end
 
--- Address Device: checks the input context and fills the output context as the controller does.
-proc cmd_address(slot: u64, input: u64) -> u32 in usb
+-- Address Device: checks the input context and fills the output context as the controller does; with bsr the slot enters the Default state, which only an Enabled slot may.
+proc cmd_address(slot: u64, input: u64, bsr: bool) -> u32 in usb
     if get32(input) != 0 or get32(input + 4) != 3 then return 5 end
+    out = devctx(slot)
+    if out == 0 or out & 63 != 0 then return 5 end
+    if bsr and get32(out + 12) >> 27 != 0 then return 19 end
+    m_bsr[slot] <- bsr
+    m_addr_at[slot] <- clock
+    if not bsr and m_addr_code != 0 then
+        code = m_addr_code
+        m_addr_code <- 0
+        return code
+    end
     sc = input + m_csz
     e0 = input + 2 * m_csz
     m_slot_dw0[slot] <- get32(sc)
@@ -250,12 +266,10 @@ proc cmd_address(slot: u64, input: u64) -> u32 in usb
     m_ring[ep(slot, 1)] <- ring & ~0xF
     m_rcs[ep(slot, 1)] <- (ring & 1) as u32
     m_halted[ep(slot, 1)] <- false
-    out = devctx(slot)
-    if out == 0 or out & 63 != 0 then return 5 end
     put32(out, get32(sc))
     put32(out + 4, get32(sc + 4))
     put32(out + 8, get32(sc + 8))
-    put32(out + 12, (slot as u32) | 2 << 27)
+    if bsr then put32(out + 12, 1 << 27) else put32(out + 12, (slot as u32) | 2 << 27) end
     for k in 0 .. 5 do
         put32(out + m_csz + k * 4, get32(e0 + k * 4))
     end
@@ -324,7 +338,7 @@ proc command(trb: u64, slot_out: @u64) -> u32 in usb
         m_slot_used[slot] <- false
         return 1
     end
-    if kind == 11 then return cmd_address(slot, param) end
+    if kind == 11 then return cmd_address(slot, param, ctl & 0x200 != 0) end
     if kind == 13 then return cmd_evaluate(slot, param) end
     if kind == 12 then return cmd_configure(slot, param) end
     if kind == 14 then
@@ -412,6 +426,8 @@ proc run_control(slot: u64) in usb
         if kind == 2 then
             if ctl & 0x40 == 0 or get32(trb + 8) != 8 then m_bad <- m_bad + 1 end
             m_setup <- get64(trb)
+            m_setup_state <- get32(devctx(slot) + 12) >> 27
+            m_setup_at <- clock
             m_stall_status <- false
             length = m_setup >> 48
             if length == 0 and answer(0, 0, false) == 0xFFFF then m_stall_status <- true end
@@ -776,7 +792,9 @@ proc reset_model(csz64: bool, scratch: bool) in usb
     m_events <- 0
     for s in 0 .. SLOTS_MAX do
         m_slot_used[s] <- false
+        m_bsr[s] <- false
     end
+    m_addr_code <- 0
     atomic.store(&cfg_command, 0)
     map_base <- 0
     map_size <- 0
@@ -898,11 +916,14 @@ proc t_part6() -> u64 in usb
     if xhci_port_reset(0, 4) != 0 or xhci_port_reset(0, 6) != 0 or xhci_port_reset(0, 0) != 0 then return 33 end
     if xhci_port_reset(0, 5) != 4 or m_usb3_reads < 5 then return 34 end
     if m_bad != 0 or m_ped_written != 0 or m_pp_dropped != 0 then return 35 end
+    -- A USB 2 port reset returns only after the reset recovery.
+    before = clock
+    if xhci_port_reset(0, 1) != 1 or clock - before < xhci_ticks(XHCI_RECOVERY_MS) + 1 then return 36 end
 
     -- A full-speed device: slot, address, the device descriptor in two steps, a new packet size.
     slot = xhci_slot_enable(0)
     if slot != 1 then return 40 end
-    if not xhci_address(0, slot, 1, 0, 1, 0, 0) then return 41 end
+    if not xhci_address(0, slot, 1, 0, 1, 0, 0, false) then return 41 end
     if m_mps0[1] != 8 or (m_slot_dw0[1] >> 20) & 0xF != 1 or m_slot_dw0[1] >> 27 != 1 or (m_slot_dw1[1] >> 16) & 0xFF != 1 then return 42 end
     if (m_ep_dw1[ep(1, 1)] >> 1) & 3 != 3 or (m_ep_dw1[ep(1, 1)] >> 3) & 7 != 4 or m_rcs[ep(1, 1)] != 1 then return 43 end
     if xhci_control(0, slot, 0x80, 6, 0x0100, 0, &buf[0], 8) != 8 or buf[0] != 18 or buf[7] != 8 then return 44 end
@@ -924,18 +945,30 @@ proc t_part6() -> u64 in usb
     if xhci_control(0, slot, 0x00, 9, 1, 0, &buf[0], 0) != 0 then return 55 end
     if xhci_control(0, slot, 0x80, 6, 0x0100, 0, &buf[0], 2000) != -1 or xhci_control(0, 9, 0x80, 6, 0x0100, 0, &buf[0], 8) != -1 then return 56 end
 
+    -- Two steps: Address Device with BSR leaves the slot in the Default state, the first 8 bytes come from address 0, Address Device without BSR addresses it, and the next request waits for the SET_ADDRESS recovery.
+    two = xhci_slot_enable(0)
+    if two != 2 or not xhci_address(0, two, 1, 0, 1, 0, 0, true) or not m_bsr[two] or get32(devctx(two) + 12) >> 27 != 1 then return 57 end
+    if xhci_control(0, two, 0x80, 6, 0x0100, 0, &buf[0], 8) != 8 or m_setup_state != 1 or buf[7] != 8 then return 58 end
+    if xhci_address(0, two, 1, 0, 1, 0, 0, true) or not log_has("usb: xhci0 slot 2 default address failed with code 19") then return 58 end
+    if not xhci_address(0, two, 1, 0, 1, 0, 0, false) or m_bsr[two] or get32(devctx(two) + 12) >> 27 != 2 or m_mps0[two] != 8 then return 59 end
+    if xhci_control(0, two, 0x80, 6, 0x0100, 0, &buf[0], 18) != 18 or m_setup_state != 2 or m_setup_at < m_addr_at[two] + xhci_ticks(XHCI_ADDRESS_MS) then return 59 end
+    -- A device that does not take SET_ADDRESS: Address Device fails and its completion code is logged.
+    m_addr_code <- 4
+    if xhci_address(0, two, 1, 0, 1, 0, 0, false) or not log_has("usb: xhci0 slot 2 address failed with code 4") then return 69 end
+    xhci_slot_disable(0, two)
+
     -- A low-speed device behind a high-speed hub gets the TT; a high-speed one does not; super speed has 512.
     hub = xhci_slot_enable(0)
     mouse = xhci_slot_enable(0)
     if hub != 2 or mouse != 3 then return 60 end
-    if not xhci_address(0, hub, 3, 0, 3, 0, 0) or m_mps0[2] != 64 or m_slot_dw2[2] != 0 then return 61 end
+    if not xhci_address(0, hub, 3, 0, 3, 0, 0, false) or m_mps0[2] != 64 or m_slot_dw2[2] != 0 then return 61 end
     if not xhci_set_hub(0, hub, 4, true, 2) then return 62 end
     if m_slot_dw0[2] & 0x06000000 != 0x06000000 or (m_slot_dw0[2] >> 20) & 0xF != 3 or m_slot_dw1[2] >> 24 != 4 or (m_slot_dw1[2] >> 16) & 0xFF != 3 or (m_slot_dw2[2] >> 16) & 3 != 2 then return 63 end
-    if not xhci_address(0, mouse, 2, 0x3, 3, hub, 3) then return 64 end
+    if not xhci_address(0, mouse, 2, 0x3, 3, hub, 3, false) then return 64 end
     if m_mps0[3] != 8 or m_slot_dw2[3] != (2 | 3 << 8) or m_slot_dw0[3] & 0xFFFFF != 3 or (m_slot_dw0[3] >> 20) & 0xF != 2 then return 65 end
     disk = xhci_slot_enable(0)
-    if not xhci_address(0, disk, 3, 0x1, 3, hub, 1) or m_slot_dw2[disk] != 0 then return 66 end
-    if not xhci_address(0, disk, 4, 0, 5, 0, 0) or m_mps0[disk] != 512 then return 67 end
+    if not xhci_address(0, disk, 3, 0x1, 3, hub, 1, false) or m_slot_dw2[disk] != 0 then return 66 end
+    if not xhci_address(0, disk, 4, 0, 5, 0, 0, false) or m_mps0[disk] != 512 then return 67 end
     xhci_slot_disable(0, disk)
     if m_slot_used[disk] or xhci_control(0, disk, 0x00, 9, 1, 0, &buf[0], 0) != -1 then return 68 end
 
@@ -1000,7 +1033,7 @@ proc t_part6() -> u64 in usb
 
     -- Bulk endpoints: the context of a high-speed IN and OUT endpoint, and a SuperSpeed one with its burst.
     stick = xhci_slot_enable(0)
-    if stick != 4 or not xhci_address(0, stick, 3, 0, 2, 0, 0) then return 120 end
+    if stick != 4 or not xhci_address(0, stick, 3, 0, 2, 0, 0, false) then return 120 end
     bin = xhci_open_bulk(0, stick, 0x81, 512, 3, 0)
     bout = xhci_open_bulk(0, stick, 0x02, 512, 3, 0)
     if bin != 3 or bout != 4 then return 121 end
@@ -1010,7 +1043,7 @@ proc t_part6() -> u64 in usb
     if xhci_open_bulk(0, stick, 0x00, 512, 3, 0) != 0 or xhci_open_bulk(0, stick, 0x83, 0, 3, 0) != 0 or xhci_open_bulk(0, stick, 0x83, 512, 3, 0) != 0 then return 125 end
     if xhci_open_bulk(0, mouse, 0x81, 8, 2, 0) != 0 then return 126 end
     ss = xhci_slot_enable(0)
-    if not xhci_address(0, ss, 4, 0, 5, 0, 0) or xhci_open_bulk(0, ss, 0x81, 1024, 4, 3) != 3 then return 127 end
+    if not xhci_address(0, ss, 4, 0, 5, 0, 0, false) or xhci_open_bulk(0, ss, 0x81, 1024, 4, 3) != 3 then return 127 end
     if (m_ep_dw1[ep(ss, 3)] >> 8) & 0xFF != 3 or m_ep_dw1[ep(ss, 3)] >> 16 != 1024 then return 128 end
     ring_before = m_ring[ep(ss, 3)]
     if xhci_open_bulk(0, ss, 0x81, 1024, 4, 20) != 3 or (m_ep_dw1[ep(ss, 3)] >> 8) & 0xFF != 15 or m_ring[ep(ss, 3)] != ring_before then return 129 end
@@ -1018,9 +1051,9 @@ proc t_part6() -> u64 in usb
     s6 = xhci_slot_enable(0)
     s7 = xhci_slot_enable(0)
     s8 = xhci_slot_enable(0)
-    xhci_address(0, s6, 3, 0, 2, 0, 0)
-    xhci_address(0, s7, 3, 0, 2, 0, 0)
-    xhci_address(0, s8, 3, 0, 2, 0, 0)
+    xhci_address(0, s6, 3, 0, 2, 0, 0, false)
+    xhci_address(0, s7, 3, 0, 2, 0, 0, false)
+    xhci_address(0, s8, 3, 0, 2, 0, 0, false)
     if xhci_open_bulk(0, s6, 0x81, 512, 3, 0) != 3 or xhci_open_bulk(0, s7, 0x81, 512, 3, 0) != 3 then return 130 end
     if xhci_open_bulk(0, s8, 0x81, 512, 3, 0) != 0 then return 131 end
     xhci_slot_disable(0, s7)
@@ -1086,6 +1119,36 @@ proc t_part6() -> u64 in usb
         if xhci_bulk(0, stick, bin, p, 1024) != 1024 or m_bulk_trbs != 2 then return 172 end
     end
     if m_bulk_links <= links or m_bad != 0 or not erdp_in_step() then return 173 end
+    -- Bulk transfers straight from the caller's buffer, reported through xhci_done (M125): one the device holds stays pending, and a second one or a synchronous one on its endpoint is refused; its bytes arrive in the buffer once it runs.
+    m_bulk_dead <- true
+    calls = done_calls
+    q = trust @u8 b64
+    if not xhci_submit_bulk(0, stick, bin, q, 1024) or xhci_submit_bulk(0, stick, bin, q, 1024) or xhci_bulk(0, stick, bin, &buf[0], 64) != -1 then return 177 end
+    xhci_poll()
+    if done_calls != calls then return 177 end
+    m_bulk_dead <- false
+    run_bulk(stick, bin)
+    xhci_poll()
+    if done_calls != calls + 1 or not done_ok or done_slot != stick or done_dci != bin or done_bytes != 1024 or q[1] != 8 or q[1023] != (1023 * 7 + 1) as u8 then return 178 end
+    -- A short one, one out, a stall that halts the endpoint and the next one that resets it; none across 64 KiB, of no bytes, or on an endpoint without a bulk ring.
+    m_bulk_avail <- 10
+    if not xhci_submit_bulk(0, stick, bin, q, 1024) then return 179 end
+    xhci_poll()
+    if done_bytes != 10 or not done_ok then return 179 end
+    m_bulk_avail <- 1000000
+    for i in 0 .. 31 do buf[i] <- (0x60 + i) as u8 end
+    if not xhci_submit_bulk(0, stick, bout, &buf[0], 31) then return 180 end
+    xhci_poll()
+    if done_dci != bout or done_bytes != 31 or m_sink[0] != 0x60 or m_sink[30] != 0x7E then return 180 end
+    m_bulk_stall <- true
+    stall_resets = m_reset_eps
+    if not xhci_submit_bulk(0, stick, bin, q, 64) then return 181 end
+    xhci_poll()
+    if done_ok or not m_halted[ep(4, 3)] then return 181 end
+    if not xhci_submit_bulk(0, stick, bin, q, 64) or m_reset_eps != stall_resets + 1 then return 182 end
+    xhci_poll()
+    if not done_ok or done_bytes != 64 then return 182 end
+    if xhci_submit_bulk(0, stick, bin, trust @u8 (b64 - 8), 64) or xhci_submit_bulk(0, stick, bin, q, 0) or xhci_submit_bulk(0, slot, 3, &buf[0], 8) or m_bad != 0 then return 183 end
     -- Interrupt reports still work beside bulk transfers.
     if not xhci_submit(0, slot, 3, &buf[0], 8) or not deliver(1, 3, 8, 1) then return 174 end
     xhci_poll()
@@ -1116,14 +1179,14 @@ proc t_part8() -> u64 in usb
     if sp_pages != 0 or get64(m_dcbaap) != 0 then return 110 end
     if not log_has("usb: xhci 1b36:000d ports 6 slots 16 polled") then return 111 end
     s2 = xhci_slot_enable(0)
-    if s2 != 1 or not xhci_address(0, s2, 3, 0, 3, 0, 0) or m_mps0[1] != 64 then return 112 end
+    if s2 != 1 or not xhci_address(0, s2, 3, 0, 3, 0, 0, false) or m_mps0[1] != 64 then return 112 end
     if xhci_control(0, s2, 0x80, 6, 0x0100, 0, &buf[0], 18) != 18 then return 113 end
     if xhci_open_interrupt(0, s2, 0x81, 8, 8, 3) != 3 or (m_ep_dw0[ep(1, 3)] >> 16) & 0xFF != 7 then return 114 end
     if m_bad != 0 then return 115 end
 
     -- An isochronous OUT endpoint takes the controller's ring of 256 TRBs with its Link TRB at the end, interrupts on every 8th TD, counts the TDs an event covers, empties on a ring underrun, holds at most 248 TDs, and keeps a second slot out until its slot goes.
     s3 = xhci_slot_enable(0)
-    if s3 != 2 or not xhci_address(0, s3, 1, 0, 4, 0, 0) then return 180 end
+    if s3 != 2 or not xhci_address(0, s3, 1, 0, 4, 0, 0, false) then return 180 end
     iso = xhci_open_isoch(0, s2, 0x01, 192, 1, 3)
     ring = m_ring[ep(s2, 2)]
     if iso != 2 or (m_ep_dw1[ep(s2, 2)] >> 3) & 7 != 1 or (m_ep_dw0[ep(s2, 2)] >> 16) & 0xFF != 0 or ring == 0 then return 181 end

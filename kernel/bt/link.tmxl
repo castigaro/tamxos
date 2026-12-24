@@ -1,0 +1,1406 @@
+-- Bluetooth's links in the domain bt (M125, ADR 0161): what the stack does once the chip is ready. HCI commands wait in a queue and go out one at a time as the controller's credits allow; ACL data goes out as its buffers come free and comes in reassembled per link. The pairing window of two minutes is the only time the chip is visible, takes connections from unknown devices and answers pairing, with Just Works or the PIN 0000; outside it the chip is connectable only for paired devices, whose link keys answer the controller. Every link is authenticated and encrypted before a HID channel opens. Inquiry with names, pairing, connecting, disconnecting and forgetting are operations the shell starts.
+
+use "bt.tmxl"
+use "hci.tmxl"
+use "h4.tmxl"
+use "dev.tmxl"
+use "l2cap.tmxl"
+use "sdp.tmxl"
+use "hid.tmxl"
+use "../klog.tmxl"
+
+-- At most four links, each with a frame of up to 1024 bytes being reassembled.
+const BT_LINKS: u64 = 4
+const BT_RX_MAX: u64 = 1024
+-- A link: free, our connection under way, theirs accepted, up, our disconnect sent.
+const BT_LINK_FREE: u64 = 0
+const BT_LINK_PAGING: u64 = 1
+const BT_LINK_ACCEPTING: u64 = 2
+const BT_LINK_UP: u64 = 3
+const BT_LINK_CLOSING: u64 = 4
+-- Its security: none yet, authentication asked for, encryption asked for, encrypted.
+const BT_SEC_NONE: u64 = 0
+const BT_SEC_AUTH: u64 = 1
+const BT_SEC_ENC: u64 = 2
+const BT_SEC_ON: u64 = 3
+-- What the link is for: nothing, a pairing, a connection, a device that connected by itself.
+const BT_JOB_NONE: u64 = 0
+const BT_JOB_PAIR: u64 = 1
+const BT_JOB_CONNECT: u64 = 2
+const BT_JOB_IN: u64 = 3
+-- The queue of commands: 16 of up to 264 bytes; the ACL packets waiting for the controller's buffers: 8 of up to 168 bytes.
+const BT_Q_SLOTS: u64 = 16
+const BT_Q_SIZE: u64 = 264
+const BT_ACL_SLOTS: u64 = 8
+const BT_ACL_SIZE: u64 = 168
+-- Ticks of 10 ms: the pairing window, a command's answer, a link that does not come up, a pairing, a connection, the inquiry, one name.
+const BT_WINDOW_TICKS: u64 = 12000
+const BT_CMD_TICKS: u64 = 200
+const BT_LINK_TICKS: u64 = 3000
+const BT_PAIR_TICKS: u64 = 6000
+const BT_CONNECT_TICKS: u64 = 3000
+const BT_INQUIRY_TICKS: u64 = 1500
+const BT_NAME_TICKS: u64 = 1000
+-- The inquiry's length in units of 1.28 s and its access code, the general one.
+const BT_INQUIRY_LEN: u64 = 8
+const BT_INQUIRY_LAP: u64 = 0x9E8B33
+-- An operation of the shell: none, a pairing, a connection; its steps.
+const BT_OP_NONE: u64 = 0
+const BT_OP_PAIR: u64 = 1
+const BT_OP_CONNECT: u64 = 2
+const BT_OPS_PAGING: u64 = 1
+const BT_OPS_SECURING: u64 = 2
+const BT_OPS_PAIRED: u64 = 3
+const BT_OPS_SERVICES: u64 = 4
+const BT_OPS_HID: u64 = 5
+const BT_OPS_DONE: u64 = 6
+const BT_OPS_FAILED: u64 = 7
+-- The inquiry: none, running, asking for names, done, failed.
+const BT_INQ_NONE: u64 = 0
+const BT_INQ_RUNNING: u64 = 1
+const BT_INQ_NAMING: u64 = 2
+const BT_INQ_DONE: u64 = 3
+const BT_INQ_FAILED: u64 = 4
+-- What the shell's starts answer.
+const BT_GO_OK: u64 = 0
+const BT_GO_NOT_READY: u64 = 1
+const BT_GO_BUSY: u64 = 2
+const BT_GO_NOT_PAIRED: u64 = 3
+const BT_GO_FULL: u64 = 4
+const BT_GO_CONNECTED: u64 = 5
+const BT_GO_NO_LINK: u64 = 6
+const BT_GO_NOT_CONNECTED: u64 = 7
+-- Scan enable: none, inquiry and page scan, page scan alone; BT_NO_DEV before the first write.
+const BT_SCAN_NONE: u64 = 0
+const BT_SCAN_BOTH: u64 = 3
+const BT_SCAN_PAGE: u64 = 2
+-- This side: its name, its class (a computer, a desktop), its default link policy (role switch and sniff, as Linux sets), the packet types of a connection.
+const BT_LOCAL_NAME: str = "TamXOs"
+const BT_CLASS: u64 = 0x000104
+const BT_LINK_POLICY: u64 = 0x0005
+const BT_PACKETS: u64 = 0xCC18
+-- The PIN of a pairing without Secure Simple Pairing, which game controllers that copy others take.
+const BT_PIN: str = "0000"
+-- Reasons of HCI: authentication failure, limited resources, an address not accepted, the user ended it, pairing not allowed.
+const BT_REASON_AUTH: u64 = 0x05
+const BT_REASON_RESOURCES: u64 = 0x0D
+const BT_REASON_ADDR: u64 = 0x0F
+const BT_REASON_USER: u64 = 0x13
+const BT_REASON_PAIRING: u64 = 0x18
+-- What a command in the queue is for when it carries no link.
+const BT_TAG_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+-- A link: its state, handle, security, job, paired device, since when it is in its state, its ACL packets at the controller, the frame being reassembled (bytes so far and in all, or dropping the rest of one too long), the next signalling identifier, the class it gave, the reason it ended, its address, and whether we made it and its HID channels are both open.
+record BtLink
+    state    : u64
+    handle   : u64
+    sec      : u64
+    job      : u64
+    bond     : u64
+    since    : u64
+    inflight : u64
+    rx_len   : u64
+    rx_need  : u64
+    ident    : u64
+    class    : u64
+    reason   : u64
+    addr     : [u8; 6]
+    rx_drop  : bool
+    outgoing : bool
+    hid_up   : bool
+end
+
+-- What bt_dev_info copies for the shell of a paired or found device.
+record BtDevInfo
+    class    : u64
+    link     : u64
+    name_len : u64
+    reports  : u64
+    hid_len  : u64
+    vid      : u64
+    pid      : u64
+    rssi     : u64
+    state    : u64
+    addr     : [u8; 6]
+    name     : [u8; 48]
+    hid_up   : bool
+    -- Appended (M125): its pad's slot (BT_NO_DEV for none), how its reports read (HP_KIND_*), with the DualShock 4's buttons, the reports read and not read.
+    pad      : u64
+    pad_kind : u64
+    pad_ds4  : bool
+    pad_read : u64
+    pad_unread : u64
+end
+
+-- What bt_op_info copies of the operation the shell waits for.
+record BtOpInfo
+    op    : u64
+    step  : u64
+    seq   : u64
+    code  : u64
+    why   : str
+    addr  : [u8; 6]
+end
+
+-- What bt_radio_info copies of the radio for bt.
+record BtRadio
+    window   : u64
+    scan     : u64
+    bonds    : u64
+    links    : u64
+    inquiry  : u64
+    found    : u64
+    acl_mtu  : u64
+    acl_free : u64
+    lost     : u64
+    refused  : u64
+    skipped  : u64
+end
+
+static bt_links : [BtLink; 4] in bt
+static bt_link_rx : [u8; 4096] in bt
+-- The queue of commands: their bytes and lengths, what each is for, the next to send and the next free as counts, the opcode sent and waited for (0 for none) with its tag and its deadline, the controller's credits, commands dropped for want of room or of an answer.
+static bt_q : [u8; 4224] in bt
+static bt_q_len : [u64; 16] in bt
+static bt_q_tag : [u64; 16] in bt
+static bt_q_head : u64 in bt
+static bt_q_tail : u64 in bt
+static bt_q_wait : u64 in bt
+static bt_q_wait_tag : u64 in bt
+static bt_q_until : u64 in bt
+static bt_q_credits : u64 in bt
+static bt_q_lost : u64 in bt
+-- The ACL packets waiting for the controller's buffers, their link, the next to send and the next free; the controller's packet length, buffers and buffers free.
+static bt_aq : [u8; 1344] in bt
+static bt_aq_len : [u64; 8] in bt
+static bt_aq_link : [u64; 8] in bt
+static bt_aq_head : u64 in bt
+static bt_aq_tail : u64 in bt
+static bt_acl_mtu : u64 in bt
+static bt_acl_total : u64 in bt
+static bt_acl_free : u64 in bt
+-- The pairing window's end, 0 while it is closed; scan enable as sent and as the chip took it.
+static bt_window_until : u64 in bt
+static bt_scan_sent : u64 in bt = BT_NO_DEV
+static bt_scan_now : u64 in bt = BT_NO_DEV
+-- The inquiry, its deadline and that of the name being asked for.
+static bt_inq : u64 in bt
+static bt_inq_until : u64 in bt
+static bt_name_until : u64 in bt
+-- The operation: what, its address, its step and the count of its changes, why it failed with the chip's code, its deadline.
+static bt_op : u64 in bt
+static bt_op_addr : [u8; 6] in bt
+static bt_op_step : u64 in bt
+static bt_op_seq : u64 in bt
+static bt_op_why : str in bt = ""
+static bt_op_code : u64 in bt
+static bt_op_until : u64 in bt
+-- Connections refused outside the pairing window, ACL frames dropped, a command's parameters.
+static bt_refused : u64 in bt
+static bt_acl_dropped : u64 in bt
+static bt_par : [u8; 260] in bt
+
+-- Logs text followed by the address.
+proc bt_log_addr(text: str, a: @u8, tail: str) in bt
+    var n = bt_text(0, text)
+    if n + BT_ADDR_TEXT <= BT_LINE_MAX then
+        bt_addr_text(&bt_line[n], a)
+        n += BT_ADDR_TEXT
+    end
+    n <- bt_text(n, tail)
+    bt_log(n)
+end
+
+-- Logs text, the address and a code of the chip in hex.
+proc bt_log_code(text: str, a: @u8, tail: str, code: u64) in bt
+    var n = bt_text(0, text)
+    if n + BT_ADDR_TEXT <= BT_LINE_MAX then
+        bt_addr_text(&bt_line[n], a)
+        n += BT_ADDR_TEXT
+    end
+    n <- bt_text(n, tail)
+    n <- bt_text(n, " 0x")
+    n <- bt_text_hex(n, code, 2)
+    bt_log(n)
+end
+
+-- Queues a command with n parameter bytes at p and what it is for; false when the queue is full or the parameters too long.
+proc bt_hcmd(opcode: u16, p: @u8, n: u64, tag: u64) -> bool in bt
+    if bt_q_tail - bt_q_head >= BT_Q_SLOTS then
+        bt_q_lost += 1
+        return false
+    end
+    slot = bt_q_tail % BT_Q_SLOTS
+    len = hci_command(&bt_q[slot * BT_Q_SIZE], BT_Q_SIZE, opcode, p, n)
+    if len == 0 then
+        bt_q_lost += 1
+        return false
+    end
+    bt_q_len[slot] <- len
+    bt_q_tag[slot] <- tag
+    bt_q_tail += 1
+    bt_q_go()
+    return true
+end
+
+-- Queues a command whose parameters are the 6 bytes of an address.
+proc bt_hcmd_addr(opcode: u16, a: @u8, tag: u64) -> bool in bt
+    return bt_hcmd(opcode, a, 6, tag)
+end
+
+-- Queues a command whose parameters are a link's handle and one byte, or the handle alone when n is 2.
+proc bt_hcmd_handle(opcode: u16, handle: u64, b: u64, n: u64, tag: u64) -> bool in bt
+    var d: [u8; 3]
+    hci_put16(&d[0], handle)
+    d[2] <- b as u8
+    return bt_hcmd(opcode, &d[0], n, tag)
+end
+
+-- Sends the next command once none waits for its answer and the controller has a credit.
+proc bt_q_go() in bt
+    if bt_q_wait != 0 or bt_q_credits == 0 or bt_q_head == bt_q_tail then return end
+    slot = bt_q_head % BT_Q_SLOTS
+    bt_q_head += 1
+    p = &bt_q[slot * BT_Q_SIZE]
+    if not bt_tr_send(H4_COMMAND, p, bt_q_len[slot]) then
+        bt_q_lost += 1
+        return
+    end
+    bt_q_wait <- hci_u16(p)
+    bt_q_wait_tag <- bt_q_tag[slot]
+    bt_q_until <- bt_now + BT_CMD_TICKS
+end
+
+-- A command failed, by its status or for want of an answer: what it was for learns of it.
+proc bt_q_failed(opcode: u64, tag: u64, status: u64) in bt
+    if opcode == HCI_INQUIRY as u64 then
+        if bt_inq == BT_INQ_RUNNING then bt_inq <- BT_INQ_FAILED end
+    elif opcode == HCI_REMOTE_NAME as u64 then
+        if tag < bt_found_n then
+            bt_found[tag].state <- BT_FOUND_NO_NAME
+            bt_names_next()
+        end
+    elif opcode == HCI_CREATE_CONNECTION as u64 or opcode == HCI_ACCEPT_CONNECTION as u64 then
+        if tag < BT_LINKS and (bt_links[tag].state == BT_LINK_PAGING or bt_links[tag].state == BT_LINK_ACCEPTING) then
+            bt_op_failed_at(&bt_links[tag].addr[0], "the chip cannot connect", status)
+            bt_links[tag].state <- BT_LINK_FREE
+        end
+    elif opcode == HCI_AUTH_REQUESTED as u64 or opcode == HCI_SET_ENCRYPTION as u64 then
+        if tag < BT_LINKS and bt_links[tag].state == BT_LINK_UP then bt_link_insecure(tag, status) end
+    elif opcode == HCI_DISCONNECT as u64 then
+        if tag < BT_LINKS and bt_links[tag].state != BT_LINK_FREE then bt_link_gone(tag, status) end
+    elif opcode == HCI_WRITE_SCAN_ENABLE as u64 then
+        bt_scan_sent <- BT_NO_DEV
+    end
+    if opcode != HCI_REMOTE_NAME as u64 and opcode != HCI_LINK_KEY_NEGATIVE as u64 and opcode != HCI_INQUIRY_CANCEL as u64 then
+        var n = bt_text(0, "bt: the chip refused the command 0x")
+        n <- bt_text_hex(n, opcode, 4)
+        n <- bt_text(n, " with 0x")
+        n <- bt_text_hex(n, status, 2)
+        bt_log(n)
+    end
+end
+
+-- Command Complete or Command Status with its return parameters, n bytes at p: the controller's credits, and the answer of the command waited for.
+proc bt_q_answer(e: @HciEvent, p: @u8, n: u64) in bt
+    bt_q_credits <- e.ncmd
+    if e.opcode == 0 then
+        bt_q_go()
+        return
+    end
+    if bt_q_wait == 0 or e.opcode != bt_q_wait then
+        bt_other += 1
+        bt_q_go()
+        return
+    end
+    tag = bt_q_wait_tag
+    bt_q_wait <- 0
+    if e.code == HCI_EV_COMMAND_STATUS then
+        if e.status != 0 then bt_q_failed(e.opcode, tag, e.status) end
+    elif n > 0 and p[0] != 0 then
+        bt_q_failed(e.opcode, tag, p[0] as u64)
+    elif e.opcode == HCI_READ_BUFFER_SIZE as u64 then
+        if n == HCI_BUFFER_RET then
+            bt_acl_mtu <- hci_u16(&p[1])
+            bt_acl_total <- hci_u16(&p[4])
+            bt_acl_free <- bt_acl_total
+        end
+    elif e.opcode == HCI_WRITE_SCAN_ENABLE as u64 then
+        bt_scan_now <- tag
+    end
+    bt_q_go()
+end
+
+-- The next ACL packets go out while the controller has buffers; those of a link that is gone are dropped.
+proc bt_acl_go() in bt
+    while bt_aq_head != bt_aq_tail and bt_acl_free > 0 do
+        slot = bt_aq_head % BT_ACL_SLOTS
+        bt_aq_head += 1
+        li = bt_aq_link[slot]
+        if li < BT_LINKS and bt_links[li].state == BT_LINK_UP and bt_aq_len[slot] > 0 then
+            if bt_tr_send(H4_ACL, &bt_aq[slot * BT_ACL_SIZE], bt_aq_len[slot]) then
+                bt_acl_free -= 1
+                bt_links[li].inflight += 1
+            end
+        end
+    end
+end
+
+-- Sends an L2CAP frame of n payload bytes at p to channel cid of link li as one ACL packet, queued until the controller has a buffer; false for a link that is not up, a frame longer than the controller's packets or the queue, or a full queue.
+proc bt_acl_send(li: u64, cid: u64, p: @u8, n: u64) -> bool in bt
+    if li >= BT_LINKS or bt_links[li].state != BT_LINK_UP then return false end
+    if 8 + n > BT_ACL_SIZE or 4 + n > bt_acl_mtu then return false end
+    if bt_aq_tail - bt_aq_head >= BT_ACL_SLOTS then return false end
+    slot = bt_aq_tail % BT_ACL_SLOTS
+    o = &bt_aq[slot * BT_ACL_SIZE]
+    hci_put16(&o[0], bt_links[li].handle | 0x2000)
+    hci_put16(&o[2], 4 + n)
+    hci_put16(&o[4], n)
+    hci_put16(&o[6], cid)
+    if n > 0 then mem.copy(&o[8], p, n) end
+    bt_aq_len[slot] <- 8 + n
+    bt_aq_link[slot] <- li
+    bt_aq_tail += 1
+    bt_acl_go()
+    return true
+end
+
+-- The link of a handle that is up or closing, BT_NO_DEV for none.
+proc bt_link_by_handle(handle: u64) -> u64 in bt
+    for li in 0 .. BT_LINKS do
+        l = &bt_links[li]
+        if (l.state == BT_LINK_UP or l.state == BT_LINK_CLOSING) and l.handle == handle then return li end
+    end
+    return BT_NO_DEV
+end
+
+-- The link to the address in any state but free, BT_NO_DEV for none.
+proc bt_link_by_addr(a: @u8) -> u64 in bt
+    for li in 0 .. BT_LINKS do
+        if bt_links[li].state != BT_LINK_FREE and bt_addr_same(&bt_links[li].addr[0], a) then return li end
+    end
+    return BT_NO_DEV
+end
+
+-- Takes a free link for the address; BT_NO_DEV when all are in use.
+proc bt_link_alloc(a: @u8, job: u64, outgoing: bool) -> u64 in bt
+    for li in 0 .. BT_LINKS do
+        l = &bt_links[li]
+        if l.state == BT_LINK_FREE then
+            mem.copy(&l.addr[0], a, 6)
+            l.handle <- 0
+            l.sec <- BT_SEC_NONE
+            l.job <- job
+            l.bond <- bt_bond_find(a)
+            l.since <- bt_now
+            l.inflight <- 0
+            l.rx_len <- 0
+            l.rx_need <- 0
+            l.rx_drop <- false
+            l.ident <- 1
+            l.class <- 0
+            l.reason <- 0
+            l.outgoing <- outgoing
+            l.hid_up <- false
+            return li
+        end
+    end
+    return BT_NO_DEV
+end
+
+-- The next signalling identifier of the link, 1 to 255.
+proc bt_link_ident(li: u64) -> u64 in bt
+    l = &bt_links[li]
+    id = l.ident
+    l.ident += 1
+    if l.ident > 255 then l.ident <- 1 end
+    return id
+end
+
+-- True while the pairing window is open.
+proc bt_window_open() -> bool in bt
+    return bt_window_until != 0 and bt_now < bt_window_until
+end
+
+-- Sends scan enable when it differs from what was sent: inquiry and page scan in the pairing window, page scan alone while a device is paired, none otherwise.
+proc bt_scan_update() in bt
+    if bt_state != BT_READY then return end
+    var want = BT_SCAN_NONE
+    if bt_window_open() then
+        want <- BT_SCAN_BOTH
+    elif bt_bond_count() > 0 then
+        want <- BT_SCAN_PAGE
+    end
+    if want == bt_scan_sent then return end
+    var d: [u8; 1]
+    d[0] <- want as u8
+    if bt_hcmd(HCI_WRITE_SCAN_ENABLE, &d[0], 1, want) then bt_scan_sent <- want end
+end
+
+-- Opens the pairing window for two minutes from now.
+proc bt_window_start() in bt
+    first = not bt_window_open()
+    bt_window_until <- bt_now + BT_WINDOW_TICKS
+    if first then bt_log(bt_text(0, "bt: the pairing window is open for 2 minutes")) end
+    bt_scan_update()
+end
+
+-- The operation's step changes, and the shell sees it.
+proc bt_op_to(step: u64) in bt
+    if bt_op == BT_OP_NONE or bt_op_step >= BT_OPS_DONE or step <= bt_op_step then return end
+    bt_op_step <- step
+    bt_op_seq += 1
+end
+
+-- The operation of the address failed for the reason, with the chip's code or BT_NO_CODE.
+proc bt_op_failed_at(a: @u8, why: str, code: u64) in bt
+    if bt_op == BT_OP_NONE or bt_op_step >= BT_OPS_DONE or not bt_addr_same(&bt_op_addr[0], a) then return end
+    bt_op_step <- BT_OPS_FAILED
+    bt_op_why <- why
+    bt_op_code <- code
+    bt_op_seq += 1
+    if code == BT_NO_CODE then bt_log_addr("bt: ", a, " failed") else bt_log_code("bt: ", a, " failed with", code) end
+end
+
+-- The operation of the address is done.
+proc bt_op_done_at(a: @u8) in bt
+    if bt_op == BT_OP_NONE or bt_op_step >= BT_OPS_DONE or not bt_addr_same(&bt_op_addr[0], a) then return end
+    bt_op_step <- BT_OPS_DONE
+    bt_op_seq += 1
+end
+
+-- Forgets every link, channel, command and packet under way, the window and the inquiry, as after the chip lost its power; the paired devices stay.
+proc bt_link_reset() in bt
+    for li in 0 .. BT_LINKS do
+        l = &bt_links[li]
+        if l.state != BT_LINK_FREE then
+            if l.hid_up and l.bond != BT_NO_DEV then bt_hid_down(l.bond) end
+            l.hid_up <- false
+            for k in 0 .. BT_CH_PER_LINK do bt_l2_chan(li, k).state <- BT_CH_FREE end
+            l.state <- BT_LINK_FREE
+        end
+    end
+    bt_sdp_reset()
+    bt_q_head <- 0
+    bt_q_tail <- 0
+    bt_q_wait <- 0
+    bt_q_credits <- 1
+    bt_aq_head <- 0
+    bt_aq_tail <- 0
+    bt_acl_mtu <- 0
+    bt_acl_total <- 0
+    bt_acl_free <- 0
+    bt_window_until <- 0
+    bt_scan_sent <- BT_NO_DEV
+    bt_scan_now <- BT_NO_DEV
+    bt_inq <- BT_INQ_NONE
+    if bt_op != BT_OP_NONE and bt_op_step < BT_OPS_DONE then
+        bt_op_step <- BT_OPS_FAILED
+        bt_op_why <- "the chip stopped"
+        bt_op_code <- BT_NO_CODE
+        bt_op_seq += 1
+    end
+end
+
+-- The chip is ready: the setup goes into the queue, the event mask, the controller's buffers, Simple Pairing, the inquiry's mode with names, the class, the name, the link policy, then scan enable.
+proc bt_link_ready() in bt
+    bt_link_reset()
+    var d: [u8; 248]
+    m = HCI_EVENT_MASK
+    for k in 0 .. 8 do d[k] <- ((m >> (k * 8)) & 0xFF) as u8 end
+    bt_hcmd(HCI_SET_EVENT_MASK, &d[0], 8, BT_TAG_NONE)
+    bt_hcmd(HCI_READ_BUFFER_SIZE, &d[0], 0, BT_TAG_NONE)
+    d[0] <- 1
+    bt_hcmd(HCI_WRITE_SSP_MODE, &d[0], 1, BT_TAG_NONE)
+    d[0] <- 2
+    bt_hcmd(HCI_WRITE_INQUIRY_MODE, &d[0], 1, BT_TAG_NONE)
+    d[0] <- (BT_CLASS & 0xFF) as u8
+    d[1] <- ((BT_CLASS >> 8) & 0xFF) as u8
+    d[2] <- ((BT_CLASS >> 16) & 0xFF) as u8
+    bt_hcmd(HCI_WRITE_CLASS, &d[0], 3, BT_TAG_NONE)
+    mem.set(&d[0], 0, 248)
+    name = BT_LOCAL_NAME
+    mem.copy(&d[0], &name.bytes[0], name.len)
+    bt_hcmd(HCI_WRITE_LOCAL_NAME, &d[0], 248, BT_TAG_NONE)
+    hci_put16(&d[0], BT_LINK_POLICY)
+    bt_hcmd(HCI_WRITE_LINK_POLICY, &d[0], 2, BT_TAG_NONE)
+    bt_scan_update()
+end
+
+-- A packet while the chip is ready: events here, ACL data to its link, SCO counted.
+proc bt_link_packet(kind: u8, p: @u8, n: u64) in bt
+    if kind == H4_EVENT then
+        bt_ev(p, n)
+    elif kind == H4_ACL then
+        bt_acl_in(p, n)
+    else
+        bt_data += 1
+    end
+end
+
+-- An event packet of n bytes at p: its length and, for the codes the stack reads, its parameters' length checked before any field is read.
+proc bt_ev(p: @u8, n: u64) in bt
+    if n < 2 or n - 2 != p[1] as u64 then
+        bt_bad += 1
+        return
+    end
+    code = p[0]
+    if code == HCI_EV_COMMAND_COMPLETE or code == HCI_EV_COMMAND_STATUS or code == HCI_EV_HARDWARE_ERROR then
+        var e: HciEvent
+        if hci_event_read(p, n, &e) != HCI_EVENT_OK then
+            bt_bad += 1
+            return
+        end
+        bt_events += 1
+        if code == HCI_EV_HARDWARE_ERROR then
+            bt_fail("the chip reports a hardware error", e.status)
+            return
+        end
+        bt_q_answer(&e, &p[e.ret], e.ret_len)
+        return
+    end
+    m = p[1] as u64
+    want = hci_ev_len(code)
+    if want == 0 then
+        bt_events += 1
+        bt_other += 1
+        return
+    end
+    if want != HCI_LEN_VARIES and m != want then
+        bt_bad += 1
+        return
+    end
+    bt_events += 1
+    q = &p[2]
+    match code
+    case HCI_EV_INQUIRY_RESULT, HCI_EV_INQUIRY_RESULT_RSSI then bt_ev_inquiry(code, q, m)
+    case HCI_EV_EXTENDED_INQUIRY then bt_ev_extended(q)
+    case HCI_EV_INQUIRY_COMPLETE then bt_ev_inquiry_done()
+    case HCI_EV_REMOTE_NAME then bt_ev_name(q)
+    case HCI_EV_CONNECTION_REQUEST then bt_ev_conn_request(q)
+    case HCI_EV_CONNECTION_COMPLETE then bt_ev_conn_complete(q)
+    case HCI_EV_DISCONNECTION_COMPLETE then bt_ev_disconnected(q)
+    case HCI_EV_AUTH_COMPLETE then bt_ev_auth(q)
+    case HCI_EV_ENCRYPTION_CHANGE then bt_ev_encryption(q[0] as u64, hci_u16(&q[1]) & 0xFFF, q[3] != 0)
+    case HCI_EV_KEY_REFRESH then bt_ev_encryption(q[0] as u64, hci_u16(&q[1]) & 0xFFF, true)
+    case HCI_EV_COMPLETED_PACKETS then bt_ev_completed(q, m)
+    case HCI_EV_LINK_KEY_REQUEST then bt_ev_key_request(q)
+    case HCI_EV_LINK_KEY_NOTIFY then bt_ev_key_notify(q)
+    case HCI_EV_PIN_CODE_REQUEST then bt_ev_pin(q)
+    case HCI_EV_IO_CAP_REQUEST then bt_ev_io_cap(q)
+    case HCI_EV_USER_CONFIRM then bt_ev_confirm(q)
+    case HCI_EV_PASSKEY_REQUEST then bt_hcmd_addr(HCI_PASSKEY_NEGATIVE, q, BT_TAG_NONE)
+    case HCI_EV_SSP_COMPLETE then bt_ev_ssp_done(q)
+    else bt_other += 1
+    end
+end
+
+-- Inquiry results of the plain kind or with RSSI, m bytes at q, each one a device noted while the inquiry runs.
+proc bt_ev_inquiry(code: u8, q: @u8, m: u64) in bt
+    each = hci_inquiry_each(code, q, m)
+    if each == 0 then
+        bt_bad += 1
+        return
+    end
+    if bt_inq != BT_INQ_RUNNING then return end
+    for i in 0 .. q[0] as u64 do
+        r = &q[1 + i * each]
+        var at: u64 = 8
+        var rssi: u64 = 0
+        if code == HCI_EV_INQUIRY_RESULT or each == HCI_INQUIRY_ONE_PSCAN then at <- 9 end
+        if code == HCI_EV_INQUIRY_RESULT_RSSI then rssi <- r[at + 5] as u64 end
+        bt_found_note(&r[0], r[6] as u64, hci_u24(&r[at]), hci_u16(&r[at + 3]) & 0x7FFF, rssi, &r[0], 0, false)
+    end
+end
+
+-- An extended inquiry result, its 255 bytes at q: one device with the name of its response.
+proc bt_ev_extended(q: @u8) in bt
+    if q[0] != 1 then
+        bt_bad += 1
+        return
+    end
+    if bt_inq != BT_INQ_RUNNING then return end
+    var len: u64 = 0
+    at = hci_eir_name(&q[15], HCI_EIR_LEN, &len)
+    var name = &q[15]
+    var has = false
+    if at != HCI_LEN_VARIES then
+        name <- &q[15 + at]
+        has <- true
+    end
+    bt_found_note(&q[1], q[7] as u64, hci_u24(&q[9]), hci_u16(&q[12]) & 0x7FFF, q[14] as u64, name, len, has)
+end
+
+-- The inquiry ended: the names of the devices found without one are asked for, one after the other.
+proc bt_ev_inquiry_done() in bt
+    if bt_inq != BT_INQ_RUNNING then return end
+    bt_inq <- BT_INQ_NAMING
+    bt_names_next()
+end
+
+-- Asks for the next name a found device did not give, or ends the inquiry.
+proc bt_names_next() in bt
+    if bt_inq != BT_INQ_NAMING then return end
+    for i in 0 .. bt_found_n do
+        f = &bt_found[i]
+        if f.state == BT_FOUND_ASKING then return end
+    end
+    for i in 0 .. bt_found_n do
+        f = &bt_found[i]
+        if f.state == BT_FOUND_NAMELESS then
+            var d: [u8; 10]
+            mem.copy(&d[0], &f.addr[0], 6)
+            d[6] <- f.psrm as u8
+            d[7] <- 0
+            hci_put16(&d[8], f.clock)
+            f.state <- BT_FOUND_ASKING
+            bt_name_until <- bt_now + BT_NAME_TICKS
+            if not bt_hcmd(HCI_REMOTE_NAME, &d[0], 10, i) then f.state <- BT_FOUND_NO_NAME end
+            if f.state == BT_FOUND_ASKING then return end
+        end
+    end
+    bt_inq <- BT_INQ_DONE
+end
+
+-- A device's name, the 255 bytes at q: kept with the device found and, when it has none yet, with the paired one.
+proc bt_ev_name(q: @u8) in bt
+    a = &q[1]
+    i = bt_found_find(a)
+    if i != BT_NO_DEV then
+        f = &bt_found[i]
+        if q[0] == 0 then f.name_len <- bt_name_take(&f.name[0], BT_DEV_NAME, &q[7], HCI_NAME_MAX) end
+        if q[0] == 0 and f.name_len > 0 then f.state <- BT_FOUND_NAMED else f.state <- BT_FOUND_NO_NAME end
+    end
+    b = bt_bond_find(a)
+    if q[0] == 0 and b != BT_NO_DEV and bt_bonds[b].name_len == 0 then bt_bond_name(b, &q[7], HCI_NAME_MAX) end
+    bt_names_next()
+end
+
+-- A device asks to connect, its 10 bytes at q: an ACL link of a paired device, or of any device while the pairing window is open, is accepted with this side staying peripheral; every other is refused as an address not accepted.
+proc bt_ev_conn_request(q: @u8) in bt
+    a = &q[0]
+    var d: [u8; 7]
+    mem.copy(&d[0], a, 6)
+    bond = bt_bond_find(a)
+    if q[9] != 1 or (bond == BT_NO_DEV and not bt_window_open()) then
+        d[6] <- BT_REASON_ADDR as u8
+        bt_hcmd(HCI_REJECT_CONNECTION, &d[0], 7, BT_TAG_NONE)
+        bt_refused += 1
+        bt_log_addr("bt: refused a connection from ", a, ", which is not paired")
+        return
+    end
+    var li = bt_link_by_addr(a)
+    if li == BT_NO_DEV then li <- bt_link_alloc(a, BT_JOB_IN, false) else li <- BT_NO_DEV end
+    if li == BT_NO_DEV then
+        d[6] <- BT_REASON_RESOURCES as u8
+        bt_hcmd(HCI_REJECT_CONNECTION, &d[0], 7, BT_TAG_NONE)
+        return
+    end
+    l = &bt_links[li]
+    l.state <- BT_LINK_ACCEPTING
+    l.class <- hci_u24(&q[6])
+    if bond != BT_NO_DEV and l.class != 0 and bt_bonds[bond].class != l.class then
+        bt_bonds[bond].class <- l.class
+        bt_bonds_dirty <- true
+    end
+    d[6] <- 1
+    bt_hcmd(HCI_ACCEPT_CONNECTION, &d[0], 7, li)
+end
+
+-- A connection came up or failed, its 11 bytes at q: the link of its address goes up and is secured, or ends with the operation; a link nobody asked for is ended.
+proc bt_ev_conn_complete(q: @u8) in bt
+    status = q[0] as u64
+    handle = hci_u16(&q[1]) & 0xFFF
+    a = &q[3]
+    var li = BT_NO_DEV
+    for j in 0 .. BT_LINKS do
+        l = &bt_links[j]
+        if (l.state == BT_LINK_PAGING or l.state == BT_LINK_ACCEPTING) and bt_addr_same(&l.addr[0], a) then li <- j end
+    end
+    if li == BT_NO_DEV then
+        if status == 0 then bt_hcmd_handle(HCI_DISCONNECT, handle, BT_REASON_USER, 3, BT_TAG_NONE) end
+        return
+    end
+    l = &bt_links[li]
+    if status != 0 then
+        if status == 0x04 and bt_op == BT_OP_PAIR then
+            bt_op_failed_at(a, "the device does not answer; is it in pairing mode and not connected to another machine?", status)
+        elif status == 0x04 then
+            bt_op_failed_at(a, "the device does not answer; is it on and in range?", status)
+        else
+            bt_op_failed_at(a, "the connection failed", status)
+        end
+        l.state <- BT_LINK_FREE
+        return
+    end
+    l.state <- BT_LINK_UP
+    l.handle <- handle
+    l.since <- bt_now
+    if q[9] != 1 then
+        bt_link_close(li, BT_REASON_USER)
+        return
+    end
+    if l.job == BT_JOB_NONE then
+        bt_link_close(li, BT_REASON_USER)
+        return
+    end
+    bt_op_to(BT_OPS_SECURING)
+    bt_link_want_secure(li)
+end
+
+-- Ends link li with the reason: the disconnect is queued and the link waits for its end.
+proc bt_link_close(li: u64, reason: u64) in bt
+    l = &bt_links[li]
+    if l.state != BT_LINK_UP then return end
+    l.state <- BT_LINK_CLOSING
+    l.since <- bt_now
+    bt_hcmd_handle(HCI_DISCONNECT, l.handle, reason, 3, li)
+end
+
+-- True when the device of link li may open HID channels: it is paired, or the pairing window is open.
+proc bt_link_may_open(li: u64) -> bool in bt
+    l = &bt_links[li]
+    return bt_bond_find(&l.addr[0]) != BT_NO_DEV or bt_window_open()
+end
+
+-- True once link li is encrypted.
+proc bt_link_secure_now(li: u64) -> bool in bt
+    return bt_links[li].sec == BT_SEC_ON
+end
+
+-- Asks for link li's authentication, unless that is under way or done; a device neither paired nor pairing in the window is disconnected instead.
+proc bt_link_want_secure(li: u64) in bt
+    l = &bt_links[li]
+    if l.state != BT_LINK_UP or l.sec != BT_SEC_NONE then return end
+    if not bt_link_may_open(li) and l.job != BT_JOB_PAIR then
+        bt_link_close(li, BT_REASON_AUTH)
+        return
+    end
+    l.sec <- BT_SEC_AUTH
+    bt_hcmd_handle(HCI_AUTH_REQUESTED, l.handle, 0, 2, li)
+end
+
+-- Link li could not be authenticated or encrypted: the operation fails with the chip's code and the link ends.
+proc bt_link_insecure(li: u64, code: u64) in bt
+    l = &bt_links[li]
+    if code == 0x06 then
+        bt_op_failed_at(&l.addr[0], "the device has no key for this pairing; forget it and pair again", code)
+    elif code == BT_REASON_PAIRING then
+        bt_op_failed_at(&l.addr[0], "pairing is not allowed now; open the pairing window", code)
+    else
+        bt_op_failed_at(&l.addr[0], "authentication failed", code)
+    end
+    bt_link_close(li, BT_REASON_AUTH)
+end
+
+-- Authentication Complete, its 3 bytes at q: encryption is asked for next.
+proc bt_ev_auth(q: @u8) in bt
+    li = bt_link_by_handle(hci_u16(&q[1]) & 0xFFF)
+    if li == BT_NO_DEV then return end
+    l = &bt_links[li]
+    if l.state != BT_LINK_UP then return end
+    if q[0] != 0 then
+        bt_link_insecure(li, q[0] as u64)
+        return
+    end
+    if l.sec == BT_SEC_ON or l.sec == BT_SEC_ENC then return end
+    l.sec <- BT_SEC_ENC
+    bt_hcmd_handle(HCI_SET_ENCRYPTION, l.handle, 1, 3, li)
+end
+
+-- Encryption came on, went off or failed for the handle: on, the link is secure once; off or failed, it ends.
+proc bt_ev_encryption(status: u64, handle: u64, on: bool) in bt
+    li = bt_link_by_handle(handle)
+    if li == BT_NO_DEV then return end
+    l = &bt_links[li]
+    if l.state != BT_LINK_UP then return end
+    if status != 0 or not on then
+        var code = status
+        if code == 0 then code <- BT_REASON_AUTH end
+        bt_link_insecure(li, code)
+        return
+    end
+    if l.sec == BT_SEC_ON then return end
+    l.sec <- BT_SEC_ON
+    bt_link_secured(li)
+end
+
+-- Link li is encrypted: it is paired by now, its channels answered pending go on, and a device without a report descriptor is asked for its services first.
+proc bt_link_secured(li: u64) in bt
+    l = &bt_links[li]
+    l.bond <- bt_bond_find(&l.addr[0])
+    if l.bond == BT_NO_DEV then
+        bt_op_failed_at(&l.addr[0], "the pairing kept no key", BT_NO_CODE)
+        bt_link_close(li, BT_REASON_AUTH)
+        return
+    end
+    b = &bt_bonds[l.bond]
+    if l.class != 0 and b.class == 0 then
+        b.class <- l.class
+        bt_bonds_dirty <- true
+    end
+    bt_log_addr("bt: ", &l.addr[0], " is connected and encrypted")
+    bt_l2_secured(li)
+    if b.hid_len == 0 and bt_sdp_start(li) then
+        bt_op_to(BT_OPS_SERVICES)
+        return
+    end
+    bt_link_next(li)
+end
+
+-- The query of link li's services ended.
+proc bt_sdp_done(li: u64) in bt
+    if li < BT_LINKS and bt_links[li].state == BT_LINK_UP then bt_link_next(li) end
+end
+
+-- What a secure link does next: a pairing or connection of ours opens HID's control channel to a device that speaks HID, and is done for any other; a device that connected by itself opens its channels.
+proc bt_link_next(li: u64) in bt
+    l = &bt_links[li]
+    if l.job != BT_JOB_PAIR and l.job != BT_JOB_CONNECT then return end
+    if l.bond == BT_NO_DEV then return end
+    b = &bt_bonds[l.bond]
+    if b.hid_len == 0 and not bt_class_hid(b.class) and not bt_class_hid(l.class) then
+        bt_op_done_at(&l.addr[0])
+        return
+    end
+    if l.hid_up or bt_l2_by_psm(li, L2_PSM_HID_CONTROL) != BT_NO_DEV then return end
+    bt_op_to(BT_OPS_HID)
+    if bt_l2_open(li, L2_PSM_HID_CONTROL) == BT_NO_DEV then bt_op_failed_at(&l.addr[0], "no HID channel", BT_NO_CODE) end
+end
+
+-- A channel of link li opened: SDP's query starts, HID's control channel of our pairing or connection is followed by its interrupt channel, and once both are open the device is up.
+proc bt_chan_up(li: u64, k: u64) in bt
+    c = bt_l2_chan(li, k)
+    l = &bt_links[li]
+    if c.psm == L2_PSM_SDP then
+        bt_sdp_opened(li, k)
+        return
+    end
+    ctl = bt_l2_by_psm(li, L2_PSM_HID_CONTROL)
+    intr = bt_l2_by_psm(li, L2_PSM_HID_INTR)
+    if c.psm == L2_PSM_HID_CONTROL and intr == BT_NO_DEV and (l.job == BT_JOB_PAIR or l.job == BT_JOB_CONNECT) then
+        if bt_l2_open(li, L2_PSM_HID_INTR) == BT_NO_DEV then bt_op_failed_at(&l.addr[0], "no HID channel", BT_NO_CODE) end
+        return
+    end
+    if ctl == BT_NO_DEV or intr == BT_NO_DEV or l.hid_up then return end
+    if bt_l2_chan(li, ctl).state != BT_CH_OPEN or bt_l2_chan(li, intr).state != BT_CH_OPEN or l.bond == BT_NO_DEV then return end
+    l.hid_up <- true
+    bt_hid_up(l.bond)
+    bt_log_addr("bt: ", &l.addr[0], " is up as a HID device")
+    bt_op_done_at(&l.addr[0])
+end
+
+-- A channel of link li closed, open before or not: SDP's query ends, and a HID device goes down.
+proc bt_chan_down(li: u64, k: u64, psm: u64, was_open: bool) in bt
+    l = &bt_links[li]
+    if psm == L2_PSM_SDP then
+        bt_sdp_closed(li, k)
+        return
+    end
+    if l.hid_up then
+        l.hid_up <- false
+        if l.bond != BT_NO_DEV then bt_hid_down(l.bond) end
+    end
+    bt_op_failed_at(&l.addr[0], "the device closed its HID channel", BT_NO_CODE)
+end
+
+-- A payload on open channel k of link li: SDP's or HID's.
+proc bt_chan_data(li: u64, k: u64, p: @u8, n: u64) in bt
+    psm = bt_l2_chan(li, k).psm
+    if psm == L2_PSM_SDP then
+        bt_sdp_data(li, k, p, n)
+    elif bt_links[li].bond != BT_NO_DEV then
+        bt_hid_data(bt_links[li].bond, psm == L2_PSM_HID_INTR, p, n)
+    end
+end
+
+-- Sends n bytes on paired device dev's HID interrupt channel (intr) or control channel; false unless both are open.
+proc bt_hid_send(dev: u64, intr: bool, p: @u8, n: u64) -> bool in bt
+    for li in 0 .. BT_LINKS do
+        l = &bt_links[li]
+        if l.state == BT_LINK_UP and l.hid_up and l.bond == dev then
+            var psm = L2_PSM_HID_CONTROL
+            if intr then psm <- L2_PSM_HID_INTR end
+            k = bt_l2_by_psm(li, psm)
+            if k == BT_NO_DEV then return false end
+            return bt_l2_send(li, k, p, n)
+        end
+    end
+    return false
+end
+
+-- Link li ended for the reason: its channels end, its packets at the controller come back as buffers, and an operation on it fails.
+proc bt_link_gone(li: u64, reason: u64) in bt
+    l = &bt_links[li]
+    l.reason <- reason
+    bt_op_failed_at(&l.addr[0], "the connection ended", reason)
+    bt_l2_reset(li)
+    if l.hid_up and l.bond != BT_NO_DEV then bt_hid_down(l.bond) end
+    l.hid_up <- false
+    bt_acl_free += l.inflight
+    if bt_acl_free > bt_acl_total then bt_acl_free <- bt_acl_total end
+    l.inflight <- 0
+    for s in 0 .. BT_ACL_SLOTS do
+        if bt_aq_link[s] == li then bt_aq_len[s] <- 0 end
+    end
+    bt_log_code("bt: ", &l.addr[0], " disconnected, reason", reason)
+    l.state <- BT_LINK_FREE
+end
+
+-- Disconnection Complete, its 4 bytes at q.
+proc bt_ev_disconnected(q: @u8) in bt
+    if q[0] != 0 then return end
+    li = bt_link_by_handle(hci_u16(&q[1]) & 0xFFF)
+    if li == BT_NO_DEV then return end
+    bt_link_gone(li, q[3] as u64)
+end
+
+-- Number of Completed Packets, m bytes at q: the controller's buffers come back per handle, never more than it has.
+proc bt_ev_completed(q: @u8, m: u64) in bt
+    if m < 1 or m != 1 + 4 * q[0] as u64 then
+        bt_bad += 1
+        return
+    end
+    for i in 0 .. q[0] as u64 do
+        handle = hci_u16(&q[1 + 4 * i]) & 0xFFF
+        count = hci_u16(&q[3 + 4 * i])
+        li = bt_link_by_handle(handle)
+        var back = count
+        if li != BT_NO_DEV then
+            l = &bt_links[li]
+            if back > l.inflight then back <- l.inflight end
+            l.inflight -= back
+        end
+        bt_acl_free += back
+        if bt_acl_free > bt_acl_total then bt_acl_free <- bt_acl_total end
+    end
+    bt_acl_go()
+end
+
+-- The controller asks for a device's link key, its address at q: a paired device's key, never for anyone else.
+proc bt_ev_key_request(q: @u8) in bt
+    b = bt_bond_find(q)
+    if b == BT_NO_DEV then
+        bt_hcmd_addr(HCI_LINK_KEY_NEGATIVE, q, BT_TAG_NONE)
+        return
+    end
+    mem.copy(&bt_par[0], q, 6)
+    mem.copy(&bt_par[6], &bt_bonds[b].key[0], BT_KEY_LEN)
+    bt_hcmd(HCI_LINK_KEY_REPLY, &bt_par[0], 22, BT_TAG_NONE)
+    mem.set(&bt_par[6], 0, BT_KEY_LEN)
+end
+
+-- A new link key, its 23 bytes at q: a paired device's key is replaced, a debug key is never kept, and a new device is paired only while the pairing window is open and the table has room. The key goes nowhere but the table.
+proc bt_ev_key_notify(q: @u8) in bt
+    a = &q[0]
+    kind = q[22] as u64
+    if kind == BT_KEY_DEBUG then
+        bt_log_addr("bt: ", a, " offered a debug key, which is not kept")
+        return
+    end
+    var b = bt_bond_find(a)
+    if b != BT_NO_DEV then
+        mem.copy(&bt_bonds[b].key[0], &q[6], BT_KEY_LEN)
+        if kind != BT_KEY_CHANGED then bt_bonds[b].key_type <- kind end
+        bt_bonds_dirty <- true
+        return
+    end
+    if not bt_window_open() then
+        bt_log_addr("bt: ignored a key from ", a, " outside the pairing window")
+        return
+    end
+    b <- bt_bond_add(a, &q[6], kind)
+    if b == BT_NO_DEV then
+        bt_op_failed_at(a, "no room for another paired device; forget one first", BT_NO_CODE)
+        bt_log(bt_text(0, "bt: no room for another paired device"))
+        return
+    end
+    bb = &bt_bonds[b]
+    li = bt_link_by_addr(a)
+    if li != BT_NO_DEV then
+        bb.class <- bt_links[li].class
+        bt_links[li].bond <- b
+    end
+    f = bt_found_find(a)
+    if f != BT_NO_DEV then
+        if bb.class == 0 then bb.class <- bt_found[f].class end
+        if bt_found[f].name_len > 0 then bt_bond_name(b, &bt_found[f].name[0], bt_found[f].name_len) end
+    end
+    bt_bonds_dirty <- true
+    bt_op_to(BT_OPS_PAIRED)
+    bt_log_addr("bt: paired with ", a, "")
+    bt_scan_update()
+end
+
+-- The controller asks for a PIN, the address at q: 0000 in the pairing window, refused outside it.
+proc bt_ev_pin(q: @u8) in bt
+    if not bt_window_open() then
+        bt_hcmd_addr(HCI_PIN_CODE_NEGATIVE, q, BT_TAG_NONE)
+        return
+    end
+    mem.set(&bt_par[0], 0, 23)
+    mem.copy(&bt_par[0], q, 6)
+    pin = BT_PIN
+    bt_par[6] <- pin.len as u8
+    mem.copy(&bt_par[7], &pin.bytes[0], pin.len)
+    bt_hcmd(HCI_PIN_CODE_REPLY, &bt_par[0], 23, BT_TAG_NONE)
+end
+
+-- The controller asks for this side's IO capability, the address at q: no input and no output with general bonding, so Just Works, in the pairing window; pairing not allowed outside it.
+proc bt_ev_io_cap(q: @u8) in bt
+    var d: [u8; 9]
+    mem.copy(&d[0], q, 6)
+    if not bt_window_open() then
+        d[6] <- BT_REASON_PAIRING as u8
+        bt_hcmd(HCI_IO_CAP_NEGATIVE, &d[0], 7, BT_TAG_NONE)
+        return
+    end
+    d[6] <- 0x03
+    d[7] <- 0x00
+    d[8] <- 0x04
+    bt_hcmd(HCI_IO_CAP_REPLY, &d[0], 9, BT_TAG_NONE)
+end
+
+-- The controller asks to confirm a pairing's number, its 10 bytes at q: confirmed in the pairing window, refused outside it.
+proc bt_ev_confirm(q: @u8) in bt
+    if bt_window_open() then bt_hcmd_addr(HCI_USER_CONFIRM_REPLY, q, BT_TAG_NONE) else bt_hcmd_addr(HCI_USER_CONFIRM_NEGATIVE, q, BT_TAG_NONE) end
+end
+
+-- Simple Pairing ended, its 7 bytes at q: a failure fails the operation.
+proc bt_ev_ssp_done(q: @u8) in bt
+    if q[0] != 0 then bt_op_failed_at(&q[1], "pairing failed", q[0] as u64) end
+end
+
+-- ACL data of n bytes at p: its header and length checked, its link found by handle, and the L2CAP frame reassembled from its first fragment and the ones that continue it, up to BT_RX_MAX; a frame longer is dropped whole.
+proc bt_acl_in(p: @u8, n: u64) in bt
+    if n < 4 or n != 4 + hci_u16(&p[2]) then
+        bt_bad += 1
+        return
+    end
+    hdr = hci_u16(&p[0])
+    li = bt_link_by_handle(hdr & 0xFFF)
+    if li == BT_NO_DEV or bt_links[li].state != BT_LINK_UP then
+        bt_acl_dropped += 1
+        return
+    end
+    l = &bt_links[li]
+    pb = (hdr >> 12) & 3
+    len = n - 4
+    d = &p[4]
+    rx = &bt_link_rx[li * BT_RX_MAX]
+    if pb == 1 then
+        if l.rx_drop then return end
+        if l.rx_need == 0 or l.rx_len + len > l.rx_need then
+            l.rx_need <- 0
+            bt_acl_dropped += 1
+            return
+        end
+        mem.copy(&rx[l.rx_len], d, len)
+        l.rx_len += len
+        if l.rx_len == l.rx_need then
+            l.rx_need <- 0
+            bt_l2_frame(li, rx, l.rx_len)
+        end
+        return
+    end
+    if pb != 0 and pb != 2 then
+        bt_acl_dropped += 1
+        return
+    end
+    l.rx_drop <- false
+    l.rx_need <- 0
+    if len < 4 then
+        bt_acl_dropped += 1
+        return
+    end
+    total = 4 + hci_u16(&d[0])
+    if total > BT_RX_MAX or len > total then
+        l.rx_drop <- total > BT_RX_MAX and len < total
+        bt_acl_dropped += 1
+        return
+    end
+    if len == total then
+        bt_l2_frame(li, d, len)
+        return
+    end
+    mem.copy(&rx[0], d, len)
+    l.rx_len <- len
+    l.rx_need <- total
+end
+
+-- The link's part of the pump: the window closes after its two minutes, a command without an answer is given up, links that do not come up or stay insecure end, the operation and the inquiry's names run out of time, and the channels and the query time out.
+proc bt_link_pump(now: u64) in bt
+    if bt_window_until != 0 and now >= bt_window_until then
+        bt_window_until <- 0
+        bt_log(bt_text(0, "bt: the pairing window is closed"))
+        bt_scan_update()
+    end
+    if bt_q_wait != 0 and now >= bt_q_until then
+        op = bt_q_wait
+        tag = bt_q_wait_tag
+        bt_q_wait <- 0
+        bt_q_lost += 1
+        bt_q_failed(op, tag, 0xFF)
+    end
+    for li in 0 .. BT_LINKS do
+        l = &bt_links[li]
+        if (l.state == BT_LINK_PAGING or l.state == BT_LINK_ACCEPTING or l.state == BT_LINK_CLOSING) and now >= l.since + BT_LINK_TICKS then
+            if l.state == BT_LINK_CLOSING then bt_link_gone(li, BT_REASON_USER) else l.state <- BT_LINK_FREE end
+        elif l.state == BT_LINK_UP then
+            if l.sec != BT_SEC_ON and now >= l.since + BT_LINK_TICKS then bt_link_insecure(li, BT_REASON_AUTH) end
+            if l.state == BT_LINK_UP then bt_l2_pump(li, now) end
+        end
+    end
+    if bt_op != BT_OP_NONE and bt_op_step < BT_OPS_DONE and now >= bt_op_until then
+        a = &bt_op_addr[0]
+        bt_op_failed_at(a, "no answer in time", BT_NO_CODE)
+        li = bt_link_by_addr(a)
+        if li != BT_NO_DEV and bt_links[li].outgoing and bt_links[li].state == BT_LINK_UP and not bt_links[li].hid_up then bt_link_close(li, BT_REASON_USER) end
+    end
+    if bt_inq == BT_INQ_RUNNING and now >= bt_inq_until then bt_inq <- BT_INQ_NAMING end
+    if bt_inq == BT_INQ_NAMING then
+        for i in 0 .. bt_found_n do
+            if bt_found[i].state == BT_FOUND_ASKING and now >= bt_name_until then bt_found[i].state <- BT_FOUND_NO_NAME end
+        end
+        bt_names_next()
+    end
+    bt_sdp_pump(now)
+    bt_q_go()
+    bt_acl_go()
+end
+
+-- Starts an inquiry of 10.24 s with names; the devices found before are forgotten.
+proc bt_scan_start() -> u64 in bt
+    if bt_state != BT_READY then return BT_GO_NOT_READY end
+    if bt_inq == BT_INQ_RUNNING or bt_inq == BT_INQ_NAMING then return BT_GO_BUSY end
+    bt_found_n <- 0
+    var d: [u8; 5]
+    d[0] <- (BT_INQUIRY_LAP & 0xFF) as u8
+    d[1] <- ((BT_INQUIRY_LAP >> 8) & 0xFF) as u8
+    d[2] <- ((BT_INQUIRY_LAP >> 16) & 0xFF) as u8
+    d[3] <- BT_INQUIRY_LEN as u8
+    d[4] <- 0
+    if not bt_hcmd(HCI_INQUIRY, &d[0], 5, BT_TAG_NONE) then return BT_GO_BUSY end
+    bt_inq <- BT_INQ_RUNNING
+    bt_inq_until <- bt_now + BT_INQUIRY_TICKS
+    return BT_GO_OK
+end
+
+-- Ends a running inquiry before a connection, since a controller pages badly while it inquires.
+proc bt_inquiry_stop() in bt
+    if bt_inq != BT_INQ_RUNNING and bt_inq != BT_INQ_NAMING then return end
+    if bt_inq == BT_INQ_RUNNING then bt_hcmd(HCI_INQUIRY_CANCEL, &bt_par[0], 0, BT_TAG_NONE) end
+    bt_inq <- BT_INQ_DONE
+end
+
+-- Pages the device of link li: its page scan mode and clock offset from the inquiry when it was found, else as Linux does without them.
+proc bt_link_page(li: u64) -> bool in bt
+    l = &bt_links[li]
+    var d: [u8; 13]
+    mem.copy(&d[0], &l.addr[0], 6)
+    hci_put16(&d[6], BT_PACKETS)
+    d[8] <- 0x02
+    d[9] <- 0
+    hci_put16(&d[10], 0)
+    f = bt_found_find(&l.addr[0])
+    if f != BT_NO_DEV then
+        d[8] <- bt_found[f].psrm as u8
+        hci_put16(&d[10], bt_found[f].clock)
+        l.class <- bt_found[f].class
+    end
+    d[12] <- 1
+    l.state <- BT_LINK_PAGING
+    l.since <- bt_now
+    return bt_hcmd(HCI_CREATE_CONNECTION, &d[0], 13, li)
+end
+
+-- Starts an operation of the kind for the address until its deadline.
+proc bt_op_begin(kind: u64, a: @u8, ticks: u64) in bt
+    bt_op <- kind
+    mem.copy(&bt_op_addr[0], a, 6)
+    bt_op_step <- BT_OPS_PAGING
+    bt_op_why <- ""
+    bt_op_code <- BT_NO_CODE
+    bt_op_until <- bt_now + ticks
+    bt_op_seq += 1
+end
+
+-- bt pair: opens the pairing window and, with an address, pairs that device anew: connected, authenticated with Secure Simple Pairing or the PIN, encrypted, asked for its services and, for HID, its channels opened.
+proc bt_pair(a: @u8, has_addr: bool) -> u64 in bt
+    if bt_state != BT_READY then return BT_GO_NOT_READY end
+    if has_addr and bt_op != BT_OP_NONE and bt_op_step < BT_OPS_DONE then return BT_GO_BUSY end
+    bt_window_start()
+    if not has_addr then return BT_GO_OK end
+    if bt_link_by_addr(a) != BT_NO_DEV then return BT_GO_CONNECTED end
+    old = bt_bond_find(a)
+    if old == BT_NO_DEV and bt_bond_count() >= BT_BONDS then return BT_GO_FULL end
+    li = bt_link_alloc(a, BT_JOB_PAIR, true)
+    if li == BT_NO_DEV then return BT_GO_NO_LINK end
+    if old != BT_NO_DEV then
+        bt_bond_drop(old)
+        bt_links[li].bond <- BT_NO_DEV
+    end
+    bt_inquiry_stop()
+    bt_op_begin(BT_OP_PAIR, a, BT_PAIR_TICKS)
+    if not bt_link_page(li) then
+        bt_links[li].state <- BT_LINK_FREE
+        bt_op_failed_at(a, "the chip takes no more commands", BT_NO_CODE)
+    end
+    return BT_GO_OK
+end
+
+-- bt connect: connects a paired device, authenticated with its key, encrypted and, for HID, with its channels.
+proc bt_connect(a: @u8) -> u64 in bt
+    if bt_state != BT_READY then return BT_GO_NOT_READY end
+    if bt_bond_find(a) == BT_NO_DEV then return BT_GO_NOT_PAIRED end
+    if bt_op != BT_OP_NONE and bt_op_step < BT_OPS_DONE then return BT_GO_BUSY end
+    if bt_link_by_addr(a) != BT_NO_DEV then return BT_GO_CONNECTED end
+    li = bt_link_alloc(a, BT_JOB_CONNECT, true)
+    if li == BT_NO_DEV then return BT_GO_NO_LINK end
+    bt_inquiry_stop()
+    bt_op_begin(BT_OP_CONNECT, a, BT_CONNECT_TICKS)
+    if not bt_link_page(li) then
+        bt_links[li].state <- BT_LINK_FREE
+        bt_op_failed_at(a, "the chip takes no more commands", BT_NO_CODE)
+    end
+    return BT_GO_OK
+end
+
+-- bt disconnect: ends the link to the address; the pairing stays.
+proc bt_disconnect(a: @u8) -> u64 in bt
+    if bt_state != BT_READY then return BT_GO_NOT_READY end
+    li = bt_link_by_addr(a)
+    if li == BT_NO_DEV then return BT_GO_NOT_CONNECTED end
+    l = &bt_links[li]
+    if l.state == BT_LINK_UP then
+        bt_link_close(li, BT_REASON_USER)
+    else
+        l.job <- BT_JOB_NONE
+    end
+    bt_op_failed_at(a, "disconnected", BT_NO_CODE)
+    return BT_GO_OK
+end
+
+-- bt forget: ends the link to the address and forgets its pairing with the key.
+proc bt_forget(a: @u8) -> u64 in bt
+    b = bt_bond_find(a)
+    if b == BT_NO_DEV then return BT_GO_NOT_PAIRED end
+    li = bt_link_by_addr(a)
+    if li != BT_NO_DEV then
+        l = &bt_links[li]
+        if l.state == BT_LINK_UP then bt_link_close(li, BT_REASON_USER) else l.job <- BT_JOB_NONE end
+        l.bond <- BT_NO_DEV
+    end
+    bt_op_failed_at(a, "forgotten", BT_NO_CODE)
+    bt_bond_drop(b)
+    bt_log_addr("bt: forgot ", a, "")
+    bt_scan_update()
+    return BT_GO_OK
+end
+
+-- The state word of link li for a device: up and encrypted, on the way, or none.
+proc bt_link_word(li: u64) -> u64 in bt
+    if li == BT_NO_DEV then return 0 end
+    l = &bt_links[li]
+    if l.state == BT_LINK_UP and l.sec == BT_SEC_ON then return 2 end
+    return 1
+end
+
+-- Copies paired device i for the shell, with its link's state (0 none, 1 under way, 2 connected); false for an empty entry.
+proc bt_dev_info(i: u64, out: @BtDevInfo) -> bool in bt
+    if i >= BT_BONDS or not bt_bonds[i].used then return false end
+    b = &bt_bonds[i]
+    mem.copy(&out.addr[0], &b.addr[0], 6)
+    mem.copy(&out.name[0], &b.name[0], BT_DEV_NAME)
+    out.name_len <- b.name_len
+    out.class <- b.class
+    out.reports <- b.reports
+    out.hid_len <- b.hid_len
+    out.vid <- b.vid
+    out.pid <- b.pid
+    out.rssi <- 0
+    li = bt_link_by_addr(&b.addr[0])
+    out.link <- li
+    out.state <- bt_link_word(li)
+    out.hid_up <- li != BT_NO_DEV and bt_links[li].hid_up
+    k = bt_pad_of(i)
+    out.pad <- k
+    out.pad_kind <- HP_KIND_NONE
+    out.pad_ds4 <- false
+    out.pad_read <- 0
+    out.pad_unread <- 0
+    if k != BT_NO_DEV then
+        out.pad_kind <- bt_pads[k].map.kind
+        out.pad_ds4 <- bt_pads[k].map.ds4
+        out.pad_read <- bt_pads[k].read
+        out.pad_unread <- bt_pads[k].unread
+    end
+    return true
+end
+
+-- Copies paired device i's report descriptor into desc of BT_HID_MAX bytes and its last report into rep of BT_HID_LAST, their lengths in dn and rn (rn the report's whole length); false for an empty entry.
+proc bt_hid_copy(i: u64, desc: @u8, dn: @u64, rep: @u8, rn: @u64) -> bool in bt
+    if i >= BT_BONDS or not bt_bonds[i].used then return false end
+    n = bt_bonds[i].hid_len
+    if n > 0 then mem.copy(desc, &bt_bond_hid[i * BT_HID_MAX], n) end
+    dn^ <- n
+    var m = bt_hid_size[i]
+    if m > BT_HID_LAST then m <- BT_HID_LAST end
+    if m > 0 then mem.copy(rep, &bt_hid_last_rep[i * BT_HID_LAST], m) end
+    rn^ <- bt_hid_size[i]
+    return true
+end
+
+-- Copies found device i for the shell, its name's state in state; false beyond the devices found.
+proc bt_found_info(i: u64, out: @BtDevInfo) -> bool in bt
+    if i >= bt_found_n then return false end
+    f = &bt_found[i]
+    mem.copy(&out.addr[0], &f.addr[0], 6)
+    mem.copy(&out.name[0], &f.name[0], BT_DEV_NAME)
+    out.name_len <- f.name_len
+    out.class <- f.class
+    out.rssi <- f.rssi
+    out.state <- f.state
+    out.link <- BT_NO_DEV
+    out.reports <- 0
+    out.hid_len <- 0
+    out.vid <- BT_NO_DEV
+    out.pid <- BT_NO_DEV
+    out.hid_up <- false
+    out.pad <- BT_NO_DEV
+    out.pad_kind <- HP_KIND_NONE
+    out.pad_ds4 <- false
+    out.pad_read <- 0
+    out.pad_unread <- 0
+    return true
+end
+
+-- Copies the operation for the shell.
+proc bt_op_info(out: @BtOpInfo) in bt
+    out.op <- bt_op
+    out.step <- bt_op_step
+    out.seq <- bt_op_seq
+    out.code <- bt_op_code
+    out.why <- bt_op_why
+    mem.copy(&out.addr[0], &bt_op_addr[0], 6)
+end
+
+-- Copies the radio's state for bt: the window's seconds left, scan enable as the chip took it, the devices paired, the links up, the inquiry, the controller's buffers and what was lost or refused.
+proc bt_radio_info(out: @BtRadio) in bt
+    out.window <- 0
+    if bt_window_open() then out.window <- (bt_window_until - bt_now + 99) / 100 end
+    out.scan <- bt_scan_now
+    out.bonds <- bt_bond_count()
+    var up: u64 = 0
+    for li in 0 .. BT_LINKS do
+        if bt_links[li].state == BT_LINK_UP then up += 1 end
+    end
+    out.links <- up
+    out.inquiry <- bt_inq
+    out.found <- bt_found_n
+    out.acl_mtu <- bt_acl_mtu
+    out.acl_free <- bt_acl_free
+    out.lost <- bt_q_lost
+    out.refused <- bt_refused
+    out.skipped <- bt_bonds_skipped
+end

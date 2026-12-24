@@ -1,0 +1,734 @@
+-- Bluetooth's controller in the domain bt (M125, ADR 0159): the transport that carries HCI packets, the start of the chip from power on to ready with its vendor's patch and rate, and what the first core is asked for, the line BT_ON, the patch file and the writing of /etc/bt-bonds; every packet from the radio is foreign input, checked before a field is read. Once ready, link.tmxl takes every packet (ADR 0161).
+
+use "hci.tmxl"
+use "bcm.tmxl"
+use "h4.tmxl"
+use "link.tmxl"
+use "../klog.tmxl"
+
+-- The states: no chip, switched off, starting at bt_step, ready, failed for bt_why, waiting for the restart after config.txt was replaced, kept off by a config.txt changed by hand.
+const BT_NONE: u64 = 0
+const BT_OFF: u64 = 1
+const BT_STARTING: u64 = 2
+const BT_READY: u64 = 3
+const BT_FAILED: u64 = 4
+const BT_RESTART: u64 = 5
+const BT_CONFIG_OFF: u64 = 6
+-- The steps of the start: BT_ON low, then high, then one command each, with the patch's file asked for between.
+const BT_STEP_LOW: u64 = 0
+const BT_STEP_HIGH: u64 = 1
+const BT_STEP_RESET: u64 = 2
+const BT_STEP_VERSION: u64 = 3
+const BT_STEP_NAME: u64 = 4
+const BT_STEP_ADDR: u64 = 5
+const BT_STEP_PATCH: u64 = 6
+const BT_STEP_PATCH_RATE: u64 = 7
+const BT_STEP_MINIDRIVER: u64 = 8
+const BT_STEP_RECORD: u64 = 9
+const BT_STEP_RATE: u64 = 10
+const BT_STEP_WRITE_ADDR: u64 = 11
+const BT_STEP_CONFIRM: u64 = 12
+-- What the domain asks the first core for, as bits: BT_ON low, BT_ON high, the patch file of bt_patch_name, the patch's memory back, /etc/bt-bonds written from bt_bonds_text, the pads' changes taken with bt_pad_take.
+const BT_WANT_LOW: u64 = 1
+const BT_WANT_HIGH: u64 = 2
+const BT_WANT_PATCH: u64 = 4
+const BT_WANT_FREE: u64 = 8
+const BT_WANT_SAVE: u64 = 16
+const BT_WANT_PAD: u64 = 32
+const BT_WANT_WAIT: u64 = 7
+-- The ticks before a write of /etc/bt-bonds that failed is tried again.
+const BT_SAVE_TICKS: u64 = 3000
+-- The patch: not asked yet, none known for the chip, not on the card, damaged, being sent, loaded, stopped.
+const BT_PATCH_UNKNOWN: u64 = 0
+const BT_PATCH_NONE: u64 = 1
+const BT_PATCH_MISSING: u64 = 2
+const BT_PATCH_BAD: u64 = 3
+const BT_PATCH_LOADING: u64 = 4
+const BT_PATCH_LOADED: u64 = 5
+const BT_PATCH_STOPPED: u64 = 6
+-- Waits in ticks of 10 ms: BT_ON low, the chip's power-up, after its reset, a command's answer, after a new rate, after the minidriver, after Launch RAM.
+const BT_LOW_TICKS: u64 = 2
+const BT_POWER_TICKS: u64 = 15
+const BT_RESET_TICKS: u64 = 10
+const BT_ANSWER_TICKS: u64 = 200
+const BT_RATE_TICKS: u64 = 2
+const BT_MINI_TICKS: u64 = 5
+const BT_LAUNCH_TICKS: u64 = 25
+-- The longest name kept, the room of a command, the steps one pump goes at most.
+const BT_NAME_MAX: u64 = 32
+const BT_LINE_MAX: u64 = 160
+const BT_CMD_MAX: u64 = 260
+const BT_GOES: u64 = 8
+const BT_NO_CODE: u64 = 0xFFFFFFFFFFFFFFFF
+-- The transports: H4 over a UART with a rate, the line BT_ON and the hold, or a USB adapter with none of them (ADR 0163).
+const BT_TR_UART: u64 = 0
+const BT_TR_USB: u64 = 1
+
+-- What bt_info copies for the shell: the state and the step, the rate, the patch and its records, the version, the counts, the reason of a failure, the address and the name.
+record BtInfo
+    state      : u64
+    step       : u64
+    rate       : u64
+    patch      : u64
+    records    : u64
+    sent       : u64
+    hci        : u64
+    rev        : u64
+    lmp        : u64
+    maker      : u64
+    subver     : u64
+    rom_rev    : u64
+    events     : u64
+    bad        : u64
+    other      : u64
+    data       : u64
+    junk       : u64
+    long       : u64
+    lost       : u64
+    errors     : u64
+    flags      : u64
+    stuck      : u64
+    name_len   : u64
+    why_code   : u64
+    -- The transport, a USB adapter's vendor, product and bcdDevice and what it is (BTX_CLONE_*), packets a short transfer cut off.
+    tr         : u64
+    usb_ids    : u64
+    clone      : u64
+    cut        : u64
+    why        : str
+    patch_name : str
+    has_ver    : bool
+    has_addr   : bool
+    patched    : bool
+    addr       : [u8; 6]
+    name       : [u8; 32]
+end
+
+proc bt_tr_send_none(kind: u8, p: @u8, n: u64) -> bool in bt
+    return false
+end
+
+proc bt_tr_poll_none() in bt
+end
+
+proc bt_tr_rate_none(rate: u64) -> bool in bt
+    return false
+end
+
+proc bt_tr_flush_none() in bt
+end
+
+proc bt_tr_hold_none(hold: bool) in bt
+end
+
+proc bt_tr_ver_none(v: @HciVersion) in bt
+end
+
+-- The transport, which carries HCI packets between the stack and the controller: H4 over the Pi's PL011 or a USB adapter. It sends one packet of an H4 type, hands every packet that arrived to bt_packet, sets the host side's rate (false for a transport without one, which skips the vendor's rate), forgets what was under way when the chip lost its power, and holds the controller's sending off while it powers up, which keeps a Broadcom chip on a UART out of its autobaud mode.
+static bt_tr_send : proc(u8, @u8, u64) -> bool in bt in bt = bt_tr_send_none
+static bt_tr_poll : proc() in bt in bt = bt_tr_poll_none
+static bt_tr_rate : proc(u64) -> bool in bt in bt = bt_tr_rate_none
+static bt_tr_flush : proc() in bt in bt = bt_tr_flush_none
+static bt_tr_hold : proc(bool) in bt in bt = bt_tr_hold_none
+static bt_tr_kind : u64 in bt
+-- What the transport learns from the chip's Read Local Version, as a USB adapter tells a clone by it; bt_use clears it.
+static bt_tr_ver : proc(@HciVersion) in bt in bt = bt_tr_ver_none
+
+static bt_state : u64 in bt
+static bt_step : u64 in bt
+-- The tick of the last pump, the tick from which the step goes or its answer is late, and the opcode whose Command Complete the step waits for, 0 for none.
+static bt_now : u64 in bt
+static bt_until : u64 in bt
+static bt_opcode : u16 in bt
+static bt_want : u64 in bt
+-- True from BT_ON low until the first command after power on, while the transport holds the controller's sending off.
+static bt_holding : bool in bt
+-- The rate to run at, the address the firmware gave the board, whether it gave one.
+static bt_rate : u64 in bt
+static bt_rate_now : u64 in bt
+static bt_board_addr : [u8; 6] in bt
+static bt_board_addr_ok : bool in bt
+-- What the chip answered: its version before the patch and now, its address and the start of its name.
+static bt_rom : HciVersion in bt
+static bt_ver : HciVersion in bt
+static bt_has_ver : bool in bt
+static bt_addr : [u8; 6] in bt
+static bt_has_addr : bool in bt
+static bt_name : [u8; 32] in bt
+static bt_name_len : u64 in bt
+-- The patch: its state and file, whether the chip runs it, the bytes the first core gave and their records, the next record's offset and number.
+static bt_patch : u64 in bt
+static bt_patch_name : str in bt = ""
+static bt_patched : bool in bt
+static bt_patch_mem : u64 in bt
+static bt_patch_len : u64 in bt
+static bt_patch_records : u64 in bt
+static bt_patch_at : u64 in bt
+static bt_patch_sent : u64 in bt
+-- Why the start failed, with the chip's code or BT_NO_CODE, and what arrived: events, broken packets, events no step waited for, data packets dropped.
+static bt_why : str in bt = ""
+static bt_why_code : u64 in bt
+static bt_events : u64 in bt
+static bt_bad : u64 in bt
+static bt_other : u64 in bt
+static bt_data : u64 in bt
+static bt_cmd : [u8; 260] in bt
+static bt_line : [u8; 160] in bt
+-- The tick from which /etc/bt-bonds may be written again after a failed write.
+static bt_save_after : u64 in bt
+
+-- Takes the transport's operations and its kind, BT_TR_UART or BT_TR_USB.
+proc bt_use(send: proc(u8, @u8, u64) -> bool in bt, poll: proc() in bt, rate: proc(u64) -> bool in bt, flush: proc() in bt, hold: proc(bool) in bt, kind: u64) in bt
+    bt_tr_send <- send
+    bt_tr_poll <- poll
+    bt_tr_rate <- rate
+    bt_tr_flush <- flush
+    bt_tr_hold <- hold
+    bt_tr_kind <- kind
+    bt_tr_ver <- bt_tr_ver_none
+end
+
+-- Appends text to the line at n; the new length, the text cut at the line's end.
+proc bt_text(n: u64, text: str) -> u64 in bt
+    var k = text.len
+    if n + k > BT_LINE_MAX then k <- BT_LINE_MAX - n end
+    if k > 0 then mem.copy(&bt_line[n], &text.bytes[0], k) end
+    return n + k
+end
+
+-- Appends v in decimal.
+proc bt_text_dec(n: u64, v: u64) -> u64 in bt
+    var digits: [u8; 20]
+    var i: u64 = 20
+    var x = v
+    loop
+        i -= 1
+        digits[i] <- (x % 10) as u8 + '0'
+        x <- x / 10
+        if x == 0 then break end
+    end
+    var m = n
+    for k in i .. 20 do
+        if m < BT_LINE_MAX then
+            bt_line[m] <- digits[k]
+            m += 1
+        end
+    end
+    return m
+end
+
+-- Appends the low count hex digits of v.
+proc bt_text_hex(n: u64, v: u64, count: u64) -> u64 in bt
+    var m = n
+    for i in 0 .. count do
+        d = (v >> ((count - 1 - i) * 4)) & 0xF
+        if m < BT_LINE_MAX then
+            if d < 10 then bt_line[m] <- ('0' as u64 + d) as u8 else bt_line[m] <- ('a' as u64 + d - 10) as u8 end
+            m += 1
+        end
+    end
+    return m
+end
+
+-- Logs the line of n bytes.
+proc bt_log(n: u64) in bt
+    klog_bytes(&bt_line[0], n)
+end
+
+-- The name of a step, for a failure and for the shell.
+proc bt_step_name(step: u64) -> str in any
+    if step == BT_STEP_LOW or step == BT_STEP_HIGH then return "power on" end
+    if step == BT_STEP_RESET then return "reset" end
+    if step == BT_STEP_VERSION then return "read local version" end
+    if step == BT_STEP_NAME then return "read local name" end
+    if step == BT_STEP_ADDR or step == BT_STEP_CONFIRM then return "read bd_addr" end
+    if step == BT_STEP_PATCH then return "the patch file" end
+    if step == BT_STEP_PATCH_RATE or step == BT_STEP_RATE then return "update uart baud rate" end
+    if step == BT_STEP_MINIDRIVER then return "download minidriver" end
+    if step == BT_STEP_RECORD then return "the patch's records" end
+    if step == BT_STEP_WRITE_ADDR then return "write bd_addr" end
+    return "start"
+end
+
+-- Ends the start: the chip stays as it is, the reason and the chip's code, if any, are kept and logged, and a patch's memory goes back.
+proc bt_fail(why: str, code: u64) in bt
+    bt_state <- BT_FAILED
+    bt_link_reset()
+    bt_why <- why
+    bt_why_code <- code
+    bt_opcode <- 0
+    bt_want <- bt_want & BT_WANT_FREE
+    if bt_patch == BT_PATCH_LOADING then bt_patch <- BT_PATCH_STOPPED end
+    bt_patch_drop()
+    var n = bt_text(0, "bt: start failed at ")
+    n <- bt_text(n, bt_step_name(bt_step))
+    n <- bt_text(n, ": ")
+    n <- bt_text(n, why)
+    if code != BT_NO_CODE then
+        n <- bt_text(n, " 0x")
+        n <- bt_text_hex(n, code, 2)
+    end
+    bt_log(n)
+end
+
+-- Asks for the patch's memory back once nothing reads it.
+proc bt_patch_drop() in bt
+    if bt_patch_mem == 0 then return end
+    bt_patch_mem <- 0
+    bt_want <- bt_want | BT_WANT_FREE
+end
+
+-- Takes the chip the first core found: the rate its node allows, the address the firmware gave the board if it is not all zero; switched off until bt_start.
+proc bt_attach(rate: u64, addr: @u8, has_addr: bool) in bt
+    bt_rate <- rate
+    if bt_rate < BCM_START_RATE then bt_rate <- BCM_START_RATE end
+    bt_board_addr_ok <- false
+    if has_addr then
+        for k in 0 .. 6 do
+            bt_board_addr[k] <- addr[k]
+            if addr[k] != 0 then bt_board_addr_ok <- true end
+        end
+    end
+    bt_state <- BT_OFF
+end
+
+-- Starts the chip from BT_ON low, a USB adapter from HCI Reset; a patch already loaded is loaded again, since the chip forgets it without power.
+proc bt_start(now: u64) in bt
+    if bt_state == BT_NONE then return end
+    bt_now <- now
+    bt_state <- BT_STARTING
+    bt_step <- BT_STEP_LOW
+    bt_until <- now
+    bt_opcode <- 0
+    bt_want <- bt_want & BT_WANT_FREE
+    bt_has_ver <- false
+    bt_has_addr <- false
+    bt_name_len <- 0
+    bt_patched <- false
+    bt_patch <- BT_PATCH_UNKNOWN
+    bt_patch_drop()
+    bt_why <- ""
+    bt_why_code <- BT_NO_CODE
+    bt_link_reset()
+    if bt_tr_kind == BT_TR_USB then
+        bt_tr_flush()
+        bt_step <- BT_STEP_RESET
+    end
+end
+
+-- Switched off: the first core has taken BT_ON low; a USB adapter, whose power stays, gets an HCI Reset, which ends its links and scans (Bluetooth Core 5.4, Vol 4 Part E 7.3.2).
+proc bt_stop() in bt
+    if bt_state == BT_NONE then return end
+    bt_state <- BT_OFF
+    bt_opcode <- 0
+    bt_want <- bt_want & BT_WANT_FREE
+    if bt_patch == BT_PATCH_LOADING then bt_patch <- BT_PATCH_STOPPED end
+    bt_patch_drop()
+    bt_patched <- false
+    bt_link_reset()
+    bt_tr_flush()
+    if bt_tr_kind == BT_TR_USB then
+        len = hci_command(&bt_cmd[0], BT_CMD_MAX, HCI_RESET, &bt_line[0], 0)
+        bt_tr_send(H4_COMMAND, &bt_cmd[0], len)
+    end
+end
+
+-- The USB adapter left: no chip until the next one.
+proc bt_detach() in bt
+    bt_stop()
+    bt_state <- BT_NONE
+end
+
+-- Kept off until the restart, after config.txt was replaced (restart true) or because a config.txt changed by hand keeps the radio off.
+proc bt_hold(restart: bool) in bt
+    if restart then bt_state <- BT_RESTART else bt_state <- BT_CONFIG_OFF end
+end
+
+-- Sends the command with n parameter bytes and waits for its Command Complete; a transport that takes nothing ends the start.
+proc bt_send(opcode: u16, params: @u8, n: u64) in bt
+    len = hci_command(&bt_cmd[0], BT_CMD_MAX, opcode, params, n)
+    if len == 0 or not bt_tr_send(H4_COMMAND, &bt_cmd[0], len) then
+        bt_fail("the transport took no command", BT_NO_CODE)
+        return
+    end
+    bt_opcode <- opcode
+    bt_until <- bt_now + BT_ANSWER_TICKS
+end
+
+-- Goes on with step from delay ticks after now.
+proc bt_next(step: u64, delay: u64) in bt
+    bt_step <- step
+    bt_until <- bt_now + delay
+end
+
+-- Sets the host side's rate after the chip took it; false and the start ended when the transport cannot.
+proc bt_host_rate(rate: u64) -> bool in bt
+    if not bt_tr_rate(rate) then
+        bt_fail("the uart cannot take the rate", rate)
+        return false
+    end
+    bt_rate_now <- rate
+    return true
+end
+
+-- True when the start runs at another rate than the chip's first: the transport has a rate and the node allows more.
+proc bt_faster() -> bool in bt
+    return bt_rate > BCM_START_RATE and bt_tr_kind == BT_TR_UART
+end
+
+-- Does what the step does: asks the first core for BT_ON or the patch, or sends the step's command.
+proc bt_go() in bt
+    var params: [u8; 8]
+    s = bt_step
+    if s == BT_STEP_LOW then
+        bt_tr_hold(true)
+        bt_holding <- true
+        bt_want <- bt_want | BT_WANT_LOW
+    elif s == BT_STEP_HIGH then
+        bt_want <- bt_want | BT_WANT_HIGH
+    elif s == BT_STEP_RESET then
+        if bt_holding then
+            bt_tr_hold(false)
+            bt_holding <- false
+        end
+        bt_send(HCI_RESET, &params[0], 0)
+    elif s == BT_STEP_VERSION then
+        bt_send(HCI_READ_LOCAL_VERSION, &params[0], 0)
+    elif s == BT_STEP_NAME then
+        bt_send(HCI_READ_LOCAL_NAME, &params[0], 0)
+    elif s == BT_STEP_ADDR or s == BT_STEP_CONFIRM then
+        bt_send(HCI_READ_BD_ADDR, &params[0], 0)
+    elif s == BT_STEP_PATCH then
+        bt_want <- bt_want | BT_WANT_PATCH
+    elif s == BT_STEP_PATCH_RATE or s == BT_STEP_RATE then
+        bcm_baud_params(&params[0], bt_rate)
+        bt_send(BCM_UPDATE_BAUD, &params[0], BCM_BAUD_PARAMS)
+    elif s == BT_STEP_MINIDRIVER then
+        bt_send(BCM_DOWNLOAD_MINIDRIVER, &params[0], 0)
+    elif s == BT_STEP_RECORD then
+        bt_send_record()
+    elif s == BT_STEP_WRITE_ADDR then
+        bt_send(BCM_WRITE_BD_ADDR, &bt_board_addr[0], 6)
+    end
+end
+
+-- Sends the patch's next record as the command it is.
+proc bt_send_record() in bt
+    if bt_patch_mem == 0 then
+        bt_fail("the patch's memory is gone", BT_NO_CODE)
+        return
+    end
+    p = trust @u8 bt_patch_mem
+    var op: u64 = 0
+    var at: u64 = 0
+    var len: u64 = 0
+    next = bcm_hcd_record(p, bt_patch_len, bt_patch_at, &op, &at, &len)
+    if next == BCM_HCD_BAD then
+        bt_fail("the patch's record is cut off", BT_NO_CODE)
+        return
+    end
+    bt_send(op as u16, &p[at], len)
+    bt_patch_at <- next
+end
+
+-- After the chip's address: the patch the chip takes, or the rate.
+proc bt_after_addr() in bt
+    if not bt_patched and bt_patch == BT_PATCH_UNKNOWN then
+        bt_patch_name <- bcm_patch_name(bt_ver.maker, bt_ver.subver)
+        if bt_patch_name.len != 0 then
+            bt_next(BT_STEP_PATCH, 0)
+            return
+        end
+        bt_patch <- BT_PATCH_NONE
+    end
+    bt_after_patch()
+end
+
+-- After the patch, or without one: the rate, then the board's address, then ready.
+proc bt_after_patch() in bt
+    if bt_faster() then
+        bt_next(BT_STEP_RATE, 0)
+    else
+        bt_after_rate(0)
+    end
+end
+
+-- After the rate, from delay ticks on: the board's address if the firmware gave one, then the address read back.
+proc bt_after_rate(delay: u64) in bt
+    if bt_board_addr_ok then bt_next(BT_STEP_WRITE_ADDR, delay) else bt_next(BT_STEP_CONFIRM, delay) end
+end
+
+-- Logs the chip's version and name.
+proc bt_log_version() in bt
+    var n = bt_text(0, "bt: chip ")
+    if bt_name_len > 0 then
+        k = bt_name_len
+        mem.copy(&bt_line[n], &bt_name[0], k)
+        n += k
+        n <- bt_text(n, ", ")
+    end
+    n <- bt_text(n, "maker ")
+    n <- bt_text_dec(n, bt_ver.maker)
+    n <- bt_text(n, ", hci ")
+    n <- bt_text_dec(n, bt_ver.hci)
+    n <- bt_text(n, " revision 0x")
+    n <- bt_text_hex(n, bt_ver.rev, 4)
+    n <- bt_text(n, ", lmp ")
+    n <- bt_text_dec(n, bt_ver.lmp)
+    n <- bt_text(n, " subversion 0x")
+    n <- bt_text_hex(n, bt_ver.subver, 4)
+    if bt_patched then n <- bt_text(n, ", patched") end
+    bt_log(n)
+end
+
+-- Logs the chip ready with its rate or over USB, its patch and its address, most significant byte first.
+proc bt_log_ready() in bt
+    var n = bt_text(0, "bt: ready over USB")
+    if bt_tr_kind == BT_TR_UART then
+        n <- bt_text(0, "bt: ready at ")
+        n <- bt_text_dec(n, bt_rate_now)
+        n <- bt_text(n, " baud")
+        if bt_patched then
+            n <- bt_text(n, " with the patch ")
+            n <- bt_text(n, bt_patch_name)
+        else
+            n <- bt_text(n, " on its rom firmware")
+        end
+    end
+    n <- bt_text(n, ", address ")
+    for k in 0 .. 6 do
+        if k > 0 then n <- bt_text(n, ":") end
+        n <- bt_text_hex(n, bt_addr[5 - k] as u64, 2)
+    end
+    bt_log(n)
+end
+
+-- The return parameters of the step's Command Complete, n bytes at p, the status first: the step's result and the next step.
+proc bt_answer(p: @u8, n: u64) in bt
+    s = bt_step
+    if s == BT_STEP_NAME then
+        bt_name_len <- hci_name_read(p, n, &bt_name[0], BT_NAME_MAX)
+        bt_log_version()
+        bt_next(BT_STEP_ADDR, 0)
+        return
+    end
+    var status: u64 = 0
+    if n > 0 then status <- p[0] as u64 end
+    if status != 0 then
+        bt_fail("the chip refused the command with status", status)
+        return
+    end
+    if s == BT_STEP_RESET then
+        -- Linux's btbcm waits 100 ms after the reset's answer before the next command.
+        bt_next(BT_STEP_VERSION, BT_RESET_TICKS)
+    elif s == BT_STEP_VERSION then
+        if not hci_version_read(p, n, &bt_ver) then
+            bt_fail("the version's answer is cut off", BT_NO_CODE)
+            return
+        end
+        if not bt_patched then hci_version_read(p, n, &bt_rom) end
+        bt_has_ver <- true
+        bt_tr_ver(&bt_ver)
+        bt_next(BT_STEP_NAME, 0)
+    elif s == BT_STEP_ADDR or s == BT_STEP_CONFIRM then
+        if not hci_addr_read(p, n, &bt_addr[0]) then
+            bt_fail("the address's answer is cut off", BT_NO_CODE)
+            return
+        end
+        bt_has_addr <- true
+        if s == BT_STEP_ADDR then
+            bt_after_addr()
+        else
+            bt_state <- BT_READY
+            bt_log_ready()
+            bt_link_ready()
+        end
+    elif s == BT_STEP_PATCH_RATE then
+        if bt_host_rate(bt_rate) then bt_next(BT_STEP_MINIDRIVER, BT_RATE_TICKS) end
+    elif s == BT_STEP_MINIDRIVER then
+        bt_next(BT_STEP_RECORD, BT_MINI_TICKS)
+    elif s == BT_STEP_RECORD then
+        bt_patch_sent += 1
+        if bt_patch_at < bt_patch_len then
+            bt_next(BT_STEP_RECORD, 0)
+            return
+        end
+        -- The chip runs the patch from Launch RAM on and comes back at its first rate.
+        bt_patched <- true
+        bt_patch <- BT_PATCH_LOADED
+        bt_patch_drop()
+        if bt_rate_now != BCM_START_RATE and not bt_host_rate(BCM_START_RATE) then return end
+        bt_next(BT_STEP_RESET, BT_LAUNCH_TICKS)
+    elif s == BT_STEP_RATE then
+        if bt_host_rate(bt_rate) then bt_after_rate(BT_RATE_TICKS) end
+    elif s == BT_STEP_WRITE_ADDR then
+        bt_next(BT_STEP_CONFIRM, 0)
+    end
+end
+
+-- A packet the transport received, of an H4 type with n bytes at p: once the chip is ready the links take it; during the start an event is checked against its lengths and answers the step that waits for it, and data counts.
+proc bt_packet(kind: u8, p: @u8, n: u64) in bt
+    if bt_state == BT_READY then
+        bt_link_packet(kind, p, n)
+        return
+    end
+    if kind != H4_EVENT then
+        bt_data += 1
+        return
+    end
+    var e: HciEvent
+    r = hci_event_read(p, n, &e)
+    if r == HCI_EVENT_SHORT or r == HCI_EVENT_LONG then
+        bt_bad += 1
+        return
+    end
+    bt_events += 1
+    if r == HCI_EVENT_OTHER then
+        bt_other += 1
+        return
+    end
+    if e.code == HCI_EV_HARDWARE_ERROR then
+        if bt_state == BT_STARTING or bt_state == BT_READY then bt_fail("the chip reports a hardware error", e.status) end
+        return
+    end
+    if bt_state != BT_STARTING or bt_opcode == 0 or e.opcode != bt_opcode as u64 then
+        bt_other += 1
+        return
+    end
+    if e.code == HCI_EV_COMMAND_STATUS then
+        if e.status != 0 then bt_fail("the chip refused the command with status", e.status) end
+        return
+    end
+    bt_opcode <- 0
+    bt_answer(&p[e.ret], e.ret_len)
+end
+
+-- The first core switched BT_ON: low then high, each when ok; the chip gets its time to power up, then the start sends its first command.
+proc bt_powered(high: bool, ok: bool, now: u64) in bt
+    bt_now <- now
+    if bt_state != BT_STARTING then return end
+    if high then bt_want <- bt_want & ~BT_WANT_HIGH else bt_want <- bt_want & ~BT_WANT_LOW end
+    if not ok then
+        bt_fail("the firmware does not switch BT_ON", BT_NO_CODE)
+        return
+    end
+    if not high then
+        bt_next(BT_STEP_HIGH, BT_LOW_TICKS)
+        return
+    end
+    bt_tr_flush()
+    if not bt_host_rate(BCM_START_RATE) then return end
+    bt_rate_now <- BCM_START_RATE
+    bt_next(BT_STEP_RESET, BT_POWER_TICKS)
+end
+
+-- The first core's answer to the patch file: found false when it is not on the card, else n bytes at mem, which stay the domain's until it asks to free them; a damaged file leaves the chip on its ROM.
+proc bt_patch_give(found: bool, mem: u64, n: u64, now: u64) in bt
+    bt_now <- now
+    bt_want <- bt_want & ~BT_WANT_PATCH
+    if bt_state != BT_STARTING or bt_step != BT_STEP_PATCH then
+        if mem != 0 then
+            bt_patch_mem <- mem
+            bt_patch_drop()
+        end
+        return
+    end
+    if not found then
+        bt_patch <- BT_PATCH_MISSING
+        bt_log_patch("bt: no patch on the card, the chip runs its rom firmware: /boot/")
+        bt_after_patch()
+        return
+    end
+    bt_patch_mem <- mem
+    bt_patch_len <- n
+    var records = BCM_HCD_BAD
+    if mem != 0 then records <- bcm_hcd_check(trust @u8 mem, n) end
+    if records == BCM_HCD_BAD then
+        bt_patch <- BT_PATCH_BAD
+        bt_patch_drop()
+        bt_log_patch("bt: the patch is damaged, the chip runs its rom firmware: /boot/")
+        bt_after_patch()
+        return
+    end
+    bt_patch <- BT_PATCH_LOADING
+    bt_patch_records <- records
+    bt_patch_at <- 0
+    bt_patch_sent <- 0
+    if bt_faster() then bt_next(BT_STEP_PATCH_RATE, 0) else bt_next(BT_STEP_MINIDRIVER, 0) end
+end
+
+-- Logs text and the patch's name.
+proc bt_log_patch(text: str) in bt
+    var n = bt_text(0, text)
+    n <- bt_text(n, bt_patch_name)
+    bt_log(n)
+end
+
+-- Writes the table for /etc/bt-bonds into out of cap bytes for the first core, which writes the file; the length, 0 when it does not fit. The table counts as written until bt_bonds_unsaved.
+proc bt_bonds_save(out: @u8, cap: u64) -> u64 in bt
+    bt_want <- bt_want & ~BT_WANT_SAVE
+    n = bt_bonds_text(out, cap)
+    bt_bonds_dirty <- false
+    return n
+end
+
+-- The first core could not write /etc/bt-bonds: it tries again after BT_SAVE_TICKS.
+proc bt_bonds_unsaved(now: u64) in bt
+    bt_bonds_dirty <- true
+    bt_save_after <- now + BT_SAVE_TICKS
+end
+
+-- The first core gave the patch's memory back.
+proc bt_patch_freed() in bt
+    bt_want <- bt_want & ~BT_WANT_FREE
+end
+
+-- Drains the transport and goes on with the start, the step's answer late, the step due, or with the links once ready; what the first core is asked for, as BT_WANT_* bits, /etc/bt-bonds among them while the table is newer and the pads while one changed.
+proc bt_pump(now: u64) -> u64 in bt
+    bt_now <- now
+    if bt_state == BT_STARTING or bt_state == BT_READY then bt_tr_poll() end
+    if bt_state == BT_READY then bt_link_pump(now) end
+    if bt_bonds_dirty and now >= bt_save_after then bt_want <- bt_want | BT_WANT_SAVE else bt_want <- bt_want & ~BT_WANT_SAVE end
+    if bt_pads_waiting() then bt_want <- bt_want | BT_WANT_PAD else bt_want <- bt_want & ~BT_WANT_PAD end
+    var goes: u64 = 0
+    while bt_state == BT_STARTING and bt_want & BT_WANT_WAIT == 0 and goes < BT_GOES do
+        if bt_opcode != 0 then
+            if now >= bt_until then bt_fail("no answer from the chip", BT_NO_CODE) end
+            break
+        end
+        if now < bt_until then break end
+        bt_go()
+        goes += 1
+    end
+    return bt_want
+end
+
+-- Copies the state for the shell.
+proc bt_info(out: @BtInfo) in bt
+    out.state <- bt_state
+    out.step <- bt_step
+    out.rate <- bt_rate_now
+    out.patch <- bt_patch
+    out.records <- bt_patch_records
+    out.sent <- bt_patch_sent
+    out.hci <- bt_ver.hci
+    out.rev <- bt_ver.rev
+    out.lmp <- bt_ver.lmp
+    out.maker <- bt_ver.maker
+    out.subver <- bt_ver.subver
+    out.rom_rev <- bt_rom.rev
+    out.events <- bt_events
+    out.bad <- bt_bad
+    out.other <- bt_other
+    out.data <- bt_data
+    out.name_len <- bt_name_len
+    out.why_code <- bt_why_code
+    out.tr <- bt_tr_kind
+    out.why <- bt_why
+    out.patch_name <- bt_patch_name
+    out.has_ver <- bt_has_ver
+    out.has_addr <- bt_has_addr
+    out.patched <- bt_patched
+    for k in 0 .. 6 do out.addr[k] <- bt_addr[k] end
+    for k in 0 .. BT_NAME_MAX do out.name[k] <- bt_name[k] end
+end

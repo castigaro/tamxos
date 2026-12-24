@@ -1,0 +1,544 @@
+-- A gamepad's HID reports (M125, ADR 0162), independent of its transport: the report descriptor walked once for the input fields of a joystick's, gamepad's or multi-axis controller's application collection (X, Y, Z, Rx, Ry, Rz, the hat switch, the d-pad, brake, accelerator and the buttons) with their report IDs, places and logical ranges, then every input report read with them into a PadState; the DualShock 4's layout of its reports 0x01 and 0x11 where the descriptor names no fields or declares 0x11 as the vendor's. Learned from the HID specification 1.11, its usage tables and Linux's drivers/hid/hid-sony.c and hid-playstation.c, nothing copied (ADR 0119).
+
+use "pad.tmxl"
+
+-- The fields kept, the report IDs, the usages one main item lists, the depth of push, and the bits a report may span.
+const HP_FIELDS: u64 = 48
+const HP_IDS: u64 = 16
+const HP_USAGES: u64 = 16
+const HP_STACK: u64 = 4
+const HP_BITS_MAX: u64 = 8192
+const HP_SIZE_MAX: u64 = 32
+const HP_COUNT_MAX: u64 = 4096
+-- How a map reads: not a pad, by the descriptor's fields, by the DualShock 4's layout.
+const HP_KIND_NONE: u64 = 0
+const HP_KIND_DESC: u64 = 1
+const HP_KIND_DS4: u64 = 2
+-- The usages, page in the upper 16 bits: generic desktop's applications, axes, hat and d-pad, simulation's brake and accelerator, the first button.
+const HP_GD_JOYSTICK: u64 = 0x10004
+const HP_GD_GAMEPAD: u64 = 0x10005
+const HP_GD_MULTI: u64 = 0x10008
+const HP_GD_X: u64 = 0x10030
+const HP_GD_RZ: u64 = 0x10035
+const HP_GD_HAT: u64 = 0x10039
+const HP_GD_DPAD_UP: u64 = 0x10090
+const HP_GD_DPAD_LEFT: u64 = 0x10093
+const HP_SIM_ACCEL: u64 = 0x200C4
+const HP_SIM_BRAKE: u64 = 0x200C5
+const HP_BUTTON: u64 = 0x90000
+const HP_VENDOR_PAGE: u64 = 0xFF00
+-- Where an axis goes: none, a stick's x or y, a trigger.
+const HP_TO_NONE: u64 = 0
+const HP_TO_LX: u64 = 1
+const HP_TO_LY: u64 = 2
+const HP_TO_RX: u64 = 3
+const HP_TO_RY: u64 = 4
+const HP_TO_L2: u64 = 5
+const HP_TO_R2: u64 = 6
+-- The DualShock 4's reports: the short one it starts with and the full one it sends after a feature report was read, its state two bytes later.
+const HP_DS4_SHORT: u64 = 0x01
+const HP_DS4_FULL: u64 = 0x11
+const HP_DS4_STATE: u64 = 9
+
+-- One input field: its usage, report ID (0 without IDs), bit offset after the ID byte, size in bits and logical range.
+record HpField
+    usage : u64
+    id    : u64
+    bit   : u64
+    size  : u64
+    lmin  : i64
+    lmax  : i64
+end
+
+-- What a pad's reports hold: the fields, whether the reports start with an ID, each ID's input bits and whether it has fields of the pad or the vendor's, where X to Rz go, and how to read.
+record HpMap
+    fields  : [HpField; 48]
+    n       : u64
+    kind    : u64
+    nid     : u64
+    rid     : [u64; 16]
+    rbits   : [u64; 16]
+    axis    : [u64; 6]
+    ids     : bool
+    rpad    : [bool; 16]
+    rvendor : [bool; 16]
+    -- The buttons in the DualShock 4's order, and its full report read by its layout.
+    ds4     : bool
+    -- Analog triggers named, so the buttons L2 and R2 do not stand in for them.
+    has_l2  : bool
+    has_r2  : bool
+    -- The walk ended early: a cut item, more fields or IDs than the table holds, a size it refuses.
+    cut     : bool
+end
+
+-- The global items while the descriptor is walked; lmax keeps its bytes until lmin's sign is known.
+record HpGlobals
+    page     : u64
+    lmin     : i64
+    lmax_raw : u64
+    lmax_sz  : u64
+    size     : u64
+    count    : u64
+    id       : u64
+end
+
+-- The local items of the main item to come.
+record HpLocals
+    usages : [u64; 16]
+    sizes  : [u64; 16]
+    n      : u64
+    umin   : u64
+    umax   : u64
+    has_min : bool
+    has_max : bool
+    umin_sz : u64
+    umax_sz : u64
+end
+
+-- The DualShock 4's buttons 1 to 14 in its descriptor's order: square, cross, circle, triangle, L1, R1, L2, R2, Share, Options, L3, R3, PS, the touchpad.
+static hp_ds4_order : [u64; 14] = [0x4, 0x1, 0x2, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x10000, 0x20000]
+
+-- Sign-extends the low bits of v.
+proc hp_sext(v: u64, bits: u64) -> i64 in any
+    if bits == 0 or bits >= 64 then return v as i64 end
+    one = 1 as u64
+    if v & (one << (bits - 1)) != 0 then return (v | ~((one << bits) - 1)) as i64 end
+    return (v & ((one << bits) - 1)) as i64
+end
+
+proc hp_globals_copy(to: @HpGlobals, from: @HpGlobals) in any
+    to.page <- from.page
+    to.lmin <- from.lmin
+    to.lmax_raw <- from.lmax_raw
+    to.lmax_sz <- from.lmax_sz
+    to.size <- from.size
+    to.count <- from.count
+    to.id <- from.id
+end
+
+proc hp_locals_clear(l: @HpLocals) in any
+    l.n <- 0
+    l.has_min <- false
+    l.has_max <- false
+    l.umin <- 0
+    l.umax <- 0
+end
+
+-- A usage of sz bytes with its page: a four-byte usage carries its own.
+proc hp_full(raw: u64, sz: u64, page: u64) -> u64 in any
+    if sz == 4 then return raw end
+    return (page << 16) | (raw & 0xFFFF)
+end
+
+-- The usage of field i of a main item: the listed usages, the last repeating, else the range from its minimum; 0 for none.
+proc hp_field_usage(l: @HpLocals, i: u64, page: u64) -> u64 in any
+    if l.n > 0 then
+        var k = i
+        if k >= l.n then k <- l.n - 1 end
+        return hp_full(l.usages[k], l.sizes[k], page)
+    end
+    if not l.has_min then return 0 end
+    var u = l.umin + i
+    if l.has_max and u > l.umax then u <- l.umax end
+    return hp_full(u, l.umin_sz, page)
+end
+
+-- The logical maximum, read unsigned when the minimum is not negative.
+proc hp_lmax(g: @HpGlobals) -> i64 in any
+    if g.lmin >= 0 then return g.lmax_raw as i64 end
+    return hp_sext(g.lmax_raw, g.lmax_sz * 8)
+end
+
+-- True for a usage the pad reads.
+proc hp_wanted(u: u64) -> bool in any
+    if u >= HP_GD_X and u <= HP_GD_RZ then return true end
+    if u == HP_GD_HAT or u == HP_SIM_ACCEL or u == HP_SIM_BRAKE then return true end
+    if u >= HP_GD_DPAD_UP and u <= HP_GD_DPAD_LEFT then return true end
+    return u > HP_BUTTON and u <= HP_BUTTON + 32
+end
+
+-- The place of report ID id in the map, taken when new; HP_IDS when the table is full.
+proc hp_id_at(m: @HpMap, id: u64) -> u64 in any
+    for k in 0 .. m.nid do
+        if m.rid[k] == id then return k end
+    end
+    if m.nid == HP_IDS then return HP_IDS end
+    k = m.nid
+    m.rid[k] <- id
+    m.rbits[k] <- 0
+    m.rpad[k] <- false
+    m.rvendor[k] <- false
+    m.nid <- k + 1
+    return k
+end
+
+-- The place of report ID id, HP_IDS when the descriptor did not declare it.
+proc hp_id_find(m: @HpMap, id: u64) -> u64 in any
+    for k in 0 .. m.nid do
+        if m.rid[k] == id then return k end
+    end
+    return HP_IDS
+end
+
+proc hp_map_clear(m: @HpMap) in any
+    m.n <- 0
+    m.kind <- HP_KIND_NONE
+    m.nid <- 0
+    m.ids <- false
+    m.ds4 <- false
+    m.has_l2 <- false
+    m.has_r2 <- false
+    m.cut <- false
+    for k in 0 .. 6 do m.axis[k] <- HP_TO_NONE end
+end
+
+-- One input main item of the walk: each of its fields of a wanted usage inside a pad's application collection is kept, the report's bits grow by all of them.
+proc hp_input(m: @HpMap, g: @HpGlobals, l: @HpLocals, flags: u64, in_pad: bool) in any
+    at = hp_id_at(m, g.id)
+    if at == HP_IDS then
+        m.cut <- true
+        return
+    end
+    base = m.rbits[at]
+    total = g.size * g.count
+    if base + total > HP_BITS_MAX then
+        m.cut <- true
+        m.rbits[at] <- HP_BITS_MAX
+        return
+    end
+    m.rbits[at] <- base + total
+    -- Constant fields are padding; an array field is not read.
+    if flags & 1 != 0 or flags & 2 == 0 or not in_pad or g.size == 0 then return end
+    lmax = hp_lmax(g)
+    for f in 0 .. g.count do
+        u = hp_field_usage(l, f, g.page)
+        if u >> 16 >= HP_VENDOR_PAGE then m.rvendor[at] <- true end
+        if hp_wanted(u) and g.size <= HP_SIZE_MAX then
+            if m.n == HP_FIELDS then
+                m.cut <- true
+                return
+            end
+            e = &m.fields[m.n]
+            e.usage <- u
+            e.id <- g.id
+            e.bit <- base + f * g.size
+            e.size <- g.size
+            e.lmin <- g.lmin
+            e.lmax <- lmax
+            m.n <- m.n + 1
+            m.rpad[at] <- true
+        end
+    end
+end
+
+-- True when the map names usage u in a field.
+proc hp_has(m: @HpMap, u: u64) -> bool in any
+    for k in 0 .. m.n do
+        if m.fields[k].usage == u then return true end
+    end
+    return false
+end
+
+-- Where X to Rz go: X and Y the left stick; Z and Rz the right one with Rx and Ry the triggers, as the DualShock 4 and most pads have them, else Rx and Ry the right stick; brake and accelerator are triggers too.
+proc hp_axes(m: @HpMap) in any
+    for k in 0 .. 6 do m.axis[k] <- HP_TO_NONE end
+    m.axis[0] <- HP_TO_LX
+    m.axis[1] <- HP_TO_LY
+    z = hp_has(m, HP_GD_X + 2)
+    rz = hp_has(m, HP_GD_RZ)
+    if z and rz then
+        m.axis[2] <- HP_TO_RX
+        m.axis[5] <- HP_TO_RY
+        m.axis[3] <- HP_TO_L2
+        m.axis[4] <- HP_TO_R2
+        m.has_l2 <- hp_has(m, HP_GD_X + 3)
+        m.has_r2 <- hp_has(m, HP_GD_X + 4)
+    elif hp_has(m, HP_GD_X + 3) and hp_has(m, HP_GD_X + 4) then
+        m.axis[3] <- HP_TO_RX
+        m.axis[4] <- HP_TO_RY
+    end
+    if hp_has(m, HP_SIM_BRAKE) then m.has_l2 <- true end
+    if hp_has(m, HP_SIM_ACCEL) then m.has_r2 <- true end
+end
+
+-- Walks a report descriptor of n bytes for a pad's fields; true when an application collection of a joystick, gamepad or multi-axis controller has some. A cut item ends the walk with what was found; a report ID of 0, or above 255, ends it with nothing.
+proc hp_parse(desc: @u8, n: u64, m: @HpMap) -> bool in any
+    hp_map_clear(m)
+    var g: HpGlobals
+    var stack: [HpGlobals; 4]
+    var l: HpLocals
+    g.page <- 0
+    g.lmin <- 0
+    g.lmax_raw <- 0
+    g.lmax_sz <- 0
+    g.size <- 0
+    g.count <- 0
+    g.id <- 0
+    hp_locals_clear(&l)
+    var depth: u64 = 0
+    var sp: u64 = 0
+    var app = false
+    var i: u64 = 0
+    while i < n do
+        b = desc[i]
+        if b == 0xFE then
+            -- A long item: its size, its tag, its data.
+            if i + 2 >= n or i + 3 + desc[i + 1] as u64 > n then
+                m.cut <- true
+                break
+            end
+            i <- i + 3 + desc[i + 1] as u64
+            continue
+        end
+        var sz = (b & 3) as u64
+        if sz == 3 then sz <- 4 end
+        if i + 1 + sz > n then
+            m.cut <- true
+            break
+        end
+        var raw: u64 = 0
+        for k in 0 .. sz do raw <- raw | (desc[i + 1 + k] as u64) << (k * 8) end
+        kind = (b >> 2) & 3
+        tag = b >> 4
+        i <- i + 1 + sz
+        if kind == 1 then
+            if tag == 0 then
+                g.page <- raw
+            elif tag == 1 then
+                g.lmin <- hp_sext(raw, sz * 8)
+            elif tag == 2 then
+                g.lmax_raw <- raw
+                g.lmax_sz <- sz
+            elif tag == 7 then
+                if raw > 255 then
+                    m.cut <- true
+                    break
+                end
+                g.size <- raw
+            elif tag == 8 then
+                if raw == 0 or raw > 255 then
+                    hp_map_clear(m)
+                    return false
+                end
+                g.id <- raw
+                m.ids <- true
+            elif tag == 9 then
+                if raw > HP_COUNT_MAX then
+                    m.cut <- true
+                    break
+                end
+                g.count <- raw
+            elif tag == 10 then
+                if sp < HP_STACK then
+                    hp_globals_copy(&stack[sp], &g)
+                    sp += 1
+                end
+            elif tag == 11 then
+                if sp > 0 then
+                    sp -= 1
+                    hp_globals_copy(&g, &stack[sp])
+                end
+            end
+        elif kind == 2 then
+            if tag == 0 then
+                if l.n < HP_USAGES then
+                    l.usages[l.n] <- raw
+                    l.sizes[l.n] <- sz
+                    l.n <- l.n + 1
+                end
+            elif tag == 1 then
+                l.umin <- raw
+                l.umin_sz <- sz
+                l.has_min <- true
+            elif tag == 2 then
+                l.umax <- raw
+                l.umax_sz <- sz
+                l.has_max <- true
+            end
+        elif kind == 0 then
+            if tag == 8 then
+                hp_input(m, &g, &l, raw, app)
+            elif tag == 10 then
+                if depth == 0 then
+                    u = hp_field_usage(&l, 0, g.page)
+                    app <- raw == 1 and (u == HP_GD_JOYSTICK or u == HP_GD_GAMEPAD or u == HP_GD_MULTI)
+                end
+                depth += 1
+            elif tag == 12 then
+                if depth > 0 then depth -= 1 end
+                if depth == 0 then app <- false end
+            end
+            hp_locals_clear(&l)
+        end
+    end
+    if m.n == 0 then
+        cut = m.cut
+        hp_map_clear(m)
+        m.cut <- cut
+        return false
+    end
+    hp_axes(m)
+    m.kind <- HP_KIND_DESC
+    return true
+end
+
+-- True when the map looks like the DualShock 4's: its report 0x01 has the pad's fields and its report 0x11 is declared as the vendor's, long enough for the state.
+proc hp_ds4_like(m: @HpMap) -> bool in any
+    if not m.ids then return false end
+    s = hp_id_find(m, HP_DS4_SHORT)
+    f = hp_id_find(m, HP_DS4_FULL)
+    if s == HP_IDS or f == HP_IDS then return false end
+    return m.rpad[s] and not m.rpad[f] and m.rvendor[f] and m.rbits[f] >= (HP_DS4_STATE + 2) * 8
+end
+
+-- Reads every report by the DualShock 4's layout, for a pad without a descriptor to go by.
+proc hp_use_ds4(m: @HpMap) in any
+    hp_map_clear(m)
+    m.kind <- HP_KIND_DS4
+    m.ds4 <- true
+    m.ids <- true
+    m.has_l2 <- true
+    m.has_r2 <- true
+end
+
+-- The bits of a field, little-endian, at bit off of the n bytes at p.
+proc hp_bits(p: @u8, off: u64, size: u64) -> u64 in any
+    var v: u64 = 0
+    for k in 0 .. size do
+        bit = off + k
+        if (p[bit >> 3] >> (bit & 7)) & 1 != 0 then v <- v | (1 as u64) << k end
+    end
+    return v
+end
+
+-- The PAD_* bit of button b (from 1): the DualShock 4's order, or the HID order with the d-pad's four bits left out.
+proc hp_button(m: @HpMap, b: u64) -> u64 in any
+    if b == 0 or b > 28 then return 0 end
+    if m.ds4 then
+        if b > 14 then return 0 end
+        return hp_ds4_order[b - 1]
+    end
+    if b <= 12 then return (1 as u64) << (b - 1) end
+    return (1 as u64) << (b + 3)
+end
+
+-- A hat's value in its logical range as a direction: eight ways, or four; outside the range none.
+proc hp_hat(v: i64, lmin: i64, lmax: i64) -> u64 in any
+    if v < lmin or v > lmax then return PAD_HAT_NONE end
+    if lmax - lmin == 7 then return (v - lmin) as u64 + 1 end
+    if lmax - lmin == 3 then return (v - lmin) as u64 * 2 + 1 end
+    return PAD_HAT_NONE
+end
+
+-- An axis's value into the state where the map sends it.
+proc hp_axis_put(st: @PadState, to: u64, v: i64, lmin: i64, lmax: i64) in any
+    if to == HP_TO_LX then
+        st.lx <- pad_stick(v, lmin, lmax)
+    elif to == HP_TO_LY then
+        st.ly <- pad_stick(v, lmin, lmax)
+    elif to == HP_TO_RX then
+        st.rx <- pad_stick(v, lmin, lmax)
+    elif to == HP_TO_RY then
+        st.ry <- pad_stick(v, lmin, lmax)
+    elif to == HP_TO_L2 then
+        st.l2 <- pad_trigger(v, lmin, lmax)
+    elif to == HP_TO_R2 then
+        st.r2 <- pad_trigger(v, lmin, lmax)
+    end
+end
+
+-- The DualShock 4's state from report 0x01, or 0x11 two bytes later: sticks, the hat with square, cross, circle and triangle, the shoulders, triggers, Share, Options and the sticks pressed, PS and the touchpad, the analog triggers. False for another report or one too short.
+proc hp_ds4(p: @u8, n: u64, st: @PadState) -> bool in any
+    if n == 0 then return false end
+    var o: u64 = 1
+    if (p[0] as u64) == HP_DS4_FULL then
+        o <- 3
+    elif (p[0] as u64) != HP_DS4_SHORT then
+        return false
+    end
+    if n < o + HP_DS4_STATE then return false end
+    pad_clear(st)
+    st.lx <- pad_stick(p[o] as i64, 0, 255)
+    st.ly <- pad_stick(p[o + 1] as i64, 0, 255)
+    st.rx <- pad_stick(p[o + 2] as i64, 0, 255)
+    st.ry <- pad_stick(p[o + 3] as i64, 0, 255)
+    b0 = p[o + 4] as u64
+    b1 = p[o + 5] as u64
+    b2 = p[o + 6] as u64
+    hat = b0 & 0xF
+    if hat < 8 then st.hat <- hat + 1 end
+    for k in 0 .. 4 do
+        if (b0 >> (4 + k)) & 1 != 0 then st.buttons <- st.buttons | hp_ds4_order[k] end
+    end
+    for k in 0 .. 8 do
+        if (b1 >> k) & 1 != 0 then st.buttons <- st.buttons | hp_ds4_order[4 + k] end
+    end
+    if b2 & 1 != 0 then st.buttons <- st.buttons | PAD_HOME end
+    if b2 & 2 != 0 then st.buttons <- st.buttons | PAD_TOUCH end
+    st.l2 <- pad_trigger(p[o + 7] as i64, 0, 255)
+    st.r2 <- pad_trigger(p[o + 8] as i64, 0, 255)
+    pad_finish(st)
+    return true
+end
+
+-- Reads an input report of n bytes at p, its ID first when the map has IDs, into st: by the map's fields, the fields the report is too short for left out, or by the DualShock 4's layout; false for a report that is not the pad's or holds none of its fields.
+proc hp_read(m: @HpMap, p: @u8, n: u64, st: @PadState) -> bool in any
+    if m.kind == HP_KIND_DS4 then return hp_ds4(p, n, st) end
+    if m.kind != HP_KIND_DESC or n == 0 then return false end
+    var id: u64 = 0
+    var q = p
+    var len = n
+    if m.ids then
+        id <- p[0] as u64
+        q <- &p[1]
+        len <- n - 1
+    end
+    at = hp_id_find(m, id)
+    if at == HP_IDS or not m.rpad[at] then
+        if m.ds4 and id == HP_DS4_FULL then return hp_ds4(p, n, st) end
+        return false
+    end
+    pad_clear(st)
+    bits = len * 8
+    var read: u64 = 0
+    for k in 0 .. m.n do
+        f = &m.fields[k]
+        if f.id == id and f.bit + f.size <= bits then
+            read += 1
+            raw = hp_bits(q, f.bit, f.size)
+            var v = raw as i64
+            if f.lmin < 0 then v <- hp_sext(raw, f.size) end
+            u = f.usage
+            if u >= HP_GD_X and u <= HP_GD_RZ then
+                hp_axis_put(st, m.axis[u - HP_GD_X], v, f.lmin, f.lmax)
+            elif u == HP_SIM_BRAKE then
+                st.l2 <- pad_trigger(v, f.lmin, f.lmax)
+            elif u == HP_SIM_ACCEL then
+                st.r2 <- pad_trigger(v, f.lmin, f.lmax)
+            elif u == HP_GD_HAT then
+                st.hat <- hp_hat(v, f.lmin, f.lmax)
+            elif u >= HP_GD_DPAD_UP and u <= HP_GD_DPAD_LEFT then
+                if v != 0 then
+                    d = u - HP_GD_DPAD_UP
+                    if d == 0 then
+                        st.buttons <- st.buttons | PAD_UP
+                    elif d == 1 then
+                        st.buttons <- st.buttons | PAD_DOWN
+                    elif d == 2 then
+                        st.buttons <- st.buttons | PAD_RIGHT
+                    else
+                        st.buttons <- st.buttons | PAD_LEFT
+                    end
+                end
+            elif v != 0 then
+                st.buttons <- st.buttons | hp_button(m, u - HP_BUTTON)
+            end
+        end
+    end
+    if read == 0 then return false end
+    -- Triggers that are only buttons read as all or nothing.
+    if not m.has_l2 and st.buttons & PAD_L2 != 0 then st.l2 <- PAD_AXIS_MAX end
+    if not m.has_r2 and st.buttons & PAD_R2 != 0 then st.r2 <- PAD_AXIS_MAX end
+    pad_finish(st)
+    return true
+end
